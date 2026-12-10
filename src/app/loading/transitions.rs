@@ -361,7 +361,6 @@ pub(crate) fn install_world_presentation(
     ));
     // Phobos placement preview strips embed the active theater's palette and
     // the local house colour; a map load invalidates them.
-    #[cfg(feature = "phobos")]
     match_state
         .match_presentation
         .placement_preview_art
@@ -1214,6 +1213,9 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
                     .mark_gameplay_scenario_return_pending();
             }
             log::info!("Transitioned to InGame after scenario installation");
+            // A dashboard launch waits here, at the match's first frame, until
+            // the dashboard asks it to start (`app::match_hold`).
+            crate::app::match_hold::arm(state);
         }
         Err(err) => {
             state.match_state.startup.clear();

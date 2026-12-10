@@ -1219,7 +1219,7 @@ impl<'a> Observation<'a> {
             || !self.is_hostile(entity_id)
         { return false; }
         crate::sim::power_system::is_building_powered(
-            self.sim.power_states(), rules, entity, self.sim.interner(),
+            self.sim.power_states().as_map(), rules, entity, self.sim.interner(),
         )
     }
 

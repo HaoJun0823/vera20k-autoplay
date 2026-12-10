@@ -2,6 +2,9 @@
 //! the local frame pacer, and the scenario exit cascade.
 
 pub(crate) mod autoplay_session;
+mod audio_pump;
+pub(crate) use audio_pump::movie_owns_the_audio_pump;
+
 pub(crate) mod beacons;
 mod deferred_effects;
 pub(crate) mod eva_producers;

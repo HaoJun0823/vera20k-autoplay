@@ -20,6 +20,7 @@ mod determinism_receipt;
 #[path = "autoplay_scale_receipt.rs"]
 mod scale_receipt;
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -31,6 +32,7 @@ use vera20k_core::sim::control::brain::{Brain, Outbox};
 use vera20k_core::sim::control::observation::Observation;
 use vera20k_core::sim::intern::InternedId;
 use vera20k_core::sim::production::ProductionCategory;
+use vera20k_core::sim::team_script_vm::TeamScriptVm;
 use vera20k_core::sim::replay::{
     PLAY_HASH_INTERVAL, REPLAY_VERSION, ReplayHeader, ReplayLaunchInput, ReplayLog,
     ReplayStartOptions, ReplayStartup,
@@ -435,7 +437,11 @@ fn census_teams(
     houses: &[InternedId],
     previous: &mut BTreeMap<u64, i32>,
 ) -> TeamCensus {
-    let vm = sim.team_script_vm();
+    let vm = sim
+        .team_script_vm()
+        .as_any()
+        .downcast_ref::<TeamScriptVm>()
+        .expect("the world's team roster is the team script VM");
     let mut census = TeamCensus::default();
     let mut cursors = BTreeMap::new();
     for team in vm.teams_in_order() {
@@ -477,7 +483,11 @@ fn census_teams(
 /// Prints one house's live teams: TeamType, script, cursor, current action,
 /// member count by unit type. Read-only.
 fn print_teams(sim: &Simulation, house: InternedId, tick: u64, previous: &BTreeMap<u64, i32>) {
-    let vm = sim.team_script_vm();
+    let vm = sim
+        .team_script_vm()
+        .as_any()
+        .downcast_ref::<TeamScriptVm>()
+        .expect("the world's team roster is the team script VM");
     let name = sim.interner().resolve(house);
     let mut types: BTreeMap<u64, InternedId> = BTreeMap::new();
     for entity in Observation::new(sim, house).own_entities() {
@@ -546,7 +556,11 @@ fn print_teams(sim: &Simulation, house: InternedId, tick: u64, previous: &BTreeM
 /// not attacking": a table nothing ever picks is a different defect from
 /// teams that form and then sit still.
 fn print_ai_triggers(sim: &Simulation, tick: u64) {
-    let vm = sim.team_script_vm();
+    let vm = sim
+        .team_script_vm()
+        .as_any()
+        .downcast_ref::<TeamScriptVm>()
+        .expect("the world's team roster is the team script VM");
     let mut total = 0_usize;
     let mut fired: Vec<String> = Vec::new();
     let mut ever_started = 0_usize;

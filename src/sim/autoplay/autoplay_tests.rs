@@ -20,6 +20,7 @@ use crate::sim::intern::InternedId;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::production::ProductionCategory;
 use crate::sim::strategy::assist::AssistBrain;
+use crate::sim::team_script_vm::TeamRosterVmForTest;
 use crate::sim::world::Simulation;
 
 /// The 32x32 arena with its two houses — `Americans` human, `Russians` a
@@ -1004,40 +1005,38 @@ fn the_retail_policy_leaves_a_teams_members_to_its_script() {
     let script = sim.interner.intern("MEMBER_SCRIPT");
     let task_force = sim.interner.intern("MEMBER_TASKFORCE");
     let team_type = sim.interner.intern("MEMBER_TEAMTYPE");
-    sim.team_script_vm
-        .register_script(crate::sim::team_script_vm::TeamScriptDefinition {
-            id: script,
-            actions: Vec::new(),
-            source: crate::rules::team_ai_ini::TeamAiDefinitionSource::Scenario,
-        });
-    sim.team_script_vm
-        .register_task_force(crate::sim::team_script_vm::TeamTaskForceDefinition {
-            id: task_force,
-            group: -1,
-            entries: vec![crate::sim::team_script_vm::TeamTaskForceEntry {
-                member_type: crate::sim::team_script_vm::TeamMemberTypeIdentity {
-                    category: crate::rules::object_type::ObjectCategory::Vehicle,
-                    id: sim.interner.intern("MTNK"),
-                },
-                count: 1,
-            }],
-            source: crate::rules::team_ai_ini::TeamAiDefinitionSource::Scenario,
-        });
-    sim.team_script_vm
-        .register_team_type(crate::sim::team_script_vm::TeamTypeDefinition {
-            id: team_type,
-            script_id: script,
-            task_force_id: task_force,
-            priority: 0,
-            is_base_defense: true,
-            suicide: false,
-            aggressive: false,
-            combined_movement_zone: crate::rules::locomotor_type::MovementZone::Normal,
-            base_zone_relation_enforced: false,
-            transport_crossing_required: false,
-        });
-    let team = sim
-        .team_script_vm
+    let mtnk = sim.interner.intern("MTNK");
+    let teams = sim.team_script_vm_mut().vm_mut_for_test();
+    teams.register_script(crate::sim::team_script_vm::TeamScriptDefinition {
+        id: script,
+        actions: Vec::new(),
+        source: crate::rules::team_ai_ini::TeamAiDefinitionSource::Scenario,
+    });
+    teams.register_task_force(crate::sim::team_script_vm::TeamTaskForceDefinition {
+        id: task_force,
+        group: -1,
+        entries: vec![crate::sim::team_script_vm::TeamTaskForceEntry {
+            member_type: crate::sim::team_script_vm::TeamMemberTypeIdentity {
+                category: crate::rules::object_type::ObjectCategory::Vehicle,
+                id: mtnk,
+            },
+            count: 1,
+        }],
+        source: crate::rules::team_ai_ini::TeamAiDefinitionSource::Scenario,
+    });
+    teams.register_team_type(crate::sim::team_script_vm::TeamTypeDefinition {
+        id: team_type,
+        script_id: script,
+        task_force_id: task_force,
+        priority: 0,
+        is_base_defense: true,
+        suicide: false,
+        aggressive: false,
+        combined_movement_zone: crate::rules::locomotor_type::MovementZone::Normal,
+        base_zone_relation_enforced: false,
+        transport_crossing_required: false,
+    });
+    let team = teams
         .construct_team(
             team_type,
             owner,
