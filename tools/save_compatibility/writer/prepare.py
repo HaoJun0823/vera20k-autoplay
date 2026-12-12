@@ -67,6 +67,21 @@ def main():
     commits["c6e403ccd7272aac5c3c93f7dd0407f3fa4a9d4f"] = "phobos-shields-c6e403ccd"
     commits["0e5acfe8e393bc43b8098d1cb69963083f4a1adc"] = "phobos-ore-spawners-0e5acfe8e"
     commits["b6e9c163db0a0e254b301c56b4de178c8296e827"] = "phobos-pip-scale-b6e9c163d"
+    commits["5b310138ac15a89a1841ca019b0e3934ced2bad3"] = "per-factory-5b310138a"
+    commits["868d0ea9193e6ac095cb89d6cf255b94ee289d4c"] = "phobos-falling-damage-868d0ea91"
+    commits["b60ed8ef487098469234f737dffa6ae9a64f5741"] = "phobos-ore-gathering-b60ed8ef4"
+    commits["5cf991de3defbe7d1b044cb4a9b4f3ba054b7b0f"] = "phobos-alternate-flh-ports-5cf991de3"
+    commits["b4bac9ef9e203d66c18a6b55a119fcdbc47f9b76"] = "phobos-crate-improvements-b4bac9ef9"
+    commits["524eb5206f8e22119b46f7cae2c575ccb2e922df"] = "phobos-heal-base-no-scatter"
+    commits["601c371f9b2690edf39364b9c5906c8cb32f7783"] = "phobos-missing-cameo"
+    commits["abb143b0eacd0fcdc8afca3bdf48a37aef444962"] = "phobos-veinhole-weeds"
+    commits["88e5cda1c89a80155f65316f4fe5634d397c0443"] = "phobos-timer-blink-color"
+    commits["a169875fd61b8ae58295fb6194693fedda55ad70"] = "phobos-keep-target-on-move"
+    commits["8f313e2d829facfa02bb6fb99dbb946a14a7e34f"] = "phobos-destroy-anim"
+    commits["cf04c93238a51211b8dfc7991406614a9ca56a16"] = "phobos-prone-speed-land-only"
+    commits["433b2604b0bdf5c4e769587788ffce8db3bafd82"] = "phobos-prone-speed-and-keep-target"
+    commits["6a94808c228ed8e9f5e6a5c9d36f4ec6d9ead7e9"] = "phobos-deploy-direction"
+    commits["07d5f2ed83210f5a6a592d3b29e231a3cafb4f1b"] = "astar-corridor"
     tag = commits.get(git("rev-parse", "HEAD"))
     if not tag or git("branch", "--show-current") or git("status", "--porcelain", "-uno"):
         raise SystemExit("Run in a clean, detached checkout of a listed fixture revision.")
@@ -144,3 +159,5 @@ fn write_commander(path: &std::path::Path) {
 
 if __name__ == "__main__":
     main()
+
+

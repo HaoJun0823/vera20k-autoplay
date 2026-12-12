@@ -569,7 +569,7 @@ fn effect_snapshot_reads_filtered_live_owner_without_advancing_state() {
     let live = sim.anims().find(|(id, _)| **id == selected).unwrap().1;
     assert_eq!(
         rows[0]["runtime"],
-        serde_json::to_value(&live.runtime()).unwrap()
+        serde_json::to_value(live.runtime()).unwrap()
     );
     assert_eq!(sim.state_hash(), hash);
     assert_eq!(sim.rng_state(), rng);
@@ -627,7 +627,6 @@ fn building_placement_projection_reads_actual_issuer_and_independent_saved_targe
 
     assert!(input.begin_building_placement("GAPOWR", 20, issuer));
     input.submit_building_placement(
-        &mut crate::app::sidebar_projection::SidebarModel::default(),
         None,
         Some(crate::sim::production::ProductionCategory::Building),
     );
@@ -646,7 +645,7 @@ fn building_placement_projection_reads_actual_issuer_and_independent_saved_targe
         "observing does not consume the saved retry"
     );
 
-    input.building_placement_preview = Some(crate::sim::production::BuildingPlacementPreview {
+    input.set_building_placement_preview(Some(crate::sim::production::BuildingPlacementPreview {
         rx: 106,
         ry: 34,
         width: 1,
@@ -662,7 +661,7 @@ fn building_placement_projection_reads_actual_issuer_and_independent_saved_targe
             slope: 1,
         }],
         wall_autofill_cells: vec![],
-    });
+    }));
     let observed = MapBuildingPlacementObservation::capture(&input, &interner);
     assert_eq!(
         observed.sample_count(),
@@ -677,10 +676,10 @@ fn building_placement_projection_reads_actual_issuer_and_independent_saved_targe
     assert_eq!(value["current_preview"]["in_build_area"], true);
     assert_eq!(value["current_preview"]["foundation_visible"], true);
     assert!(
-        input.building_placement_preview.is_some(),
+        input.building_placement_preview().is_some(),
         "observation retains the actual preview"
     );
-    input.building_placement_preview = None;
+    input.clear_building_placement_preview();
 
     input.building_placement_pointer_expired(40);
     let orphan = MapBuildingPlacementObservation::capture(&input, &interner);

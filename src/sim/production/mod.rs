@@ -14,11 +14,22 @@
 //! - `production_tech`: the player's build options and factory matching
 
 mod can_build;
-mod factory;
 mod factory_ai;
 mod factory_lifecycle;
 pub(crate) mod trace;
-mod live_rules;
+mod factory_world;
+use vera20k_sim_production::sim::production::{
+    demand, live_rules, production_types, routing, scheduler,
+};
+mod factory {
+    pub(super) use super::factory_world::{
+        held_time_to_build, held_time_to_build_with_speed, object_time_to_build_with_speed,
+    };
+    #[cfg(test)]
+    pub(super) use super::factory_world::time_to_build_inputs;
+    pub use vera20k_sim_production::sim::production::factory::*;
+}
+mod per_factory;
 mod production_placement;
 mod production_queue;
 mod production_refinery;
@@ -27,16 +38,22 @@ pub(crate) use production_repair::{AiSellRepair, RepairByte};
 mod production_sell;
 pub(crate) mod production_spawn;
 mod production_tech;
-mod production_types;
 mod wall_placement;
 
 // Re-export everything so external code can still use `production::X`.
+pub use self::demand::{Demand, DemandQueue};
 pub use self::factory::ALL_FACTORY_KINDS;
 pub(crate) use self::factory::AbandonedObject;
 pub use self::factory::{
-    CancelOutcome, Factory, FactoryHolder, FactoryRegistry, FactoryView, PRODUCTION_STEPS,
+    CancelOutcome, Factory, FactoryHolder, FactoryRegistry, FactoryView,
     PendingObject, ProductionState, STEP_RATE_MAX, STEP_RATE_MIN, StepOutcome, TimeToBuildInputs,
-    category_for_object, time_to_build, type_base_build_time, type_build_time,
+    time_to_build, type_base_build_time, type_build_time,
+};
+pub use self::routing::category_for_object;
+pub use self::scheduler::{
+    ActiveFactoryEligibility, CompletedFactoryProduct, InstantBuildRequest, PendingStepCharge,
+    ProductionFrameSweep, ProductionSweepSummary, PublishedCompletion, QueueUpdateCategories,
+    QueueUpdateDecision, StepPayment, StripRecheckCandidate, compute_time_to_build,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use self::factory_lifecycle::enqueue_by_type;
@@ -52,6 +69,14 @@ pub(crate) use self::factory_lifecycle::{
 };
 pub use self::factory_lifecycle::{suspend_production, validate_restored_factory_state};
 pub use self::live_rules::{LiveProductionRules, LiveWrite};
+pub use self::per_factory::{
+    cancel_demand, factories_able_to_take, next_taker, next_taker_from_available,
+    player_factory_slots_for_owner, queue_demand,
+};
+pub(crate) use self::per_factory::{
+    deliver_completed_per_factory_mobiles, publish_completed_per_factory_buildings,
+    pull_waiting_demands, suspend_at_factory,
+};
 pub(crate) use self::production_placement::cycle_active_producer_for_owner_category;
 pub use self::production_placement::place_production_with_overlays;
 pub use self::production_placement::{
@@ -92,7 +117,7 @@ pub use self::production_sell::sell_back;
 pub(crate) use self::production_sell::leave_sell_back;
 pub(crate) use self::production_spawn::is_weapons_factory;
 pub use self::production_tech::{
-    CameoDrawState, all_build_options_for_owner, build_options_for_types, cameo_draw_state,
+    all_build_options_for_owner, build_options_for_types, cameo_draw_state,
     construction_options_for_owner, initial_construction_options,
 };
 pub use self::production_tech::{
@@ -113,7 +138,7 @@ pub use self::can_build::{CanBuild, primary_factory_category, ready_cameo_factor
 pub(crate) use self::can_build::{RequirementStatus, requirements_met};
 pub use self::can_build::{buildable_by_player, owns_prerequisites};
 pub(crate) use self::can_build::{eligible_factories, same_primary_group};
-pub(crate) use self::factory::extra_factory_duration;
+pub(crate) use self::factory_world::extra_factory_duration;
 pub(crate) use self::can_build::{initialize_factory_primary, toggle_factory_primary};
 pub(crate) use self::factory_ai::{
     AiPlacementTimer, detach_all as detach_building_factory, factory_ai, npatch_ai_limit_reached,
@@ -139,6 +164,8 @@ pub(crate) use self::production_tech::factory_category_for_building;
 pub(crate) use self::wall_placement::{
     autofill_walls, linked_overlay_id as linked_wall_overlay_id,
 };
+#[cfg(test)]
+pub(crate) use self::wall_placement::wall_cell_is_base_node;
 
 #[cfg(test)] // shared by test groups
 #[path = "production_tests.rs"]

@@ -37,7 +37,7 @@ def base_features(crate: group_tests.Crate) -> tuple[str, ...]:
     return tuple(name for name in SPLIT_BASE_FEATURES if name in crate.features)
 
 # Engine crate and test group that own `release_save_tests` (compiled without `app` or `net`).
-SAVE_GUARD_PACKAGE = 'vera20k-sim'
+SAVE_GUARD_PACKAGE = 'vera20k-sim-snapshot'
 SAVE_GUARD_GROUP = 'release-save-tests'
 
 SAVE_FIXTURES_PREFIX = 'tools/save_compatibility/fixtures/'
@@ -76,6 +76,10 @@ PYTHON_TOOL_EXACT_PATHS = frozenset({
     'Cargo.toml',
     'Cargo.lock',
     'src/Cargo.toml',
+    'android/lib_main/Cargo.toml',
+    'android/lib_mappic/Cargo.toml',
+    'integrations/launcher/src-tauri/Cargo.toml',
+    'integrations/launcher/src-tauri/Cargo.lock',
     '.github/workflows/pr-fast.yml',
 })
 
@@ -248,9 +252,11 @@ def _path_attr_owners(
 
 
 def _followers(root: Path, crates: dict[str, group_tests.Crate]) -> list[tuple[str, str, tuple[str, ...]]]:
-    """(package, group, leader packages) from `[package.metadata.test-groups-follow]`:
-    a group holding tests of another crate's code (the rules' tests that need the
-    engine, in core's `rules-in-core`) runs whenever a group of that crate does."""
+    """(package, group, leaders) from `[package.metadata.test-groups-follow]`:
+    a group holding tests of another crate's code (e.g. core's `rules-in-core`,
+    or client's `app-input-a-c`) runs whenever a leader matches. A leader entry
+    is either `<package>` (any group of that crate) or `<package>:<group>` (that
+    specific group only)."""
     found = []
     try:
         listed = group_tests.manifests(root)
@@ -263,6 +269,30 @@ def _followers(root: Path, crates: dict[str, group_tests.Crate]) -> list[tuple[s
         for group, leaders in follows.items():
             found.append((package, group, tuple(leaders)))
     return found
+
+
+def _group_features(root: Path, crates: dict[str, group_tests.Crate]) -> dict[tuple[str, str], tuple[str, ...]]:
+    """Extra Cargo features from `[package.metadata.test-groups-features]`
+    that a focused test group requires to compile (e.g. `app-replay-video = ["video"]`)."""
+    extra: dict[tuple[str, str], tuple[str, ...]] = {}
+    try:
+        listed = group_tests.manifests(root)
+    except (OSError, ValueError, KeyError):
+        return extra
+    for package, (_, _, data) in listed.items():
+        if package not in crates:
+            continue
+        table = data.get('package', {}).get('metadata', {}).get('test-groups-features', {})
+        for group, features in table.items():
+            extra[(package, group)] = tuple(features)
+    return extra
+
+
+def _leader_matched(found: dict[str, set[str]], leader: str) -> bool:
+    if ':' in leader:
+        package, group = leader.split(':', 1)
+        return group in found.get(package, set())
+    return bool(found.get(leader))
 
 
 def _crate_and_groups(
@@ -395,7 +425,7 @@ def plan_for_files(
         for package, group in _crate_and_groups(rel, crates, path_owners):
             found[package].add(group)
     for package, group, leaders in _followers(root, crates):
-        if any(found.get(leader) for leader in leaders):
+        if any(_leader_matched(found, leader) for leader in leaders):
             found[package].add(group)
 
     # `Frozen player save check` owns `SAVE_GUARD_GROUP`, so touching it expands
@@ -405,25 +435,31 @@ def plan_for_files(
         save_guard_filters = (RELEASE_SAVE_TESTS_FILTER,)
         found[SAVE_GUARD_PACKAGE].discard(SAVE_GUARD_GROUP)
 
+    group_features = _group_features(root, crates)
     crate_runs: list[CrateRun] = []
     for package, groups in found.items():
         if package in (CLIENT, 'vera20k-arch-guards') or not groups:
             continue
-        if len(groups) > MAX_DIFF_GROUPS:
+        # A movement run already builds its motion subgroup. Count only
+        # independent groups against the cap, preserving all libtest filters.
+        if len(crates[package].required_groups(groups)) > MAX_DIFF_GROUPS:
             notes.append(
                 f'PR touches {len(groups)} {package} test groups (> {MAX_DIFF_GROUPS}); '
                 f'skipping diff-scoped {package} tests to keep PR CI fast'
             )
             continue
         ordered = tuple(sorted(groups))
+        features: list[str] = list(base_features(crates[package]))
+        for group in ordered:
+            for extra in group_features.get((package, group), ()):
+                if extra not in features:
+                    features.append(extra)
+        features.append(group_tests.FOCUS_FEATURE)
+        features.extend(group_tests.feature(g) for g in ordered)
         crate_runs.append(CrateRun(
             package,
             ordered,
-            ','.join([
-                *base_features(crates[package]),
-                group_tests.FOCUS_FEATURE,
-                *(group_tests.feature(g) for g in ordered),
-            ]),
+            ','.join(features),
             _filters_for_groups(crates[package], ordered),
         ))
 

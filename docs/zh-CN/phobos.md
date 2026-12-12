@@ -19,11 +19,18 @@ VERA20K 为一部分 Phobos 扩展提供 Rust 原生行为。它不加载 Phobos
 
 - [Parallel AI queue limits](phobos-parallel-ai-queues.md)
 - [Skirmish AI dehardcoding](phobos-ai-dehardcode.md)
+- [AI 基地建造键](phobos-ai-base-building.md)
 - [AI spare power](phobos-power-surplus.md)
 - [单位耗电](phobos-unit-power.md)
 - [Target zone scan](phobos-target-zone.md)
+- [目标扫描与警戒范围](phobos-guard-range.md)
+- [小队成员视为其他类型](phobos-team-member-considered-as.md)
+- [矿车控制](phobos-harvester.md)（`Harvester.CanGuardArea`、`HarvesterDumpAmount`、`HarvesterDumpRate`、`HarvesterLoadRate`、`HarvesterScanAfterUnload`）
+- [全局默认值](phobos-global-defaults.md)（`[CombatDamage] Warhead.PreventScatter`、`[AudioVisual] LeptonMindControlOffset` 与 `MindControlRingOffset`）
+- [钻地移动高度与速度](phobos-subterranean.md)（`[General]` 与每类型 `SubterraneanHeight` / `SubterraneanSpeed`）
 - [电厂增强器](phobos-power-plant-enhancer.md)
-- 图像交换（`[General] ArtImageSwap`）
+- [图像交换](phobos-art-image-swap.md)（`[General] ArtImageSwap`）
+- [残血减速](phobos-damaged-speed.md)（`[General]`/`[TechnoType] DamagedSpeed`）
 - [Airstrike flare](phobos-airstrike-flare.md)
 - [Airstrike 目标资格](phobos-airstrike-targets.md)
 - [AlternateFLH 空间选择](phobos-alternate-flh.md)
@@ -31,6 +38,11 @@ VERA20K 为一部分 Phobos 扩展提供 Rust 原生行为。它不加载 Phobos
 - [自定义 pip 尺寸与帧](phobos-pip-scale.md)
 - [弹头自伤](phobos-allow-damage-on-self.md)
 - [建筑类型选择](phobos-building-type-selectable.md)
+- [按 IFV 模式类型选择](phobos-ifv-type-select.md)（`TypeSelectUseIFVMode` 全局与用户端开关，以及载具的 `WeaponGroupAsN`）
+- [步兵自动部署](phobos-infantry-auto-deploy.md)
+- [简单部署载具部署与收起时的弹药变化](phobos-ammo-add-on-deploy.md)
+- [子机断电与导弹落点](phobos-spawner-controls.md)（`Powered.KillSpawns` 与 `MissileSpawnAttackCell`）
+- [炮塔与炮管后坐抑制](phobos-turret-recoil.md)（武器上的 `TurretRecoil.Suppress`）
 
 其余部分尚未移植，因此没有构建包含它。它的代码仍位于 `cfg(feature = "phobos")` 之后，而它已不再是 Cargo 特性；每个部分在移植时都会进入所有构建，并位于 Phobos 开关之后。该开关沿用 NPatch 的三层：上面的键、游戏数据总开关，以及启动设置。
 
@@ -61,16 +73,28 @@ Phobos v0.5.0.0-alpha1. Please test the build before shipping.
 - [Shields](phobos-shields.md)（伤害吸收、护盾条、护盾色调、破坏、重生和自我修复）
 - [Custom ore spawners](phobos-ore-spawners.md)
 - [Custom gather animations](phobos-harvester-gather-animations.md)
+- [自定义空降任务](phobos-paradrop-missions.md)（步兵与载具的 `ParadropMission`、`AIParadropMission`）
 - [矿石阶段动画隐藏](phobos-hide-if-no-ore-threshold.md)
 - [矿场多运行动画](phobos-refinery-active-anims.md)（`Refinery.UseNormalActiveAnim` 改用普通建筑的动画槽）
+- [泰伯利亚藤蔓与藤蔓洞](phobos-veins-weeds.md)（`Weeder=` 采集与储存、侧边栏藤蔓总量、`UseWeeds` 超武，以及 TS 藤蔓洞的生长、收缩、嘴部状态、喷气与攻击动画）
 - [RevealToAll 半径](phobos-reveal-to-all-radius.md)（`RevealToAll.Radius` 指定揭示的半径）
+- [吊运拾起语音](phobos-voice-pickup.md)（`VoicePickup` 替换吊运载具时的 VoiceMove）
 - [Superweapon techno gates](phobos-superweapon-technos.md)
 - [Digital display](phobos-digital-display.md)（健康栏附近的数字健康/弹药/货物/计时器值）
 - [Placement preview](phobos-placement-preview.md)（放置时构建艺术品和网格半透明）
 - [自定义军衔](phobos-custom-insignia.md)（`[InsigniaTypes]`、每类型形状与帧、炮塔/载员变体及绘制偏移）
+- [坠落伤害](phobos-falling-damage.md)（桥梁坠落的 `FallingDownDamage`，含陆地/水面及 EMP 变体）
 - [Sidebar positions](phobos-sidebar-gdi.md)（每侧 GDI/NOD 侧边栏坐标）
 - [Infantry auto deploy](phobos-infantry-auto-deploy.md)（`InfantryAutoDeploy` 用于类似 AI GI 的步兵）
+- [简单部署载具部署与收起时的弹药变化](phobos-ammo-add-on-deploy.md)（`Ammo.AddOnDeploy` 在简单部署或收起完成时改变载具类型的弹药）
+- [固定载具](phobos-fixed-vehicles.md)（`Speed=0` 让载具类型拒绝移动和车体转向）
+- [无炮塔载具冷却时转向目标](phobos-no-turret-track-target.md)（`NoTurret.TrackTarget` 在武器冷却期间转动无炮塔车体）
 - [Fly wobble switch](phobos-fly-no-wobbles.md)（`FlyNoWobbles` 对于 `Locomotor=Fly`，每种类型和全局）
+- [增援飞机生成设置](phobos-reinforcement-aircraft-spawn.md)（`SpawnDistanceFromTarget` 与 `SpawnHeight` 用于侦察机、伞兵和空袭）
+- [沉船规则](phobos-sinking.md)（`Sinkable`、`SinkSpeed` 与 `Sinkable.SquidGrab` 控制水面载具的沉没）
+- [载具摧毁动画选择](phobos-destroy-anim-random.md)（`DestroyAnim.Random` 决定被毁载具的死亡动画按朝向选择，还是抽一次 Scenario 随机数）
+- [维修费用精度](phobos-fix-repair-step-cost.md)（`FixRepairStepCost` 把一步维修费用摊在 `Strength / RepairStep` 的小数步数上）
+- [任务结束移动判定](phobos-ready-to-next-mission-moving-check.md)（`ReadyToNextMission.MovingCheck` 允许移动中的单位接下一个任务）
 - [Centred pause-menu background](phobos-center-pause-menu.md) (`uimd.ini [Sidebar] CenterPauseMenuBackground`)
 - [Building production queue](phobos-building-queue.md)（排队建筑物并在放置后开始下一个）
 - [Skirmish AI dehardcoding](phobos-ai-dehardcode.md)（最后一站销售/狩猎切换和 MCV 部署重组）
@@ -78,15 +102,28 @@ Phobos v0.5.0.0-alpha1. Please test the build before shipping.
 - [AI spare power](phobos-power-surplus.md)（`[AI] EnablePowerSurplus`在AI基地规划中保留`PowerSurplus`备用电源）
 - [单位耗电](phobos-unit-power.md)（`UnitPowerDrain`让在场的步兵、载具和飞机用各自的`Power=`参与所属玩家的电力）
 - [Target zone scan](phobos-target-zone.md)（`TargetZoneScanType`让狩猎单位和 Phobos 攻击脚本动作在其移动区域外挑选目标）
+- [目标扫描与警戒范围](phobos-guard-range.md)（`AreaGuardRange` 在区域警戒时替换 `GuardRange`，`MaxGuardRange` 为加倍后的扫描范围封顶）
+- [小队成员视为其他类型](phobos-team-member-considered-as.md)（`TeamMember.ConsideredAs` 让地图上已有的单位在 AI 与“创建作战小队”招募时顶替列表类型的 TaskForce 条目）
+- [矿车控制](phobos-harvester.md)（`Harvester.CanGuardArea`、`HarvesterDumpAmount`、`HarvesterDumpRate`、`HarvesterLoadRate`、`HarvesterScanAfterUnload` 控制矿车的警戒、卸矿与采矿）
+- [部署方向与动画](phobos-deploy-direction.md)（`DeployDir`、`DeployingAnims`、`DeployingAnim.*` 与 `IsSimpleDeployer.*` 控制载具部署）
+- [子机断电与导弹落点](phobos-spawner-controls.md)（`Powered.KillSpawns` 清空并击毁断电建筑的子机，`MissileSpawnAttackCell` 让子机导弹瞄准目标所在格子）
+- [部分原版与 Ares 语句的全局默认值](phobos-global-defaults.md)（`[CombatDamage] Warhead.PreventScatter=` 与 `[AudioVisual] LeptonMindControlOffset=` / `MindControlRingOffset=` 作为每类型键的默认值）
+- [钻地移动高度与速度](phobos-subterranean.md)（全局与每类型 `SubterraneanHeight`、`SubterraneanSpeed`）
+- [炮塔与炮管后坐抑制](phobos-turret-recoil.md)（`TurretRecoil.Suppress` 让开火的武器不进入原生后坐臂；后坐键本身是原生的）
 - [Unlimited skirmish colours](phobos-skirmish-unlimited-colors.md)（生成器颜色索引可寻址任何`[Colors]`条目）
 - [Superweapon sidebar](phobos-superweapon-sidebar.md)（左边缘超级武器图标、切换和位置热键）
 - [Prone movement speed](phobos-prone-speed.md)（`ProneSpeed` 用于爬行和非爬行俯卧步兵）
+- [仅陆地副武器开火序列](phobos-wet-secondary-fire.md)（`SecondaryFireSequenceLandOnly` 让水上步兵不再播放 `SecondaryFire`／`SecondaryProne`）
 - [Type select for buildings](phobos-building-type-selectable.md)（`BuildingTypeSelectable` 适用于每种建筑类型）
 - [Timer blink colour](phobos-timer-blink-color.md)（`[AudioVisual] TimerBlinkColorScheme=` 命名 `[Colors]` 条目）
 - [Missing cameo](phobos-missing-cameo.md)（`[AudioVisual] MissingCameo=` 适用于没有图标艺术的类型）
 - [Power plant enhancers](phobos-power-plant-enhancer.md)（`PowerPlantEnhancer.*`输出增强、`PowerPlant.DamageFactor`和放置范围环）
 - [Warhead self-damage](phobos-allow-damage-on-self.md)（`AllowDamageOnSelf`每个弹头和全球，以及机载`DamageSelf`修复）
-- [Projectile gravity](phobos-projectile-gravity.md)（`[Projectile] Gravity=` 每种射弹类型）
+- [Projectile gravity](phobos-projectile-gravity.md)（`[Projectiles]` 条目中的 `Gravity=`）
+- [自定义殉爆](phobos-explodes-customization.md)（`Explodes.KillPassengers` 与 `Explodes.DuringBuildup`，支持全局和每类型）
+- [寄生单位水中解除](phobos-parasite-water-exit.md)（`Parasite.AllowWaterExit`，支持全局和每类型）
+- [碾压倾斜与减速](phobos-crush-tilt.md)（`TiltsWhenCrushes.*`、`CrushForwardTiltPerFrame`、`CrushOverlayExtraForwardTilt`、`CrushSlowdownMultiplier` 与 `SkipCrushSlowdown`）
+- [空爆、分裂与碎片](phobos-airburst-splits.md)（`Splits.*`、`Airburst.*`、`ClusterScatter.*`、`BallisticScatter.*` 与 `Shrapnel.*`）
 - [Warhead decloaking](phobos-decloak-damaged-targets.md)（`DecloakDamagedTargets` 每个弹头和全局）
 - [Airstrike flare](phobos-airstrike-flare.md)（每个 TechnoType `LaserTargetColor` 和 `AirstrikeLineColor`，以及线深度修复）
 - [AttachEffect](phobos-attach-effect.md)（`[AttachEffectTypes]`目录、弹头和TechnoType附加列表、统计乘数、色调、丢弃条件、过期/复仇/反射武器和武器侧门）
@@ -94,9 +131,13 @@ Phobos v0.5.0.0-alpha1. Please test the build before shipping.
 - [Selection flash](phobos-selection-flash.md)（`[AudioVisual] SelectionFlashDuration`在`[Phobos] ShowFlashOnSelecting`后面）
 - [Semantic locomotor aliases](phobos-locomotor-aliases.md)（`Locomotor=Drive` 和带括号的 CLSID 旁边的朋友）
 - [Airstrike target eligibility](phobos-airstrike-targets.md)（每个TechnoType`AllowAirstrike`，每个弹头`AirstrikeTargets`，以及非建筑物的物体目标）
-- [AlternateFLH 空间选择](phobos-alternate-flh.md)（`AlternateFLH5` 第六端口、`AlternateFLH.OnTurret` 与 `AlternateFLH.ApplyVehicle`、Unit `ExtraTurretCount`/`ExtraTurretOffsetN`/`BurstPerTurret`，以及嵌套开顶运输递归）
+- [AlternateFLH 空间选择](phobos-alternate-flh.md)（`AlternateFLH5` 及以后的 Phobos 端口列表、`AlternateFLH.OnTurret` 与 `AlternateFLH.ApplyVehicle`、Unit `ExtraTurretCount`/`ExtraTurretOffsetN`/`BurstPerTurret`，以及嵌套开顶运输递归）
 - [建筑提供的自愈](phobos-self-heal.md)（上限、玩家控制/盟友共享、`SelfHealGainType` 和自定义 `Pips.SelfHeal.*` 帧/偏移）
 - [按所属方雷达隐形](phobos-radar-invisible-to-house.md)（`RadarInvisibleToHouse` 把原版 `RadarInvisible` 的隐藏像素限制到指定的所属方组合）
+- [建筑的初始朝向](phobos-building-start-facing.md)（全局 `BuildingStartFacing`/`BuildingStartFacing.Random`，按建筑类型 `StartFacing`/`StartFacing.Random`）
+- [箱子改进](phobos-crate-improvements.md)（`CrateOnlyOnLand`、`UnitCrateVehicleCap`、`FreeMCV.CreditsThreshold`，以及载具类型的 `CrateGoodie.RerollChance`）
+- [目标选择过度优化开关](phobos-disable-targeting-overoptimization.md)（`DisableOveroptimizationInTargeting` 让环形扫描走完每一环，而不是在 `radius/4` 或 `radius/2` 停下）
+- [接近目标时直接追击](phobos-approach-target-pursuit.md)（`ApproachTarget.PursuitTarget` 把目标本身设为目的地，`ApproachTarget.StopWhenInRange` 在射程内立即停下，含旧别名）
 
 ## 原始项目和作者
 
@@ -134,9 +175,14 @@ Phobos 由 **Belonit** (Gluk-v48) 和 **Kerbiter** (Metadorius) 于 2020 年创�
 - 遭遇战 AI 解硬编码（最后一站销售/狩猎、MCV 部署重组）- **TaranDahl**。
 - 并行 AI 队列禁止 - **Trsdy**、**NetsuNegi**（按类别）、**Starkku**（按 TechnoType）。
 - 目标评估地图区域检查 (`TargetZoneScanType`) - **Starkku**。
+- 目标扫描与警戒范围定制（`AreaGuardRange`、`MaxGuardRange`）- **Starkku**。
+- 小队成员视为其他类型（`TeamMember.ConsideredAs`）- **NetsuNegi**。
+- 矿车控制（`Harvester.CanGuardArea`、`HarvesterDumpAmount`、`HarvesterDumpRate`、`HarvesterLoadRate`、`HarvesterScanAfterUnload`）- **Noble Fish**。
+- `PreventScatter`、`LeptonMindControlOffset` 与 `MindControlRingOffset` 的全局默认值 - **Noble_Fish**。
 - 无限的遭遇战颜色 - **莫顿**。
 - 超级武器侧边栏 - **NetsuNegi**、**CrimRecya**。
 - 俯卧速度定制 - **TaranDahl**。
+- 仅陆地副武器开火序列 - **TaranDahl**。
 - 为建筑物输入选择 - **TaranDahl**（代码），**Ollerus**（文档）。
 - 选择时闪烁 Technos - **Fryone**。
 - 弹头自毁开关 (`AllowDamageOnSelf`) - **Starkku**；它和`DamageSelf` 的空中修复 - **NetsuNegi**。
@@ -147,12 +193,13 @@ Phobos 由 **Belonit** (Gluk-v48) 和 **Kerbiter** (Metadorius) 于 2020 年创�
 - 暴击 - **Starkku**（逻辑）、**AutoGavy**（弹头暴击）和 **Trsdy**（护盾`ImmuneToCrit`）。
 - AlternateFLH 空间选择（`AlternateFLH.OnTurret`）- **Starkku**；`AlternateFLH.ApplyVehicle` - **Trsdy**、**NetsuNegi**。
 - 建筑提供的自愈定制 - **Starkku**；与盟友或 `PlayerControl` 房屋共享 - **Ollerus**。
+- 目标选择过度优化开关 (`DisableOveroptimizationInTargeting`) - **TaranDahl**。
 
 ## VERA20K 移植积分
 
 Rust 移植是个人 VERA20K 的贡献； GitHub 用户名命名承载每个链的合并拉取请求：
 
-- **1372704087** — 此处命名的Phobos链：护盾、自定义辐射类型、三个矿石链、超级武器技术门、数字显示、放置预览、侧边栏 GDI/NOD 位置、步兵自动部署、`FlyNoWobbles`、居中暂停菜单背景、建筑生产队列、小规模冲突 AI 解硬编码、并行 AI 队列禁止、无限小规模冲突颜色、超级武器侧边栏、俯卧速度、建筑物的类型选择、计时器闪烁颜色、缺少图标、发电厂增强器、语义运动别名、选择闪光、`AllowDamageOnSelf`、`DecloakDamagedTargets`、射弹重力、空袭照明弹颜色、带有暴击链的 AttachEffect、建筑提供的自愈链以及 `$Include`/`$Inherits` 原生钩子。
+- **1372704087** — 此处命名的Phobos链：护盾、自定义辐射类型、三个矿石链、超级武器技术门、数字显示、放置预览、侧边栏 GDI/NOD 位置、步兵自动部署、`FlyNoWobbles`、居中暂停菜单背景、建筑生产队列、小规模冲突 AI 解硬编码、并行 AI 队列禁止、无限小规模冲突颜色、超级武器侧边栏、俯卧速度、建筑物的类型选择、计时器闪烁颜色、缺少图标、发电厂增强器、语义运动别名、选择闪光、`AllowDamageOnSelf`、`DecloakDamagedTargets`、射弹重力、自定义殉爆、空袭照明弹颜色、带有暴击链的 AttachEffect、建筑提供的自愈链、小队成员视为其他类型链、全局默认值链、目标扫描与警戒范围链、`DisableOveroptimizationInTargeting` 开关以及 `$Include`/`$Inherits` 原生钩子。
 - **Krisztiaan** — 护盾伤害/恢复钩子排序修复。
 - **CCDawn** — Phobos构建描述绘制在战术视图的右上角。
 

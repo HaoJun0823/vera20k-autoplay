@@ -645,7 +645,7 @@ impl Simulation {
             if terrain.native_cell_flags(identity) & flag == 0 {
                 continue;
             }
-            let bounds = crate::sim::scenario_bootstrap::native_start_bounds_from_session(
+            let bounds = crate::sim::cell_rect::native_start_bounds_from_session(
                 self.session(),
                 terrain,
             );
@@ -1098,6 +1098,28 @@ impl<'a, 'frame> TriggerDispatch<'a, 'frame> {
 }
 
 impl Simulation {
+    /// [`Self::dispatch_live_tag_event`] for an event of `kind` with no
+    /// actor, source or cell.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dispatch_live_tag_event_for_test(
+        &mut self,
+        index: usize,
+        kind: i32,
+        effects: &mut Vec<TriggerEffect>,
+        rules: &crate::rules::ruleset::RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        frame_effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        self.dispatch_live_tag_event(
+            index,
+            TagEventInput::of_kind_for_test(kind),
+            effects,
+            rules,
+            overlay_registry,
+            frame_effects,
+        )
+    }
+
     pub(super) fn dispatch_live_tag_event(
         &mut self,
         index: usize,

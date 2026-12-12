@@ -14,12 +14,11 @@ use crate::rules::terrain_rules::LandType;
 use crate::util::fixed_math::SimFixed;
 use crate::util::native_x87::NativeF64Bits;
 
-#[cfg(feature = "phobos")]
 use super::PhobosOreGathering;
 use super::SelfHealGainType;
 use super::{AbilityFlags, BarrelVoxelOffsets, BuildCategory, BuildingHiddenOccupancyProfile};
 use super::{DEBRIS_LIMIT, DEFAULT_LEPTON_MIND_CONTROL_OFFSET, DEFAULT_TECH_LEVEL, HouseMasks};
-use super::{InfantryPips, ObjectCategory, ObjectType};
+use super::{DEFAULT_MAX_GUARD_RANGE_LEPTONS, InfantryPips, ObjectCategory, ObjectType};
 use super::{
     PipScale, SLAVES_NUMBER_LIMIT, SPAWNS_NUMBER_LIMIT, TargetZoneScanType, VhpScan,
     WEAPON_SLOT_COUNT,
@@ -72,6 +71,12 @@ impl ObjectType {
         // its unset default only at use: `SelfHealGainType::NoHeal` must stay
         // distinct from an absent key.
         let self_heal_gain_type = phobos_read(|| SelfHealGainType::read_ini(section, None));
+        if category == ObjectCategory::Aircraft {
+            // Phobos `AircraftTypeExt::LoadFromINIFile` reads `VoicePickup`
+            // here; the probe makes the key itself select Phobos. The fixed
+            // SOUNDMD binder resolves the cue in `bind_order_voice_references`.
+            let _ = phobos_read(|| section.read_name("VoicePickup", 0x80));
+        }
         // BuildingType45FE50: Hospital, Armory460B03, then the three
         // barracks readers460B1D/37/51. Each starts at constructor0 and folds
         // reached layer values with the live byte as the next pass's default.
@@ -189,6 +194,7 @@ impl ObjectType {
             // Type references (`TechnoTypeReferences`).
             explosion_anims: Vec::new(),
             destroy_anims: Vec::new(),
+            phobos_destroy_anim_random: None,
             trainable: section.read_bool("Trainable", category != ObjectCategory::Building),
             burst_delays: std::array::from_fn(|index| {
                 if category == ObjectCategory::Vehicle {
@@ -233,6 +239,16 @@ impl ObjectType {
                             .collect()
                     })
                     .unwrap_or_default()
+            }),
+            makes_wake: phobos_read(|| section.read_phobos_nullable_bool("MakesWake", None)),
+            wake: phobos_read(|| {
+                section.read_phobos_nullable_with("Wake", None, |raw| Some(raw.to_owned()))
+            }),
+            wake_grapple: phobos_read(|| {
+                section.read_phobos_nullable_with("Wake.Grapple", None, |raw| Some(raw.to_owned()))
+            }),
+            wake_sinking: phobos_read(|| {
+                section.read_phobos_nullable_with("Wake.Sinking", None, |raw| Some(raw.to_owned()))
             }),
             health_bar_permanent: crate::rules::phobos_switch::phobos_read(|| {
                 section.read_bool("HealthBar.Permanent", false)
@@ -374,7 +390,36 @@ impl ObjectType {
             } else {
                 None
             },
+            start_facing: if category == ObjectCategory::Building {
+                phobos_read(|| section.read_phobos_nullable_int("StartFacing", None))
+            } else {
+                None
+            },
+            start_facing_random: if category == ObjectCategory::Building {
+                phobos_read(|| section.read_phobos_nullable_bool("StartFacing.Random", None))
+            } else {
+                None
+            },
             speed: section.read_techno_speed("Speed", 0),
+            // Phobos `UnitTypeExt::DamagedSpeed` (`Nullable<double>`): the
+            // Drive/Ship damaged-mover multiplier. It lives on UnitTypeExt, so
+            // only a `[VehicleTypes]` section carries it; a key repeated on
+            // another family is not a Phobos input and cannot switch Phobos on.
+            damaged_speed: if category == ObjectCategory::Vehicle {
+                phobos_read(|| {
+                    section
+                        .read_phobos_nullable_double("DamagedSpeed", None)
+                        .map(crate::rules::phobos_damaged_speed::clamp_damaged_speed)
+                })
+            } else {
+                None
+            },
+            subterranean_height: phobos_read(|| {
+                section.read_phobos_nullable_int("SubterraneanHeight", None)
+            }),
+            subterranean_speed: phobos_read(|| {
+                section.read_nullable_speed_double("SubterraneanSpeed", None)
+            }),
             // TechnoTypeClass ctor/read contract: raw signed ints, with no
             // clamp or conversion. A zero WalkRate is invalid content natively
             // (the live consumer executes IDIV without a zero guard).
@@ -399,20 +444,47 @@ impl ObjectType {
             is_dropship: section.read_bool("IsDropship", false),
             // Phobos holds this in InfantryTypeExt, so only an
             // `[InfantryTypes]` section carries it.
-            #[cfg(feature = "phobos")]
             prone_speed: if category == ObjectCategory::Infantry {
-                section.read_phobos_nullable_double("ProneSpeed", None)
+                phobos_read(|| section.read_phobos_nullable_double("ProneSpeed", None))
             } else {
                 None
             },
             // Phobos keeps this in AircraftTypeExt, so a non-aircraft section
-            // carries no value even when it repeats the key.
-            #[cfg(feature = "phobos")]
-            fly_no_wobbles: if category == ObjectCategory::Aircraft {
-                section.read_phobos_nullable_bool("FlyNoWobbles", None)
-            } else {
-                None
-            },
+            // carries no value even when it repeats the key. The reader opens
+            // the Phobos scope: the key itself is what switches Phobos on.
+            fly_no_wobbles: phobos_read(|| {
+                if category == ObjectCategory::Aircraft {
+                    section.read_phobos_nullable_bool("FlyNoWobbles", None)
+                } else {
+                    None
+                }
+            }),
+            // Phobos keeps this in AircraftTypeExt too, so only an
+            // `[AircraftTypes]` section carries it. The global default is
+            // resolved by `RuleSet::firing_force_scatter_for`.
+            firing_force_scatter: phobos_read(|| {
+                if category == ObjectCategory::Aircraft {
+                    section.read_phobos_nullable_bool("FiringForceScatter", None)
+                } else {
+                    None
+                }
+            }),
+            // Phobos `AircraftExt::PlaceReinforcementAircraft` reads both
+            // through AircraftTypeExt; neither key exists on another class.
+            spawn_distance_from_target: phobos_read(|| {
+                if category == ObjectCategory::Aircraft {
+                    section.read_phobos_nullable_leptons("SpawnDistanceFromTarget", None)
+                } else {
+                    None
+                }
+            }),
+            spawn_height: phobos_read(|| {
+                if category == ObjectCategory::Aircraft {
+                    section.read_phobos_nullable_int("SpawnHeight", None)
+                } else {
+                    None
+                }
+            }),
             laser_target_color: phobos_read(|| {
                 section.read_phobos_nullable_int("LaserTargetColor", None)
             }),
@@ -504,6 +576,12 @@ impl ObjectType {
             target_zone_scan_type: crate::rules::phobos_switch::phobos_read(|| {
                 TargetZoneScanType::read_ini(section)
             }),
+            area_guard_range: phobos_read(|| {
+                section.read_phobos_nullable_leptons("AreaGuardRange", None)
+            }),
+            max_guard_range: phobos_read(|| {
+                section.read_phobos_leptons("MaxGuardRange", DEFAULT_MAX_GUARD_RANGE_LEPTONS)
+            }),
             ai_planning_count: crate::rules::npatch_switch::npatch_read(|| {
                 building_int(section, category, "AIPlanningCount") & 0xFF
             }),
@@ -528,6 +606,44 @@ impl ObjectType {
             // accumulates these keys over every reached pass.
             phobos_insignia: crate::rules::insignia_type::PhobosInsignia::default(),
             ares_insignia: crate::rules::insignia_type::AresInsignia::default(),
+            phobos_falling_down_damage: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_double("FallingDownDamage", None)
+            }),
+            phobos_falling_down_damage_water: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_double("FallingDownDamage.Water", None)
+            }),
+            phobos_falling_down_allow_emp: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("FallingDownDamage.AllowEMP", None)
+            }),
+            phobos_explodes_kill_passengers: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("Explodes.KillPassengers", None)
+            }),
+            phobos_explodes_during_buildup: if category == ObjectCategory::Building {
+                phobos_read(|| section.read_phobos_nullable_bool("Explodes.DuringBuildup", None))
+            } else {
+                None
+            },
+            phobos_parasite_allow_water_exit: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("Parasite.AllowWaterExit", None)
+            }),
+            phobos_tilts_when_crushes_vehicles: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("TiltsWhenCrushes.Vehicles", None)
+            }),
+            phobos_tilts_when_crushes_overlays: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("TiltsWhenCrushes.Overlays", None)
+            }),
+            phobos_crush_forward_tilt_per_frame: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_double("CrushForwardTiltPerFrame", None)
+            }),
+            phobos_crush_overlay_extra_forward_tilt: crate::rules::phobos_switch::phobos_read(
+                || section.read_phobos_nullable_double("CrushOverlayExtraForwardTilt", None),
+            ),
+            phobos_crush_slowdown_multiplier: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_double("CrushSlowdownMultiplier", None)
+            }),
+            phobos_skip_crush_slowdown: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("SkipCrushSlowdown", None)
+            }),
             phobos_passengers_by_size: crate::rules::ares_switch::not_ares_read(|| {
                 section.read_ares_bool("Passengers.BySize", true)
             }),
@@ -560,6 +676,7 @@ impl ObjectType {
             voice_enter: None,
             ares_voice_repair: None,
             voice_capture: None,
+            voice_pickup: None,
             prevent_attack_move: section.read_bool("PreventAttackMove", false),
             voice_die: section
                 .read_sound_list("VoiceDie")
@@ -716,6 +833,27 @@ impl ObjectType {
             // post-allocation passes retained by native_processing, preserving
             // an earlier false when a later key is missing or malformed.
             can_approach_target: section.read_bool("CanApproachTarget", true),
+            approach_target_pursuit_target: phobos_read(|| {
+                let legacy = section.read_bool("AttackMove.PursuitTarget", false);
+                section.read_bool("ApproachTarget.PursuitTarget", legacy)
+            }),
+            approach_target_stop_when_in_range: phobos_read(|| {
+                let legacy =
+                    section.read_phobos_nullable_bool("AttackMove.StopWhenTargetAcquired", None);
+                section.read_phobos_nullable_bool("ApproachTarget.StopWhenInRange", legacy)
+            }),
+            // TechnoTypeExt::KeepTargetOnMove (Body.cpp:1167-1170), same
+            // section and read order: flag, weapon slot, pursuit, distance.
+            keep_target_on_move: phobos_read(|| section.read_bool("KeepTargetOnMove", false)),
+            keep_target_on_move_weapon: phobos_read(|| {
+                section.read_int("KeepTargetOnMove.Weapon", -1)
+            }),
+            keep_target_on_move_no_more_pursuit: phobos_read(|| {
+                section.read_bool("KeepTargetOnMove.NoMorePursuit", true)
+            }),
+            keep_target_on_move_extra_distance: phobos_read(|| {
+                section.read_phobos_leptons("KeepTargetOnMove.ExtraDistance", 0)
+            }),
             can_recalc_approach_target: section.read_bool("CanRecalcApproachTarget", true),
             // Default yes. The INI spelling really is "Aquire" — do not correct it.
             can_passive_acquire: section.read_bool("CanPassiveAquire", true),
@@ -741,8 +879,13 @@ impl ObjectType {
             super_weapon2: section.read_name("SuperWeapon2", 0x20).map(str::to_owned),
             super_weapon_per_building: section.read_bool("SuperWeaponPerBuilding", false),
             additional_super_weapons: Vec::new(),
-            #[cfg(feature = "phobos")]
             ore_gathering: PhobosOreGathering::default(),
+            paradrop_mission: phobos_read(|| {
+                section.read_phobos_nullable_mission("ParadropMission", None)
+            }),
+            ai_paradrop_mission: phobos_read(|| {
+                section.read_phobos_nullable_mission("AIParadropMission", None)
+            }),
             nuke_silo: section.read_bool("NukeSilo", false),
             charged_anim_time: section.read_float("ChargedAnimTime", 999.0),
             spy_sat: section.read_bool("SpySat", false),
@@ -775,11 +918,71 @@ impl ObjectType {
             to_protect: section.read_bool("ToProtect", false),
             harvester: section.read_bool("Harvester", false),
             crate_goodie: section.read_bool("CrateGoodie", false),
+            crate_goodie_reroll_chance: if category == ObjectCategory::Vehicle {
+                // Phobos `UnitTypeExt::LoadFromINIFile` reads this key; a
+                // BuildingType's section has no such field.
+                crate::rules::phobos_switch::phobos_read(|| {
+                    NativeF64Bits::from_bits(
+                        section
+                            .read_phobos_double("CrateGoodie.RerollChance", 0.0)
+                            .to_bits(),
+                    )
+                })
+            } else {
+                NativeF64Bits::from_bits(0.0_f64.to_bits())
+            },
             carries_crate: category == ObjectCategory::Vehicle
                 && section.read_bool("CarriesCrate", false),
             spawned: section.read_bool("Spawned", false),
             refinery: section.read_bool("Refinery", false),
             weeder: section.read_bool("Weeder", false),
+            harvester_can_guard_area: category == ObjectCategory::Vehicle
+                && crate::rules::phobos_switch::phobos_read(|| {
+                    section
+                        .read_phobos_nullable_bool("Harvester.CanGuardArea", Some(false))
+                        .unwrap_or(false)
+                }),
+            harvester_can_guard_area_require_target: category == ObjectCategory::Vehicle
+                && crate::rules::phobos_switch::phobos_read(|| {
+                    section
+                        .read_phobos_nullable_bool(
+                            "Harvester.CanGuardArea.RequireTarget",
+                            Some(false),
+                        )
+                        .unwrap_or(false)
+                }),
+            harvester_scan_after_unload: if category == ObjectCategory::Vehicle {
+                crate::rules::phobos_switch::phobos_read(|| {
+                    section.read_phobos_nullable_bool("HarvesterScanAfterUnload", None)
+                })
+            } else {
+                None
+            },
+            harvester_load_rate: if category == ObjectCategory::Vehicle {
+                crate::rules::phobos_switch::phobos_read(|| {
+                    section.read_phobos_nullable_int("HarvesterLoadRate", None)
+                })
+            } else {
+                None
+            },
+            harvester_dump_frames: if category == ObjectCategory::Vehicle {
+                crate::rules::phobos_switch::phobos_read(|| {
+                    section
+                        .read_phobos_nullable_double("HarvesterDumpRate", None)
+                        .map(crate::rules::ruleset::general::dump_gate_frames)
+                })
+            } else {
+                None
+            },
+            harvester_dump_amount: if category == ObjectCategory::Vehicle {
+                crate::rules::phobos_switch::phobos_read(|| {
+                    section
+                        .read_phobos_nullable_double("HarvesterDumpAmount", None)
+                        .map(|amount| amount as f32)
+                })
+            } else {
+                None
+            },
             dock_unload: section.read_bool("DockUnload", false),
             bib: section.read_bool("Bib", false),
             gate: section.read_bool("Gate", false),
@@ -800,8 +1003,23 @@ impl ObjectType {
             // Constructor nulls; only the ordered Process owner reads them.
             unloading_class: None,
             deploying_anim: None,
+            deploying_anims: Vec::new(),
+            deploying_anim_keep_unit_visible: false,
+            deploying_anim_reverse_for_undeploy: true,
+            deploying_anim_use_unit_drawer: true,
+            deploying_anim_allow_any_direction: false,
+            deploy_dir: None,
+            is_simple_deployer_consider_pathfinding: false,
+            is_simple_deployer_disallowed_land_types: None,
             ammo: section.read_int("Ammo", -1),
             initial_ammo: section.read_int("InitialAmmo", -1),
+            // Phobos UnitTypeExt only, so other categories neither read the
+            // key nor open the Phobos switch with it.
+            ammo_add_on_deploy: if category == ObjectCategory::Vehicle {
+                phobos_read(|| section.read_phobos_int("Ammo.AddOnDeploy", 0))
+            } else {
+                0
+            },
             // TechnoTypeClass::ReadINI71486A..7148B2, raw signed frames.
             // The retained section folds each reached pass with its current
             // member as the next default; no time conversion or clamp.
@@ -819,12 +1037,7 @@ impl ObjectType {
             spawn_regen_rate: section.read_int("SpawnRegenRate", 0).max(0) as u32,
             spawn_reload_rate: section.read_int("SpawnReloadRate", 0).max(0) as u32,
             missile_spawn: section.read_bool("MissileSpawn", false),
-            no_spawn_alt_model: section.read_bool("NoSpawnAlt", false).then(|| {
-                format!(
-                    "{id}{}",
-                    crate::rules::voxel_frame_catalog::NO_SPAWN_ALT_SUFFIX
-                )
-            }),
+            no_spawn_alt: section.read_bool("NoSpawnAlt", false),
 
             // Slave Miner / economy fields
             // Constructor null; only the ordered Process owner reads it.
@@ -842,6 +1055,7 @@ impl ObjectType {
             // (`0x00523788`); the per-pass ART read projects over it
             // ([`InfantryArt`]). Other types have no such field.
             crawls: category == ObjectCategory::Infantry,
+            secondary_fire_sequence_land_only: None,
             fire_up_frame: 0,
             fire_prone_frame: 0,
             secondary_fire_frame: 0,
@@ -903,6 +1117,23 @@ impl ObjectType {
             // ReadINI site @ 0x00714FE9 then applies an explicit key override.
             considered_aircraft: section
                 .read_bool("ConsideredAircraft", category == ObjectCategory::Aircraft),
+            // Phobos `TechnoTypeExt::TeamMember_ConsideredAs`, read in
+            // `TechnoTypeExt::LoadFromINIFile` (`src/Ext/TechnoType/Body.cpp`).
+            // The string list is kept even while Phobos is off; the team
+            // definitions install the recruit map only when `RuleSet::phobos()`
+            // says Phobos plays.
+            team_member_considered_as: crate::rules::phobos_switch::phobos_read(|| {
+                section
+                    .read_list("TeamMember.ConsideredAs", 0x800)
+                    .map(|tokens| {
+                        tokens
+                            .into_iter()
+                            .map(|token| token.trim().to_owned())
+                            .filter(|token| !token.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }),
             zfudge_cliff: section.read_int("ZFudgeCliff", 10),
             zfudge_column: section.read_int("ZFudgeColumn", 5),
             zfudge_tunnel: section.read_int("ZFudgeTunnel", 10),
@@ -977,9 +1208,14 @@ impl ObjectType {
                     .read_phobos_nullable_int("CrashROT", None)
                     .unwrap_or(-1)
             }),
-            no_turret_track_target: phobos_read(|| {
-                section.read_phobos_nullable_bool("NoTurret.TrackTarget", None)
-            }),
+            // Phobos stores this in `UnitTypeExt`, so only a Vehicle type
+            // reads it; the same key on an Infantry or Aircraft type is not a
+            // Phobos input and does not turn the switch on.
+            no_turret_track_target: if category == ObjectCategory::Vehicle {
+                phobos_read(|| section.read_phobos_nullable_bool("NoTurret.TrackTarget", None))
+            } else {
+                None
+            },
 
             // Crush properties. `Crushable=` is the one key whose default is
             // category-dependent: the ObjectTypeClass constructor clears the
@@ -995,6 +1231,7 @@ impl ObjectType {
             omni_crusher: section.read_bool("OmniCrusher", false),
             omni_crush_resistant: section.read_bool("OmniCrushResistant", false),
             immune_to_radiation: section.read_bool("ImmuneToRadiation", false),
+            immune_to_veins: section.read_bool("ImmuneToVeins", false),
             damage_self: section.read_bool("DamageSelf", false),
             immune: section.read_bool("Immune", false),
             type_immune: section.read_bool("TypeImmune", false),
@@ -1124,9 +1361,8 @@ impl ObjectType {
             deploy_fire_weapon: section.read_int("DeployFireWeapon", 1),
             // Phobos holds this in InfantryTypeExt, so only an
             // `[InfantryTypes]` section carries it.
-            #[cfg(feature = "phobos")]
             infantry_auto_deploy: if category == ObjectCategory::Infantry {
-                section.read_phobos_nullable_bool("InfantryAutoDeploy", None)
+                phobos_read(|| section.read_phobos_nullable_bool("InfantryAutoDeploy", None))
             } else {
                 None
             },
@@ -1262,6 +1498,11 @@ impl ObjectType {
             units_gain_self_heal: section.read_int("UnitsGainSelfHeal", 0),
             powered: section.read_bool("Powered", false),
             powered_special: section.read_bool("PoweredSpecial", false),
+            // Phobos BuildingType `Powered.KillSpawns` (BuildingExt reads it
+            // only for BuildingType); other categories never turn Phobos on
+            // through a key they do not own.
+            phobos_powered_kill_spawns: category == ObjectCategory::Building
+                && phobos_read(|| section.read_bool("Powered.KillSpawns", false)),
             // Original714404..71446C reads this block in this order,
             // retaining each current value across reached rules passes.
             can_disguise: section.read_bool("CanDisguise", false),
@@ -1298,6 +1539,29 @@ impl ObjectType {
                 section.read_bool("WaterBound", default)
             },
             naval: section.read_bool("Naval", false),
+            // Phobos UnitTypeExt reads these in its own UnitTypeClass
+            // LoadFromINI hook; only vehicles own that extension.
+            sinkable: phobos_read(|| {
+                if category == ObjectCategory::Vehicle {
+                    section.read_phobos_nullable_bool("Sinkable", None)
+                } else {
+                    None
+                }
+            }),
+            sink_speed: phobos_read(|| {
+                if category == ObjectCategory::Vehicle {
+                    section.read_phobos_nullable_int("SinkSpeed", None)
+                } else {
+                    None
+                }
+            }),
+            sinkable_squid_grab: phobos_read(|| {
+                if category == ObjectCategory::Vehicle {
+                    section.read_phobos_nullable_bool("Sinkable.SquidGrab", None)
+                } else {
+                    None
+                }
+            }),
             number_impassable_rows: section.read_int("NumberImpassableRows", -1),
 
             // Rules' ordered processor publishes the retained reader result.
@@ -1391,15 +1655,21 @@ impl ObjectType {
             cloak_stop: section.read_bool("CloakStop", false),
             cloak_radius_in_cells: section.read_int("CloakRadiusInCells", 20) as i8,
             cloak_generator: section.read_bool("CloakGenerator", false),
-            // Phobos `BuildingTypeExt::ExtData::LoadFromINIFile` reads these
-            // through INI_EX and its 2048-byte buffer. A value found here turns
-            // Phobos on for the game (`rules::phobos_switch`), so a mod that
-            // sets one of these keys gets the enhancer without a special build.
-            power_plant_enhancer_power_plants: phobos_read(|| {
-                section
+            // Phobos `BuildingTypeExt::LoadFromINIFile` reads the deprecated
+            // `PowerPlants` first, then `AffectTypes`; the latter replaces the
+            // former when present. Both are Phobos reads, so either key turns
+            // the extension on for the game (`rules::phobos_switch`).
+            power_plant_enhancer_affect_types: phobos_read(|| {
+                let mut names = section
                     .read_list("PowerPlantEnhancer.PowerPlants", 0x800)
                     .map(|tokens| tokens.into_iter().map(str::to_owned).collect())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                if let Some(affect_types) =
+                    section.read_list("PowerPlantEnhancer.AffectTypes", 0x800)
+                {
+                    names = affect_types.into_iter().map(str::to_owned).collect();
+                }
+                names
             }),
             power_plant_enhancer_range: (phobos_read(|| {
                 section.read_phobos_double("PowerPlantEnhancer.Range", 0.0)

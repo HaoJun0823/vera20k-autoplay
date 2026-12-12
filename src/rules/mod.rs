@@ -136,16 +136,47 @@ pub mod npatch_switch;
 pub mod invulnerability_rules;
 pub mod phobos_parallel_ai_queues;
 pub mod phobos_switch;
-#[cfg(all(test, tests_rules_o_z, feature = "phobos"))]
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_ai_base_building_tests.rs"]
+mod phobos_ai_base_building_tests;
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_crush_tilt_tests.rs"]
+mod phobos_crush_tilt_tests;
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_custom_wake_tests.rs"]
+mod phobos_custom_wake_tests;
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_explodes_tests.rs"]
+mod phobos_explodes_tests;
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_parasite_water_exit_tests.rs"]
+mod phobos_parasite_water_exit_tests;
+#[cfg(all(test, tests_rules_o_z))]
 #[path = "phobos_infantry_deploy_tests.rs"]
 mod phobos_infantry_deploy_tests;
-#[cfg(all(test, tests_rules_o_z, feature = "phobos"))]
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_approach_target_tests.rs"]
+mod phobos_approach_target_tests;
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_ammo_add_on_deploy_tests.rs"]
+mod phobos_ammo_add_on_deploy_tests;
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_fixed_vehicle_tests.rs"]
+mod phobos_fixed_vehicle_tests;
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_reinforcement_spawn_tests.rs"]
+mod phobos_reinforcement_spawn_tests;
+#[cfg(all(test, tests_rules_o_z))]
 #[path = "phobos_prone_speed_tests.rs"]
 mod phobos_prone_speed_tests;
-#[cfg(feature = "phobos")]
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_wet_secondary_fire_tests.rs"]
+mod phobos_wet_secondary_fire_tests;
 pub mod phobos_airburst;
-#[cfg(feature = "phobos")]
+pub mod phobos_damaged_speed;
+pub mod phobos_firing_force_scatter;
 pub mod phobos_fly_wobble;
+pub mod phobos_globals;
 pub mod phobos_pause_menu;
 pub mod phobos_placement_preview;
 pub mod phobos_crit;
@@ -153,7 +184,7 @@ pub mod phobos_power_plant_enhancer;
 #[cfg(feature = "phobos")]
 pub mod phobos_selection_flash;
 pub mod phobos_sw_sidebar;
-#[cfg(feature = "phobos")]
+pub mod phobos_weeds_counter;
 pub mod phobos_warhead_anim;
 pub mod phobos_radiation;
 pub mod phobos_passenger_deletion;

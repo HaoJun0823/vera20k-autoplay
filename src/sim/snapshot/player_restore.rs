@@ -73,8 +73,9 @@ pub struct StagedPlayerSave {
 impl StagedPlayerSave {
     /// Decodes a player save with the drivers of the crates above
     /// (`vera20k_core::sim_drivers()`): the world restore needs the module
-    /// driver to re-create the save's modules, and the match needs the
-    /// commander driver to run its VERA AI commanders.
+    /// driver to re-create the save's modules and the team scripts to take
+    /// over its teams, and the match needs the commander driver to run its
+    /// VERA AI commanders.
     pub fn load(
         bytes: &[u8],
         drivers: crate::sim::drivers::SimDrivers,
@@ -134,7 +135,6 @@ impl StagedPlayerSave {
     /// native/legacy error-precedence points: `validate_tactical_view` runs
     /// before `restore_player_world`, and `prepare_sidebar` runs after
     /// `restore_player_world` and before `bind_saved_template_assets`.
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare_world_with<S, E>(
         self,
         local_view: SavedLocalView,

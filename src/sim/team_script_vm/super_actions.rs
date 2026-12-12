@@ -403,6 +403,7 @@ impl SimTeamSuperActions for Simulation {
                     rules,
                     owner,
                     sw_type_id,
+                    None,
                     (centre.0 as u16, centre.1 as u16),
                     registry,
                     frame_effects,
@@ -448,6 +449,7 @@ impl SimTeamSuperActions for Simulation {
             rules,
             owner,
             sw_type_id,
+            None,
             (x as u16, y as u16),
             registry,
             frame_effects,
@@ -515,6 +517,6 @@ fn team_centre_cell(
     }
 }
 
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 #[path = "super_actions_tests.rs"]
 mod tests;

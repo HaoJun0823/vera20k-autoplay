@@ -177,7 +177,7 @@ impl PassiveScan {
 
     /// Install a fixture's acquisition mark.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_passively_acquired_target_for_test(&mut self, acquired: bool) {
+    pub fn set_passively_acquired_target_for_test(&mut self, acquired: bool) {
         self.acquired = acquired;
     }
 }
@@ -2028,7 +2028,7 @@ impl Simulation {
     /// A scan's writes to its scanner, in the order the adapter commits them,
     /// and its pick. The Scenario stream is written only by a scan that drew
     /// (`util::forked`).
-    fn commit_threat_scan(
+    pub(crate) fn commit_threat_scan(
         scenario_rng: &mut SimRng,
         entities: &mut EntityStore,
         id: u64,

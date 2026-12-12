@@ -55,7 +55,7 @@ pub(super) fn restore_object_timers_after_player_load(
 /// a pending unit delivery, a paid superweapon selection) loads only into
 /// a game Ares plays in; the player load checks it with the loading
 /// game's switch before restoring.
-pub(crate) fn validate_ares_state_for_load(
+pub fn validate_ares_state_for_load(
     entities: &EntityStore,
     super_weapons: &SuperWeapons,
     unit_deliveries: &UnitDeliveryState,
@@ -206,6 +206,12 @@ impl Simulation {
             .map_err(SnapshotRestoreError::InvalidRadiationSiteOrder)?;
         self.validate_planning_references()
             .map_err(|reason| SnapshotRestoreError::InvalidPlanningReferences { reason })?;
+        self.wake_teams().map_err(|error| {
+            log::warn!("the saved teams do not restore: {error}");
+            SnapshotRestoreError::InvalidTeamState {
+                reason: "the saved teams do not restore",
+            }
+        })?;
         self.team_script_vm
             .definitions()
             .validate_restored_task_forces()
@@ -790,6 +796,12 @@ impl Simulation {
                 .restore_user_loaded_land(&saved_land)
                 .map_err(|error| SnapshotRestoreError::InvalidSavedCellLand(error.to_string()))?;
         }
+
+        // A save written before the veinhole runtime existed carries the
+        // `VEINHOLE` overlay but no monster instance. Rebuild one from the
+        // restored overlay exactly as a fresh map does; an already-saved
+        // runtime is retained through its centre index (or the linear scan).
+        crate::sim::veinhole::construct_monsters(self, rules, overlay_registry, false);
 
         // Ares 3.0 10014B70 (hook 0x483D94): a powered firestorm section's
         // Impassable class is a Recalc product the template lacks.

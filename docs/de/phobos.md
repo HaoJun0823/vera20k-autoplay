@@ -17,11 +17,17 @@ Diese Erweiterungen sind in jedem Build enthalten, auch im Release-Build, und sp
 
 - [Parallel AI queue limits](phobos-parallel-ai-queues.md)
 - [Skirmish AI dehardcoding](phobos-ai-dehardcode.md)
+- [Schlüssel für den KI-Basisaufbau](phobos-ai-base-building.md)
 - [AI spare power](phobos-power-surplus.md)
 - [Einheitenstromversorgung](phobos-unit-power.md)
 - [Target zone scan](phobos-target-zone.md)
+- [Zielsuch- und Wachreichweiten](phobos-guard-range.md)
+- [Techno-Typen als andere Teammitglieder](phobos-team-member-considered-as.md)
+- [Erntefahrzeug-Steuerung](phobos-harvester.md) (`Harvester.CanGuardArea`, `HarvesterDumpAmount`, `HarvesterDumpRate`, `HarvesterLoadRate` und `HarvesterScanAfterUnload`)
+- [Globale Standardwerte](phobos-global-defaults.md) (`[CombatDamage] Warhead.PreventScatter`, `[AudioVisual] LeptonMindControlOffset` und `MindControlRingOffset`)
 - [Kraftwerksverstärker](phobos-power-plant-enhancer.md)
-- Der Bildtausch (`[General] ArtImageSwap`)
+- [Der Bildtausch](phobos-art-image-swap.md) (`[General] ArtImageSwap`)
+- [Geschwindigkeit bei Schaden](phobos-damaged-speed.md) (`[General]`/`[TechnoType] DamagedSpeed`)
 - [Airstrike flare](phobos-airstrike-flare.md)
 - [Eignung für Luftangriffsziele](phobos-airstrike-targets.md)
 - [AlternateFLH-Raumwahl](phobos-alternate-flh.md)
@@ -29,6 +35,11 @@ Diese Erweiterungen sind in jedem Build enthalten, auch im Release-Build, und sp
 - [Benutzerdefinierte Pip-Größen und -Frames](phobos-pip-scale.md)
 - [Sprengkopf-Selbstschaden](phobos-allow-damage-on-self.md)
 - [Gebäudetypauswahl](phobos-building-type-selectable.md)
+- [IFV-Typauswahl nach Modus](phobos-ifv-type-select.md) (`TypeSelectUseIFVMode` global und im Client sowie `WeaponGroupAsN` je Fahrzeug)
+- [Infanterie-Auto-Deploy](phobos-infantry-auto-deploy.md)
+- [Munition beim Entfalten und Einfalten eines SimpleDeployer-Fahrzeugs](phobos-ammo-add-on-deploy.md)
+- [Spawner-Stromausfall und Raketenziel](phobos-spawner-controls.md) (`Powered.KillSpawns` und `MissileSpawnAttackCell`)
+- [Unterdrückung von Turm- und Rohr-Rückstoß](phobos-turret-recoil.md) (`TurretRecoil.Suppress` an einer Waffe)
 
 Der Rest ist noch nicht portiert, daher hat ihn kein Build. Sein Code liegt weiterhin hinter `cfg(feature = "phobos")`, was keine Cargo-Funktion mehr ist; jedes Stück wandert beim Portieren in jeden Build hinter den Phobos-Schalter. Dieser Schalter hat die drei Ebenen von NPatch: die Schlüssel oben, den Datenhauptschalter des Spiels und die Starteinstellung.
 
@@ -57,14 +68,24 @@ Unterstützte Erweiterungen:
 - [Shields](phobos-shields.md) (Schadensabsorption, Schildleiste, Schildtönung, Bruch, Respawn und Selbstheilung)
 - [Custom ore spawners](phobos-ore-spawners.md)
 - [Custom gather animations](phobos-harvester-gather-animations.md)
+- [Eigene Fallschirm-Missionen](phobos-paradrop-missions.md) (`ParadropMission` und `AIParadropMission` für Infanterie und Fahrzeuge)
 - [Ore-stage animation hiding](phobos-hide-if-no-ore-threshold.md)
 - [Superweapon techno gates](phobos-superweapon-technos.md)
 - [Digital display](phobos-digital-display.md) (numerische Werte für Gesundheit/Munition/Ladung/Timer in der Nähe der Gesundheitsleiste)
 - [Placement preview](phobos-placement-preview.md) (Aufbau von Kunstwerken und Rastertransluzenz beim Platzieren)
 - [Benutzerdefinierte Insignien](phobos-custom-insignia.md) (`[InsigniaTypes]`, Formen und Frames pro Typ, Turm-/Passagiervarianten und Zeichnungsversätze)
+- [Sturzanfallschaden](phobos-falling-damage.md) (`FallingDownDamage` für Brückenstürze, mit Land-/Wasservarianten und EMP)
 - [Sidebar positions](phobos-sidebar-gdi.md) (GDI/NOD-Seitenleistenkoordinaten pro Seite)
 - [Infantry auto deploy](phobos-infantry-auto-deploy.md) (`InfantryAutoDeploy` für KI-GI-ähnliche Infanterie)
+- [Munition beim Entfalten und Einfalten eines SimpleDeployer-Fahrzeugs](phobos-ammo-add-on-deploy.md) (`Ammo.AddOnDeploy` ändert die Munition eines Fahrzeugtyps beim abgeschlossenen Entfalten oder Einfalten)
+- [Dauerhaft stehende Fahrzeuge](phobos-fixed-vehicles.md) (`Speed=0` lässt einen Fahrzeugtyp Bewegung und Rumpfdrehung ablehnen)
+- [Turmlose Fahrzeuge zielen während der Abkühlung](phobos-no-turret-track-target.md) (`NoTurret.TrackTarget` dreht einen turmlosen Rumpf während der Waffenabkühlung)
 - [Fly wobble switch](phobos-fly-no-wobbles.md) (`FlyNoWobbles` für `Locomotor=Fly`, pro Typ und global)
+- [Generierungseinstellungen für Verstärkungsflugzeuge](phobos-reinforcement-aircraft-spawn.md) (`SpawnDistanceFromTarget` und `SpawnHeight` für Spähflugzeuge, Fallschirme und Luftangriffe)
+- [Sinkregeln](phobos-sinking.md) (`Sinkable`, `SinkSpeed` und `Sinkable.SquidGrab` für sterbende Oberflächenfahrzeuge)
+- [DestroyAnim-Auswahl](phobos-destroy-anim-random.md) (`DestroyAnim.Random` wählt die Todesanimation eines zerstörten Fahrzeugs nach Richtung oder mit einem Scenario-Zug)
+- [Reparaturschrittkosten](phobos-fix-repair-step-cost.md) (`FixRepairStepCost` teilt die Kosten eines Reparaturschritts auf die gebrochene `Strength / RepairStep`-Zahl)
+- [Prüfung vor der nächsten Mission](phobos-ready-to-next-mission-moving-check.md) (`ReadyToNextMission.MovingCheck` lässt eine bewegte Einheit ihre nächste Mission annehmen)
 - [Centred pause-menu background](phobos-center-pause-menu.md) (`uimd.ini [Sidebar] CenterPauseMenuBackground`)
 - [Building production queue](phobos-building-queue.md) (Gebäude in die Warteschlange stellen und nach der Platzierung mit dem nächsten beginnen)
 - [Skirmish AI dehardcoding](phobos-ai-dehardcode.md) (Sale/Hunt-Wechsel der letzten Legislative und MCV-Deployment-Neugruppierung)
@@ -72,15 +93,28 @@ Unterstützte Erweiterungen:
 - [AI spare power](phobos-power-surplus.md) (`[AI] EnablePowerSurplus` hält `PowerSurplus` Stromreserve in der KI-Basisplanung)
 - [Einheitenstromversorgung](phobos-unit-power.md) (`UnitPowerDrain` lässt anwesende Infanterie, Fahrzeuge und Flugzeuge ihr `Power=` zum Hausstrom beitragen)
 - [Target zone scan](phobos-target-zone.md) (`TargetZoneScanType` lässt Jagdeinheiten und Phobos-Angriffsskriptaktionen Ziele außerhalb ihrer Bewegungszone auswählen)
+- [Zielsuch- und Wachreichweiten](phobos-guard-range.md) (`AreaGuardRange` ersetzt `GuardRange` auf Area Guard, und `MaxGuardRange` begrenzt die verdoppelte Suchreichweite)
+- [Techno-Typen als andere Teammitglieder](phobos-team-member-considered-as.md) (`TeamMember.ConsideredAs` lässt eine vorhandene Einheit den TaskForce-Platz eines aufgelisteten Typs bei KI- und `Create Team`-Rekrutierung füllen)
+- [Unterdrückung von Turm- und Rohr-Rückstoß](phobos-turret-recoil.md) (`TurretRecoil.Suppress` hält eine abgefeuerte Waffe aus dem nativen Rückstoßarm; die Rückstoßschlüssel selbst sind nativ)
+- [Erntefahrzeug-Steuerung](phobos-harvester.md) (`Harvester.CanGuardArea`, `HarvesterDumpAmount`, `HarvesterDumpRate`, `HarvesterLoadRate` und `HarvesterScanAfterUnload` steuern Wache, Entladen und Ernten)
+- [Entfaltungsrichtung und -animation](phobos-deploy-direction.md) (`DeployDir`, `DeployingAnims`, `DeployingAnim.*` und `IsSimpleDeployer.*` für Fahrzeuge)
+- [Spawner-Stromausfall und Raketenziel](phobos-spawner-controls.md) (`Powered.KillSpawns` leert und tötet die Kinder eines abgeschalteten Spawners; `MissileSpawnAttackCell` zielt auf die Zelle des Ziels)
+- [Globale Standardwerte für einige Vanilla-/Ares-Schlüssel](phobos-global-defaults.md) (`[CombatDamage] Warhead.PreventScatter=` sowie `[AudioVisual] LeptonMindControlOffset=` / `MindControlRingOffset=` als Vorgabe für die typweisen Schlüssel)
 - [Unlimited skirmish colours](phobos-skirmish-unlimited-colors.md) (Spawner-Farbindizes adressieren jeden `[Colors]`-Eintrag)
 - [Superweapon sidebar](phobos-superweapon-sidebar.md) (Superwaffen-Cameos am linken Rand, Umschalt- und Positions-Hotkeys)
 - [Prone movement speed](phobos-prone-speed.md) (`ProneSpeed` für kriechende und nicht kriechende Infanterie)
+- [Sekundärfeuer-Sequenzen nur an Land](phobos-wet-secondary-fire.md) (`SecondaryFireSequenceLandOnly` hält `SecondaryFire`/`SecondaryProne` vom Wasser)
 - [Type select for buildings](phobos-building-type-selectable.md) (`BuildingTypeSelectable` für jeden Gebäudetyp)
+- [IFV-Typauswahl nach Modus](phobos-ifv-type-select.md) (`TypeSelectUseIFVMode`, global und im Client, sowie `WeaponGroupAsN` je Fahrzeug)
 - [Timer blink colour](phobos-timer-blink-color.md) (`[AudioVisual] TimerBlinkColorScheme=` benennt einen `[Colors]` Eintrag)
 - [Missing cameo](phobos-missing-cameo.md) (`[AudioVisual] MissingCameo=` für Typen ohne Cameo-Grafik)
 - [Power plant enhancers](phobos-power-plant-enhancer.md) (`PowerPlantEnhancer.*` Ausgangsverstärkungen, `PowerPlant.DamageFactor` und Platzierungsbereichsringe)
 - [Warhead self-damage](phobos-allow-damage-on-self.md) (`AllowDamageOnSelf` pro Gefechtskopf und global, und die luftgestützte `DamageSelf` Lösung)
-- [Projectile gravity](phobos-projectile-gravity.md) (`[Projectile] Gravity=` pro Projektiltyp)
+- [Projectile gravity](phobos-projectile-gravity.md) (`Gravity=` in einem `[Projectiles]`-Eintrag)
+- [Benutzerdefiniertes Explosionsverhalten](phobos-explodes-customization.md) (`Explodes.KillPassengers` und `Explodes.DuringBuildup`, global und pro Typ)
+- [Parasit-Wasserausstieg](phobos-parasite-water-exit.md) (`Parasite.AllowWaterExit`, global und pro TechnoType)
+- [Überrollneigung und -verlangsamung](phobos-crush-tilt.md) (`TiltsWhenCrushes.*`, `CrushForwardTiltPerFrame`, `CrushOverlayExtraForwardTilt`, `CrushSlowdownMultiplier` und `SkipCrushSlowdown`)
+- [Airburst, Splits und Shrapnel](phobos-airburst-splits.md) (`Splits.*`, `Airburst.*`, `ClusterScatter.*`, `BallisticScatter.*` und `Shrapnel.*`)
 - [Warhead decloaking](phobos-decloak-damaged-targets.md) (`DecloakDamagedTargets` pro Sprengkopf und weltweit)
 - [Airstrike flare](phobos-airstrike-flare.md) (`LaserTargetColor` und `AirstrikeLineColor` pro TechnoType und die Zeilentiefenkorrektur)
 - [AttachEffect](phobos-attach-effect.md) (`[AttachEffectTypes]` Katalog, Sprengkopf- und TechnoType-Anhängelisten, Stat-Multiplikatoren, Tönung, Ablegebedingungen, Waffen ablaufen/vergelten/reflektieren und die waffenseitigen Tore)
@@ -88,9 +122,13 @@ Unterstützte Erweiterungen:
 - [Selection flash](phobos-selection-flash.md) (`[AudioVisual] SelectionFlashDuration` hinter `[Phobos] ShowFlashOnSelecting`)
 - [Semantic locomotor aliases](phobos-locomotor-aliases.md) (`Locomotor=Drive` und Freunde neben den verklammerten CLSIDs)
 - [Airstrike target eligibility](phobos-airstrike-targets.md) (`AllowAirstrike` pro TechnoType, `AirstrikeTargets` pro Sprengkopf und Objektziele für Nicht-Gebäude)
-- [AlternateFLH-Raumwahl](phobos-alternate-flh.md) (`AlternateFLH5` als sechster Port, `AlternateFLH.OnTurret`/`ApplyVehicle` für Turm-/Rumpfraum, Unit `ExtraTurretCount`/`ExtraTurretOffsetN`/`BurstPerTurret` und verschachtelte Transporte mit offenem Dach)
+- [AlternateFLH-Raumwahl](phobos-alternate-flh.md) (Phobos-Portliste mit `AlternateFLH5` und weiteren, `AlternateFLH.OnTurret`/`ApplyVehicle` für Turm-/Rumpfraum, Unit `ExtraTurretCount`/`ExtraTurretOffsetN`/`BurstPerTurret` und verschachtelte Transporte mit offenem Dach)
 - [Selbstheilende Gebäude](phobos-self-heal.md) (Limits, Teilen mit Spielerkontrolle/Verbündeten, `SelfHealGainType` und eigene `Pips.SelfHeal.*`-Frames/Offsets)
 - [Radarunsichtbarkeit nach Haus](phobos-radar-invisible-to-house.md) (`RadarInvisibleToHouse` beschränkt die verborgenen Pixel des originalen `RadarInvisible` auf gewählte Hausgruppen)
+- [Startausrichtung von Gebäuden](phobos-building-start-facing.md) (global `BuildingStartFacing`/`BuildingStartFacing.Random` und je Gebäudetyp `StartFacing`/`StartFacing.Random`)
+- [Kistenverbesserungen](phobos-crate-improvements.md) (`CrateOnlyOnLand`, `UnitCrateVehicleCap`, `FreeMCV.CreditsThreshold` und `CrateGoodie.RerollChance` eines Fahrzeugtyps)
+- [Schalter gegen die Überoptimierung der Zielwahl](phobos-disable-targeting-overoptimization.md) (`DisableOveroptimizationInTargeting` lässt einen Ringscan jeden Ring besuchen, statt bei `radius/4` oder `radius/2` anzuhalten)
+- [Ziel während ApproachTarget direkt verfolgen](phobos-approach-target-pursuit.md) (`ApproachTarget.PursuitTarget` macht das Ziel selbst zum Zielort und `ApproachTarget.StopWhenInRange` hält in Reichweite an, samt alter Aliasse)
 
 ## Originalprojekt und Autoren
 
@@ -128,9 +166,15 @@ Die hier portierten Funktionen stammen aus:
 - Scharmützel-KI-Dehardcodierung (Verkauf/Jagd der letzten Beine, Neugruppierung des MCV-Einsatzes) – **TaranDahl**.
 - Parallele KI-Warteschlange verbietet – **Trsdy**, **NetsuNegi** (nach Kategorie), **Starkku** (nach TechnoType).
 - Zielbewertungskartenzonenprüfung (`TargetZoneScanType`) – **Starkku**.
+- Anpassung von Zielsuch- und Wachreichweite (`AreaGuardRange`, `MaxGuardRange`) –
+  **Starkku**.
+- Techno-Typen als andere Teammitglieder (`TeamMember.ConsideredAs`) – **NetsuNegi**.
+- Erntefahrzeug-Steuerung (`Harvester.CanGuardArea`, `HarvesterDumpAmount`, `HarvesterDumpRate`, `HarvesterLoadRate`, `HarvesterScanAfterUnload`) – **Noble Fish**.
+- Globale Standardwerte für `PreventScatter`, `LeptonMindControlOffset` und `MindControlRingOffset` – **Noble_Fish**.
 - Unbegrenzte Gefechtsfarben – **Morton**.
 - Superwaffen-Seitenleiste – **NetsuNegi**, **CrimRecya**.
 - Anpassung der Liegegeschwindigkeit – **TaranDahl**.
+- Sekundärfeuer-Sequenzen nur an Land – **TaranDahl**.
 - Typauswahl für Gebäude: **TaranDahl** (Code), **Ollerus** (Dokument).
 - Blinkende Technos bei Auswahl – **Fryone**.
 - Selbstschädigender Sprengkopf-Schalter (`AllowDamageOnSelf`) – **Starkku**; es ist und `DamageSelf`s Luft-Fix – **NetsuNegi**.
@@ -141,12 +185,13 @@ Die hier portierten Funktionen stammen aus:
 - Kritische Treffer – **Starkku** (Logik), **AutoGavy** (Kritischer Sprengkopf) und **Trsdy** (Schild `ImmuneToCrit`).
 - AlternateFLH-Raumwahl (`AlternateFLH.OnTurret`) – **Starkku**; `AlternateFLH.ApplyVehicle` – **Trsdy**, **NetsuNegi**.
 - Anpassung der von Gebäuden bereitgestellten Selbstheilung – **Starkku**; Teilen mit verbündeten oder `PlayerControl`-Häusern – **Ollerus**.
+- Schalter gegen die Überoptimierung der Zielwahl (`DisableOveroptimizationInTargeting`) – **TaranDahl**.
 
 ## VERA20K-Portierungsguthaben
 
 Bei den Rust-Ports handelt es sich um einzelne VERA20K-Beiträge; GitHub-Benutzernamen benennen die zusammengeführten Pull-Anfragen, die jede Kette trugen:
 
-- **1372704087** – die hier genannten Phobos-Ketten: Schilde, benutzerdefinierte Strahlungstypen, die drei Erzketten, Superwaffen-Techno-Tore, digitale Anzeige, Platzierungsvorschau, GDI/NOD-Positionen in der Seitenleiste, automatische Infanteriebereitstellung, `FlyNoWobbles` und der Hintergrund des zentrierten Pausenmenüs. Dazu Gebäudeproduktionswarteschlange, Dehardcodierung der Gefechts-KI, Verbote der parallelen KI-Warteschlange, unbegrenzte Gefechtsfarben, Superwaffen-Seitenleiste, Liegendgeschwindigkeit, Typauswahl für Gebäude, Timer-Blinkfarbe, fehlender Cameo, Kraftwerksverstärker, semantische Aliase für den Locomotor und Auswahlblitz. Schließlich `AllowDamageOnSelf`, `DecloakDamagedTargets`, Projektilschwerkraft, die Luftangriffs-Fackelfarben, AttachEffect mit der Kette für kritische Treffer, die Kette für selbstheilende Gebäude und die nativen `$Include`/`$Inherits`-Hooks.
+- **1372704087** – die hier genannten Phobos-Ketten: Schilde, benutzerdefinierte Strahlungstypen, die drei Erzketten, Superwaffen-Techno-Tore, digitale Anzeige, Platzierungsvorschau, GDI/NOD-Positionen in der Seitenleiste, automatische Infanteriebereitstellung, `FlyNoWobbles` und der Hintergrund des zentrierten Pausenmenüs. Dazu Gebäudeproduktionswarteschlange, Dehardcodierung der Gefechts-KI, Verbote der parallelen KI-Warteschlange, unbegrenzte Gefechtsfarben, Superwaffen-Seitenleiste, Liegendgeschwindigkeit, Typauswahl für Gebäude, Timer-Blinkfarbe, fehlender Cameo, Kraftwerksverstärker, semantische Aliase für den Locomotor und Auswahlblitz. Schließlich `AllowDamageOnSelf`, `DecloakDamagedTargets`, Projektilschwerkraft, benutzerdefiniertes Explosionsverhalten, die Luftangriffs-Fackelfarben, AttachEffect mit der Kette für kritische Treffer, die Kette für selbstheilende Gebäude, die Kette für Teammitglieder als andere Typen, die Kette für globale Standardwerte, die Kette für Zielsuch- und Wachreichweiten, den `DisableOveroptimizationInTargeting`-Schalter und die nativen `$Include`/`$Inherits`-Hooks.
 - **Krisztiaan** – der Fix für die Hakenreihenfolge bei Schildschaden/Wiederherstellung.
 - **CCDawn** – die Beschreibung des Phobos-Builds oben rechts in der taktischen Ansicht.
 

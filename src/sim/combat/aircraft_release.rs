@@ -25,7 +25,7 @@ use crate::sim::world::human_player_client_set;
 use crate::sim::world::sight_height_grid;
 use crate::sim::world::sight_reveal_config;
 
-#[cfg(all(test, tests_sim_combat_a_c))]
+#[cfg(all(test, any(tests_sim_combat_a_c, tests_sim_combat_d_z)))]
 #[path = "aircraft_release_tests.rs"]
 mod tests;
 
@@ -134,6 +134,7 @@ pub(super) fn visit(
         weapon0_rof: weapon0.map_or(0, |weapon| weapon.rof),
         weapon0_range: weapon0.map_or(0, |weapon| weapon.range_leptons),
         speed: crate::util::fixed_math::ra2_speed_to_leptons_per_frame(obj.speed),
+        charge_follow_up: rules.charges_follow_up_aircraft_shot(),
     };
     let mut host = CombatStrike {
         fog_enabled: fog_enabled_in(&world.receiver_fixture),
@@ -145,6 +146,7 @@ pub(super) fn visit(
         under_attack_events,
         obj,
         id,
+        firing_force_scatter: rules.firing_force_scatter_for(obj),
     };
     let visit = strike_visit(&facts, &mut host);
     let entity = world.substrate.entities.get_mut(id).unwrap();
@@ -171,6 +173,10 @@ struct CombatStrike<'w, 'r, 'f> {
     under_attack_events: &'w mut Vec<UnderAttackEvent>,
     obj: &'r ObjectType,
     id: u64,
+    /// Phobos `FiringForceScatter`: false skips the target-cell Scatter after
+    /// every strike shot (hook sites `0x0041847E`, `0x004186DD`,
+    /// `0x0041882C`, `0x0041893B`, `0x00418A4A`, `0x00418B46`).
+    firing_force_scatter: bool,
 }
 
 impl CombatStrike<'_, '_, '_> {
@@ -638,14 +644,31 @@ impl StrikeHost for CombatStrike<'_, '_, '_> {
         self.scatter();
     }
 
+    /// An object without ammo has no round to charge, so it answers as if
+    /// one were pending.
+    fn mark_release(&mut self) -> bool {
+        let id = self.id();
+        self.world
+            .substrate
+            .entities
+            .get_mut(id)
+            .and_then(|e| e.ammo_mut())
+            .is_none_or(|ammo| ammo.mark_release())
+    }
+
     fn fire_at(&mut self) {
         self.shoot();
     }
 
     /// `0x00418478..0x004184BD` and the later shots' copies:
-    /// [`Simulation::scatter_target_cell_from`] away from the aircraft. Native
-    /// reads the Target unchecked (`0x004184A5`); VERA skips a missing one.
+    /// [`Simulation::scatter_target_cell_from`] away from the aircraft. The
+    /// Phobos hooks at those calls return to the instruction after the call
+    /// when `FiringForceScatter` is false, so no Scatter runs. Native reads the
+    /// Target unchecked (`0x004184A5`); VERA skips a missing one.
     fn scatter(&mut self) {
+        if !self.firing_force_scatter {
+            return;
+        }
         let id = self.id();
         let Some(target) = self.target() else {
             return;

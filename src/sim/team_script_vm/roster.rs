@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
-use crate::sim::world::FirestormHouses;
 use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::combat::TargetKind;
 use crate::sim::entity_store::EntityStore;
@@ -38,10 +37,11 @@ use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
 use crate::sim::voxel_anim::VoxelAnimStore;
 use crate::sim::world::CallFollowUps;
+use crate::sim::world::DebugTools;
+use crate::sim::world::FirestormHouses;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::TypeTechLevels;
 use crate::sim::world::WorldMap;
-use crate::sim::world::DebugTools;
 use crate::sim::world::lifecycle::ObjectPlacementScope;
 
 impl TeamView for TeamScriptState {
@@ -69,22 +69,18 @@ impl TeamView for TeamScriptState {
         Box::new(Self::members(self))
     }
 
-    #[cfg(feature = "telemetry")]
     fn task_force_id(&self) -> Option<InternedId> {
         Self::task_force_id(self)
     }
 
-    #[cfg(feature = "telemetry")]
     fn formed(&self) -> bool {
         Self::formed(self)
     }
 
-    #[cfg(feature = "telemetry")]
     fn under_strength(&self) -> bool {
         Self::under_strength(self)
     }
 
-    #[cfg(feature = "telemetry")]
     fn is_suspended(&self) -> bool {
         Self::is_suspended(self)
     }
@@ -327,10 +323,10 @@ impl TeamRoster for TeamScriptVm {
         let Some(team) = self.teams.get(&team_id) else {
             return false;
         };
-        let slot = self
-            .task_force_entries(team)
-            .iter()
-            .position(|entry| Some(entry.member_type) == member_type);
+        let slot = member_type.and_then(|member_type| {
+            self.definitions
+                .entry_slot(self.task_force_entries(team), member_type)
+        });
         let other_initiated = team
             .members
             .iter()
@@ -776,12 +772,6 @@ impl From<TeamScriptVm> for Box<dyn TeamRoster> {
     }
 }
 
-impl Default for Box<dyn TeamRoster> {
-    fn default() -> Self {
-        Box::<TeamScriptVm>::default()
-    }
-}
-
 // The team scripts save as any roster does, from their definitions and
 // saved record (`sim::teams`), and are read back over what a save holds.
 impl Serialize for TeamScriptVm {
@@ -801,8 +791,37 @@ impl<'de> Deserialize<'de> for TeamScriptVm {
     }
 }
 
-impl<'de> Deserialize<'de> for Box<dyn TeamRoster> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        TeamScriptVm::deserialize(deserializer).map(Self::from)
-    }
+/// Plug the team scripts into `sim`, as `vera20k_core::sim_drivers()` does
+/// with every driver, for a test that needs live teams.
+#[cfg(any(test, feature = "test-support"))]
+pub fn attach(sim: &mut crate::sim::world::Simulation) {
+    sim.attach_drivers(crate::sim::drivers::SimDrivers {
+        commander: None,
+        ext: None,
+        teams: Some(driver()),
+    });
+}
+
+/// The team scripts' driver.
+pub fn driver() -> &'static crate::sim::drivers::TeamDriver {
+    static DRIVER: crate::sim::drivers::TeamDriver = crate::sim::drivers::TeamDriver {
+        roster: |definitions, saved| {
+            TeamScriptVm::attach(definitions, saved).map(|vm| Box::new(vm) as Box<dyn TeamRoster>)
+        },
+        team_pass: |sim, rules, registry, effects| {
+            super::passes::SimTeamAi::team_ai_pass(sim, rules, registry, effects)
+        },
+        team_creation: crate::sim::ai_team_creation::update_team_creation,
+        reinforcements: |sim, team_type, waypoint, rules, registry, effects| {
+            super::passes::SimTeamReinforcements::spawn_team_reinforcements(
+                sim, team_type, waypoint, rules, registry, effects,
+            )
+        },
+        chrono_reinforcements: |sim, team_type, waypoint, rules, registry, effects| {
+            super::passes::SimTeamReinforcements::spawn_chrono_team_reinforcements(
+                sim, team_type, waypoint, rules, registry, effects,
+            )
+        },
+    };
+    &DRIVER
 }

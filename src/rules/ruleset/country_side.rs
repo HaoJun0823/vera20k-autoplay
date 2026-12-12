@@ -538,23 +538,92 @@ impl RuleSet {
     /// Phobos `InfantryAutoDeploy`, resolved the way `InfantryClass::
     /// Approach_Target`'s hook resolves it: the TechnoType's own value, then
     /// `[General]`, defaulting to `false` (the retail YR behaviour). `true`
-    /// re-enables the deploy arm at original `0x00522434`.
-    #[cfg(feature = "phobos")]
+    /// re-enables the deploy arm at original `0x00522434`. The whole feature
+    /// stays off while the Phobos switch is off.
     pub fn infantry_auto_deploy_for(&self, ty: &ObjectType) -> bool {
-        ty.infantry_auto_deploy()
-            .unwrap_or(self.general.infantry_auto_deploy)
+        self.phobos()
+            && ty.category == crate::rules::object_type::ObjectCategory::Infantry
+            && ty
+                .infantry_auto_deploy()
+                .unwrap_or(self.general.infantry_auto_deploy)
+    }
+
+    /// Phobos `Ammo.AddOnDeploy`: a Vehicle type's signed rounds on a completed
+    /// simple-deploy deploy or undeploy, effective only while the Phobos switch
+    /// is on. Other TechnoTypes have no UnitTypeExt and answer 0.
+    pub fn ammo_add_on_deploy_for(&self, ty: &ObjectType) -> i32 {
+        if self.phobos() && ty.category == crate::rules::object_type::ObjectCategory::Vehicle {
+            ty.ammo_add_on_deploy
+        } else {
+            0
+        }
+    }
+
+    /// Phobos `FootExt::CannotMove` treats a VehicleType whose `Speed` is zero
+    /// as permanently stationary (`src/Ext/Foot/Body.cpp`). The game reads
+    /// `TechnoTypeClass+0x678`; the movement hooks are
+    /// `UnitClass_AssignDestination_DisallowMoving @ 0x00741AA7` and
+    /// `UnitClass_RotationAI_DisallowMoving @ 0x00736B60`. The Phobos switch
+    /// gates the behaviour, but this keyless feature has no own key.
+    pub fn fixed_vehicle_for(&self, ty: &ObjectType) -> bool {
+        self.phobos()
+            && ty.category == crate::rules::object_type::ObjectCategory::Vehicle
+            && ty.speed == 0
+    }
+
+    /// Phobos `NoTurret.TrackTarget`: the VehicleType's nullable override, then
+    /// `[General]`, effective only while the Phobos switch is on. The two
+    /// consumers are `UnitClass_GetFireError @ 0x007410BB` and
+    /// `UnitClass_UpdateFiring_OmniFireTurnToTarget @ 0x00736E6E`.
+    pub fn no_turret_track_target_for(&self, ty: &ObjectType) -> bool {
+        self.phobos()
+            && ty.category == crate::rules::object_type::ObjectCategory::Vehicle
+            && ty
+                .no_turret_track_target
+                .unwrap_or(self.general.no_turret_track_target)
+    }
+
+    /// Phobos `ApproachTarget.PursuitTarget`: the type's value, effective
+    /// only while the Phobos switch is on.
+    pub fn approach_target_pursuit_for(&self, ty: &ObjectType) -> bool {
+        self.phobos() && ty.approach_target_pursuit_target()
+    }
+
+    /// Phobos `ApproachTarget.StopWhenInRange`: the type's nullable, then
+    /// `[General]`, effective only while the Phobos switch is on.
+    pub fn approach_target_stop_when_in_range_for(&self, ty: &ObjectType) -> bool {
+        self.phobos()
+            && ty
+                .approach_target_stop_when_in_range()
+                .unwrap_or(self.general.approach_target_stop_when_in_range)
     }
 
     /// Phobos `ProneSpeed`, resolved the way the hook at original `0x00521D94`
     /// resolves it: the InfantryType's own value, then the global that the
-    /// type's `Crawls=` selects.
-    #[cfg(feature = "phobos")]
-    pub fn prone_speed_for(&self, ty: &ObjectType) -> f64 {
-        ty.prone_speed().unwrap_or(if ty.crawls {
-            self.general.prone_speed_crawls
-        } else {
-            self.general.prone_speed_no_crawls
+    /// type's `Crawls=` selects. `None` while the Phobos switch is off, so a
+    /// game without any key keeps the retail integer arms.
+    pub fn prone_speed_for(&self, ty: &ObjectType) -> Option<f64> {
+        self.phobos().then(|| {
+            ty.prone_speed().unwrap_or(if ty.crawls {
+                self.general.prone_speed_crawls
+            } else {
+                self.general.prone_speed_no_crawls
+            })
         })
+    }
+
+    /// Phobos `SecondaryFireSequenceLandOnly`, resolved the way
+    /// `InfantryClass_DoAction_Water` (`0x51D7E0`) resolves it: the infantry
+    /// image's ART value, then `[General]`, defaulting to true. `true` sends a
+    /// swimming man's `SecondaryFire`/`SecondaryProne` request to `WetAttack`;
+    /// `false` keeps the retail YR behaviour of playing the land sequence
+    /// above water. The whole feature stays off while Phobos is off.
+    pub fn secondary_fire_sequence_land_only_for(&self, ty: &ObjectType) -> bool {
+        self.phobos()
+            && ty.category == crate::rules::object_type::ObjectCategory::Infantry
+            && ty
+                .secondary_fire_sequence_land_only()
+                .unwrap_or(self.general.secondary_fire_sequence_land_only)
     }
 
     /// Phobos `MindControl.IgnoreSize`: the type's own nullable, then
@@ -607,13 +676,15 @@ impl RuleSet {
         if self.ares && self.phobos && self.general.building_type_selectable {
             return true;
         }
-        self.object(id)
-            .is_some_and(|object| object.undeploys_into.is_some())
+        // VERA `PerFactoryQueues=yes`: T also selects factories of a type.
+        self.object(id).is_some_and(|object| {
+            object.undeploys_into.is_some()
+                || (self.general.per_factory_queues && object.has_factory())
+        })
     }
 
     /// Phobos `[AudioVisual] MissingCameo=`: the file a cameo with no art
     /// falls back to.
-    #[cfg(feature = "phobos")]
     pub fn missing_cameo(&self) -> &str {
         &self.general.missing_cameo
     }
@@ -628,17 +699,73 @@ impl RuleSet {
             .unwrap_or(index == 0)
     }
 
+    /// Phobos `Sidebar.WeedsCounter.*` for a native side index. A side outside
+    /// `[Sides]` keeps the constructor defaults.
+    pub fn side_weeds_counter(
+        &self,
+        index: i32,
+    ) -> crate::rules::phobos_weeds_counter::WeedsCounterSideSettings {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| self.side_weeds_counter.get(index).copied())
+            .unwrap_or_default()
+    }
+
     /// Phobos `FlyNoWobbles`, resolved the way the hook at original `0x4CF8B1`
     /// resolves it: the TechnoType's own value, then `[AudioVisual]`, then the
     /// retail rule that branch reads in an unmodified game (`IsDropship`).
-    /// `true` skips the `FlyLocomotionClass::Draw_Point` wobble.
-    #[cfg(feature = "phobos")]
+    /// `true` skips the `FlyLocomotionClass::Draw_Point` wobble. Phobos off
+    /// keeps the retail `IsDropship` branch even when a layer carries the key.
     pub fn fly_no_wobbles_for(&self, ty: &ObjectType) -> bool {
-        crate::rules::phobos_fly_wobble::resolve(
+        crate::rules::phobos_fly_wobble::resolve_enabled(
+            self.phobos(),
             ty.fly_no_wobbles(),
             self.fly_no_wobbles,
             ty.is_dropship(),
         )
+    }
+
+    /// Phobos `FiringForceScatter`, resolved the way the Mission_Attack hooks
+    /// at `0x0041847E`, `0x004186DD`, `0x0041882C`, `0x0041893B`,
+    /// `0x00418A4A` and `0x00418B46` resolve it: the AircraftType's own
+    /// value, then `[General] AircraftFiringForceScatter`, whose constructor
+    /// default is true. `false` skips the forced Scatter; Phobos off keeps
+    /// retail.
+    pub fn firing_force_scatter_for(&self, ty: &ObjectType) -> bool {
+        crate::rules::phobos_firing_force_scatter::resolve(
+            self.phobos(),
+            ty.firing_force_scatter(),
+            self.aircraft_firing_force_scatter,
+        )
+    }
+
+    /// Phobos `[General] FixRepairStepCost`: share the type's cost over the
+    /// fractional `Strength / RepairStep` step count instead of the truncated
+    /// integer one retail `0x007120D0` uses. Only while Phobos plays and the
+    /// key is on; with Phobos on and the key off,
+    /// `sim::production::repair_step_cost` still takes the hook's integer
+    /// fallback rather than retail's x87 path.
+    pub fn fix_repair_step_cost(&self) -> bool {
+        self.phobos() && self.general.fix_repair_step_cost
+    }
+
+    /// Phobos `[General] ReadyToNextMission.MovingCheck`: whether a moving
+    /// Unit or Infantry still defers its next mission. Retail always does;
+    /// with Phobos playing, the key's default `false` lets it commence in
+    /// motion and `true` restores the retail defer.
+    pub fn ready_to_next_mission_moving_check(&self) -> bool {
+        !self.phobos() || self.general.ready_to_next_mission_moving_check
+    }
+
+    /// Phobos `DamagedSpeed`, resolved the way the Drive `0x004B3DF0` / Ship
+    /// `0x006A343F` hook resolves it: the type's own value, then
+    /// `[General] DamagedSpeed`, then the stock `0.75`. Phobos off keeps the
+    /// stock multiplier even when a layer carries the keys.
+    pub fn damaged_speed_for(&self, ty: &ObjectType) -> NativeF64Bits {
+        if !self.phobos() {
+            return crate::rules::phobos_damaged_speed::DEFAULT_DAMAGED_SPEED;
+        }
+        ty.damaged_speed().unwrap_or(self.general.damaged_speed)
     }
 
     /// Phobos `[SIDE] SuperWeaponSidebar.*PCX=` for a native side index.

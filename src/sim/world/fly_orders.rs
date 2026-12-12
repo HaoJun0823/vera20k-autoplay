@@ -52,6 +52,17 @@ use crate::sim::world::planning::PlanningState;
 use crate::sim::world::planning::planning_start_actor;
 
 impl Simulation {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn assign_aircraft_destination_for_test(
+        &mut self,
+        id: u64,
+        requested: Option<NavTargetRef>,
+        rules: &RuleSet,
+        frame_effects: &mut FrameEffects<'_>,
+    ) {
+        self.assign_aircraft_destination(id, requested, rules, frame_effects)
+    }
+
     /// `AircraftClass::Assign_Destination @ 0x0041AA80` (vt+0x480), the
     /// class setter every aircraft destination goes through, ending in the
     /// Foot setter (`0x004D94B0`):
@@ -256,8 +267,10 @@ impl Simulation {
         );
         // Accepted Foot setter resets both timers even when Fly MoveTo refuses
         // (e.g. powered off). Retry count is preserved.
-        DestinationTiming::from_rules(self.session.binary_frame(), rules)
-            .accept(self.substrate.entities.get_mut(id).unwrap());
+        crate::sim::movement::movement_commands::accept_destination_timing(
+            DestinationTiming::from_rules(self.session.binary_frame(), rules),
+            self.substrate.entities.get_mut(id).unwrap(),
+        );
     }
 
     /// `0x0041AAE0..0x0041ACBE`: the class setter's dock handshake for
@@ -777,7 +790,7 @@ impl Simulation {
             );
         }
         if let Some(timing) = timing {
-            timing.accept(entity);
+            crate::sim::movement::movement_commands::accept_destination_timing(timing, entity);
         }
         true
     }

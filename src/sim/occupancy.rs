@@ -376,6 +376,11 @@ impl PartialEq for RawCellOccupationGrid {
 impl Eq for RawCellOccupationGrid {}
 
 impl RawCellOccupationGrid {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_test() -> Self {
+        Self::new()
+    }
+
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -419,6 +424,15 @@ impl RawCellOccupationGrid {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn occupant_at_for_test(
+        &self,
+        key: RawCellKey,
+        layer: MovementLayer,
+    ) -> (u8, Option<InternedId>) {
+        self.occupant_at(key, layer)
+    }
+
     /// The receiver's raw byte on `layer` and the infantry owner retained
     /// beside it, from one lookup.
     pub(crate) fn occupant_at(
@@ -443,7 +457,7 @@ impl RawCellOccupationGrid {
     /// particular, a later missing lookup does not allocate a cell. `owner` is
     /// the object's vtable `+0x38` answer: an infantryman's house, `None` (-1)
     /// for an anim (`0x00410490`).
-    pub(crate) fn write_occupant(
+    pub fn write_occupant(
         &mut self,
         key: RawCellKey,
         layer: MovementLayer,
@@ -498,7 +512,7 @@ impl RawCellOccupationGrid {
         *self.dummy_mut() = RawCellOccupation::default();
     }
 
-    pub(crate) fn dummy_for_hash(
+    pub fn dummy_for_hash(
         &self,
     ) -> Option<(u8, u8, Option<InternedId>, Option<InternedId>)> {
         (self.dummy != RawCellOccupation::default()).then_some((
@@ -569,7 +583,7 @@ impl RawCellOccupationGrid {
     /// changes, matching native's retained House index. Repair CanEnter uses
     /// this raw slot even when no infantry object remains in the selected list.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn mark_ground_infantry(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
+    pub fn mark_ground_infantry_for_test(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
         let key = RawCellKey::Real(rx, ry);
         self.write_occupant(key, MovementLayer::Ground, mask, Some(owner), true);
     }
@@ -613,7 +627,7 @@ impl RawCellOccupationGrid {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn mark_deck_infantry(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
+    pub fn mark_deck_infantry_for_test(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
         let key = RawCellKey::Real(rx, ry);
         self.write_occupant(key, MovementLayer::Bridge, mask, Some(owner), true);
     }
@@ -1860,9 +1874,9 @@ mod tests {
     #[test]
     fn infantry_owner_indices_follow_selected_plane_and_functional_bits() {
         let mut grid = RawCellOccupationGrid::new();
-        grid.mark_ground_infantry(7, 9, 1 << 2, InternedId::from_index(41));
-        grid.mark_ground_infantry(7, 9, 1 << 3, InternedId::from_index(42));
-        grid.mark_deck_infantry(7, 9, 1 << 4, InternedId::from_index(99));
+        grid.mark_ground_infantry_for_test(7, 9, 1 << 2, InternedId::from_index(41));
+        grid.mark_ground_infantry_for_test(7, 9, 1 << 3, InternedId::from_index(42));
+        grid.mark_deck_infantry_for_test(7, 9, 1 << 4, InternedId::from_index(99));
 
         assert_eq!(grid.ground_bits(7, 9) & 0x1C, 0x0C);
         assert_eq!(

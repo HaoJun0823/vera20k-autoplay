@@ -1023,7 +1023,7 @@ fn queued_commands_with_rules<'a>(
     queued_commands(entities, session, houses, pending_commands, local_commands).map(
         move |mut command| {
             if let Command::SynchronizedRecord { record } = &command.payload
-                && let Some((owner, payload)) = superweapon_command_from_record(
+                && let Some((owner, payload, _)) = superweapon_command_from_record(
                     playfield_bounds,
                     playfield_size_height,
                     interner,
@@ -1575,11 +1575,10 @@ pub(super) fn issue_generated_frame_commands(
 }
 
 impl Simulation {
-    pub(crate) fn take_due_replay_commands(
+    pub fn take_due_replay_commands(
         &mut self,
         commands: impl IntoIterator<Item = CommandEnvelope>,
     ) -> Vec<CommandEnvelope> {
-        #[cfg(feature = "debug-tools")]
         self.set_debug_session_context(crate::sim::cheats::DebugSessionContext::Replay);
         self.replaying_recorded_commands = true;
         self.frame_command_admissions.clear();
@@ -1654,7 +1653,8 @@ impl Simulation {
             || applied
                 && matches!(&cmd.payload, Command::SynchronizedRecord { record }
                 if house_command_record(&self.session, &self.houses, record).is_some_and(|(_, record)|
-                    crate::sim::command::PlaceRecord::decode(&record).is_some()))
+                    crate::sim::command::PlaceRecord::decode(&record).is_some()
+                        || crate::sim::command::SuperBuildingPlaceRecord::decode(&record).is_some()))
             || applied
                 && matches!(
                     cmd.payload,
@@ -1914,7 +1914,8 @@ fn group_destination_candidate_facts(
         object_placement_scope_depth,
         occupancy,
         raw_occupation,
-        entities, slave_managers,
+        entities,
+        slave_managers,
         interner,
         terrain_objects,
         session,
@@ -2092,9 +2093,30 @@ pub(super) fn adjust_staged_megamission_destinations(
                 continue;
             }
             let mut member_target: Option<GroupMemberTarget> = None;
-            let mut assignments = group_destination::distribute_group_destinations(
+            // Only plain vehicle moves can use spare ground slots.
+            // Keep mission targets, shared infantry cells and trains intact.
+            let plain_move = rules.general.astar_corridor && key.0.0 == 2 && key.0.2 == 0;
+            let mut assignments = group_destination::distribute_with_overflow(
                 clicked_target,
                 &members,
+                |member| {
+                    use crate::rules::locomotor_type::{LocomotorKind, SpeedType};
+                    plain_move
+                        && entities.get(member.entity_id).is_some_and(|e| {
+                            e.category() == EntityCategory::Unit
+                                && e.unit_follower().is_none()
+                                && e.locomotor
+                                    .as_ref()
+                                    .is_some_and(|l| l.active_kind() == LocomotorKind::Drive)
+                                && interner.object_type(e.type_ref(), rules).is_some_and(|ty| {
+                                    !ty.is_train
+                                        && matches!(
+                                            ty.speed_type,
+                                            SpeedType::Track | SpeedType::Wheel
+                                        )
+                                })
+                        })
+                },
                 |member, candidate| {
                     if member_target
                         .as_ref()
@@ -2116,7 +2138,8 @@ pub(super) fn adjust_staged_megamission_destinations(
                         object_placement_scope_depth,
                         occupancy,
                         raw_occupation,
-                        entities, slave_managers,
+                        entities,
+                        slave_managers,
                         interner,
                         terrain_objects,
                         session,
@@ -2141,7 +2164,8 @@ pub(super) fn adjust_staged_megamission_destinations(
                 object_placement_scope_depth,
                 occupancy,
                 raw_occupation,
-                entities, slave_managers,
+                entities,
+                slave_managers,
                 interner,
                 terrain_objects,
                 session,
@@ -2244,7 +2268,8 @@ fn keep_jumpjets_off_promised_cells(
                     object_placement_scope_depth,
                     occupancy,
                     raw_occupation,
-                    entities, slave_managers,
+                    entities,
+                    slave_managers,
                     interner,
                     terrain_objects,
                     session,
@@ -2385,7 +2410,8 @@ impl Simulation {
                 self.object_placement_scope_depth(),
                 &self.substrate.occupancy,
                 &self.substrate.raw_cell_occupation,
-                &self.substrate.entities, &self.substrate.slave_managers,
+                &self.substrate.entities,
+                &self.substrate.slave_managers,
                 &self.interner,
                 &self.terrain_objects,
                 &self.session,
@@ -2668,7 +2694,8 @@ impl DoListHost<QueuedCommand> for WorldCommandHost<'_, '_, '_> {
             self.sim.object_placement_scope_depth(),
             &self.sim.substrate.occupancy,
             &self.sim.substrate.raw_cell_occupation,
-            &self.sim.substrate.entities, &self.sim.substrate.slave_managers,
+            &self.sim.substrate.entities,
+            &self.sim.substrate.slave_managers,
             &self.sim.interner,
             &self.sim.terrain_objects,
             &self.sim.session,

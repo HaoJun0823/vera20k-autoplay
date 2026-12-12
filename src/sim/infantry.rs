@@ -230,7 +230,7 @@ impl InfantryRuntime {
 
     /// Install a fixture's failed-path answer.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_cell_entry_blocked_for_test(&mut self, blocked: bool) {
+    pub fn set_cell_entry_blocked_for_test(&mut self, blocked: bool) {
         self.cell_entry_blocked = blocked;
     }
 
@@ -1613,6 +1613,20 @@ mod tests {
         assert_eq!(
             apply_prone_speed(SimFixed::from_num(11), false, None),
             SimFixed::from_num(16)
+        );
+        // The Phobos arms are a plain binary64 product truncated toward zero,
+        // so 0.67 at eleven leptons is 7 where the retail arm says 8.
+        assert_eq!(
+            apply_prone_speed(SimFixed::from_num(10), true, Some(0.67)),
+            SimFixed::from_num(6)
+        );
+        assert_eq!(
+            apply_prone_speed(SimFixed::from_num(11), true, Some(0.67)),
+            SimFixed::from_num(7)
+        );
+        assert_eq!(
+            apply_prone_speed(SimFixed::from_num(10), false, Some(1.5)),
+            SimFixed::from_num(15)
         );
     }
 }

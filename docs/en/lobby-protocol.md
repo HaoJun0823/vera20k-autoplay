@@ -209,8 +209,9 @@ for a seat, first first, each once and at most 30; the game leaves it out while 
 waits, and the host's game seats the first when a seat frees. A lobby from before it
 refuses it in the same way; the host's game then stops queueing in that room, says so
 and sends its options again, before it turns Teams Off if the lobby still refuses. `launch.options.host_rules`, the rules a VERA room plays, is
-`{terrain_deformation?:true, superweapon_limit?:2..20, building_production_queue?:true, personal_rules?:<base64>}`: the host's
-Terrain Deformation, its Superweapon Limit and its Building Production Queue. `personal_rules`, the host's `VERARULES.INI`
+`{terrain_deformation?:true, superweapon_limit?:2..20, building_production_queue?:true, fix_original_bugs?:true, personal_rules?:<base64>}`: the host's
+Terrain Deformation, its Superweapon Limit, its Building Production Queue and its
+[Fix Original Gameplay Bugs](original-bug-fixes.md). `personal_rules`, the host's `VERARULES.INI`
 in standard base64 of at most 8,192 bytes (10,924 characters), came from games before the
 file was retired; current games never send it and refuse a room that has it. The game leaves each part out while it is off, and
 the object while all are; every player's match plays them in place of the player's own. A
@@ -219,13 +220,16 @@ game then turns it off, says so and sends its options again, keeping the other r
 lobby from before the Building Production Queue refuses options that carry
 `building_production_queue`; since such a lobby may list matches, the host's game turns
 the queue off on any refusal of options that carry it, says so and sends its options
-again, before anything but No Harvester Auto-Attack.
+again, before anything but No Harvester Auto-Attack and Fix Original Gameplay Bugs. A lobby from before Fix Original
+Gameplay Bugs refuses options that carry `fix_original_bugs`; such a lobby lists matches
+too, so the host's game turns it off on any refusal of options that carry it, says so and
+sends its options again, before anything else.
 `launch.options.no_harvester_auto_attack`, VERA's
 [No Harvester Auto-Attack](no-harvester-auto-attack.md), is `true` or left out while it
 is off, and every player's match plays it. A lobby from before it refuses options that
 carry it; such a lobby may list matches too, so the host's game turns it off on any
 refusal of options that carry it, says so and sends its options again, before anything
-else. A Quick Match room refuses it, as it refuses `host_rules`, `upgrade_crate_limit`, and
+but Fix Original Gameplay Bugs. A Quick Match room refuses it, as it refuses `host_rules`, `upgrade_crate_limit`, and
 `extra_upgrade_crates`, with 400 `invalid_options`: Quick Match plays the original game.
 `launch.options.upgrade_crate_limit` (integer `2..=1024`, left out at `0`) and
 `launch.options.extra_upgrade_crates` (`true`, left out while off) carry VERA's crate switches
@@ -1158,6 +1162,40 @@ After the player leaves online, the sign-in form offers that name like a remembe
 sign-in. A ticket that could not be exchanged, or a sign-in the lobby refused, opens the
 normal sign-in form with `VERA:LauncherSignInFailed` and drops the launcher's sign-in
 for the rest of the run; unticking Remember password drops it too.
+
+## Survival leaderboard
+
+The survival leaderboard is separate from seasons and OS. It uses existing
+`finish` reports from public online rooms where the host left **Ranked game**
+enabled. These games do not set `timing_confirmed.ranked`. Players sign in
+to accounts and play Battle or Team Game with the official Yuri's Revenge rules,
+without personal rules. The lobby matches the map's `source_sha256` to a reviewed
+library file. The defenders play on one team without shared starts, against a
+single AI in the map's designated starting position. Some maps require additional
+settings, such as Team D for the AI and zero starting units on Rubeno Tower.
+
+Every defender must report `won` after play begins. A supplied `winners` list
+must agree with the whole defending team. A scripted win can have no list.
+Observers earn no credit and their results do not count. A reported desync,
+failed game, missing or conflicting defender result earns no clear. Where the
+relays confirm outcomes, all must confirm a normal close. These are client
+reports, without server replay verification. The game sends no new messages.
+
+`GET /v1/leaderboard/survival` returns `{updated_at,total,players}`. The first
+1,000 players have `{name,rank,maps,clears}`. Equal numbers of distinct maps
+share a rank. Repeat wins increase only `clears`. The board refreshes within
+a minute.
+
+`GET /v1/players/<name>/survival?page=<n>` returns
+`{name,maps,total,page,pages,clears}`, with `total` counting every win.
+Each page lists up to 50 wins, newest first. Each has the reviewed file's
+`sha256`, title `map`, `cleared_at` (Unix seconds when the last defender reported
+victory), number of human `defenders` and boolean `first_clear` for that player
+and file. Page numbers are decimal integers from 1 to 999999 without leading
+zeros. An invalid number returns 400. A valid number beyond the last page
+returns the first.
+Account lookup follows the same rename holds and 404s as the player profile.
+The public record follows a rename and is removed when the account is deleted.
 
 ## Ranked games
 

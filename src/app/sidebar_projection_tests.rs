@@ -34,34 +34,6 @@ fn frame_for(
     crate::app::presentation::frame::PresentationFrame::of_test(&sim, rules)
 }
 
-impl SidebarModel {
-    /// Strip/projection fixtures below supply their admitted identities;
-    /// real Building admission is exercised separately through production.
-    pub(super) fn reconcile_fixture(
-        &mut self,
-        owner: InternedId,
-        candidates: &[Cameo],
-        rows: usize,
-        ares: bool,
-    ) -> CameoReconcile {
-        let additions: Vec<_> = candidates
-            .iter()
-            .filter_map(|item| match item.id {
-                CameoId::Object(id) if item.available => Some(id),
-                _ => None,
-            })
-            .collect();
-        for &type_id in &additions {
-            self.apply_lifecycle_output(
-                &LifecycleOutput::SidebarConstructionOption { owner, type_id },
-                Some(owner),
-                ares,
-            );
-        }
-        self.reconcile_cameos(owner, candidates, rows, &additions, ares)
-    }
-}
-
 fn world(rules: &RuleSet, factories: &[&str]) -> (Simulation, InternedId) {
     let mut sim = Simulation::with_seed(0x6A84_2000);
     sim.intern_rule_type_ids(rules);
@@ -170,6 +142,7 @@ fn a_built_view_holds_only_while_its_inputs_and_strips_hold() {
         supers: Vec::new(),
         gadgets: SidebarGadgetState::new(),
         grids: Vec::new(),
+        factory_scope: Vec::new(),
     };
     let drawn = view(&sim, &options, &projection, SidebarTab::Building, 600.0);
     projection.replace_built_view(drawn, inputs(&kept, SidebarTab::Building));
@@ -1184,7 +1157,6 @@ fn retail_rules_admission_and_csf_names_keep_the_same_identity_in_every_view() {
 fn superweapon_retained_cameo_keeps_identity_through_hold_and_recovery() {
     use crate::app::input::state::MatchInputState;
     use crate::app::input::superweapon_cameo::{self, SuperWeaponClick};
-    use crate::app::types::TargetingMode;
     use crate::sim::superweapon::{SuperWeaponInstance, superweapon_views_for_owner};
 
     fn sw_cameo(
@@ -1338,15 +1310,14 @@ fn superweapon_retained_cameo_keeps_identity_through_hold_and_recovery() {
     );
     assert!(
         input
-            .targeting_mode
-            .as_ref()
+            .targeting_mode()
             .unwrap()
             .as_building_placement()
             .is_some()
     );
     assert!(gadgets.repair_mode_on);
 
-    input.targeting_mode = Some(TargetingMode::SuperWeapon("NukeSpecial".into()));
+    input.arm_super_weapon("NukeSpecial");
     let (armed_held, change) = sw_cameo(
         &sim,
         &rules,
@@ -1369,7 +1340,7 @@ fn superweapon_retained_cameo_keeps_identity_through_hold_and_recovery() {
         SuperWeaponClick::Refused
     );
     assert_eq!(
-        input.targeting_mode.as_ref().unwrap().as_super_weapon(),
+        input.targeting_mode().unwrap().as_super_weapon(),
         Some("NukeSpecial")
     );
     assert_eq!(
@@ -1377,7 +1348,7 @@ fn superweapon_retained_cameo_keeps_identity_through_hold_and_recovery() {
         SuperWeaponClick::None
     );
     assert!(
-        input.targeting_mode.is_none(),
+        input.targeting_mode().is_none(),
         "held right-click cancels targeting"
     );
 
@@ -1401,7 +1372,7 @@ fn superweapon_retained_cameo_keeps_identity_through_hold_and_recovery() {
     );
     assert!(!gadgets.repair_mode_on);
     assert_eq!(
-        input.targeting_mode.as_ref().unwrap().as_super_weapon(),
+        input.targeting_mode().unwrap().as_super_weapon(),
         Some("NukeSpecial")
     );
 

@@ -22,11 +22,10 @@ pub(crate) use idle_entry::record_idle_calls_for_test;
 pub(crate) use idle_entry::{enter_idle_mode_after_attack, enter_idle_mode_for};
 pub(crate) mod landing_base;
 mod leave_map;
-#[cfg(all(test, tests_sim_a_b))]
-mod leave_map_tests;
 pub(crate) mod move_mission;
 pub mod paradrop_mission;
 mod patrol_mission;
+pub(crate) mod reinforcement_spawn;
 mod retreat_mission;
 pub(crate) mod spyplane_mission;
 mod trailer;

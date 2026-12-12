@@ -34,6 +34,10 @@
 #[path = "mod.rs"]
 pub mod render;
 
+#[cfg(all(feature = "wasm-threads", target_arch = "wasm32", target_os = "unknown"))]
+#[path = "../web/sim_worker.rs"]
+pub mod sim_worker;
+
 // The layers below, as `crate::...` the way the client names them.
 use vera20k_i18n::i18n;
 use vera20k_map::{map, rules};
@@ -43,7 +47,7 @@ use vera20k_ui::ui;
 use vera20k_util::util;
 
 // Fixture files that library tests read from the checkout.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use vera20k_headless::headless_scenario;
 #[cfg(any(test, feature = "test-support"))]
 use vera20k_rules::test_fixture;

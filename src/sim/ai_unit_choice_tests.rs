@@ -7,10 +7,8 @@
 //! the original asked for their needs (`Get_Needed_Types`); which teams
 //! qualify (`TeamScriptState::wants_members`) rests on instruction reading.
 
-use crate::sim::team_script_vm::passes::TeamRosterVm;
 use super::*;
-use crate::sim::ai_team_creation::tests::{Draws, events, index};
-use crate::sim::ai_team_creation::tests::{dword, flag, native_draws, rows};
+use crate::sim::ai_team_oracle_fixture::{Draws, dword, events, flag, index, native_draws, rows};
 use crate::sim::house_state::HouseState;
 use serde_json::Value;
 
@@ -47,7 +45,7 @@ fn the_choosers_match_the_original() {
             objects
                 .iter()
                 .enumerate()
-                .map(|(slot, object)| (index(&object[0]), slot)),
+                .map(|(slot, object)| (index(&object[0]), &[][..], slot)),
             |slot| {
                 asked_recruitable.push(slot);
                 flag(&objects[slot][1])
@@ -80,7 +78,7 @@ fn the_choosers_match_the_original() {
         let fill = dword(&row["fill"][index(&row["difficulty"])]);
         let mut draws = Draws::new(row);
         let choice = pick(&candidates, fill, false, |low, high| draws.draw(low, high));
-        assert_eq!(draws.asked, native_draws(row), "{context}: draws");
+        assert_eq!(draws.asked(), native_draws(row), "{context}: draws");
         assert_eq!(choice.unwrap_or(-1), dword(&row["choice"]), "{context}");
     }
 }
@@ -273,7 +271,7 @@ fn naval_choice_runs_the_shared_harvester_branch_without_a_shipyard() {
         &sim.session,
         &sim.debug_tools,
         &mut sim.scenario_rng,
-        sim.team_script_vm.vm(),
+        &*sim.team_script_vm,
         &mut sim.houses,
         sim.map.zone_grid.as_ref(),
         sim.map.path_grid.as_deref(),
@@ -335,7 +333,7 @@ fn chooser_block_unit_choice(rules: &RuleSet, frame: u32, harvesters: i32) -> i3
         &sim.session,
         &sim.debug_tools,
         &mut sim.scenario_rng,
-        sim.team_script_vm.vm(),
+        &*sim.team_script_vm,
         &mut sim.houses,
         sim.map.zone_grid.as_ref(),
         sim.map.path_grid.as_deref(),
@@ -414,7 +412,8 @@ fn smart_macro_defers_harvester_behavior_and_isolation() {
         house.economy_mut().add_credits(2_000);
         house.ai_production_mut().set_for_test(0, ref_idx, true);
     }
-    sim.spawn_object("NAREFN", "Russians", 8, 8, 0, &rules).unwrap();
+    sim.spawn_object("NAREFN", "Russians", 8, 8, 0, &rules)
+        .unwrap();
 
     let defers = |sim: &Simulation| {
         smart_macro_defers_harvester(
@@ -435,12 +434,17 @@ fn smart_macro_defers_harvester_behavior_and_isolation() {
     );
 
     // 1 gatherer + chosen refinery (cost 2000) + harvester (1400): defers at 2000, allows at 3400.
-    sim.spawn_object("HARV", "Russians", 12, 8, 0, &rules).unwrap();
+    sim.spawn_object("HARV", "Russians", 12, 8, 0, &rules)
+        .unwrap();
     assert!(
         defers(&sim),
         "1 gatherer with chosen refinery and 2000 credits must defer harvester"
     );
-    sim.houses.get_mut(&owner).unwrap().economy_mut().add_credits(1_400);
+    sim.houses
+        .get_mut(&owner)
+        .unwrap()
+        .economy_mut()
+        .add_credits(1_400);
     assert!(
         !defers(&sim),
         "1 gatherer with credits covering both chosen refinery and harvester must not defer"
@@ -483,13 +487,16 @@ fn smart_macro_defers_harvester_behavior_and_isolation() {
 
     // 2 gatherers: wanted_building alone does NOT defer once combat_vehicles >= gatherers,
     // but combat_vehicles < gatherers DOES defer when cash < 2 * harvester_cost (2800).
-    sim.spawn_object("HARV", "Russians", 14, 8, 0, &rules).unwrap();
+    sim.spawn_object("HARV", "Russians", 14, 8, 0, &rules)
+        .unwrap();
     assert!(
         defers(&sim),
         "2 gatherers with 0 combat vehicles and 2000 credits (< 2800) must defer extra harvester"
     );
-    sim.spawn_object("HTNK", "Russians", 16, 8, 0, &rules).unwrap();
-    sim.spawn_object("HTNK", "Russians", 18, 8, 0, &rules).unwrap();
+    sim.spawn_object("HTNK", "Russians", 16, 8, 0, &rules)
+        .unwrap();
+    sim.spawn_object("HTNK", "Russians", 18, 8, 0, &rules)
+        .unwrap();
     assert!(
         !defers(&sim),
         "2 gatherers with 2 combat vehicles must not be deferred solely by wanted_building refinery"
@@ -507,7 +514,11 @@ fn smart_macro_defers_harvester_behavior_and_isolation() {
         defers(&sim),
         "2 gatherers must respect commander Plan::reserve"
     );
-    sim.houses.get_mut(&owner).unwrap().economy_mut().add_credits(900);
+    sim.houses
+        .get_mut(&owner)
+        .unwrap()
+        .economy_mut()
+        .add_credits(900);
     assert!(
         !defers(&sim),
         "2 gatherers with credits >= reserve + harvester_cost must not defer"
@@ -534,4 +545,63 @@ fn smart_macro_defers_harvester_behavior_and_isolation() {
             "VERA Normal difficulty does not run the commander"
         );
     }
+}
+
+#[test]
+fn a_considered_type_covers_the_need_it_is_listed_as() {
+    let candidates = tally(
+        2,
+        [(0, vec![1])],
+        [(0, &[1][..], ())],
+        |_| true,
+        100,
+        |_| CanBuild::Yes,
+        |_| 0,
+    );
+    assert!(
+        candidates.is_empty(),
+        "an existing type considered as the needed type satisfies it"
+    );
+}
+
+#[test]
+fn the_exact_type_wins_before_the_considered_list() {
+    let candidates = tally(
+        3,
+        [(0, vec![0, 1])],
+        [(0, &[1][..], ())],
+        |_| true,
+        100,
+        |_| CanBuild::Yes,
+        |_| 0,
+    );
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate.index)
+            .collect::<Vec<_>>(),
+        [1],
+        "the object covers its own type before the listed one"
+    );
+}
+
+#[test]
+fn the_considered_list_is_tried_in_ini_order() {
+    let candidates = tally(
+        3,
+        [(0, vec![1, 2])],
+        [(0, &[2, 1][..], ())],
+        |_| true,
+        100,
+        |_| CanBuild::Yes,
+        |_| 0,
+    );
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate.index)
+            .collect::<Vec<_>>(),
+        [1],
+        "the first listed type with need left is covered; the later one stays"
+    );
 }

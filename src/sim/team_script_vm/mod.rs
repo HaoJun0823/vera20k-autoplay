@@ -46,7 +46,7 @@ use crate::util::native_x87::{MaskedX87Chop53, MaskedX87Ordering, NativeF64Bits}
 
 pub mod actions;
 mod follow_friendlies;
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 mod follow_friendlies_tests;
 mod membership;
 mod parallel_team;
@@ -58,6 +58,9 @@ mod team_array;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use roster::TeamRosterVmForTest;
+#[cfg(any(test, feature = "test-support"))]
+pub use roster::attach;
+pub use roster::driver;
 
 /// The methods the team scripts add to the world: each team's update, the
 /// script actions, recruiting and reinforcements.
@@ -68,8 +71,8 @@ pub(crate) mod passes {
     pub(crate) use super::follow_friendlies::SimTeamFollowFriendlies;
     pub(crate) use super::membership::SimTeamMembership;
     pub(crate) use super::reinforcements::SimTeamReinforcements;
-    pub(crate) use super::super_actions::SimTeamSuperActions;
     pub(crate) use super::roster::TeamRosterVm;
+    pub(crate) use super::super_actions::SimTeamSuperActions;
     pub(crate) use super::team_ai::SimTeamAi;
 }
 
@@ -90,11 +93,7 @@ pub(crate) use actions::{member_team_is_moving_outside_playfield, team_leader};
 #[cfg(test)]
 pub(crate) use membership::team_can_add;
 pub(crate) use membership::team_type_can_recruit;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use membership::team_add_member;
 pub use reinforcements::create_team;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use reinforcements::trigger_create_team;
 use team_array::TeamArray;
 
 /// An AI trigger's running track record: its weight (`+0xB8`, which the
@@ -376,12 +375,6 @@ impl TeamScriptState {
         self.phobos_move_close_enough
     }
 
-    /// The saved `MoveMissionEndMode`: 0 leader, 1 any member, 2 all members.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn phobos_move_mission_end_mode(&self) -> i32 {
-        self.phobos_move_mission_end_mode
-    }
-
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -407,17 +400,14 @@ impl TeamScriptState {
         self.team_type_id
     }
 
-    #[cfg(feature = "telemetry")]
     pub(crate) fn task_force_id(&self) -> Option<InternedId> {
         self.task_force_id
     }
 
-    #[cfg(feature = "telemetry")]
     pub(crate) fn under_strength(&self) -> bool {
         self.under_strength
     }
 
-    #[cfg(feature = "telemetry")]
     pub(crate) fn is_suspended(&self) -> bool {
         self.suspended
     }
@@ -484,7 +474,6 @@ impl TeamScriptState {
         self.refusal
     }
 
-    /// `+0x7F`: the recruit loop has filled the team once, so the script runs.
     pub fn formed(&self) -> bool {
         self.formed
     }
@@ -560,6 +549,7 @@ impl TeamScriptState {
         self.phobos_attack_item
     }
 
+    /// The saved `MoveMissionEndMode`: 0 leader, 1 any member, 2 all members.
     #[cfg(any(test, feature = "test-support"))]
     pub fn phobos_move_mission_end_mode_for_test(&self) -> i32 {
         self.phobos_move_mission_end_mode
@@ -867,6 +857,11 @@ impl TeamScriptVm {
         &self.definitions
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn definitions_mut_for_test(&mut self) -> &mut TeamDefinitions {
+        &mut self.definitions
+    }
+
     /// The live teams as a save holds them.
     pub(crate) fn saved(&self) -> Result<SavedTeams, crate::util::save_codec::Error> {
         SavedTeams::record(&LiveTeamsRef {
@@ -1084,7 +1079,8 @@ impl TeamScriptVm {
     /// `TeamClass::Get_Needed_Types @ 0x006EF4D0`: the team's TaskForce
     /// entries in order, each type `count` times, less the first remaining
     /// one of each member's type (`vt+0x84`, read live by `member_type`), in
-    /// member-list order.
+    /// member-list order. Phobos `TeamMember.ConsideredAs=` extends each
+    /// removal: the exact type wins, then the listed types in INI order.
     pub(crate) fn needed_types(
         &self,
         team: &TeamScriptState,
@@ -1107,9 +1103,7 @@ impl TeamScriptVm {
             let Some(member_type) = member_type(member.id) else {
                 continue;
             };
-            if let Some(position) = needed.iter().position(|&needed| needed == member_type) {
-                needed.remove(position);
-            }
+            self.definitions.remove_needed(&mut needed, member_type);
         }
         needed
     }
@@ -1892,6 +1886,8 @@ pub(crate) fn join_team_for_test(
     suicide: bool,
     aggressive: bool,
 ) -> u64 {
+    // A world with a team in it has the team scripts.
+    attach(sim);
     let first = sim.entities().get(members[0]).unwrap();
     let owner = first.owner();
     let member_type = member_type_identity(first);
@@ -1936,21 +1932,25 @@ pub(crate) fn join_team_for_test(
     teams.create_team_from_type(owner, team_type_id, &candidates, 0)
 }
 
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
+mod dormant_tests;
+#[cfg(all(test, tests_sim_teams))]
 mod group_recruitment_tests;
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
+mod interplay_tests;
+#[cfg(all(test, tests_sim_teams))]
 mod oracle_tests;
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 mod path_threat_input_tests;
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 mod recruit_candidates_tests;
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 mod recruit_oracle_tests;
-#[cfg(all(test, any(tests_sim_t_z, tests_sim_trigger)))]
+#[cfg(all(test, tests_sim_teams))]
 pub(crate) mod reinforcements_tests;
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 mod type_conversion_tests;
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 mod vera_only_distance_tests;
 
 /// Hash `count` member ids as the `Vec<u64>` they were once copied into
@@ -1974,7 +1974,7 @@ fn hash_member_ids(count: usize, ids: impl Iterator<Item = u64>, hasher: &mut im
 /// VERA's own bound for [`hash_member_ids`]'s stack layout.
 const INLINE_MEMBER_IDS: usize = 64;
 
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 mod tests {
     /// The member fold feeds the state hasher what hashing a `Vec<u64>` of
     /// the members fed it, on either side of the stack layout's bound.

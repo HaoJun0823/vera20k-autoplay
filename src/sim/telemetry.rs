@@ -635,6 +635,7 @@ pub struct CheatReport {
     pub tech_all: bool,
     pub tech_boost: bool,
     pub build_anywhere: bool,
+    pub instant_superweapons: bool,
     pub owner: Option<String>,
     pub power_forced: bool,
 }
@@ -798,7 +799,7 @@ impl Simulation {
                 side_name: None,
                 difficulty: difficulty.to_owned(),
                 is_human: house.is_human(),
-                passive: house.multiplay_passive(),
+                passive: telemetry_house_passive(&self.session, *owner, house),
                 counts: CategoryCounts::default(),
                 color: None,
                 credits: house.economy().credits(),
@@ -985,6 +986,7 @@ impl Simulation {
                             tech_all: flags.tech_all,
                             tech_boost: flags.tech_boost,
                             build_anywhere: flags.build_anywhere,
+                            instant_superweapons: flags.instant_superweapons,
                             owner: trainer_owner(&self.debug_tools)
                                 .map(|owner| bounded_name(self.interner.resolve(owner))),
                             power_forced: trainer_power_forced(
@@ -1006,10 +1008,10 @@ impl Simulation {
             .houses
             .iter()
             .take(TELEMETRY_MAX_HOUSES)
-            .map(|(_, house)| ReportHouseRow {
+            .map(|(owner, house)| ReportHouseRow {
                 name: bounded_name(self.interner.resolve(house.name())),
                 is_human: house.is_human(),
-                passive: house.multiplay_passive(),
+                passive: telemetry_house_passive(&self.session, *owner, house),
                 structures: 0,
                 credits: house.economy().credits(),
                 score: house.economy().score(),
@@ -1044,6 +1046,17 @@ impl Simulation {
             path_batch: path_batch_stats(self.path_batch.as_ref()),
         }
     }
+}
+
+/// Non-combatant houses for telemetry tables and cards: `MultiplayPassive`
+/// houses and seated lobby observers (which enter `MPlayer_Defeated` on frame 1
+/// without playing).
+fn telemetry_house_passive(
+    session: &crate::sim::scenario_session::ScenarioSession,
+    owner: InternedId,
+    house: &crate::sim::house_state::HouseState,
+) -> bool {
+    house.multiplay_passive() || session.is_observer_house(owner)
 }
 
 /// Sub-cell units per cell: the `Position` sub-cell range is 0..256 with 128

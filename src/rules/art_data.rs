@@ -534,7 +534,7 @@ pub struct AnimTypeRuntimeConfig {
     /// Phobos `AnimTypeExt::HideIfNoOre_Threshold` (`src/Ext/AnimType/Body.h`,
     /// read as a `Valueable<int>` with constructor default 0): the smallest
     /// contained tiberium value at which a `HideIfNoOre=` anim still draws.
-    #[cfg(feature = "phobos")]
+    /// Read in every build; only a game with Phobos on uses it.
     pub hide_if_no_ore_threshold: i32,
     /// Fixed ARTMD `IsAnimatedTiberium=`, AnimType+0x360: constructor427530
     /// defaults false; ReadINI427D00 retains the prior bool on absent input.
@@ -554,7 +554,6 @@ pub struct AnimTypeRuntimeConfig {
     pub make_infantry: i32,
     /// Phobos `AnimTypeExt::MakeInfantryOwner` (`OwnerHouseKind`, default
     /// `Victim`): the House a `MakeInfantry=` animation takes.
-    #[cfg(feature = "phobos")]
     pub phobos_make_infantry_owner: crate::rules::ares_warhead::HouseSelector,
     /// Ares AnimTypeExt+8 `MakeInfantryOwner` (Valueable<OwnerHouseKind>,
     /// constructor Invoker; LoadFromINI 1000A4B0), the House
@@ -572,8 +571,13 @@ pub struct AnimTypeRuntimeConfig {
     /// Phobos `CreateUnit=` + `CreateUnit.Owner` (default `Victim`) +
     /// `CreateUnit.RemapAnim` (default no): `Some` when the animation names a
     /// unit type, which overrides the owner kind and permits remap.
-    #[cfg(feature = "phobos")]
     pub phobos_create_unit: Option<(crate::rules::ares_warhead::HouseSelector, bool)>,
+    /// Phobos `CreateUnit.InheritFacings=` (`New/Type/Affiliated/CreateUnitTypeClass.cpp:9`):
+    /// only a create-unit anim with this key stores the destroyed body facing.
+    pub phobos_create_unit_inherit_facings: bool,
+    /// Phobos `CreateUnit.InheritTurretFacings=` (same source, line 10): only a
+    /// create-unit anim with this key stores the destroyed turret facing.
+    pub phobos_create_unit_inherit_turret_facings: bool,
     pub bouncer: bool,
     pub spawns: Option<String>,
     pub spawn_count: i32,
@@ -761,18 +765,21 @@ impl std::hash::Hash for AnimTypeRuntimeConfig {
             tiberium_chain_reaction,
             is_tiberium,
             hide_if_no_ore,
-            #[cfg(feature = "phobos")]
             hide_if_no_ore_threshold,
             is_animated_tiberium,
             tiberium_spread_radius,
             tiberium_spawn_type,
             make_infantry,
-            #[cfg(feature = "phobos")]
-            phobos_make_infantry_owner,
+            // Hashed in `RuleSet::hash_building_slot_config` only when
+            // `rules.phobos()` is on, so stock and Ares-only games stay
+            // unaffected by `MakeInfantryOwner=` / `CreateUnit=`, including
+            // the two `CreateUnit.Inherit…Facings` flags.
+            phobos_make_infantry_owner: _,
             ares_make_infantry_owner,
             ares_custom_palette,
-            #[cfg(feature = "phobos")]
-            phobos_create_unit,
+            phobos_create_unit: _,
+            phobos_create_unit_inherit_facings: _,
+            phobos_create_unit_inherit_turret_facings: _,
             bouncer,
             spawns,
             spawn_count,
@@ -845,16 +852,17 @@ impl std::hash::Hash for AnimTypeRuntimeConfig {
         tiberium_chain_reaction.hash(state);
         is_tiberium.hash(state);
         hide_if_no_ore.hash(state);
-        #[cfg(feature = "phobos")]
-        hide_if_no_ore_threshold.hash(state);
+        // Phobos `HideIfNoOre.Threshold=`: zero is the constructor default and
+        // leaves the stock `== 0` test, so an absent key adds nothing and a
+        // stock game keeps its configuration identity.
+        if *hide_if_no_ore_threshold != 0 {
+            b"phobos-hide-if-no-ore-threshold-v1".hash(state);
+            hide_if_no_ore_threshold.hash(state);
+        }
         is_animated_tiberium.hash(state);
         tiberium_spread_radius.hash(state);
         tiberium_spawn_type.hash(state);
         make_infantry.hash(state);
-        #[cfg(feature = "phobos")]
-        phobos_make_infantry_owner.hash(state);
-        #[cfg(feature = "phobos")]
-        phobos_create_unit.hash(state);
         bouncer.hash(state);
         spawns.hash(state);
         spawn_count.hash(state);
@@ -1149,6 +1157,29 @@ fn parse_anim_runtime_config(section: &IniSection) -> AnimTypeRuntimeConfig {
     let explicit_loop_end = section
         .is_present("LoopEnd")
         .then(|| section.read_int("LoopEnd", 0));
+    // `CreateUnit` is a `Nullable<TechnoTypeClass*>`: `none` clears it and an
+    // authored name is a presence signal here. A name no factory resolves is
+    // treated as present (the type itself is not modeled).
+    let (create_unit, inherit_create_unit_facings, inherit_create_unit_turret_facings) =
+        crate::rules::ares_switch::not_ares_read(|| {
+            let create_unit = section
+                .read_name("CreateUnit", 0x80)
+                .filter(|name| !crate::rules::ini_parser::is_native_none_type_name(name))
+                .map(|_| {
+                    (
+                        crate::rules::ares_warhead::HouseSelector::Victim
+                            .read(section, "CreateUnit.Owner"),
+                        section.read_ares_bool("CreateUnit.RemapAnim", false),
+                    )
+                });
+            (
+                create_unit,
+                create_unit.is_some()
+                    && section.read_ares_bool("CreateUnit.InheritFacings", false),
+                create_unit.is_some()
+                    && section.read_ares_bool("CreateUnit.InheritTurretFacings", false),
+            )
+        });
     AnimTypeRuntimeConfig {
         art_body_read: true,
         image: section.read_string("Image", &section.name, 0x19),
@@ -1169,10 +1200,11 @@ fn parse_anim_runtime_config(section: &IniSection) -> AnimTypeRuntimeConfig {
         tiberium_chain_reaction: section.read_bool("TiberiumChainReaction", false),
         is_tiberium: section.read_bool("IsTiberium", false),
         hide_if_no_ore: section.read_bool("HideIfNoOre", false),
-        #[cfg(feature = "phobos")]
-        hide_if_no_ore_threshold: crate::rules::ares_switch::not_ares_read(|| {
-            section.read_ares_int("HideIfNoOre.Threshold", 0)
-        }),
+        // Phobos `AnimTypeExt::HideIfNoOre_Threshold` is a `Valueable<int>`
+        // with constructor default 0. Read in every build; ART reads do not
+        // decide the Phobos switch, so a mod that only sets this key asks for
+        // Phobos with `[General] Phobos=yes`.
+        hide_if_no_ore_threshold: section.read_phobos_int("HideIfNoOre.Threshold", 0),
         is_animated_tiberium: section.read_bool("IsAnimatedTiberium", false),
         tiberium_spread_radius: section.read_int("TiberiumSpreadRadius", 0),
         // The Type references (`TiberiumSpawnType=`, `Spawns=`, `Warhead=`,
@@ -1182,7 +1214,6 @@ fn parse_anim_runtime_config(section: &IniSection) -> AnimTypeRuntimeConfig {
         // [`ArtRegistry::apply_anim_type_references`].
         tiberium_spawn_type: None,
         make_infantry: section.read_int("MakeInfantry", -1),
-        #[cfg(feature = "phobos")]
         phobos_make_infantry_owner: crate::rules::ares_switch::not_ares_read(|| {
             crate::rules::ares_warhead::HouseSelector::Victim.read(section, "MakeInfantryOwner")
         }),
@@ -1198,22 +1229,9 @@ fn parse_anim_runtime_config(section: &IniSection) -> AnimTypeRuntimeConfig {
         } else {
             None
         },
-        // `CreateUnit` is a `Nullable<TechnoTypeClass*>`: `none` clears it and
-        // an authored name is a presence signal here. A name no factory
-        // resolves is treated as present (the type itself is not modeled).
-        #[cfg(feature = "phobos")]
-        phobos_create_unit: crate::rules::ares_switch::not_ares_read(|| {
-            section
-                .read_name("CreateUnit", 0x80)
-                .filter(|name| !crate::rules::ini_parser::is_native_none_type_name(name))
-                .map(|_| {
-                    (
-                        crate::rules::ares_warhead::HouseSelector::Victim
-                            .read(section, "CreateUnit.Owner"),
-                        section.read_ares_bool("CreateUnit.RemapAnim", false),
-                    )
-                })
-        }),
+        phobos_create_unit: create_unit,
+        phobos_create_unit_inherit_facings: inherit_create_unit_facings,
+        phobos_create_unit_inherit_turret_facings: inherit_create_unit_turret_facings,
         bouncer: section.read_bool("Bouncer", false),
         spawns: None,
         spawn_count: section.read_int("SpawnCount", 0).min(SPAWN_COUNT_LIMIT),
@@ -1609,10 +1627,7 @@ impl AnimTypeRuntimeConfig {
     /// its chain.
     fn affects_play(&self) -> bool {
         let damage = self.damage.bits() & !(1 << 63) != 0;
-        #[cfg(feature = "phobos")]
         let creates_unit = self.phobos_create_unit.is_some();
-        #[cfg(not(feature = "phobos"))]
-        let creates_unit = false;
         !self.art_body_read
             || damage
             || self.ares_damage_delay != 0

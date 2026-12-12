@@ -650,7 +650,9 @@ fn admit_attacker_fire<'r>(
                     (target_rx, target_ry, target_sub_x, target_sub_y),
                 )
             });
-        if let Some((jumpjet, facing)) = turn {
+        if let Some((jumpjet, facing)) = turn
+            && !rules.fixed_vehicle_for(obj)
+        {
             let binary_frame = world.session.binary_frame();
             if jumpjet {
                 if let Some(locomotor) = world
@@ -696,7 +698,13 @@ fn admit_attacker_fire<'r>(
                             .as_ref()
                             .and_then(|locomotor| locomotor.jumpjet_runtime())
                             .map(|runtime| runtime.phase());
-                        if let Some(phase) = jumpjet_phase {
+                        // Phobos `UnitClass_RotationAI_DisallowMoving @
+                        // 0x00736B60`: a fixed Vehicle's hull and locomotion
+                        // facing stand still. Its turret, handled above, still
+                        // aims.
+                        if !rules.fixed_vehicle_for(obj)
+                            && let Some(phase) = jumpjet_phase
+                        {
                             // Native B36's Jumpjet arm writes LocomotionFacing
                             // off Cruising, SecondaryFacing always, and
                             // PrimaryFacing when Grounded.
@@ -1617,7 +1625,7 @@ fn fireat_launch_aim(
             .map(|projectile| LaunchSpeedProjectile {
                 rot: projectile.rot,
                 floater: projectile.floater,
-                gravity: projectile.gravity(),
+                gravity: projectile.gravity(rules.phobos()),
             })
     };
     let speed = weapon_launch_speed(
@@ -1762,7 +1770,6 @@ fn fireat_damage(
 /// Phobos `BulletExt`'s construction-time `TechnoExt::GetCurrentFirepowerMultiplier`:
 /// unit (Techno+160, including Ares attachment), House, veteran FIREPOWER,
 /// then the occupied/bunker/open-topped stages, in the hook's order.
-#[cfg(feature = "phobos")]
 pub(crate) fn phobos_firepower_multiplier(
     stages: &damage::attacker::FireDamageStages,
 ) -> crate::util::native_x87::NativeF64Bits {
@@ -1791,7 +1798,6 @@ pub(crate) fn phobos_firepower_multiplier(
 /// `TechnoExt::GetCurrentFirepowerMultiplier`: the multiplier a newly
 /// constructed Bullet captures from its Owner Techno. FireAt overwrites the
 /// payload at launch, so its already-set value wins.
-#[cfg(feature = "phobos")]
 pub(crate) fn bullet_init_firepower_multiplier(
     interner: &crate::sim::intern::StringInterner,
     substrate: &crate::sim::world::ObjectSubstrate,
@@ -2580,12 +2586,13 @@ pub(super) fn emit_admitted_fire(
     );
     let base_damage =
         damage::attacker::fire_damage(weapon.damage, weapon.fire_damage_zeroed(), &damage_stages);
-    // VERA improvement (`[General] AlternateSingleBurstUnitSides=`, default true):
+    // VERA (`[General] AlternateSingleBurstUnitSides=`, else Fix Original
+    // Gameplay Bugs; `RuleSet::alternates_single_burst_unit_sides`):
     // a Unit's `Burst=1` shot with a non-zero lateral FLH alternates parity
     // 0/1 so successive shots mirror sides; single-barrel units
     // (`lateral == 0`, e.g. MTNK) keep native `index == 0` unless `NPatch=yes`
     // (#2949) alternates every Unit.
-    let alternate_single_burst = rules.general.alternate_single_burst_unit_sides
+    let alternate_single_burst = rules.alternates_single_burst_unit_sides()
         && snap.category == crate::map::entities::EntityCategory::Unit
         && weapon.burst == 1
         && world
@@ -2701,9 +2708,11 @@ pub(super) fn emit_admitted_fire(
             i32::from(target_ry) * 256 + target_sub_y.to_num::<i32>(),
             impact_world_z_leptons,
         );
-        let target = snap
-            .target
-            .projectile_target(&world.terrain_objects, world.map.resolved_terrain.as_ref());
+        let target = crate::sim::combat::target_projectile_target(
+            snap.target,
+            &world.terrain_objects,
+            world.map.resolved_terrain.as_ref(),
+        );
         // The bullet leaves from the launch source (the fire coordinate, or for
         // a `Dropping=` projectile the firer's GetCoords, `0x006FE2E2`); the
         // delta aims at the target, led when it is a moving vehicle
@@ -2736,7 +2745,8 @@ pub(super) fn emit_admitted_fire(
                     world.map.resolved_terrain.as_ref(),
                     &world.map.shared_cell_dummy,
                     rules,
-                    snap.target.projectile_target(
+                    crate::sim::combat::target_projectile_target(
+                        snap.target,
                         &world.terrain_objects,
                         world.map.resolved_terrain.as_ref(),
                     ),
@@ -3029,7 +3039,8 @@ pub(super) fn emit_admitted_fire(
                 },
                 target_on_bridge: super::projectile_delivery::target_on_bridge(
                     &world.substrate.entities,
-                    entry_target.projectile_target(
+                    crate::sim::combat::target_projectile_target(
+                        entry_target,
                         &world.terrain_objects,
                         world.map.resolved_terrain.as_ref(),
                     ),
@@ -3154,7 +3165,25 @@ pub(super) fn emit_admitted_fire(
         } else {
             obj.has_turret
         };
-        entity.fire_voxel_recoil(has_turret);
+        // Phobos `TechnoClass_FireAt_TurretRecoil` (`0x6FF0DD`,
+        // `Ext/Techno/Hooks.Firing.cpp:820-833`): a weapon whose
+        // `TurretRecoil.Suppress=yes` skips the whole recoil arm, leaving the
+        // turret and barrel at rest. The shot, rearm and other FireAt tails
+        // are unchanged.
+        //
+        // The same hook replaces the arm for a Phobos game. Its
+        // `UnitExt::RecordRecoilData` (`Ext/Unit/Body.cpp:423-460`) is the arm
+        // for a ground Unit and zeroes both parts' travel first; the extension
+        // documents VehicleType only, and Phobos's non-Unit skip would delete
+        // stock building recoil, so non-Units keep the native arm here.
+        let phobos = rules.phobos();
+        if !weapon.turret_recoil_suppressed(phobos) {
+            if phobos && entity.category() == EntityCategory::Unit {
+                entity.record_phobos_voxel_recoil(has_turret);
+            } else {
+                entity.fire_voxel_recoil(has_turret);
+            }
+        }
     }
     // FireAt6FF15F..6FF1A7: a UseFireParticles weapon with no live +304
     // system builds its AttachedParticleSystem as the Spark arm below does.
@@ -3871,6 +3900,21 @@ fn fireat_tail(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl Simulation {
+    /// [`fireat_tail`]: the FireOnce release after a launch.
+    pub fn fireat_tail_for_test(
+        &mut self,
+        rules: &RuleSet,
+        snap: &AttackerSnapshot,
+        weapon: &WeaponType,
+        bullet: Option<u64>,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        fireat_tail(self, rules, snap, weapon, bullet, effects);
+    }
+}
+
 /// What a firer shoots this frame, and its infantry fire latch: a building's
 /// request carries the target its visit fired at ([`super::BuildingShot`]);
 /// any other firer fires at its live target, the Target (`+0x2B4`) that
@@ -4067,7 +4111,7 @@ fn commit_fire_bookkeeping(
                 passive_scan,
                 None,
                 rules.ares_form(),
-                rules.npatch_fixes(),
+                rules.keeps_interrupted_burst(),
             );
         }
         if target_changed {
@@ -4196,36 +4240,7 @@ impl FireCommitBoundary {
 ///
 /// Not folded into `world_hash`: its two consumers' results are, so a
 /// divergence surfaces one tick later through `barrel_facing` or `gattling`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub struct LastFireFrame {
-    frame: i64,
-}
-
-impl Default for LastFireFrame {
-    /// The constructor's `-100` (`0x006F2B9C`).
-    fn default() -> Self {
-        Self { frame: -100 }
-    }
-}
-
-impl LastFireFrame {
-    /// The frame of the last shot.
-    pub const fn frame(self) -> i64 {
-        self.frame
-    }
-
-    /// `Fire_At @ 0x006FF743`: a shot at `frame`.
-    fn record(&mut self, frame: u32) {
-        self.frame = i64::from(frame);
-    }
-
-    /// Install a fixture's frame.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_for_test(&mut self, frame: i64) {
-        self.frame = frame;
-    }
-}
+pub use vera20k_sim_world::sim::combat::LastFireFrame;
 
 /// Call-local native trigger; no variant stores a future shot.
 pub enum FireVisit {
@@ -4624,6 +4639,7 @@ pub(crate) fn tick_combat(
     // Production Bullet transactions install their sites synchronously through
     // DamageConsequences.
     if radiation_enabled(&world.receiver_fixture) {
+        let mut discarded_deltas = Vec::new();
         for det in effects.rad_detonations.drain(..) {
             world.radiation.apply_detonation(
                 det,
@@ -4631,7 +4647,7 @@ pub(crate) fn tick_combat(
                 &world.session.theater(),
                 rules,
                 world.map.resolved_terrain.as_ref(),
-                &mut crate::sim::light_sources::LightingSources::default(),
+                &mut discarded_deltas,
             );
         }
     }
@@ -4684,10 +4700,6 @@ mod house_firepower_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 #[path = "reveal_on_fire_tests.rs"]
 mod reveal_on_fire_tests;
-
-#[cfg(all(test, tests_sim_combat_d_z))]
-#[path = "fire_once_tests.rs"]
-mod fire_once_tests;
 
 #[cfg(all(test, tests_sim_combat_d_z))]
 #[path = "latched_choice_tests.rs"]

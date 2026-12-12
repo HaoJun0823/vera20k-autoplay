@@ -324,6 +324,7 @@ fn evaluate_ready(
         )
         .or(Some(DEGRADED_NOT_MOVING));
         let attack_target_present = entity.attack_target.target().is_some();
+        let moving_check = rules.ready_to_next_mission_moving_check();
 
         match entity.category() {
             EntityCategory::Unit => {
@@ -341,6 +342,7 @@ fn evaluate_ready(
                     mission,
                     leaf,
                     unload_active,
+                    moving_check,
                     locomotor,
                     attack_target_present,
                     position,
@@ -360,6 +362,7 @@ fn evaluate_ready(
                     mission,
                     leaf,
                     object_is_falling_down: u8::from(entity.is_falling_down()),
+                    moving_check,
                     locomotor,
                     attack_target_present,
                 })
@@ -492,7 +495,7 @@ impl Simulation {
     /// active-caller census. Commence is a fieldwise no-op on an empty queue,
     /// so the Ready read is skipped there (pure, result unused). Readiness is
     /// [`ready_to_commence_answer`].
-    pub(crate) fn mission_host_promote(&mut self, receiver: u64, now: u32, rules: &RuleSet) {
+    pub fn mission_host_promote(&mut self, receiver: u64, now: u32, rules: &RuleSet) {
         mission_host_promote(
             &self.substrate.occupancy,
             &mut self.substrate.entities,
@@ -742,6 +745,17 @@ impl Simulation {
         RepresentedConcreteMissionEffects::new(rules, frame_effects.reborrow())
             .apply_target(self, &prepared, requested);
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn assign_destination_represented_for_test(
+        &mut self,
+        receiver: u64,
+        requested: Option<NavTargetRef>,
+        rules: &RuleSet,
+        frame_effects: &mut FrameEffects<'_>,
+    ) -> Result<(), MissionAuthorityError> {
+        self.assign_destination_represented(receiver, requested, rules, frame_effects)
     }
 
     /// Dispatch the same concrete destination owner used by Override/Restore,

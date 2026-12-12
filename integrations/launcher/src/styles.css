@@ -44,18 +44,25 @@ html.app-booting #earth-canvas {
 
 /* Sleek cobalt scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
-  background: rgba(4, 10, 20, 0.35);
+  background: rgba(4, 10, 20, 0.42);
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(86, 168, 255, 0.38);
-  border-radius: 3px;
+  background: rgba(94, 176, 255, 0.46);
+  border-radius: 4px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(114, 194, 255, 0.68);
+  background: rgba(124, 202, 255, 0.78);
+}
+::-webkit-scrollbar-thumb:active {
+  background: rgba(154, 218, 255, 0.92);
+}
+.overflow-y-auto,
+.overflow-auto {
+  overscroll-behavior: contain;
 }
 
 /* Orbital Earth instant backdrop fallback (clean deep-space navy-blue gradient) */
@@ -310,8 +317,84 @@ html.atmo-violet-active .brand-logo-aurora {
 
 .vera-online-cover-scrim {
   background:
-    linear-gradient(180deg, rgba(4, 11, 24, 0.14) 0%, transparent 22%, transparent 66%, rgba(4, 10, 22, 0.9) 100%),
-    linear-gradient(90deg, transparent 84%, rgba(6, 15, 32, 0.52) 100%);
+    linear-gradient(
+      180deg,
+      rgba(4, 11, 24, 0.14) 0%,
+      transparent 18%,
+      transparent 76%,
+      rgba(4, 9, 18, 0.45) 100%
+    ),
+    linear-gradient(90deg, transparent 86%, rgba(6, 15, 32, 0.48) 100%);
+}
+
+.vera-online-cover-caption-bar {
+  padding: 28px 14px 22px 26px;
+  gap: 5px;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(4, 9, 18, 0.56) 24%,
+    rgba(4, 9, 18, 0.88) 62%,
+    rgba(4, 9, 18, 0.94) 100%
+  );
+}
+
+.vera-online-cover-logo {
+  width: clamp(88px, 32%, 127px);
+  height: auto;
+  display: block;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.85));
+}
+
+.vera-online-cover-legal {
+  font-size: 9.5px;
+  line-height: 1.32;
+  color: rgba(206, 218, 232, 0.88);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
+  max-width: 100%;
+}
+
+.vera-online-cover-legal-primary {
+  color: rgba(242, 246, 252, 0.96);
+}
+
+.vera-online-cover-caption {
+  font-size: 10.5px;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+html[lang="th"] .vera-online-cover-legal,
+html[lang="ar"] .vera-online-cover-legal {
+  line-height: 1.42;
+}
+
+html[lang="th"] .vera-online-cover-caption,
+html[lang="ar"] .vera-online-cover-caption {
+  line-height: 1.4;
+}
+
+@media (max-width: 1180px), (max-height: 760px) {
+  .vera-online-cover-caption-bar {
+    padding: 20px 10px 18px 20px;
+    gap: 4px;
+  }
+
+  .vera-online-cover-logo {
+    width: clamp(80px, 31%, 108px);
+  }
+
+  .vera-online-cover-legal {
+    font-size: 8.5px;
+    line-height: 1.28;
+  }
+
+  .vera-online-cover-caption {
+    font-size: 9.5px;
+  }
 }
 
 .chat-drawer-panel {
@@ -756,6 +839,50 @@ body.is-dragging-seat * {
 .team-drop-zone.drag-over {
   background: rgba(34, 98, 194, 0.24);
   box-shadow: inset 0 0 0 1px rgba(126, 198, 255, 0.62);
+}
+
+.color-picker-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 5px 0 4px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #7aa8d4;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.color-picker-btn:hover:not(:disabled),
+.color-picker-btn[data-color-menu-open="true"] {
+  color: #ffffff;
+  background-color: rgba(28, 72, 138, 0.38);
+  border-color: rgba(112, 182, 255, 0.42);
+}
+.color-picker-btn:focus-visible {
+  outline: none;
+  color: #ffffff;
+  background-color: rgba(28, 72, 138, 0.44);
+  border-color: rgba(128, 198, 255, 0.65);
+}
+.color-list-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 1px 3px rgba(0, 0, 0, 0.5);
+}
+.color-list-swatch.is-random {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 32, 60, 0.85);
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+  color: #dbeeff;
+  border-style: dashed;
+  border-color: rgba(136, 204, 255, 0.85);
 }
 
 .color-dot {
@@ -1556,81 +1683,109 @@ html[lang="zh-CN"] body {
   font-size: 0.96875rem;
 }
 
-html[lang="zh-CN"] .text-\[9px\] {
+html[lang="zh-TW"] body {
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Hiragino Sans CNS", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans TC", "Segoe UI", "Inter", sans-serif;
+  font-size: 0.96875rem;
+}
+
+html[lang="zh-CN"] .text-\[9px\],
+html[lang="zh-TW"] .text-\[9px\] {
   font-size: 0.6875rem;
 }
 
 html[lang="zh-CN"] .text-\[10px\],
 html[lang="zh-CN"] .text-\[10\.5px\],
-html[lang="zh-CN"] .vera-select-group {
+html[lang="zh-CN"] .vera-select-group,
+html[lang="zh-TW"] .text-\[10px\],
+html[lang="zh-TW"] .text-\[10\.5px\],
+html[lang="zh-TW"] .vera-select-group {
   font-size: 0.75rem;
 }
 
-html[lang="zh-CN"] .text-\[11px\] {
+html[lang="zh-CN"] .text-\[11px\],
+html[lang="zh-TW"] .text-\[11px\] {
   font-size: 0.8125rem;
 }
 
 html[lang="zh-CN"] .text-xs,
 html[lang="zh-CN"] .text-\[12px\],
 html[lang="zh-CN"] .text-\[12\.5px\],
-html[lang="zh-CN"] .vera-select-item {
+html[lang="zh-CN"] .vera-select-item,
+html[lang="zh-TW"] .text-xs,
+html[lang="zh-TW"] .text-\[12px\],
+html[lang="zh-TW"] .text-\[12\.5px\],
+html[lang="zh-TW"] .vera-select-item {
   font-size: 0.875rem;
 }
 
 html[lang="zh-CN"] .text-\[0\.8125rem\],
 html[lang="zh-CN"] .text-\[13px\],
-html[lang="zh-CN"] .text-\[13\.5px\] {
+html[lang="zh-CN"] .text-\[13\.5px\],
+html[lang="zh-TW"] .text-\[0\.8125rem\],
+html[lang="zh-TW"] .text-\[13px\],
+html[lang="zh-TW"] .text-\[13\.5px\] {
   font-size: 0.9375rem;
 }
 
-html[lang="zh-CN"] .text-sm {
+html[lang="zh-CN"] .text-sm,
+html[lang="zh-TW"] .text-sm {
   font-size: 0.96875rem;
 }
 
-html[lang="zh-CN"] .text-base {
+html[lang="zh-CN"] .text-base,
+html[lang="zh-TW"] .text-base {
   font-size: 1.0625rem;
 }
 
-html[lang="zh-CN"] .text-lg {
+html[lang="zh-CN"] .text-lg,
+html[lang="zh-TW"] .text-lg {
   font-size: 1.1875rem;
 }
 
-html[lang="zh-CN"] .text-xl {
+html[lang="zh-CN"] .text-xl,
+html[lang="zh-TW"] .text-xl {
   font-size: 1.3125rem;
 }
 
 @media (min-width: 640px) {
-  html[lang="zh-CN"] .sm\:text-lg {
+  html[lang="zh-CN"] .sm\:text-lg,
+  html[lang="zh-TW"] .sm\:text-lg {
     font-size: 1.1875rem;
   }
-  html[lang="zh-CN"] .sm\:text-xl {
+  html[lang="zh-CN"] .sm\:text-xl,
+  html[lang="zh-TW"] .sm\:text-xl {
     font-size: 1.3125rem;
   }
-  html[lang="zh-CN"] .sm\:text-2xl {
+  html[lang="zh-CN"] .sm\:text-2xl,
+  html[lang="zh-TW"] .sm\:text-2xl {
     font-size: 1.5625rem;
   }
 }
 
 @media (min-width: 1280px) {
-  html[lang="zh-CN"] .xl\:text-sm {
+  html[lang="zh-CN"] .xl\:text-sm,
+  html[lang="zh-TW"] .xl\:text-sm {
     font-size: 0.96875rem;
   }
 }
 
-html[lang="zh-CN"] .top-nav-tab.top-nav-tab {
+html[lang="zh-CN"] .top-nav-tab.top-nav-tab,
+html[lang="zh-TW"] .top-nav-tab.top-nav-tab {
   font-size: 0.96875rem;
   letter-spacing: 0.1em;
   min-width: 5.5rem;
 }
 
 @media (min-width: 1280px) {
-  html[lang="zh-CN"] .top-nav-tab.top-nav-tab {
+  html[lang="zh-CN"] .top-nav-tab.top-nav-tab,
+  html[lang="zh-TW"] .top-nav-tab.top-nav-tab {
     font-size: 1.03125rem;
     min-width: 6rem;
   }
 }
 
-html[lang="zh-CN"] .sub-nav-tab.sub-nav-tab {
+html[lang="zh-CN"] .sub-nav-tab.sub-nav-tab,
+html[lang="zh-TW"] .sub-nav-tab.sub-nav-tab {
   font-size: 0.90625rem;
   letter-spacing: 0.06em;
 }
@@ -1638,8 +1793,74 @@ html[lang="zh-CN"] .sub-nav-tab.sub-nav-tab {
 html[lang="zh-CN"] .btn-amber,
 html[lang="zh-CN"] .btn-cobalt,
 html[lang="zh-CN"] .btn-steel,
-html[lang="zh-CN"] .inspector-tab {
+html[lang="zh-CN"] .inspector-tab,
+html[lang="zh-TW"] .btn-amber,
+html[lang="zh-TW"] .btn-cobalt,
+html[lang="zh-TW"] .btn-steel,
+html[lang="zh-TW"] .inspector-tab {
   letter-spacing: 0.05em;
+}
+
+/* Korean Hangul: crisp native UI font stack with balanced tracking */
+html[lang="ko"] body {
+  font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Segoe UI", "Inter", sans-serif;
+}
+
+html[lang="ko"] .top-nav-tab.top-nav-tab {
+  letter-spacing: 0.04em;
+}
+
+/* Arabic script: native Arabic UI font priority, zero letter-spacing so cursive
+   glyphs stay joined, and plaintext bidi on text-bearing elements (since
+   unicode-bidi is not inherited) while preserving unmirrored layout geometry
+   (matching the VERA20k engine and map spawn-pin coordinates). */
+html[lang="ar"] body {
+  font-family: -apple-system, BlinkMacSystemFont, "Geeza Pro", "Segoe UI", "Tahoma", "Noto Sans Arabic", "Inter", sans-serif;
+}
+
+html[lang="ar"] :is(
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6,
+  p,
+  span,
+  a,
+  button,
+  label,
+  li,
+  td,
+  th,
+  option,
+  input,
+  textarea,
+  .vera-select-item,
+  .vera-select-group
+) {
+  unicode-bidi: plaintext;
+}
+
+html[lang="ar"] .top-nav-tab,
+html[lang="ar"] .sub-nav-tab,
+html[lang="ar"] .inspector-tab,
+html[lang="ar"] .btn-amber,
+html[lang="ar"] .btn-cobalt,
+html[lang="ar"] .btn-steel,
+html[lang="ar"] .title-glow,
+html[lang="ar"] .vera-select-group,
+html[lang="ar"] [class*="tracking-"] {
+  letter-spacing: 0;
+}
+
+html[lang="ar"] .title-glow {
+  line-height: 1.4;
+}
+
+html[lang="ar"] .top-nav-tab.top-nav-tab,
+html[lang="ar"] .sub-nav-tab.sub-nav-tab {
+  line-height: 1.38;
 }
 
 /* Thai script: native Thai UI font priority, zero letter-spacing so vowel/tone
@@ -2107,7 +2328,10 @@ body.credits-roll-active #orbital-scrim {
 
 html[lang="th"] .credits-kicker,
 html[lang="th"] .credits-section-title,
-html[lang="th"] .credits-active-pill {
+html[lang="th"] .credits-active-pill,
+html[lang="ar"] .credits-kicker,
+html[lang="ar"] .credits-section-title,
+html[lang="ar"] .credits-active-pill {
   letter-spacing: 0;
 }
 

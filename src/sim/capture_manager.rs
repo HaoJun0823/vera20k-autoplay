@@ -374,6 +374,11 @@ impl CaptureManagerState {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn victims_for_test(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        self.victims()
+    }
+
     /// The controlled objects, in node order.
     pub(crate) fn victims(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
         self.nodes.iter().map(|node| node.victim)
@@ -666,23 +671,6 @@ fn capture_link_coordinates_inner(
             })
             .collect()
     })
-}
-
-impl Simulation {
-    /// Whether `id`'s cloak is active (state 1..3), for draw consumers that
-    /// must not reveal a cloaked owner.
-    pub fn is_object_cloaked(&self, id: u64) -> bool {
-        is_object_cloaked(&self.substrate.entities, id)
-    }
-}
-
-/// Whether `id`'s cloak is active (state 1..3), for draw consumers that
-/// must not reveal a cloaked owner.
-pub fn is_object_cloaked(entities: &EntityStore, id: u64) -> bool {
-    entities
-        .get(id)
-        .and_then(|entity| entity.cloak())
-        .is_some_and(|cloak| cloak.state() != 0)
 }
 
 /// Follow `TechnoClass+0x11C` links outward. A cycle or a missing hull
@@ -1339,6 +1327,18 @@ fn announce_controlled_building(
 }
 
 impl Simulation {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn capture_unit_for_test(
+        &mut self,
+        controller_id: u64,
+        target_id: u64,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        frame_effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        self.capture_unit(controller_id, target_id, rules, registry, frame_effects)
+    }
+
     /// `CaptureManagerClass::CaptureUnit @ 0x00471D40`.
     pub(crate) fn capture_unit(
         &mut self,
@@ -2089,9 +2089,9 @@ impl Simulation {
             return;
         };
         let (rx, ry, sub_x, sub_y, _) = location.to_cell_sub_z();
-        self.sound_events.emit(SimSoundEvent::VocAt {
+        self.sound_events.emit(SimSoundEvent::TacticalVocAt {
             sound_id: rules.sound_name(sound),
-            audible_to: Some([firer_owner, target_owner.unwrap_or(firer_owner)]),
+            audible_to: [firer_owner, target_owner.unwrap_or(firer_owner)],
             rx,
             ry,
             sub_x,
@@ -2523,11 +2523,18 @@ impl Simulation {
                     let audience = controller_owner
                         .filter(|_| rules.npatch_fixes())
                         .map(|controller| [controller, original_owner]);
-                    let event = SimSoundEvent::voc_at_for(
-                        rules.sound_name(sound),
-                        audience,
-                        &victim.position,
-                    );
+                    let event = match audience {
+                        Some(houses) => SimSoundEvent::tactical_voc_at(
+                            rules.sound_name(sound),
+                            houses,
+                            &victim.position,
+                        ),
+                        None => SimSoundEvent::voc_at_for(
+                            rules.sound_name(sound),
+                            None,
+                            &victim.position,
+                        ),
+                    };
                     self.sound_events.emit(event);
                 }
             }
@@ -2587,6 +2594,17 @@ impl Simulation {
                 });
         }
         true
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn free_all_captures_for_test(
+        &mut self,
+        controller_id: u64,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        frame_effects: &mut FrameEffects<'_>,
+    ) {
+        self.free_all_captures(controller_id, rules, registry, frame_effects)
     }
 
     /// `CaptureManagerClass::FreeAll @ 0x00472140`: every victim, newest node
@@ -3234,7 +3252,7 @@ pub(crate) fn capture_overload_aftermath(
 /// caller (`update_attached_managers`, `world::techno_ai::common_body`) runs
 /// it: [`capture_overload_hit`], the hit's commit, then
 /// [`capture_overload_aftermath`].
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Simulation {
     pub(crate) fn capture_manager_update(
         &mut self,
@@ -3292,3 +3310,10 @@ fn capture_decision(table: &[i32], roll: i32) -> Option<u8> {
 #[cfg(all(test, tests_sim_c_g))]
 #[path = "capture_manager_tests.rs"]
 mod tests;
+
+#[cfg(any(test, feature = "test-support"))]
+impl MindControlLink {
+    pub fn set_controller_for_test(&mut self, controller: Option<u64>) {
+        self.controller = controller;
+    }
+}

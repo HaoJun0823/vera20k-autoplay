@@ -170,7 +170,9 @@ pub struct FireSubject<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FirerPart {
     ares: bool,
-    npatch: bool,
+    refuses_crashing: bool,
+    refuses_shore_trees: bool,
+    refuses_naval_targeting_cells: bool,
     kratos: bool,
     phobos: bool,
     class: FirerClass,
@@ -213,7 +215,9 @@ impl FirerPart {
         firer.temporal = self.temporal_target.map(link);
         FireFacts {
             ares: self.ares,
-            npatch: self.npatch,
+            refuses_shore_trees: self.refuses_shore_trees,
+            refuses_naval_targeting_cells: self.refuses_naval_targeting_cells,
+            refuses_crashing: self.refuses_crashing,
             kratos: self.kratos,
             phobos: self.phobos,
             class: self.class,
@@ -664,6 +668,8 @@ impl<'a> FireSubject<'a> {
             jumpjet: obj.jumpjet,
             organic: obj.organic,
             jumpjet_turn: obj.jumpjet_turn,
+            no_turret_track_target: self.rules.no_turret_track_target_for(obj),
+            fixed_vehicle: self.rules.fixed_vehicle_for(obj),
             can_be_occupied: obj.can_be_occupied,
             // `+0x157C`, or RA2 Mode's answer: original RA2 has no
             // CanOccupyFire, and a manned CanBeOccupied building fires its
@@ -675,7 +681,9 @@ impl<'a> FireSubject<'a> {
         };
         FirerPart {
             ares: self.rules.ares(),
-            npatch: self.rules.npatch_fixes(),
+            refuses_shore_trees: self.rules.refuses_shore_trees_to_submerged(),
+            refuses_naval_targeting_cells: self.rules.refuses_naval_targeting_on_water(),
+            refuses_crashing: self.rules.refuses_crashing_techno(),
             kratos: self.rules.kratos(),
             phobos: self.rules.phobos(),
             class,

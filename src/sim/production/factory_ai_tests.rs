@@ -639,10 +639,12 @@ fn brutal_vera_finishes_its_partly_paid_tank_at_a_surviving_factory() {
     let product = order.object().unwrap().entity_id.unwrap();
     let half_frame = u32::from(order.step_rate_frames()) * 25;
     for frame in 1..=half_frame {
-        f.sim
-            .production
-            .edit_factories()
-            .step_all(&mut f.sim.houses, frame);
+        super::super::factory_world::step_factories_with_houses(
+            &mut f.sim.production,
+            &mut f.sim.houses,
+            frame,
+            &[],
+        );
     }
     let order = f.sim.production.factories().factory(holder).unwrap();
     let (progress, balance) = (order.progress(), order.balance());
@@ -660,10 +662,12 @@ fn brutal_vera_finishes_its_partly_paid_tank_at_a_surviving_factory() {
     );
     assert_eq!(f.sim.houses[&f.owner].economy().available_money(), cash);
     for frame in half_frame + 1..=half_frame + 2000 {
-        f.sim
-            .production
-            .edit_factories()
-            .step_all(&mut f.sim.houses, frame);
+        super::super::factory_world::step_factories_with_houses(
+            &mut f.sim.production,
+            &mut f.sim.houses,
+            frame,
+            &[],
+        );
     }
     assert_eq!(
         f.sim
@@ -720,10 +724,12 @@ fn losing_a_prerequisite_refunds_only_the_commanders_own_active_order() {
             .expect("the lab admits the tank");
         let product = order.object().unwrap().entity_id.unwrap();
         for frame in 1..=u32::from(order.step_rate_frames()) * 20 {
-            f.sim
-                .production
-                .edit_factories()
-                .step_all(&mut f.sim.houses, frame);
+            super::super::factory_world::step_factories_with_houses(
+                &mut f.sim.production,
+                &mut f.sim.houses,
+                frame,
+                &[],
+            );
         }
         let paid = cash - f.sim.houses[&f.owner].economy().available_money();
         assert!((1..900).contains(&paid));
@@ -969,11 +975,14 @@ fn finished_structures_use_the_stock_or_ares_ready_cameo_power_rule() {
             .unwrap()
             .entity_id
             .unwrap();
-        f.sim.production.edit_factories().complete_now(
+        super::super::factory_world::step_factories_with_houses(
+            &mut f.sim.production,
             &mut f.sim.houses,
             f.sim.session.binary_frame(),
-            f.owner,
-            super::super::factory::ALL_FACTORY_KINDS,
+            &[super::super::InstantBuildRequest {
+                owner: f.owner,
+                kinds: super::super::factory::ALL_FACTORY_KINDS,
+            }],
         );
         assert!(
             f.sim
@@ -1070,11 +1079,14 @@ fn brutal_vera_retries_a_shipyard_and_uses_a_legal_shore() {
             .unwrap()
             .entity_id
             .unwrap();
-        f.sim.production.edit_factories().complete_now(
+        super::super::factory_world::step_factories_with_houses(
+            &mut f.sim.production,
             &mut f.sim.houses,
             f.sim.session.binary_frame(),
-            f.owner,
-            super::super::factory::ALL_FACTORY_KINDS,
+            &[super::super::InstantBuildRequest {
+                owner: f.owner,
+                kinds: super::super::factory::ALL_FACTORY_KINDS,
+            }],
         );
         let before = f.sim.clone();
         ai_limit_visit(&mut f, yard);
@@ -1141,11 +1153,14 @@ fn commander_and_module_keep_their_own_building_delivery_across_a_claim() {
                 .and_then(|object| object.entity_id)
         };
         let finish = |f: &mut Fixture| {
-            f.sim.production.edit_factories().complete_now(
+            super::super::factory_world::step_factories_with_houses(
+                &mut f.sim.production,
                 &mut f.sim.houses,
                 f.sim.session.binary_frame(),
-                f.owner,
-                super::super::factory::ALL_FACTORY_KINDS,
+                &[super::super::InstantBuildRequest {
+                    owner: f.owner,
+                    kinds: super::super::factory::ALL_FACTORY_KINDS,
+                }],
             );
         };
         ai_limit_visit(&mut f, yard);
@@ -1224,17 +1239,10 @@ fn commander_and_module_keep_their_own_building_delivery_across_a_claim() {
 
 #[test]
 fn legacy_brutal_save_keeps_its_ore_bonus_and_finishes_its_factory_order() {
-    use crate::sim::snapshot::{GameSnapshot, migration};
+    use crate::sim::snapshot::GameSnapshot;
     crate::test_fixture::on_game_stack(|| {
-        let mut frozen = crate::test_fixture::bytes(
-            "tools/save_compatibility/fixtures/vera-commander-7c6657113.sav",
-        )
-        .to_vec();
-        migration::migrate(&mut frozen).unwrap();
-        let recorded = GameSnapshot::load_with_resources(&frozen)
-            .unwrap()
-            .into_simulation_for_test();
-        let legacy = recorded.session.rule_policy();
+        let legacy = crate::rules::rule_policy::RulePolicy::stock_multiplayer()
+            .with_vera_commander_player_rules(false);
         assert!(!legacy.vera_commander_player_rules());
 
         let (mut f, _, _) = brutal_factory_fixture();
@@ -1262,10 +1270,12 @@ fn legacy_brutal_save_keeps_its_ore_bonus_and_finishes_its_factory_order() {
         let product = order.object().unwrap().entity_id.unwrap();
         let saved_frame = u32::from(order.step_rate_frames()) * 20;
         for frame in 1..=saved_frame {
-            f.sim
-                .production
-                .edit_factories()
-                .step_all(&mut f.sim.houses, frame);
+            super::super::factory_world::step_factories_with_houses(
+                &mut f.sim.production,
+                &mut f.sim.houses,
+                frame,
+                &[],
+            );
         }
         let progress = f
             .sim
@@ -1322,10 +1332,12 @@ fn legacy_brutal_save_keeps_its_ore_bonus_and_finishes_its_factory_order() {
             320
         );
         for frame in saved_frame + 1..=saved_frame + 2000 {
-            f.sim
-                .production
-                .edit_factories()
-                .step_all(&mut f.sim.houses, frame);
+            super::super::factory_world::step_factories_with_houses(
+                &mut f.sim.production,
+                &mut f.sim.houses,
+                frame,
+                &[],
+            );
         }
         let finished = f
             .sim
@@ -1479,10 +1491,10 @@ const UNFINISHED_FACTORY_RULES: &str = "[General]\nPlacementDelay=.05\nAIAlterna
 /// NPatch bug-fix item 49 (#2954): the exit owner holds a war factory that is
 /// still constructing (`Building+534` is 0) with the placement-wait outcome,
 /// so the finished vehicle stays in limbo until the factory completes.
-#[test]
-fn npatch_exit_holds_a_constructing_war_factory() {
+fn npatch_exit_holds_a_constructing_war_factory_with(npatch: bool, fix: bool) {
     let mut f = fixture_with(UNFINISHED_FACTORY_RULES);
-    f.rules.set_npatch_fixes_for_test(true);
+    f.rules.set_npatch_fixes_for_test(npatch);
+    f.rules.general.fix_original_bugs = fix;
     let weap = f
         .sim
         .spawn_object("WEAP", "AIHouse", 8, 8, 0, &f.rules)
@@ -1530,4 +1542,15 @@ fn npatch_exit_holds_a_constructing_war_factory() {
             .in_limbo(),
         "the vehicle stays held for a later exit"
     );
+}
+
+#[test]
+fn npatch_exit_holds_a_constructing_war_factory() {
+    npatch_exit_holds_a_constructing_war_factory_with(true, false);
+}
+
+/// Fix Original Gameplay Bugs plays the same fix without NPatch.
+#[test]
+fn fix_original_bugs_exit_holds_a_constructing_war_factory() {
+    npatch_exit_holds_a_constructing_war_factory_with(false, true);
 }

@@ -60,23 +60,9 @@ use crate::sim::world::unit_post::TurretRotationLatch;
 use crate::sim::world::{MoveSoundState, MoverFacts, PassiveScan, TurretRotateLatch};
 use crate::util::lookup_hash::LookupMap;
 
-/// Only this module can authorize a live indexed-owner write.
-/// Payload consumers can read owner identity but cannot construct this capability.
-pub(crate) struct OwnerChangeAuthority(());
-
-/// Only this module can write an entity's AircraftTracker membership, so the
-/// airborne set ([`EntityStore::airborne`]) changes with it.
-pub(crate) struct AirMembershipAuthority(());
-
-/// Only this module can store an Anim in a field [`GameEntity::held_anims`]
-/// names, so the anim-holder index notes the holder
-/// ([`EntityStore::write_held_anim`]).
-pub(super) struct AnimHolderAuthority(());
-
-/// Only this module can read and forget an entity's name note
-/// ([`GameEntity::take_names_unread`]), so no note is lost before the
-/// pointer-expiry index takes it ([`EntityStore::take_unread_names`]).
-pub(crate) struct UnreadNamesAuthority(());
+pub(crate) use vera20k_sim_world::sim::authority_tokens::{
+    AirMembershipAuthority, AnimHolderAuthority, OwnerChangeAuthority, UnreadNamesAuthority,
+};
 
 /// Container for all game entities, keyed by stable_id.
 ///
@@ -789,7 +775,7 @@ impl EntityStore {
             Touched::All => {
                 for entity in cols.entities.iter_mut().filter_map(Option::as_deref_mut) {
                     if entity.names_unread() {
-                        entity.take_names_unread(UnreadNamesAuthority(()));
+                        entity.take_names_unread(UnreadNamesAuthority::issue());
                     }
                 }
                 Touched::All
@@ -813,7 +799,7 @@ impl EntityStore {
                                 .as_deref_mut()
                                 .is_some_and(|entity| {
                                     entity.names_unread()
-                                        && entity.take_names_unread(UnreadNamesAuthority(()))
+                                        && entity.take_names_unread(UnreadNamesAuthority::issue())
                                 })
                         }
                         None => true,
@@ -2184,9 +2170,14 @@ impl EntityStore {
         self.read_col_of(stable_id, HotComponents::turret_anim_frame)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cached_spatial_threat_for_test(&self, stable_id: u64) -> Option<i32> {
+        self.cached_spatial_threat(stable_id)
+    }
+
     /// `stable_id`'s `SpatialThreat` (`Techno+0x508`).
     #[inline]
-    pub(crate) fn cached_spatial_threat(&self, stable_id: u64) -> Option<i32> {
+    pub fn cached_spatial_threat(&self, stable_id: u64) -> Option<i32> {
         self.read_col_of(stable_id, HotComponents::cached_spatial_threat)?
             .get()
     }
@@ -2756,6 +2747,14 @@ impl EntityStore {
         Some((entity, self.cols.hot.produce_cash_mut(slot)))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn get_mut_with_passive_scan_for_test(
+        &mut self,
+        stable_id: u64,
+    ) -> Option<(&mut GameEntity, &mut PassiveScan)> {
+        self.get_mut_with_passive_scan(stable_id)
+    }
+
     /// Borrow both the entity and its `PassiveScan` column disjointly.
     #[inline]
     pub(super) fn get_mut_with_passive_scan(
@@ -2774,6 +2773,14 @@ impl EntityStore {
         let slot = self.slot(stable_id)? as usize;
         self.wake_slot(slot);
         Some(self.cols.hot.stage_mut(slot))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn get_mut_with_stage_for_test(
+        &mut self,
+        stable_id: u64,
+    ) -> Option<(&mut GameEntity, &mut StageClass)> {
+        self.get_mut_with_stage(stable_id)
     }
 
     /// Borrow both the entity and its `StageClass` column disjointly.
@@ -2996,6 +3003,15 @@ impl EntityStore {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn mover_facts_mut_for_test(&mut self, stable_id: u64) -> Option<&mut MoverFacts> {
         self.mover_facts_mut(stable_id)
+    }
+
+    /// Install object `stable_id`'s `OmniCrushResistant=` fact; false when
+    /// the object is not stored.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_omni_crush_resistant_for_test(&mut self, stable_id: u64, value: bool) -> bool {
+        self.mover_facts_mut(stable_id)
+            .map(|facts| facts.set_omni_crush_resistant_for_test(value))
+            .is_some()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -3801,7 +3817,7 @@ impl EntityStore {
         let entity = self.cols.entities[slot].as_deref_mut()?;
         // A held Anim is one of the names the pointer-expiry index reads.
         let _ = entity.note_names();
-        let written = write(entity, AnimHolderAuthority(()));
+        let written = write(entity, AnimHolderAuthority::issue());
         self.cols
             .anim_holders
             .extend(entity.held_anims().map(|anim| (anim, holder)));
@@ -3859,7 +3875,7 @@ impl EntityStore {
                 && e.owner() != new_owner
             {
                 let (old_owner, category) = (e.owner(), e.category());
-                e.set_owner_from_store(new_owner, OwnerChangeAuthority(()));
+                e.set_owner_from_store(new_owner, OwnerChangeAuthority::issue());
                 self.cols.owners[idx] = new_owner;
                 self.unlist_owned(stable_id, (old_owner, category));
                 self.list_owned(stable_id, (new_owner, category));
@@ -3930,7 +3946,7 @@ impl EntityStore {
         if let Some(entry) = airborne_entry(entity) {
             self.cols.airborne.remove(&entry);
         }
-        entity.set_air_membership_from_store(bucket, enter_order, AirMembershipAuthority(()));
+        entity.set_air_membership_from_store(bucket, enter_order, AirMembershipAuthority::issue());
         if let Some(bucket) = bucket {
             self.cols.airborne.insert((bucket, enter_order, stable_id));
         }

@@ -3,10 +3,10 @@
 //! shroud option and the AI opening credit grant.
 
 use super::{
-    NativeStartAssignment, PreFillScenarioPrefixPlanError,
-    StockOfflinePrefixProjection, ares_place_starting_construction_yard,
-    ares_settle_starting_construction_yards, launch_mcv_type_for_country, place_starting_mcv,
-    place_unholy_base_units, seed_starting_extra_units_with_overlay_registry,
+    NativeStartAssignment, PreFillScenarioPrefixPlanError, StockOfflinePrefixProjection,
+    ares_place_starting_construction_yard, ares_settle_starting_construction_yards,
+    launch_mcv_type_for_country, place_starting_mcv, place_unholy_base_units,
+    seed_starting_extra_units_with_overlay_registry,
 };
 use crate::map::houses::{HouseRoster, normalize_house_name};
 use crate::map::map_file::MapFile;
@@ -350,14 +350,6 @@ pub fn initialize_skirmish_launch_houses(
         .collect();
     sim.session
         .install_multiplayer_house_identity(session.mode.class, observers);
-    // An observer owns no starting forces. Without MultiplayPassive the
-    // native defeat gate would declare that empty House defeated on its first
-    // frame and end the match; that gate already skips passive Houses. This
-    // is the same marker the headless AI-vs-AI benchmark gives its local
-    // house. Matches without an observer are unchanged.
-    for observer in sim.session.observer_houses().to_vec() {
-        sim.make_house_multiplay_passive(observer);
-    }
     // 688109..10F sets player-control only for the local source node;
     // remote human Houses remain human without acquiring local control.
     for slot in &slots {
@@ -581,7 +573,10 @@ fn apply_resolved_skirmish_launch_session(
         );
     }
 
-    let bounds = crate::sim::scenario_bootstrap::native_start_bounds_from_session(sim.session(), resolved_terrain);
+    let bounds = crate::sim::scenario_bootstrap::native_start_bounds_from_session(
+        sim.session(),
+        resolved_terrain,
+    );
     let (_starts, start_assignment) = match start_resolution {
         LaunchStartResolution::Prefix(plan) => {
             // The same immutable table already drove the first loading markers.

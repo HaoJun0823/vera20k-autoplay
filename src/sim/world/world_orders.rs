@@ -75,6 +75,13 @@ impl<'a> ControlProjection<'a> {
         }
     }
 
+    /// Whether `viewer` is a defeated house (including seated observers after
+    /// frame 1), whose entire map is revealed without FogOfWar hiding live
+    /// buildings.
+    pub fn viewer_is_defeated(&self, viewer: Option<InternedId>) -> bool {
+        crate::sim::world::viewer_is_defeated(self.houses, viewer)
+    }
+
     pub(super) fn uses_player_pointer(&self) -> bool {
         self.session.native_player_identity() == NativePlayerIdentity::PlayerPointer
     }
@@ -3911,3 +3918,31 @@ mod repair_notification_tests {
         ));
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+impl Simulation {
+    /// [`entry_click_action`] read from this world.
+    pub fn entry_click_action_for_test(
+        &self,
+        actor_id: u64,
+        target_id: u64,
+        base: EntryBaseAction,
+        rules: &RuleSet,
+    ) -> Option<EntryClickAction> {
+        entry_click_action(
+            &self.substrate.occupancy,
+            &self.substrate.entities,
+            &self.interner,
+            &self.session,
+            &self.house_alliances,
+            &*self.team_script_vm,
+            &self.houses,
+            &self.ares_tunnels,
+            actor_id,
+            target_id,
+            base,
+            rules,
+        )
+    }
+}
+

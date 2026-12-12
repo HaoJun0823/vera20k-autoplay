@@ -79,6 +79,13 @@ Skirmish mode. For a launch selecting another `GameMode`, use that row's digest 
 `game_modes`. Custom ids are reported too; if the catalog has no mode 1, the launcher must name
 its chosen id explicitly in `spawn.ini`.
 
+For offline Skirmish (one human and no `[Relay]`), set `ExpectedRulesDigest` to
+the selected `game_modes` row's `offline_rules_digest`. It includes the player's
+own settings, including per-factory queues, Building Production Queue, Original
+AI and individual superweapon limits. If an older engine omits the field, omit
+`ExpectedRulesDigest` for offline Skirmish. Network launches keep using
+`rules_digest` from the selected mode or the room agreement.
+
 For a client folder with no usable Skirmish mode, `game_modes` is empty.
 The top-level digest then covers the selected base rules with no mode
 override. A launcher can still offer the enabled missions in `campaigns`.
@@ -99,8 +106,8 @@ agree.
            "sections":["General","NUKE"],"sections_more":0}],
  "settings":{"terrain_deformation":false,"superweapon_limit":0,"ares":"auto","ares_mix":false,
              "ini_roots_stock":true,"mod":null,
-             "ini":{"VERA":{"Ares":"Auto","Kratos":"Auto","NPatch":"Auto","Phobos":"Auto",
-                            "RA2Mode":"no","SuperweaponLimit":"0",
+             "ini":{"VERA":{"Ares":"Auto","FixOriginalBugs":"no","Kratos":"Auto",
+                            "NPatch":"Auto","Phobos":"Auto","RA2Mode":"no","SuperweaponLimit":"0",
                             "TerrainDeformation":"no","WasmBudget":"0"}}},
  "mod_check":null}
 ```
@@ -159,7 +166,9 @@ decision.
   While the switch is off, the field is omitted.
   `settings.ini` lists the effective launch settings in VERA.INI form, including defaults.
   The `[VERA]` keys are `Ares`, `Kratos`, `NPatch`, `Phobos`, `RA2Mode`,
-  `TerrainDeformation`, `SuperweaponLimit` and `WasmBudget`. A launcher can show
+  `TerrainDeformation`, `SuperweaponLimit`, `FixOriginalBugs` and `WasmBudget`. With
+  [Fix Original Gameplay Bugs](original-bug-fixes.md) on, the settings also carry
+  `fix_original_bugs: true`; while it is off, the field is omitted. A launcher can show
   a difference by section and key.
   To apply the host's settings, use the player's own probe to determine which section and key
   pairs may be written. Ignore unknown pairs. Accept only single-line scalar strings in the

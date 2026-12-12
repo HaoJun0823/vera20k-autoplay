@@ -141,6 +141,7 @@ pub(super) fn controls(
                 check(&mut row, right_id, right, y);
             }
             check(&mut row, Check::ScrollWheelQueue, x, 252 + 5 * 24);
+            check(&mut row, Check::AllowCheats, right, 252 + 5 * 24);
         }
         Category::Experimental => {
             // Enhancements' heading place, with its rows 28 pixels under it.
@@ -186,6 +187,17 @@ pub(super) fn controls(
             check_with_width(&mut row, Check::SidebarSixTabs, x, 276, 420);
             #[cfg(target_os = "android")]
             check_with_width(&mut row, Check::TouchHudCompactDrawers, x, 302, 420);
+            let below = if cfg!(target_os = "android") {
+                328
+            } else {
+                302
+            };
+            check_with_width(&mut row, Check::PerFactoryQueues, x, below, 420);
+            let next_y = below + 26;
+            check_with_width(&mut row, Check::LeftSupportPowerBar, x, next_y, 420);
+            combo(&mut row, Combo::LeftSupportPowerLayout, x, next_y + 28);
+            combo(&mut row, Combo::LeftSupportPowerScale, right, next_y + 28);
+            check_with_width(&mut row, Check::LeftSupportPowerNumbers, x, next_y + 90, 420);
         }
         Category::Extensions => {
             let upper = 50;

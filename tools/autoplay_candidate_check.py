@@ -19,13 +19,13 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 PLAN = ROOT / "tools/autoplay_test_plan.json"
 # Upstream split the former vera20k-core test groups into independent crates.
-# The ap0 suite lives in vera20k-rules and vera20k-sim; use Cargo's
-# package-qualified feature syntax so one invocation still covers both.
-FOCUSED = ["cargo", "test", "--locked", "-p", "vera20k-rules", "-p", "vera20k-sim", "--lib",
+# rules keeps its own tests; the sim tree is now compiled by vera20k-sim-runtime
+# (via #[path = "../mod.rs"]), whose test features carry the ap0 suite.
+FOCUSED = ["cargo", "test", "--locked", "-p", "vera20k-rules", "-p", "vera20k-sim-runtime", "--lib",
            "--features",
            "vera20k-rules/test-focus,vera20k-rules/tests-rules-a-n,vera20k-rules/tests-rules-o-z,"
-           "vera20k-sim/test-focus,vera20k-sim/tests-sim-a-b,vera20k-sim/tests-sim-c-g,"
-           "vera20k-sim/tests-sim-p-s", "ap0"]
+           "vera20k-sim-runtime/test-focus,vera20k-sim-runtime/tests-sim-a-b,"
+           "vera20k-sim-runtime/tests-sim-c-g,vera20k-sim-runtime/tests-sim-p-s", "ap0"]
 # Upstream moved the pinned architecture guards into their own crate.
 ARCHITECTURE = ["cargo", "test", "--locked", "-p", "vera20k-arch-guards", "--lib",
                 "--features", "test-focus,tests-architecture-guards"]

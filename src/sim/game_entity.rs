@@ -23,7 +23,6 @@ use crate::sim::combat::base_defense_response::BaseDefenseResponseState;
 use crate::sim::combat::{Health, TarCom};
 use crate::sim::components::{NavigationState, Position};
 use crate::sim::intern::InternedId;
-use crate::sim::miner::Miner;
 use crate::sim::mission::{MissionCom, MissionLeafState, MissionType};
 use crate::sim::movement::locomotor::LocomotorState;
 use crate::sim::movement::tube_movement::LowBridgeTubeMovementState;
@@ -103,42 +102,7 @@ pub(crate) struct ObjectGroupCopy {
     local_control_group: Option<i32>,
 }
 
-/// Leave to store an object's id in a field `Simulation::entity_expiry_holds`
-/// reads (sim-scale; results unchanged). Only [`GameEntity::note_names`]
-/// makes one, and it notes its entity, so the pointer-expiry index re-reads
-/// the entities that may have come to name an object and no others
-/// ([`EntityStore::take_unread_names`]). Every writer outside a field's own
-/// module that can store such an id takes one, from the entity it writes;
-/// the module's own stores note their entity. A clear needs none: the index
-/// asks each entity it finds before it answers. A move between two of one
-/// entity's fields names nothing new and needs none either.
-///
-/// [`EntityStore::take_unread_names`]: crate::sim::entity_store::EntityStore::take_unread_names
-#[derive(Clone, Copy)]
-pub(crate) struct NameNote(());
-
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    /// Test builds: how many notes fixtures took ([`NameNote::fixture`]).
-    static FIXTURE_NAMES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-impl NameNote {
-    /// Test builds: a note for a fixture's write, which holds only the
-    /// field and cannot note its entity. The pointer-expiry index re-reads
-    /// every entity at its next refresh ([`Self::fixture_notes`]).
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn fixture() -> Self {
-        FIXTURE_NAMES.with(|count| count.set(count.get() + 1));
-        Self(())
-    }
-
-    /// Test builds: how many fixture notes this thread has taken.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn fixture_notes() -> u64 {
-        FIXTURE_NAMES.with(std::cell::Cell::get)
-    }
-}
+pub(crate) use vera20k_sim_world::sim::authority_tokens::NameNote;
 
 /// [`GameEntity::names_unread`]: set while the pointer-expiry index has not
 /// read the entity since its names may have changed. A new, copied or
@@ -308,6 +272,14 @@ pub struct GameEntity {
     /// The object's target (`TechnoClass+0x2B4`), a [`TarCom`] that the class
     /// target setter (`mission::concrete_effects`) writes.
     pub attack_target: TarCom,
+    /// Phobos `UnitExt::KeepTargetOnMoveEntry`: this Unit's ordinary Move
+    /// order kept its TarCom, and `UnitClass::AI` re-asks the range each turn
+    /// until the target leaves it or the type switches the feature off. A
+    /// later Unit MegaMission (AreaGuard excepted) clears it unless that
+    /// order keeps the target again.
+    /// Constructor false; absent from older saves, whose Units never kept one.
+    #[serde(default)]
+    pub(crate) keep_target_on_move: bool,
     /// The turret heading, `TechnoClass+0x3A0` (SecondaryFacing), a
     /// [`FacingClass`] that moves only through its own methods. VERA keeps
     /// one for a `Turret=yes` unit and every aircraft: construction installs
@@ -813,9 +785,9 @@ pub struct Seldom {
     #[serde(default)]
     pub(crate) phobos_placement: crate::sim::house_tracking::PhobosPlacement,
     /// Phobos `TechnoExt::WHAnimRemainingCreationInterval`: shared by every
-    /// interval-bearing warhead this Techno fires.
-    #[cfg(feature = "phobos")]
-    #[serde(default)]
+    /// interval-bearing warhead this Techno fires. Transient across a save,
+    /// like the per-warhead runtime counters: a load restarts the gate.
+    #[serde(skip)]
     pub(crate) wh_anim_remaining_creation_interval:
         crate::sim::warhead_anim::TechnoWarheadAnimInterval,
     /// The raw signed type `Sight=`, a [`SightFacts`] that
@@ -1260,6 +1232,7 @@ mod simple_deploy;
 mod voxel_recoil;
 
 #[cfg(test)]
+#[cfg(tests_sim_c_g)]
 #[test]
 fn a_stock_game_rejects_saved_delivery_base_override_and_keeps_base_space() {
     let mut entity = GameEntity::test_default_of_category(
@@ -1285,7 +1258,7 @@ pub(crate) fn take_legacy_bombs() -> std::collections::BTreeMap<u64, crate::sim:
 }
 
 /// Clear any old-layout bomb records before a new snapshot decode.
-pub(crate) fn clear_legacy_bomb_decode() {
+pub fn clear_legacy_bomb_decode() {
     legacy_bomb_wire::clear_decoded();
     legacy_bomb_wire::clear_seeded();
 }
@@ -1297,7 +1270,7 @@ pub(crate) fn take_legacy_slave_managers()
 }
 
 /// Clear any old-layout slave-manager records before a new snapshot decode.
-pub(crate) fn clear_legacy_slave_manager_decode() {
+pub fn clear_legacy_slave_manager_decode() {
     legacy_slave_wire::clear_decoded();
     legacy_slave_wire::clear_seeded();
 }
@@ -1308,7 +1281,7 @@ pub(crate) fn take_legacy_miners() -> std::collections::BTreeMap<u64, crate::sim
 }
 
 /// Clear any old-layout miner records before a new snapshot decode.
-pub(crate) fn clear_legacy_miner_decode() {
+pub fn clear_legacy_miner_decode() {
     legacy_miner_wire::clear_decoded();
     legacy_miner_wire::clear_seeded();
 }
@@ -1335,7 +1308,7 @@ impl GameEntity {
         &mut self.seldom.auto_death_timer
     }
 
-    pub(crate) fn passenger_deletion_timer(&self) -> crate::sim::timer::CdTimer {
+    pub fn passenger_deletion_timer(&self) -> crate::sim::timer::CdTimer {
         self.seldom.passenger_deletion_timer
     }
 
@@ -1708,6 +1681,11 @@ impl GameEntity {
         self.seldom.ammo = ammo;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn chrono_warp_delay_for_test(&self) -> i32 {
+        self.chrono_warp_delay()
+    }
+
     /// Techno+0x284, the Chronosphere warp-in's frames.
     pub(crate) fn chrono_warp_delay(&self) -> i32 {
         self.seldom.chrono_warp_delay.get()
@@ -1803,6 +1781,11 @@ impl GameEntity {
 
     pub(crate) fn reverse_door(&mut self, frame: u32) {
         self.seldom.door.reverse(frame);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn advance_door_for_test(&mut self, frame: u32) {
+        self.advance_door(frame)
     }
 
     pub(crate) fn advance_door(&mut self, frame: u32) {
@@ -1955,7 +1938,7 @@ impl GameEntity {
 
     /// A fixture's spot: held, or released for `None`.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_sub_cell(&mut self, sub_cell: Option<u8>) {
+    pub fn set_sub_cell_for_test(&mut self, sub_cell: Option<u8>) {
         match sub_cell {
             Some(spot) => self.seldom.sub_cell.hold(spot),
             None => self.seldom.sub_cell.release(),
@@ -2064,6 +2047,14 @@ impl GameEntity {
     /// and EntityStore's index update; ordinary payload mutation cannot assign it.
     pub fn owner(&self) -> InternedId {
         self.owner
+    }
+
+    /// Phobos `TechnoExt::WHAnimRemainingCreationInterval`: gate one
+    /// detonation against this Techno's shared animation interval.
+    pub(crate) fn warhead_anim_interval_allows(&mut self, interval: i32) -> bool {
+        self.seldom
+            .wh_anim_remaining_creation_interval
+            .interval_allows(interval)
     }
 
     /// Constructor House identity, preserved across ownership transfers and load.
@@ -2602,6 +2593,11 @@ impl GameEntity {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_useless_for_test(&self) -> bool {
+        self.is_useless()
+    }
+
     /// The native Techno+3D0 useless latch read by Repair depots.
     pub(crate) fn is_useless(&self) -> bool {
         self.seldom.useless
@@ -2685,6 +2681,7 @@ impl GameEntity {
             flight_attitude: Default::default(),
             lift: Default::default(),
             attack_target: TarCom::default(),
+            keep_target_on_move: false,
             barrel_facing: None,
             gattling: Default::default(),
             voxel_recoil: None,
@@ -2735,7 +2732,6 @@ impl GameEntity {
                 tracking_facts: Default::default(),
                 house_tracking_latches: Default::default(),
                 phobos_placement: Default::default(),
-                #[cfg(feature = "phobos")]
                 wh_anim_remaining_creation_interval: Default::default(),
                 #[cfg(feature = "debug-tools")]
                 debug_log: None,
@@ -2916,6 +2912,23 @@ impl GameEntity {
         self.fall.dropped_as_bomb()
     }
 
+    /// Phobos `TechnoExt::OnParachuted`. The landing hook reads and clears it.
+    pub(crate) fn on_parachuted(&self) -> bool {
+        self.fall.on_parachuted()
+    }
+
+    pub(crate) fn mark_on_parachuted(&mut self) {
+        self.fall.mark_on_parachuted();
+    }
+
+    pub(crate) fn take_on_parachuted(&mut self) -> bool {
+        self.fall.take_on_parachuted()
+    }
+
+    pub(crate) fn clear_dropped_as_bomb(&mut self) {
+        self.fall.clear_bomb();
+    }
+
     pub(crate) fn fall_rate(&self) -> i32 {
         self.fall.rate()
     }
@@ -2965,7 +2978,7 @@ impl GameEntity {
     /// that field's writer requires.
     pub(crate) fn note_names(&mut self) -> NameNote {
         self.names_unread.0 = true;
-        NameNote(())
+        NameNote::from_entity_note()
     }
 
     /// Whether the entity was noted ([`Self::note_names`]) since the store
@@ -3022,6 +3035,12 @@ impl GameEntity {
     /// DropAsBomb5F416A/71 writes neither Location nor FallRate nor +84.
     pub fn begin_bomb_fall(&mut self) {
         self.fall.begin_bomb();
+    }
+
+    /// Phobos `FootExt::UpdateTypeData` (`Ext/Foot/Body.cpp:770`) sets
+    /// `IsFallingDown` alone for an in-air non-jumpjet type change.
+    pub(crate) fn begin_free_fall(&mut self) {
+        self.fall.begin_fall();
     }
 
     /// An `IsBomb` Foot's paradrop lands as a bomb (Ares 3.0 10047C60, hook
@@ -3295,6 +3314,11 @@ impl GameEntity {
                 .mission_leaf
                 .as_infantry()
                 .is_some_and(|leaf| (27..=30).contains(&leaf.doing()))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn native_crush_immunity_for_test(&self) -> u8 {
+        self.native_crush_immunity()
     }
 
     /// Techno `+0x2A4`; see [`CrushImmunity`].
@@ -3800,6 +3824,14 @@ impl GameEntity {
         self.infantry.as_mut()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_infantry_for_test(
+        &mut self,
+        infantry: Option<crate::sim::infantry::InfantryRuntime>,
+    ) {
+        self.infantry = infantry;
+    }
+
     /// The scenario line's two recruitment bytes, as the authored object's
     /// construction stores them.
     pub fn author_recruitable_for_test(&mut self, recruitable_a: bool, recruitable_b: bool) {
@@ -3816,5 +3848,126 @@ impl GameEntity {
     /// [`Self::firepower_multiplier`] for a fixture's assertion.
     pub fn firepower_multiplier_for_test(&self) -> crate::util::native_x87::NativeF64Bits {
         self.firepower_multiplier()
+    }
+}
+
+/// Reads and writes of the object's rarely used state, for tests above this
+/// crate.
+#[cfg(any(test, feature = "test-support"))]
+impl GameEntity {
+    pub fn weapon_burst_for_test(&self) -> crate::sim::combat::burst::WeaponBurst {
+        self.seldom.weapon_burst
+    }
+
+    pub fn tesla_charger_for_test(&self) -> crate::sim::tesla_charging::TeslaCharger {
+        self.seldom.tesla_charger
+    }
+
+    /// The House credited with killing this object.
+    pub fn killer_for_test(&self) -> Option<crate::sim::intern::InternedId> {
+        self.seldom.kill_record.killer()
+    }
+
+    pub fn should_enter_occupiable_for_test(&self) -> bool {
+        self.seldom.building_entry.should_enter_occupiable()
+    }
+
+    pub fn base_defense_cooldown_for_test(&self) -> crate::sim::timer::CdTimer {
+        self.seldom.base_defense_response.cooldown()
+    }
+
+    pub fn set_base_defense_recruitable_for_test(&mut self, a: bool, b: bool) {
+        self.seldom
+            .base_defense_response
+            .set_recruitable_a_for_test(a);
+        self.seldom
+            .base_defense_response
+            .set_recruitable_b_for_test(b);
+    }
+
+    pub fn set_base_defense_cooldown_for_test(&mut self, cooldown: crate::sim::timer::CdTimer) {
+        self.seldom
+            .base_defense_response
+            .set_cooldown_for_test(cooldown);
+    }
+
+    pub fn set_crushable_for_test(&mut self, crushable: bool) {
+        self.seldom
+            .crushable_facts
+            .set_crushable_for_test(crushable);
+    }
+
+    /// The flight attitude's approach toward `angle` (`Fly4CE2E5`).
+    pub fn approach_flight_attitude_for_test(
+        &mut self,
+        distance: i32,
+        slowdown: i32,
+        angle: crate::util::fixed_math::SimFixed,
+    ) {
+        self.flight_attitude.approach(distance, slowdown, angle);
+    }
+
+    pub fn install_infantry_for_test(
+        &mut self,
+        infantry: Option<crate::sim::infantry::InfantryRuntime>,
+    ) {
+        self.infantry = infantry;
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl BuildingPart {
+    pub fn pending_c4_detonation_for_test(&self) -> crate::sim::c4_plant::C4Detonation {
+        self.pending_c4_detonation
+    }
+
+    pub fn building_powered_center_for_test(&self) -> crate::sim::powered_unit::PoweredCenter {
+        self.building_powered_center
+    }
+
+    /// A closed gate, as a gate building's construction leaves it.
+    pub fn install_gate_for_test(&mut self) {
+        self.building_gate = Some(Default::default());
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Seldom {
+    pub fn drop_credit_for_test(&self) -> &crate::sim::locomotor_lift::DropCredit {
+        &self.drop_credit
+    }
+
+    pub fn drop_credit_mut_for_test(&mut self) -> &mut crate::sim::locomotor_lift::DropCredit {
+        &mut self.drop_credit
+    }
+
+    pub fn sight_refresh_timers_for_test(&self) -> &crate::sim::vision::SightRefreshTimers {
+        &self.sight_refresh_timers
+    }
+
+    pub fn sight_refresh_timers_mut_for_test(
+        &mut self,
+    ) -> &mut crate::sim::vision::SightRefreshTimers {
+        &mut self.sight_refresh_timers
+    }
+
+    pub fn ai_sell_repair_for_test(&self) -> &crate::sim::production::AiSellRepair {
+        &self.ai_sell_repair
+    }
+
+    pub fn weapon_burst_for_test(&self) -> &crate::sim::combat::burst::WeaponBurst {
+        &self.weapon_burst
+    }
+
+    pub fn weapon_burst_mut_for_test(&mut self) -> &mut crate::sim::combat::burst::WeaponBurst {
+        &mut self.weapon_burst
+    }
+
+    pub fn sight_for_test(&self) -> &crate::sim::vision::SightFacts {
+        &self.sight
+    }
+
+    pub fn sight_mut_for_test(&mut self) -> &mut crate::sim::vision::SightFacts {
+        &mut self.sight
     }
 }

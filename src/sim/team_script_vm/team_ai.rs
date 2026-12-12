@@ -65,15 +65,15 @@ const RELAXED_STRAY_ACTIONS: [i32; 2] = [0x35, 0x36];
 /// ([`Simulation::team_update_period`]).
 const TEAM_UPDATE_PERIOD: u32 = 4;
 
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 #[path = "guard_slower_tests.rs"]
 mod guard_slower_tests;
 
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 #[path = "retreat_tests.rs"]
 mod retreat_tests;
 
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 #[path = "cadence_tests.rs"]
 mod cadence_tests;
 
@@ -139,7 +139,7 @@ pub(super) fn center_sample(
 pub(super) fn center_of(
     samples: impl IntoIterator<Item = CenterSample>,
     focus: Option<[i32; 2]>,
-    ares: bool,
+    wide: bool,
     vera_only_map: bool,
 ) -> Option<([i32; 2], Option<u64>)> {
     let mut sum = [0i32; 2];
@@ -159,7 +159,7 @@ pub(super) fn center_of(
             crate::util::native_coord::squared_xy_distance_for_map(
                 sample.xy,
                 focus,
-                ares,
+                wide,
                 vera_only_map,
             )
         });
@@ -1282,7 +1282,7 @@ pub(super) fn compute_team_center_readonly(
     match center_of(
         samples,
         focus,
-        rules.ares(),
+        rules.squares_distance_wide(),
         session.map_exceeds_original_size(),
     ) {
         None => (None, None),
@@ -1778,7 +1778,7 @@ impl crate::sim::team_script_vm::TeamScriptVm {
     }
 }
 
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 mod tests {
     use crate::sim::team_script_vm::passes::TeamRosterVm;
     use super::TeamTarget;
@@ -1790,6 +1790,7 @@ mod tests {
     #[test]
     fn an_aircraft_member_refuses_a_shrouded_centre() {
         let (mut sim, rules, _registry) = crate::sim::world::entry_test_fixture::fixture();
+        crate::sim::team_script_vm::attach(&mut sim);
         let hornet = sim
             .spawn_object("HORNET", "Americans", 17, 15, 0, &rules)
             .expect("aircraft");

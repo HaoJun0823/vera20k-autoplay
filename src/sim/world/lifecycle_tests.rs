@@ -25,7 +25,9 @@ use crate::sim::projectile::{
     ProjectileSpawn, ProjectileTarget, ProjectileTrajectory, ProjectileVelocity,
     ProjectileVisualState, TargetExpiryPolicy, cell_target_coord,
 };
-use crate::sim::snapshot::{GameSnapshot, SnapshotRestoreError};
+#[cfg(test)]
+use crate::sim::snapshot::GameSnapshot;
+use crate::sim::snapshot_restore::SnapshotRestoreError;
 use crate::sim::terrain_object::{TerrainObjectLifecycle, TerrainObjectState};
 use crate::sim::wave::{Wave, WaveRecordedCell};
 use crate::util::fixed_math::SimFixed;
@@ -45,16 +47,27 @@ use crate::sim::world::sim_construction::intern_rule_type_ids;
 use crate::sim::world::sim_construction::resolve_type_handles;
 use crate::sim::world::sim_object_admission::admit_projectile;
 
+#[cfg(all(test, tests_sim_world_c_o))]
 mod authority_order_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod base_reservation_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod detach_and_ownership_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod display_and_layers_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod pointer_expiry_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod projectile_logic_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod raw_occupation_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod reveal_placement_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod score_stats_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod teardown_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod wave_tests;
 
 pub(super) fn insert_entity(sim: &mut Simulation, stable_id: u64, category: EntityCategory) {
@@ -290,6 +303,7 @@ fn insert_anim(sim: &mut Simulation, stable_id: u64, inactive: bool) {
             constructor_reverse: false,
             inactive,
             paused: false,
+            is_veins: false,
             temporal_paused: false,
         },
     );
@@ -341,8 +355,7 @@ pub(super) fn gsi_05_02_projectile(source_id: u64, fuse_frames: Option<u16>) -> 
 /// aircraft's PointerExpired repair loses the missile's target instead of
 /// substituting the pad's ground cell — native's low-flying repair flew the
 /// shot into the airbase.
-#[test]
-fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
+fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad_with(npatch: bool, fix: bool) {
     let mut rules =
         crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
             "[AircraftTypes]\n0=HORV\n[HORV]\nStrength=200\n\n\
@@ -350,7 +363,8 @@ fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
          [Warheads]\n0=AP\n[AP]\nVersus=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
         ))
         .unwrap();
-    rules.set_npatch_for_test(true);
+    rules.set_npatch_for_test(npatch);
+    rules.general.fix_original_bugs = fix;
     let mut sim = Simulation::new();
     crate::sim::arena_fixture::flat_arena(&mut sim, &rules);
     intern_rule_type_ids(&mut sim.interner, &rules);
@@ -400,6 +414,19 @@ fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
         ProjectileTarget::None,
         "the missile loses its target instead of the pad cell"
     );
+}
+
+#[cfg(tests_sim_world_c_o)]
+#[test]
+fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
+    npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad_with(true, false);
+}
+
+/// Fix Original Gameplay Bugs plays the same fix without NPatch.
+#[cfg(tests_sim_world_c_o)]
+#[test]
+fn fix_original_bugs_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
+    npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad_with(false, true);
 }
 
 #[cfg(any(test, feature = "test-support"))]

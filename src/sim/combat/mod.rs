@@ -29,7 +29,9 @@ mod airburst;
 mod ares_warhead_effects;
 mod attack_target;
 pub(crate) mod base_defense_response;
-pub mod burst;
+pub use vera20k_sim_world::sim::combat::burst;
+#[cfg(all(test, tests_sim_combat_a_c))]
+mod burst_tests;
 pub mod cell_spread;
 pub mod combat_aoe;
 pub(crate) mod combat_targeting;
@@ -52,14 +54,13 @@ mod fire_plan;
 pub mod gattling;
 pub(crate) mod greatest_threat;
 pub mod in_range;
-pub(crate) mod inviso_scatter;
+pub(crate) use vera20k_sim_world::sim::combat::inviso_scatter;
 pub mod laser;
 pub mod line_of_fire;
 mod object_health;
 pub(crate) mod parallel_bullets;
 pub(crate) mod parallel_fire;
 pub(crate) mod parasite;
-#[cfg(feature = "phobos")]
 mod phobos_airburst;
 mod projectile_delivery;
 pub mod radiation_beam;
@@ -67,11 +68,11 @@ pub(crate) mod railgun;
 mod receiver_call;
 mod receiver_health;
 mod record_kill;
-pub(crate) mod rof;
+pub(crate) use vera20k_sim_world::sim::combat::rof;
 mod shrapnel;
 pub mod smudge_dispatch;
 mod techno_death;
-mod threat_mask;
+use vera20k_sim_world::sim::combat::threat_mask;
 pub use threat_mask::quarry_mask;
 mod threat_posed;
 pub(crate) mod threat_range;
@@ -121,6 +122,8 @@ mod garrison_oracle_tests;
 mod homing_shipyard_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod kratos_warhead_money_tests;
+#[cfg(all(test, tests_sim_combat_d_z))]
+mod phobos_turret_recoil_tests;
 // Phobos `ROF.RandomDelay` (`0x006FD0B5`) redraws the full-rearm jitter, so
 // this stock golden only holds without the capability.
 #[cfg(all(test, tests_sim_combat_d_z, not(feature = "phobos")))]
@@ -155,7 +158,10 @@ mod walk_attack_tests;
 
 pub use attack_target::object_distance_to;
 pub use attack_target::{TarCom, TargetKind};
-pub(crate) use attack_target::{resolve_target_coords, resolved_target_coords, target_present};
+pub(crate) use attack_target::{
+    resolve_target_coords, resolved_target_coords, target_cell_target_coord, target_present,
+    target_projectile_target,
+};
 pub(crate) use combat_targeting::build_attacker_snapshot;
 pub(crate) use detonation_anim::projectile_impact_cell;
 pub(crate) use effects::DeathEffects;
@@ -447,6 +453,104 @@ pub(crate) fn health_in_threshold(health: i32, strength: i32, above: f64, below:
     } else {
         ratio >= above
     }) && ratio <= below
+}
+
+/// Phobos `EnumFunctions::CanTargetVeterancy` (`EnumFunctions.cpp:18`): the
+/// target's rank must be in the mask; `All` short-circuits.
+pub(crate) fn affected_veterancy_allows(
+    flags: crate::rules::phobos_airburst::AffectedVeterancy,
+    rank: crate::sim::combat::veterancy::VeterancyRank,
+) -> bool {
+    use crate::rules::phobos_airburst::AffectedVeterancy;
+    if flags == AffectedVeterancy::ALL {
+        return true;
+    }
+    let bit = match rank {
+        crate::sim::combat::veterancy::VeterancyRank::Elite => AffectedVeterancy::ELITE,
+        crate::sim::combat::veterancy::VeterancyRank::Veteran => AffectedVeterancy::VETERAN,
+        crate::sim::combat::veterancy::VeterancyRank::Rookie => AffectedVeterancy::ROOKIE,
+    };
+    flags.contains(bit)
+}
+
+/// `WarheadTypeExt::IsHealthInThreshold` (`Ext/WarheadType/Body.cpp:59-65`):
+/// `HealthCheck` is on only for a non-default `AffectsAbovePercent=`/
+/// `AffectsBelowPercent=` pair, and an unset pair leaves every target in.
+pub(crate) fn warhead_health_in_threshold(
+    warhead: &crate::rules::warhead_type::WarheadType,
+    target: &crate::sim::game_entity::GameEntity,
+    object: &crate::rules::object_type::ObjectType,
+) -> bool {
+    !warhead.health_check()
+        || health_in_threshold(
+            target.health.current(),
+            object.strength,
+            warhead.affects_above_percent,
+            warhead.affects_below_percent,
+        )
+}
+
+/// `WarheadTypeExt::IsVeterancyInThreshold` (`Ext/WarheadType/Body.cpp:67-73`).
+pub(crate) fn warhead_veterancy_in_threshold(
+    warhead: &crate::rules::warhead_type::WarheadType,
+    target: &crate::sim::game_entity::GameEntity,
+) -> bool {
+    !warhead.veterancy_check()
+        || affected_veterancy_allows(warhead.affects_veterancy, target.veterancy.rank_kind())
+}
+
+/// `WarheadTypeExt::IsInvokerAllowed` (`Ext/WarheadType/Body.cpp:75-94`): with
+/// `AffectsInvokerOnly=`, a present invoker must be (or, reversed, must not be)
+/// the target; without one the type's `IgnoreInvokerState` or the
+/// `[CombatDamage]` fallback decides.
+pub(crate) fn warhead_invoker_allows(
+    warhead: &crate::rules::warhead_type::WarheadType,
+    target: u64,
+    invoker: Option<u64>,
+    global_ignore_invoker_state: bool,
+) -> bool {
+    if !warhead.affects_invoker_only {
+        return true;
+    }
+    match invoker {
+        Some(invoker) => {
+            let is_target = invoker == target;
+            if warhead.affects_invoker_only_reverse {
+                !is_target
+            } else {
+                is_target
+            }
+        }
+        None => !warhead
+            .affects_invoker_only_ignore_invoker_state
+            .unwrap_or(global_ignore_invoker_state),
+    }
+}
+
+/// `WarheadTypeExt::CanAffectTarget`'s first three gates
+/// (`Ext/WarheadType/Body.cpp:37-51`), in native order.
+pub(crate) fn warhead_triggers_allow(
+    warhead: &crate::rules::warhead_type::WarheadType,
+    target: &crate::sim::game_entity::GameEntity,
+    object: Option<&crate::rules::object_type::ObjectType>,
+    invoker: Option<u64>,
+    global_ignore_invoker_state: bool,
+) -> bool {
+    if warhead.health_check() {
+        let Some(object) = object else {
+            return false;
+        };
+        if !warhead_health_in_threshold(warhead, target, object) {
+            return false;
+        }
+    }
+    warhead_veterancy_in_threshold(warhead, target)
+        && warhead_invoker_allows(
+            warhead,
+            target.stable_id(),
+            invoker,
+            global_ignore_invoker_state,
+        )
 }
 
 /// `EnumFunctions::CanTargetHouse` (`EnumFunctions.cpp:5..16`): `All` always

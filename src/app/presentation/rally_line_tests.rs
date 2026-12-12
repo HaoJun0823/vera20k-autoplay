@@ -444,18 +444,20 @@ fn a_selected_offscreen_factory_draws_its_line_at_the_rally_point_on_a_lent_fram
     let mut row = rally_native()["producer_cases"][0].clone();
     row["input"]["target_cell"] = serde_json::json!([100, 20]);
     let (sim, rules) = simulation_fixture(&row);
-    let mut host = SimHost::default();
+    let mut host = SimHost::without_drivers_for_test();
+    let mut cache = crate::app::presentation::frame_cache::PresentationFrameCache::default();
     host.install(Some(SimRuntime {
         simulation: sim,
         resources: SimResources::new(rules).into(),
     }));
-    assert!(host.lend(Box::new(|_| Box::new(()))));
+    let prep = cache.prepare_lend(&mut host);
+    assert!(host.lend_prepared(Box::new(|_| Box::new(())), prep));
     let runtime = host.presentation().unwrap();
-    let frame = host.frame().unwrap();
+    let frame = cache.frame(&host).unwrap();
     let draw = |camera| {
         build_factory_rally_line_strokes(
             Some(&runtime.simulation),
-            Some(frame),
+            Some(&frame),
             Some(&runtime.resources.rules),
             &[10],
             &HouseColorMap::new(),

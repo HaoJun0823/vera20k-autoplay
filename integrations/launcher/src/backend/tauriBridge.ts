@@ -108,7 +108,7 @@ export interface LauncherConfig {
   ra2Dir: string | null;
   playerName: string;
   avatarId?: string;
-  uiLang: UiLang;
+  uiLang?: UiLang | string | null;
   translateLang: string;
   activeMod: string | null;
   customMapsDir: string | null;
@@ -185,9 +185,13 @@ export interface LauncherUpdateInfo {
   latestVersion: string | null;
   latestTag: string | null;
   updateAvailable: boolean;
+  verified?: boolean;
+  verificationStatus?: 'verified' | 'github' | 'manual' | 'new_key' | 'none' | 'unavailable' | string;
   notes: string[];
   assetName: string | null;
   assetUrl: string | null;
+  installerSha256?: string | null;
+  installerSize?: number | null;
   releasePageUrl: string;
   publishedAt: string | null;
   error: string | null;
@@ -201,6 +205,7 @@ export interface UpdateCheckResult {
 }
 
 export interface InstallerDownloadProgress {
+  target?: 'engine' | 'launcher' | string;
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
@@ -214,6 +219,11 @@ export interface InstallerDownloadResult {
   sha256: string;
   sizeBytes: number;
   reusedCached: boolean;
+}
+
+export interface InstallApplyResult {
+  mode: 'installed' | 'restarting' | 'launched_installer' | string;
+  installedBin: string | null;
 }
 
 export interface RetailArchiveStatus {
@@ -247,12 +257,45 @@ export interface DiagnosticsExportResult {
   sizeBytes: number;
 }
 
+export interface BuildIdentity {
+  package_version: string;
+  network_build: string;
+  phobos: boolean;
+  npatch: boolean;
+  verax: boolean;
+  target: string;
+  commit?: string | null;
+}
+
+export interface VeraVersionReport {
+  version: string;
+  build_identity?: BuildIdentity;
+  [key: string]: unknown;
+}
+
 export interface ProbeCountry {
   index: number;
   name: string;
   label: string;
-  side: number;
+  side: number | null;
   selectable: boolean;
+}
+
+export interface ProbeMapInfo {
+  file?: string | null;
+  name?: string | null;
+  byte_length?: number | null;
+  digest?: string | null;
+  source_sha256?: string | null;
+  effective_digest?: string | null;
+  max_start_waypoints?: number | null;
+  [key: string]: unknown;
+}
+
+export interface ProbeRoomAgreement {
+  rules_digest: string;
+  official_rules_version: string;
+  official_rules_digest: string;
 }
 
 export interface ProbeColor {
@@ -282,6 +325,7 @@ export interface ProbeGameMode {
   id: number;
   name?: string | null;
   rules_digest: string;
+  offline_rules_digest?: string;
   rules_parts?: RulesParts;
 }
 
@@ -302,25 +346,24 @@ export interface ProbeCampaign {
 
 export interface ProbeResult {
   version: string;
-  build_identity?: {
-    package_version: string;
-    network_build: string;
-    phobos: boolean;
-    npatch: boolean;
-    verax: boolean;
-    target: string;
-    commit?: string | null;
-  };
+  build_identity?: BuildIdentity;
   rules_digest: string;
   rules_parts?: RulesParts;
   game_modes?: ProbeGameMode[];
+  map?: ProbeMapInfo | null;
   countries?: ProbeCountry[];
   colors?: ProbeColor[];
+  max_start_waypoints?: number | null;
   campaigns?: ProbeCampaign[];
   quick_match_maps?: { file: string; name: string }[];
   generate_map?: boolean;
   max_offline_houses?: number;
   shared_starts?: boolean;
+  cooperative_shared_starts?: boolean;
+  spectators_alone?: boolean;
+  house_bots?: boolean;
+  bots?: { file: string; sha256: string }[];
+  room?: ProbeRoomAgreement;
   [key: string]: unknown;
 }
 
@@ -555,8 +598,8 @@ export async function detectInstall(
   });
 }
 
-export async function queryVeraVersion(veraBin: string): Promise<Record<string, unknown>> {
-  return invoke<Record<string, unknown>>('vera_version', { veraBin });
+export async function queryVeraVersion(veraBin: string): Promise<VeraVersionReport> {
+  return invoke<VeraVersionReport>('vera_version', { veraBin });
 }
 
 export async function runVeraProbe(
@@ -1236,8 +1279,26 @@ export async function downloadRoomMap(
   });
 }
 
-export async function resumeLobbyMatch(matchId: string): Promise<Record<string, unknown>> {
-  return invoke<Record<string, unknown>>('lobby_resume_match', { matchId });
+export interface RelayGrant {
+  address?: string;
+  ticket?: string;
+  packet_key?: string;
+  payload_key?: string;
+  ordering_certificate?: string;
+  federation?: string;
+  source_index?: number;
+  [key: string]: unknown;
+}
+
+export interface MatchResumeResponse {
+  match_id: string;
+  cursor: number;
+  relay: RelayGrant;
+  [key: string]: unknown;
+}
+
+export async function resumeLobbyMatch(matchId: string): Promise<MatchResumeResponse> {
+  return invoke<MatchResumeResponse>('lobby_resume_match', { matchId });
 }
 
 export async function launchOnlineMatch(
@@ -1425,9 +1486,29 @@ export async function downloadEngineInstaller(): Promise<InstallerDownloadResult
   return invoke<InstallerDownloadResult>('download_engine_installer');
 }
 
+export async function downloadLauncherInstaller(): Promise<InstallerDownloadResult> {
+  return invoke<InstallerDownloadResult>('download_launcher_installer');
+}
+
 export async function cancelEngineDownload(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('cancel_engine_download');
+}
+
+export async function installEngineInstaller(
+  path: string,
+  veraBin: string | null,
+  ra2Dir: string | null
+): Promise<InstallApplyResult> {
+  return invoke<InstallApplyResult>('install_engine_installer', {
+    path,
+    veraBin,
+    ra2Dir,
+  });
+}
+
+export async function installLauncherInstaller(path: string): Promise<InstallApplyResult> {
+  return invoke<InstallApplyResult>('install_launcher_installer', { path });
 }
 
 export async function openDownloadedInstaller(path: string): Promise<void> {

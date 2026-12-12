@@ -100,7 +100,6 @@ fn production_scenario_mode_reads_stay_behind_admission() {
     const COMPLETED_CHAINS: &[&str] = &[
         "sim/ai_base_building.rs",
         "sim/ai_base_site.rs",
-        "sim/ai_team_creation.rs",
         "sim/ares_tiberium_storage.rs",
         "sim/base_plan.rs",
         "sim/combat/base_defense_response/admission.rs",
@@ -120,6 +119,7 @@ fn production_scenario_mode_reads_stay_behind_admission() {
         "sim/production/production_repair.rs",
         "sim/production/production_sell.rs",
         "sim/team_script_vm/actions.rs",
+        "sim/team_script_vm/ai_team_creation.rs",
         "sim/team_script_vm/membership.rs",
         "sim/team_script_vm/reinforcements.rs",
         "sim/world/aircraft_fire_location.rs",
@@ -653,6 +653,9 @@ fn engine_per_client_reads_have_pinned_callers() {
                 ("sim/house_diplomacy.rs", 1),
                 ("sim/miner/ore_scan.rs", 1),
                 ("sim/production/factory_lifecycle.rs", 4),
+                // The per-factory QUEUE's local begin notice, as the stock
+                // PRODUCE's (`enqueue_selected`): sidebar feedback only.
+                ("sim/production/per_factory.rs", 1),
                 ("sim/production/production_placement.rs", 4),
                 ("sim/production/production_tech.rs", 1),
                 ("sim/scenario_bootstrap.rs", 3),
@@ -718,9 +721,6 @@ fn engine_per_client_reads_have_pinned_callers() {
         (
             "observer_houses",
             &[
-                // Launch marks each observer House MultiplayPassive; every peer
-                // holds the same observer list from the room and reads it here.
-                ("sim/scenario_bootstrap/launch_houses.rs", 1),
                 ("sim/scenario_session.rs", 1),
                 ("sim/snapshot/simulation_restore.rs", 1),
                 // `only_ai_play` asks offline whether the match seats an
@@ -731,6 +731,8 @@ fn engine_per_client_reads_have_pinned_callers() {
         (
             "is_observer_house",
             &[
+                // Offline trainer refuses a local observer, as skirmish_cheats does.
+                ("sim/cheats.rs", 1),
                 // A client module's message from an observer is dropped;
                 // each peer holds the same observer list from the room.
                 ("sim/ext_modules/messages.rs", 1),
@@ -741,9 +743,16 @@ fn engine_per_client_reads_have_pinned_callers() {
                 // IsTimerVisible's observer case, as for `current_house`.
                 ("sim/superweapon/ares_presentation.rs", 1),
                 ("sim/superweapon/mod.rs", 1),
+                // Telemetry reports mark seated observers passive so dashboard
+                // tables exclude them from combatant party rows.
+                ("sim/telemetry.rs", 1),
                 // The third is `only_ai_play`: it asks of every House,
                 // and each peer holds the same observer list from the room.
                 ("sim/world/house_defeat.rs", 3),
+                // LAN AI-only observer matches keep their seated observer host
+                // eligible as network timing publisher after frame-1 defeat;
+                // every peer shares the same observer list from room launch.
+                ("sim/world/network_commands.rs", 1),
             ],
         ),
         (
@@ -1619,7 +1628,7 @@ const MAX_PASS_OWNERS: usize = 24;
 /// data what it wants done to what it does not own, and that owner applies it
 /// afterwards), callback given its owners or pin narrowed takes functions off
 /// this count, which only falls.
-const KNOT_COUNT: usize = 465;
+const KNOT_COUNT: usize = 459;
 /// Cold, low-frequency exclusive `&mut Simulation` world orchestrator functions
 /// reached in the object-pass knot under `COLD_WORLD_ORCHESTRATORS`. Ratcheted
 /// alongside [`KNOT_COUNT`] so neither hot nor cold knots can grow silently.
@@ -2324,6 +2333,9 @@ fn object_pass_functions_take_the_owners_they_use() {
     const MODULE_HOST: &str = "the attached `vera20k-sim-ext` driver runs the module's handler, \
                                whose `vera:sim` host imports may read and write any owner of the \
                                world (docs/en/wasm-modules)";
+    const TEAM_SCRIPTS: &str = "the attached team scripts bring a trigger's reinforcement team: \
+                                they build its members, place or chronoshift them and start \
+                                its script, across the world's owners";
     const WHOLE: &[(&str, &str)] = &[
         (
             "sim/ext_state/mod.rs:Simulation::apply_module_offer",
@@ -2333,6 +2345,10 @@ fn object_pass_functions_take_the_owners_they_use() {
         (
             "sim/ext_state/mod.rs:Simulation::raise_module_event",
             MODULE_HOST,
+        ),
+        (
+            "sim/world/team_entries.rs:Simulation::team_reinforcements",
+            TEAM_SCRIPTS,
         ),
     ];
     // Functions that hand the world to code the scan cannot follow, where that
@@ -2948,6 +2964,12 @@ fn composition_root_slots_are_owner_types() {
             "DamageFires' fields are private to the `sim::anim_class` module, whose parts are \
              separate files: `pub(super)` reaches only that module",
         ),
+        (
+            "GameEntity",
+            "keep_target_on_move",
+            "a per-entity latch written by the Move hook and the Unit AI range check; it asks \
+             only the type's KeepTargetOnMove rule, and a save without it reads false",
+        ),
     ];
     let src_root = src_root();
     let files = source_files(&src_root);
@@ -3081,7 +3103,7 @@ fn owner_type_verdict(
 /// the trait through the world's own entries.
 #[test]
 fn team_script_vm_handle_stays_with_the_team_scripts() {
-    const TEAM_SCRIPTS: &[&str] = &["sim/team_script_vm/", "sim/ai_team_creation.rs"];
+    const TEAM_SCRIPTS: &[&str] = &["sim/team_script_vm/"];
     let (own, outside): (Vec<_>, Vec<_>) = production_files_in(&[""])
         .into_iter()
         .filter(|(_, code)| {
@@ -3429,6 +3451,7 @@ fn mutable_handouts_and_setters_are_owner_operations() {
         ("sim/cell_map.rs", "get_or_insert_with", CELL_MAP),
         ("sim/cell_map.rs", "values_mut", CELL_MAP),
         ("sim/combat/laser.rs", "create", LASER),
+        ("sim/combat/laser.rs", "create_with_options", LASER),
         ("sim/combat/laser.rs", "construct", LASER),
         (
             "sim/pathfinding/zone_hierarchy.rs",
@@ -3538,6 +3561,18 @@ fn mutable_handouts_and_setters_are_owner_operations() {
         ),
         (
             "rules/personal_rules.rs",
+            "set_fix_original_bugs",
+            "VERA's own switch with no native member: the skirmish Game Options' Fix Original \
+             Gameplay Bugs box, which the app passes in for the rules the next scenario reads",
+        ),
+        (
+            "rules/personal_rules.rs",
+            "set_per_factory_queues",
+            "VERA's own switch with no native member: the Experimental page's per-factory \
+             queues box, which the app passes in for the rules the next scenario reads",
+        ),
+        (
+            "rules/personal_rules.rs",
             "set_wasm_budget",
             "VERA's own switch with no native member: VERA.INI's [VERA] WasmBudget=, which the \
              app passes in for the Wasm module budget the next scenario reads",
@@ -3604,17 +3639,17 @@ fn mutable_handouts_and_setters_are_owner_operations() {
             "Ares writes the +0x691 seek latch with its scan's answer (0x10046A8B/0x10046ACC)",
         ),
         (
-            "sim/combat/base_defense_response.rs",
+            "sim/combat/state.rs",
             "set_team_recruitable",
             "TeamClass::Add_Member stores AreTeamMembersRecruitable into +0x422 (0x006EA500)",
         ),
         (
-            "sim/combat/base_defense_response.rs",
+            "sim/combat/state.rs",
             "set_archive_target",
             "TechnoClass::Set_ArchiveTarget (0x0070C610)",
         ),
         (
-            "sim/combat/object_health.rs",
+            "sim/combat/health_state.rs",
             "set",
             "the native +0x6C stores outside ReceiveDamage listed on Health::set, \
              such as a crash's kill (0x004DEC72) and a parasite's death (0x0062A46A)",
@@ -3704,28 +3739,28 @@ fn mutable_handouts_and_setters_are_owner_operations() {
             "Horizontal_Step's height target (0x004CF3F6, 0x004CF4B6, 0x004CF4CF)",
         ),
         (
-            "sim/movement/hover.rs",
+            "sim/movement/hover_state.rs",
             "set_head",
             "Hover's path head, stored by ProcessMovement when it accepts a tunnel exit (0x005150EE)",
         ),
         (
-            "sim/movement/teleport_movement.rs",
+            "sim/movement/teleport_state.rs",
             "set_pending_state",
             "Techno+280, published by the reinforcement (0x0065F29F)",
         ),
         (
-            "sim/movement/teleport_movement.rs",
+            "sim/movement/teleport_state.rs",
             "set_state",
             "teleport +0x38, stored by the Process's warp states and TimerCheck \
              (0x007197CC..0x00719BF0)",
         ),
         (
-            "sim/movement/teleport_movement.rs",
+            "sim/movement/teleport_state.rs",
             "set_destination",
             "Techno+0x288, moved by the Process's blocked-landing search",
         ),
         (
-            "sim/movement/teleport_movement.rs",
+            "sim/movement/teleport_state.rs",
             "set_warping_in",
             "Techno+0x271, cleared by TimerCheck's expiry and state 7",
         ),

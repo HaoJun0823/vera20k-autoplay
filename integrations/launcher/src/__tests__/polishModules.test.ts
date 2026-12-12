@@ -12,6 +12,7 @@ import {
   getCampaignFactionStyle,
   getMissionFlavor,
   loadCampaignMedals,
+  normalizeProbeCampaigns,
   renderCampaignMedalBadgeHtml,
   resolveLocalizedMissionBriefing,
   resolveLocalizedMissionName,
@@ -31,6 +32,7 @@ import {
   uiLangFlagCode,
 } from '../features/flags';
 import { CHAT_TRANSLATION_LANGUAGES } from '../features/rmgAndChat';
+import { I18N, UI_LANG_OPTIONS } from '../i18n/translations';
 import type { EngineExitEvent, LocalMapEntry, OnlineCatalogMap, ProbeCampaign } from '../backend/tauriBridge';
 
 const sampleLocal: LocalMapEntry = {
@@ -186,19 +188,47 @@ describe('campaignMeta', () => {
     expect(detectCampaignFaction('YUR1', 'YUR01UMD.MAP')).toBe('yuri');
 
     expect(getCampaignFactionStyle('soviet').badgeEn).toBe('SOVIET CAMPAIGN');
+    expect(getCampaignFactionStyle('soviet').bannerArt).toBe('/assets/campaign/factions/soviet.webp');
     expect(getCampaignFactionStyle('allied').crestSvg).toContain('<svg');
+    expect(getCampaignFactionStyle('allied').bannerArt).toBe('/assets/campaign/factions/allied.webp');
+    expect(getCampaignFactionStyle('yuri').bannerArt).toBe('/assets/campaign/factions/yuri.webp');
+    expect(getCampaignFactionStyle('neutral').bannerArt).toBe('/assets/campaign/factions/neutral.webp');
 
     const egypt = getMissionFlavor('ALL04DMD.MAP');
     expect(egypt.locationEn).toContain('Egypt');
     expect(egypt.theater).toBe('Desert');
+    expect(egypt.art).toBe('/assets/campaign/theaters/desert.webp');
     expect(egypt.briefingEn.length).toBeGreaterThan(20);
 
     // Real retail YR Soviet Mission 2 is SOV02SMD.MAP (Snow / Black Forest)
     const dejaVu = getMissionFlavor('SOV02SMD.MAP');
     expect(dejaVu.locationEn).toContain('Black Forest');
     expect(dejaVu.theater).toBe('Snow');
-    expect(dejaVu.art).toBe('/assets/maps/snow.webp');
+    expect(dejaVu.art).toBe('/assets/campaign/missions/sov02smd.webp');
     expect(dejaVu.briefingZh.length).toBeGreaterThan(10);
+
+    const moon = getMissionFlavor('SOV06LMD.MAP');
+    expect(moon.theater).toBe('Lunar');
+    expect(moon.art).toBe('/assets/campaign/theaters/lunar.webp');
+
+    const transylvania = getMissionFlavor('SOV07TMD.MAP');
+    expect(transylvania.theater).toBe('Temperate');
+    expect(transylvania.art).toBe('/assets/campaign/missions/sov07tmd.webp');
+
+    const sydney = getMissionFlavor('ALL05UMD.MAP');
+    expect(sydney.theater).toBe('Urban');
+    expect(sydney.art).toBe('/assets/campaign/missions/all05umd.webp');
+
+    const seattle = getMissionFlavor('ALL03UMD.MAP');
+    expect(seattle.theater).toBe('Urban');
+    expect(seattle.art).toBe('/assets/campaign/missions/all03umd.webp');
+
+    // All 14 retail campaign missions resolve to unique artwork
+    const retailMissionArts = [
+      'ALL01UMD', 'ALL02UMD', 'ALL03UMD', 'ALL04DMD', 'ALL05UMD', 'ALL06UMD', 'ALL07SMD',
+      'SOV01UMD', 'SOV02SMD', 'SOV03UMD', 'SOV04DMD', 'SOV05UMD', 'SOV06LMD', 'SOV07TMD',
+    ].map((id) => getMissionFlavor(`${id}.MAP`).art);
+    expect(new Set(retailMissionArts).size).toBe(14);
 
     // Directory-prefixed mod scenarios still resolve cleanly
     const prefixed = getMissionFlavor('campaigns/mod/ALL04DMD.MAP');
@@ -206,19 +236,127 @@ describe('campaignMeta', () => {
 
     const unknownSnow = getMissionFlavor('campaigns/custom/CUS01SMD.MAP');
     expect(unknownSnow.theater).toBe('Snow');
+    expect(unknownSnow.art).toBe('/assets/campaign/theaters/snow.webp');
 
-    // Non-retail mod scenario filenames do not fabricate fake theater labels
-    const modScenario = getMissionFlavor('MO_A08.MAP');
+    // Non-retail mod scenario filenames do not fabricate fake theater labels and inherit faction banner fallback
+    const foehnStyle = getCampaignFactionStyle('foehn');
+    const modScenario = getMissionFlavor('MO_A08.MAP', foehnStyle.fallbackArt);
     expect(modScenario.isKnownRetail).toBe(false);
     expect(modScenario.theater).toBeNull();
     expect(modScenario.locationEn).toBe('');
+    expect(modScenario.art).toBe('/assets/campaign/factions/foehn.webp');
 
     expect(detectCampaignFaction('FOE01', 'FOE01.MAP', 'Foehn 01')).toBe('foehn');
     expect(detectCampaignFaction('EPS01', 'EPS01.MAP', 'Epsilon 01')).toBe('epsilon');
     expect(detectCampaignFaction('Challenges', undefined, 'Challenges')).toBe('neutral');
     expect(detectCampaignFaction('SOVEREIGN', 'VALLEY.MAP', 'Fall of Wall')).toBe('neutral');
-    expect(getCampaignFactionStyle('foehn').badgeEn).toBe('FOEHN CAMPAIGN');
+    expect(foehnStyle.badgeEn).toBe('FOEHN CAMPAIGN');
+    expect(foehnStyle.bannerArt).toBe('/assets/campaign/factions/foehn.webp');
     expect(getCampaignFactionStyle('epsilon').badgeEn).toBe('EPSILON CAMPAIGN');
+    expect(getCampaignFactionStyle('epsilon').bannerArt).toBe('/assets/campaign/factions/epsilon.webp');
+  });
+
+  it('repairs truncated retail SOV1/ALL1 probe chains from probed debug_only follow-ups without touching mods', () => {
+    const truncatedRetail: ProbeCampaign[] = [
+      {
+        id: 'ALL1',
+        scenario: 'ALL01UMD.MAP',
+        name: 'Operation: Time Lapse',
+        debug_only: false,
+        missions: [
+          { scenario: 'ALL01UMD.MAP', name: 'Operation: Time Lapse', briefing: 'Allied 1' },
+          { scenario: 'ALL02UMD.MAP', name: 'Operation: Hollywood and Vain', briefing: 'Allied 2' },
+        ],
+      },
+      {
+        id: 'SOV1',
+        scenario: 'SOV01UMD.MAP',
+        name: 'Operation: Time Shift',
+        debug_only: false,
+        missions: [{ scenario: 'SOV01UMD.MAP', name: 'Operation: Time Shift', briefing: 'Soviet 1' }],
+      },
+      {
+        id: 'SOV02',
+        scenario: 'SOV02SMD.MAP',
+        name: 'Operation: Deja Vu',
+        debug_only: true,
+        missions: [
+          { scenario: 'SOV02SMD.MAP', name: 'Operation: Deja Vu', briefing: 'Soviet 2' },
+          { scenario: 'SOV03UMD.MAP', name: 'Operation: Brain Wash', briefing: 'Soviet 3' },
+        ],
+      },
+      {
+        id: 'SOV04',
+        scenario: 'SOV04DMD.MAP',
+        name: 'Operation: Romanov on the Run',
+        debug_only: true,
+        missions: [
+          { scenario: 'SOV04DMD.MAP', name: 'Operation: Romanov on the Run', briefing: 'Soviet 4' },
+          { scenario: 'SOV05UMD.MAP', name: 'Operation: Escape Velocity', briefing: 'Soviet 5' },
+          { scenario: 'SOV06LMD.MAP', name: 'Operation: To The Moon', briefing: 'Soviet 6' },
+          { scenario: 'SOV07TMD.MAP', name: 'Operation: Head Games', briefing: 'Soviet 7' },
+        ],
+      },
+    ];
+
+    const normalized = normalizeProbeCampaigns(truncatedRetail);
+    expect(normalized.map((c) => c.id)).toEqual(['ALL1', 'SOV1']);
+    expect(normalized[0].missions?.map((m) => m.scenario)).toEqual(['ALL01UMD.MAP', 'ALL02UMD.MAP']);
+    expect(normalized[1].missions?.map((m) => m.scenario)).toEqual([
+      'SOV01UMD.MAP',
+      'SOV02SMD.MAP',
+      'SOV03UMD.MAP',
+      'SOV04DMD.MAP',
+      'SOV05UMD.MAP',
+      'SOV06LMD.MAP',
+      'SOV07TMD.MAP',
+    ]);
+    expect(normalized[1].missions?.[5].briefing).toBe('Soviet 6');
+
+    // BATTLEMD.INI mod reusing [ALL1]/[SOV1] with custom scenarios must NOT pull in inherited retail debug entries,
+    // and debug_only ALL01/SOV01 entries must never be merged.
+    const modWithInheritedRetailDebug: ProbeCampaign[] = [
+      {
+        id: 'SOV1',
+        scenario: 'MOD_S01.MAP',
+        name: 'Mod Soviet 01',
+        debug_only: false,
+        missions: [{ scenario: 'MOD_S01.MAP', name: 'Mod Soviet 01', briefing: 'Custom mod' }],
+      },
+      {
+        id: 'SOV01',
+        scenario: 'SOV01DEBUG.MAP',
+        name: 'Debug 01',
+        debug_only: true,
+        missions: [{ scenario: 'SOV01DEBUG.MAP', name: 'Debug 01', briefing: '' }],
+      },
+      {
+        id: 'SOV02',
+        scenario: 'SOV02SMD.MAP',
+        name: 'Operation: Deja Vu',
+        debug_only: true,
+        missions: [{ scenario: 'SOV02SMD.MAP', name: 'Operation: Deja Vu', briefing: 'Retail 2' }],
+      },
+    ];
+    const modNormalized = normalizeProbeCampaigns(modWithInheritedRetailDebug);
+    expect(modNormalized).toHaveLength(1);
+    expect(modNormalized[0].missions?.map((m) => m.scenario)).toEqual(['MOD_S01.MAP']);
+
+    // All-debug_only probe arrays return intact without duplicating merged missions across tabs.
+    const allDebug: ProbeCampaign[] = [
+      { id: 'SOV1', scenario: 'SOV01UMD.MAP', name: 'S1', debug_only: true, missions: [{ scenario: 'SOV01UMD.MAP', name: 'S1', briefing: '' }] },
+      { id: 'SOV02', scenario: 'SOV02SMD.MAP', name: 'S2', debug_only: true, missions: [{ scenario: 'SOV02SMD.MAP', name: 'S2', briefing: '' }] },
+    ];
+    const allDebugNormalized = normalizeProbeCampaigns(allDebug);
+    expect(allDebugNormalized).toHaveLength(2);
+    expect(allDebugNormalized[0].missions?.map((m) => m.scenario)).toEqual(['SOV01UMD.MAP']);
+
+    // Blank camp.scenario with empty missions must not synthesize an empty mission row.
+    const blankLead: ProbeCampaign[] = [
+      { id: 'SOV1', scenario: '   ', name: 'Broken', debug_only: false, missions: [] },
+      { id: 'SOV02', scenario: 'SOV02SMD.MAP', name: 'S2', debug_only: true, missions: [{ scenario: 'SOV02SMD.MAP', name: 'S2', briefing: '' }] },
+    ];
+    expect(normalizeProbeCampaigns(blankLead)[0].missions).toEqual([]);
   });
 
   it('groups flat single-mission mod catalogs (e.g. Mental Omega) into clean faction/track tabs while keeping retail YR intact', () => {
@@ -498,6 +636,28 @@ describe('campaignMeta', () => {
       getMissionFlavor('SOV02SMD.MAP').briefingVi
     );
 
+    // Live localized Latin-script retail briefings for new languages (es/pt-BR/tr/sv) are preserved rather than clobbered with English
+    const esRetailMission = {
+      scenario: 'ALL01UMD.MAP',
+      name: 'Operation: Time Lapse',
+      briefing: 'Yuri está a punto de reactivar su Dominador Psíquico.\n\nObjetivo 1: Captura las plantas de energía.',
+    };
+    expect(resolveLocalizedMissionBriefing(esRetailMission, all01, 'es', 'hint')).toBe(esRetailMission.briefing);
+    expect(resolveLocalizedMissionBriefing(esRetailMission, all01, 'pt-BR', 'hint')).toBe(esRetailMission.briefing);
+    expect(resolveLocalizedMissionBriefing(esRetailMission, all01, 'tr', 'hint')).toBe(esRetailMission.briefing);
+    expect(resolveLocalizedMissionBriefing(esRetailMission, all01, 'sv', 'hint')).toBe(esRetailMission.briefing);
+
+    // Cyrillic, Hangul, and Arabic retail briefings fall back cleanly when the launcher is switched to English or German
+    for (const foreignBriefing of [
+      'Юрий готовит Психический Доминатор.\n\nЗадача 1: Захватите электростанции.',
+      '유리가 사이킥 도미네이터를 가동하려 합니다.\n\n목표 1: 발전소를 점령하세요.',
+      'يوري على وشك تشغيل المسيطر النفسي.\n\nالهدف 1: استولِ على محطات الطاقة.',
+    ]) {
+      const m = { scenario: 'ALL01UMD.MAP', name: 'Operation: Time Lapse', briefing: foreignBriefing };
+      expect(resolveLocalizedMissionBriefing(m, all01, 'en', 'hint')).toBe(all01.briefingEn);
+      expect(resolveLocalizedMissionBriefing(m, all01, 'de', 'hint')).toBe(all01.briefingDe);
+    }
+
     // Missing retail country INI IDs and Yuri's Army alias map to flags
     expect(resolveCountryFlagCode('Africans')).toBe('ly');
     expect(resolveCountryFlagCode('Arabs')).toBe('iq');
@@ -531,6 +691,16 @@ describe('campaignMeta', () => {
 
     // German avatar, audio cue, preset, invite, and preflight localization
     expect(avatarLabel(COMMANDER_AVATARS[1], 'de')).toBe('Chrono-Legionär');
+    expect(COMMANDER_AVATARS.every((a) => a.labelEn && a.labelZh && a.labelDe && a.labelTh && a.labelVi)).toBe(true);
+    const commissar = COMMANDER_AVATARS.find((a) => a.id === 'red-commissar')!;
+    expect(avatarLabel(commissar, 'de')).toBe('Rote Kommissarin');
+    expect(avatarLabel(commissar, 'zh-CN')).toBe('赤色政委');
+    const desolator = COMMANDER_AVATARS.find((a) => a.id === 'desolator')!;
+    expect(avatarLabel(desolator, 'de')).toBe('Verwüster');
+    expect(avatarLabel(desolator, 'zh-CN')).toBe('辐射工兵');
+    const psiAdept = COMMANDER_AVATARS.find((a) => a.id === 'psi-adept')!;
+    expect(avatarLabel(psiAdept, 'de')).toBe('Psi-Adept');
+    expect(avatarLabel(psiAdept, 'zh-CN')).toBe('心灵使徒');
     expect(getAudioCueLabel('matchFound', 'de').label).toContain('Schnelles Spiel');
     expect(Object.values(AUDIO_CUE_SPECS).every((s) => s.labelDe.length > 0 && s.descDe.length > 0)).toBe(true);
     expect(presetLabel(BUILTIN_SKIRMISH_PRESETS[0], 'de')).toBe('Turnier-Standard');
@@ -592,7 +762,7 @@ describe('campaignMeta', () => {
       veraBin: null,
       veraDataDir: null,
       versionStr: null,
-      probeJson: null,
+      rulesDigest: null,
       openModal: (html: string) => {
         postMatchHtml = html;
         const el = document.createElement('div');
@@ -612,13 +782,22 @@ describe('campaignMeta', () => {
     openPostMatchModal(sampleExit, { mode: 'skirmish', mapName: 'Tour of Egypt', modFolder: 'MentalOmega', startedEpochMs: 1700000000000 }, null, postMatchCtx);
     expect(postMatchHtml).toContain('MentalOmega');
 
-    // Inline SVG flags: all 22 codes valid XML with zero id="", localized CSF labels, prototype-key & XSS safe
+    // Inline SVG flags: all 23 codes valid XML with zero id="", localized CSF labels, prototype-key & XSS safe
     expect(uiLangFlagCode('en')).toBe('us');
-    expect(uiLangFlagCode('de')).toBe('de');
     expect(uiLangFlagCode('zh-CN')).toBe('cn');
+    expect(uiLangFlagCode('zh-TW')).toBe('tw');
+    expect(uiLangFlagCode('de')).toBe('de');
+    expect(uiLangFlagCode('es')).toBe('es');
+    expect(uiLangFlagCode('pt-BR')).toBe('br');
+    expect(uiLangFlagCode('ru')).toBe('ru');
+    expect(uiLangFlagCode('ko')).toBe('kr');
+    expect(uiLangFlagCode('ar')).toBe('sa');
     expect(uiLangFlagCode('th')).toBe('th');
     expect(uiLangFlagCode('vi')).toBe('vn');
+    expect(uiLangFlagCode('tr')).toBe('tr');
+    expect(uiLangFlagCode('sv')).toBe('se');
     expect(resolveChatLangFlagCode('en')).toBe('us');
+    expect(resolveChatLangFlagCode('pt-br')).toBe('br');
     expect(resolveChatLangFlagCode('vi')).toBe('vn');
     expect(resolveCountryFlagCode('Great Britain')).toBe('gb');
     const coverFlag = renderFlagSvg('us', { cover: true, className: 'opacity-90' });
@@ -696,6 +875,14 @@ describe('campaignMeta', () => {
       'Nga',
     ]) {
       expect(resolveCountryFlagCode(country), `Country ${country} should map to a flag`).not.toBeNull();
+    }
+    for (const opt of UI_LANG_OPTIONS) {
+      for (const [enKey, locLabel] of Object.entries(I18N[opt.code].countries)) {
+        const expectedFlag = resolveCountryFlagCode(enKey);
+        expect(resolveCountryFlagCode(locLabel), `Country ${opt.code}:${locLabel} should map to ${expectedFlag}`).toBe(
+          expectedFlag
+        );
+      }
     }
     expect(resolveCountryFlagCode('Pacific Front')).toBeNull();
     expect(resolveCountryFlagCode('constructor')).toBeNull();

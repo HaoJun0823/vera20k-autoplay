@@ -35,7 +35,6 @@
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::{ResolvedTerrainGrid, SharedCellDummy};
 use crate::rules::ruleset::RuleSet;
-use crate::sim::world::FirestormHouses;
 use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::entity_store::EntityStore;
 use crate::sim::ext_modules::{ExtModules, module_claims};
@@ -58,6 +57,7 @@ use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::vision::FogState;
 use crate::sim::voxel_anim::VoxelAnimStore;
 use crate::sim::world::DebugTools;
+use crate::sim::world::FirestormHouses;
 use crate::sim::world::TypeTechLevels;
 use crate::util::lookup_hash::LookupMap;
 
@@ -223,6 +223,9 @@ impl TeamPassPrep {
                     }
                 }
                 merged.sort_unstable_by_key(|candidate| candidate.id);
+                // A candidate considered as two of the TaskForce's types is
+                // indexed under both; the live walk yields it once.
+                merged.dedup_by_key(|candidate| candidate.id);
                 merged
             }
         };
@@ -305,7 +308,8 @@ pub(super) fn prepare_team_pass(view: &TeamPrepView<'_>, team_ids: &[u64]) -> Te
                     view.object_placement_scope_depth,
                     view.occupancy,
                     view.raw_occupation,
-                    view.entities, view.slave_managers,
+                    view.entities,
+                    view.slave_managers,
                     view.voxel_anims,
                     view.interner,
                     view.type_tech_levels,
@@ -339,12 +343,20 @@ pub(super) fn prepare_team_pass(view: &TeamPrepView<'_>, team_ids: &[u64]) -> Te
                     continue;
                 };
                 let key = member_type_identity(entity);
-                by_type.entry(key).or_default().push(RecruitCandidate {
+                let candidate = RecruitCandidate {
                     id,
                     xy: position_world_xy(&entity.position),
                     group: entity.object_group(),
                     matches: true,
-                });
+                };
+                by_type.entry(key).or_default().push(candidate);
+                // Phobos `TeamMember.ConsideredAs=`: the same object is
+                // indexed under every TaskForce type it may satisfy. Its own
+                // type stays first, so a lookup by the exact type still finds
+                // it once.
+                for considered in view.teams.definitions().considered_as(key) {
+                    by_type.entry(*considered).or_default().push(candidate);
+                }
             }
             Some(((owner, class), by_type))
         })
@@ -380,14 +392,14 @@ pub(super) fn prepare_team_pass(view: &TeamPrepView<'_>, team_ids: &[u64]) -> Te
     }
 }
 
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 mod tests {
-    use crate::sim::team_script_vm::passes::SimTeamActions;
-    use crate::sim::team_script_vm::passes::SimTeamAi;
-    use crate::sim::team_script_vm::passes::TeamRosterVm;
     use super::*;
     use crate::rules::object_type::ObjectCategory;
     use crate::sim::arena_fixture::{clear_ground_ini, rival_arena};
+    use crate::sim::team_script_vm::passes::SimTeamActions;
+    use crate::sim::team_script_vm::passes::SimTeamAi;
+    use crate::sim::team_script_vm::passes::TeamRosterVm;
     use crate::sim::world::Simulation;
 
     fn team_rules() -> RuleSet {
@@ -408,6 +420,7 @@ mod tests {
     fn recruit_index_groups_types_respects_group_overrides_and_invalidates() {
         let rules = team_rules();
         let mut sim = rival_arena(&rules, 0x91);
+        crate::sim::team_script_vm::attach(&mut sim);
         let m1 = sim
             .spawn_object("MTNK", "Americans", 8, 8, 0, &rules)
             .unwrap();
@@ -558,7 +571,8 @@ mod tests {
     #[test]
     fn empty_team_pass_prep_is_valid_and_detached() {
         let rules = team_rules();
-        let sim = rival_arena(&rules, 0x92);
+        let mut sim = rival_arena(&rules, 0x92);
+        crate::sim::team_script_vm::attach(&mut sim);
         let dummy = sim.effective_shared_cell_dummy();
         let view = TeamPrepView {
             playfield_bounds: sim.playfield_bounds(),
@@ -610,6 +624,7 @@ mod tests {
 
         let rules = team_rules();
         let mut sim = rival_arena(&rules, 0x93);
+        crate::sim::team_script_vm::attach(&mut sim);
         let e1_a = sim
             .spawn_object("E1", "Russians", 16, 16, 0, &rules)
             .unwrap();
@@ -782,6 +797,7 @@ mod tests {
 
         let rules = team_rules();
         let mut sim = rival_arena(&rules, 0x94);
+        crate::sim::team_script_vm::attach(&mut sim);
         let e1_a = sim
             .spawn_object("E1", "Russians", 16, 16, 0, &rules)
             .unwrap();
@@ -987,6 +1003,7 @@ mod tests {
         };
 
         let mut sim = rival_arena(rules, seed);
+        crate::sim::team_script_vm::attach(&mut sim);
         let members: Vec<u64> = (0..count)
             .map(|index| {
                 let (x, y) = (8 + index % 8 * 2, 8 + index / 8 * 2);

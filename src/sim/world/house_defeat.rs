@@ -340,7 +340,7 @@ impl Simulation {
 
     /// The house rung's per-house steps in HouseClass::Array order: each
     /// house's team creation (`0x004F8A00..0x004F8B08`,
-    /// `sim::ai_team_creation`), its defeat gate (see the module doc), its
+    /// `vera20k-sim-teams`), its defeat gate (see the module doc), its
     /// Tags' event-8 raise (`sim::trigger_runtime`), then its strategy tick (`0x004F8FBE..0x004F9032`, `sim::house_strategy`),
     /// VERA AI's no-ore rescan (`sim::miner::no_ore_rescan`, no native) and
     /// production choices (`0x004F9038..0x004F9265`, `sim::ai_base_building`)
@@ -447,7 +447,7 @@ impl Simulation {
             if let Some(power) = self.power_states.get_mut(&owner) {
                 power.clamp_negative_totals();
             }
-            crate::sim::ai_team_creation::update_team_creation(self, rules, owner, frame_effects);
+            self.run_team_creation(owner, rules, frame_effects);
             // Ares 3.0 100247A0 (hook 0x004F8B08), ahead of the player block.
             if rules.ares() {
                 self.ares_degrade_buildings(owner, rules, registry, frame_effects);
@@ -1055,10 +1055,10 @@ fn multiplayer_decision(
         })
         .collect();
     // 0x004FC62C's final human scan checks only Defeated (+0x1F5) before
-    // IsHumanPlayer (+0x1EC) or PlayerControl (+0x1ED), so a living passive
-    // human House counts: VERA's observer keeps a match going while the
-    // person behind it watches. Counted from `alive`, which drops passive
-    // Houses, a watched match ended at the first defeated computer.
+    // IsHumanPlayer (+0x1EC) or PlayerControl (+0x1ED), so any non-observer
+    // living passive human House (such as sim-bench harnesses) still counts.
+    // Seated lobby observers enter MPlayer_Defeated on frame 1; pure AI-only
+    // observer matches are kept running by `only_ai_play` below.
     let living_humans = houses
         .order()
         .iter()

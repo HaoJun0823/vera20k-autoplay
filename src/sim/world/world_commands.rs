@@ -203,7 +203,7 @@ fn trace_wall_sell_zone_repair_step(
 
 /// What [`Simulation::apply_megamission_command`] did with an order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MegaMissionExecution {
+pub(crate) enum MegaMissionExecution {
     /// The actor failed the admission gate: nothing changed.
     ActorRefused,
     /// An object token failed the admission gate: nothing changed, and the
@@ -268,6 +268,17 @@ impl Selection {
 }
 
 impl Simulation {
+    /// VERA `PerFactoryQueues=yes` plays for the houses people control: a
+    /// computer house's order (a Wasm module's, a bot seat's) keeps stock
+    /// production.
+    fn plays_per_factory<'k>(&self, rules: &RuleSet, owner: impl Into<InternKey<'k>>) -> bool {
+        rules.general.per_factory_queues
+            && self
+                .interner
+                .key_id(owner.into())
+                .is_some_and(|owner| super::owner_is_human(&self.session, &self.houses, owner))
+    }
+
     /// Execute4C70E1..4C718A hands the packet selector to the existing House
     /// production owners. Keep it intact until this call; neither the issuing
     /// client's type interner nor its then-current Factory head is authority.
@@ -305,6 +316,38 @@ impl Simulation {
                 type_index: event.type_index,
                 naval: event.naval != 0,
             };
+            // VERA `PerFactoryQueues=yes`: a native production event names
+            // its type for any of the house's factories (ALL), as a
+            // per-factory order with nothing selected does.
+            if self.plays_per_factory(rules, owner)
+                && let Some(object) = selection.object_type(rules)
+            {
+                let type_id = object.id.as_str();
+                return match event.event {
+                    ProductionEvent::Produce => {
+                        production::queue_demand(self, rules, owner, type_id, &[], false, effects)
+                    }
+                    ProductionEvent::Suspend => {
+                        CommandRefusal::Other.unless(production::suspend_at_factory(
+                            self,
+                            owner,
+                            production::category_for_object(object),
+                            &[],
+                            None,
+                        ))
+                    }
+                    ProductionEvent::Abandon | ProductionEvent::AbandonAll => CommandRefusal::Other
+                        .unless(production::cancel_demand(
+                            self,
+                            rules,
+                            owner,
+                            type_id,
+                            &[],
+                            event.event == ProductionEvent::AbandonAll,
+                            effects,
+                        )),
+                };
+            }
             return match event.event {
                 ProductionEvent::Produce => {
                     production::enqueue_selected(self, rules, owner, selection, effects, false)
@@ -574,7 +617,7 @@ impl Simulation {
                 actor,
             );
         }
-        match cmd {
+        let result = match cmd {
             Command::OpenOptions => {
                 // Execute_DoList64C8D8..64C911 dispatches OPTIONS only for
                 // the current House. Event4C7929 suppresses playback, then
@@ -646,7 +689,7 @@ impl Simulation {
                 ))
             }
             Command::SynchronizedRecord { record } => {
-                if let Some((owner, command)) = superweapon_command_from_record(
+                if let Some((owner, command, preferred_building)) = superweapon_command_from_record(
                     self.playfield_bounds(),
                     self.playfield_size_height(),
                     &self.interner,
@@ -659,6 +702,7 @@ impl Simulation {
                     return self.apply_superweapon_command_for_house(
                         owner,
                         &command,
+                        preferred_building,
                         rules,
                         overlay_registry,
                         frame_effects,
@@ -686,7 +730,7 @@ impl Simulation {
                         &mut self.planning,
                         entity_id,
                         target,
-                        rules.ares(),
+                        rules.refuses_selling_archive(),
                     ));
                 }
                 if let Some(event) = crate::sim::command::DetonateRecord::decode(record) {
@@ -958,7 +1002,7 @@ impl Simulation {
                 let _ = self.assign_target_represented(*entity_id, None, rules, frame_effects);
                 // NPatch (NPExt item 74, #2962): Stop must drop what this
                 // techno holds aloft, not only its radio and destination.
-                if rules.npatch_fixes()
+                if rules.releases_lift_without_beam()
                     && self
                         .substrate
                         .entities
@@ -1243,7 +1287,7 @@ impl Simulation {
                 producer_ids,
                 *rx,
                 *ry,
-                rules.ares(),
+                rules.refuses_selling_archive(),
             )),
             Command::ArchiveObject {
                 entity_id,
@@ -1257,11 +1301,12 @@ impl Simulation {
                 &mut self.planning,
                 *entity_id,
                 Some(combat::TargetKind::Entity(*target_id)),
-                rules.ares(),
+                rules.refuses_selling_archive(),
             )),
             // Production events act on the event's own house (the
             // EventClass header's house id); the payload names no owner.
-            Command::QueueProduction { type_id } => {
+            Command::QueueProduction { type_id }
+            | Command::QueueProductionAtFactory { type_id, .. } => {
                 // VERA: a Wasm module's house order passes the checks its
                 // house's player would (RFC 0001 6g), where a computer
                 // house's own CanBuild asks no prerequisites.
@@ -1285,6 +1330,27 @@ impl Simulation {
                 {
                     return Err(CommandRefusal::Prerequisite);
                 }
+                // VERA `PerFactoryQueues=yes`: the order waits for a factory
+                // in its scope (docs/en/multi-factory-production.md).
+                if self.plays_per_factory(rules, command_owner) {
+                    let (scope, repeat) = match cmd {
+                        Command::QueueProductionAtFactory {
+                            scope_buildings,
+                            repeat,
+                            ..
+                        } => (&scope_buildings[..], *repeat),
+                        _ => (&[][..], false),
+                    };
+                    return production::queue_demand(
+                        self,
+                        rules,
+                        command_owner,
+                        *type_id,
+                        scope,
+                        repeat,
+                        frame_effects,
+                    );
+                }
                 production::production_selection(&self.interner, rules, *type_id).and_then(
                     |selection| {
                         production::enqueue_selected(
@@ -1298,7 +1364,25 @@ impl Simulation {
                     },
                 )
             }
-            Command::SuspendProduction { category } => {
+            Command::SuspendProduction { category }
+            | Command::SuspendProductionAtFactory { category, .. } => {
+                if self.plays_per_factory(rules, command_owner) {
+                    let (scope, type_id) = match cmd {
+                        Command::SuspendProductionAtFactory {
+                            scope_buildings,
+                            type_id,
+                            ..
+                        } => (&scope_buildings[..], *type_id),
+                        _ => (&[][..], None),
+                    };
+                    return CommandRefusal::Other.unless(production::suspend_at_factory(
+                        self,
+                        command_owner,
+                        *category,
+                        scope,
+                        type_id,
+                    ));
+                }
                 CommandRefusal::Other.unless(production::suspend_production(
                     &self.interner,
                     &mut self.production,
@@ -1379,7 +1463,25 @@ impl Simulation {
                     frame_effects,
                 )
             }
-            Command::CancelProductionByType { type_id, all } => {
+            Command::CancelProductionByType { type_id, all }
+            | Command::CancelProductionAtFactory { type_id, all, .. } => {
+                if self.plays_per_factory(rules, command_owner) {
+                    let scope = match cmd {
+                        Command::CancelProductionAtFactory {
+                            scope_buildings, ..
+                        } => &scope_buildings[..],
+                        _ => &[][..],
+                    };
+                    return CommandRefusal::Other.unless(production::cancel_demand(
+                        self,
+                        rules,
+                        command_owner,
+                        *type_id,
+                        scope,
+                        *all,
+                        frame_effects,
+                    ));
+                }
                 let naval = self
                     .interner
                     .object_type(*type_id, rules)
@@ -2255,6 +2357,7 @@ impl Simulation {
                 self.apply_superweapon_command_for_house(
                     owner,
                     cmd,
+                    None,
                     rules,
                     overlay_registry,
                     frame_effects,
@@ -2296,7 +2399,37 @@ impl Simulation {
                     frame_effects,
                 ))
             }
+        };
+        if result.is_ok()
+            && let Some(actor) = ordinary_actor
+            && let Some(batch) = self.path_batch.as_mut()
+        {
+            batch.cancel_arrival(actor);
+            if rules.general.astar_corridor
+                && !planned
+                && !house_order
+                && matches!(
+                    cmd,
+                    Command::Move { .. }
+                        | Command::MegaMission {
+                            mission: MissionType::Move,
+                            target: None,
+                            destination: Some(combat::TargetKind::Cell(..)),
+                            ..
+                        }
+                )
+                && let Some(unit) = self.substrate.entities.get(actor)
+            {
+                batch.prepare_move(
+                    unit,
+                    self.map.resolved_terrain.as_ref(),
+                    self.session.binary_frame(),
+                    &self.interner,
+                    rules,
+                );
+            }
         }
+        result
     }
 
     /// A superweapon command for `owner`. A refusal is `Prerequisite` when
@@ -2307,6 +2440,7 @@ impl Simulation {
         &mut self,
         owner: InternedId,
         command: &Command,
+        preferred_building: Option<u64>,
         rules: &RuleSet,
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
@@ -2323,11 +2457,13 @@ impl Simulation {
                 target_rx,
                 target_ry,
             } => {
-                // The SPECIAL_PLACE event (`EventClass::Execute 0x004C78D6`).
+                // The SPECIAL_PLACE event (`EventClass::Execute 0x004C78D6`) or
+                // VERA's targeted per-building launch (`SuperBuildingPlaceRecord`).
                 self.place_super_weapon(
                     rules,
                     owner,
                     *sw_type_id,
+                    preferred_building,
                     (*target_rx, *target_ry),
                     overlay_registry,
                     frame_effects,
@@ -2341,6 +2477,7 @@ impl Simulation {
                 rules,
                 owner,
                 selection.destination,
+                None,
                 (*target_rx, *target_ry),
                 overlay_registry,
                 frame_effects,
@@ -2365,6 +2502,7 @@ impl Simulation {
                 rules,
                 owner,
                 selection.source,
+                None,
                 (*target_rx, *target_ry),
                 overlay_registry,
                 frame_effects,
@@ -2402,7 +2540,8 @@ impl Simulation {
 /// The input owner `factory_rally_cell_input` has already run native
 /// Map56DC20's nearby-passable search separately for each producer. This
 /// synchronized event stores that prepared target without searching again.
-/// `ares` is [`RuleSet::ares`](crate::rules::ruleset::RuleSet::ares).
+/// `refuse_selling` is
+/// [`RuleSet::refuses_selling_archive`](crate::rules::ruleset::RuleSet::refuses_selling_archive).
 fn set_rally_point_for_producers(
     entities: &mut EntityStore,
     terrain_objects: &TerrainObjectStore,
@@ -2413,7 +2552,7 @@ fn set_rally_point_for_producers(
     producer_ids: &[u64],
     rx: u16,
     ry: u16,
-    ares: bool,
+    refuse_selling: bool,
 ) -> bool {
     for &stable_id in producer_ids {
         execute_archive_event(
@@ -2425,7 +2564,7 @@ fn set_rally_point_for_producers(
             planning,
             stable_id,
             Some(crate::sim::combat::TargetKind::Cell(rx, ry)),
-            ares,
+            refuse_selling,
         );
     }
     // `EVA_NewRallyPointEstablished` is not a sim fact: `BuildingClass::
@@ -2466,7 +2605,9 @@ fn prepare_detonate_event(
 /// `Set_ArchiveTarget @ 0x0070C610` stores `target` as the event resolves
 /// it ([`resolve_event_token`]): null for an object no longer
 /// present, while a Cell always resolves. Returns whether it archived.
-/// `ares` is [`RuleSet::ares`](crate::rules::ruleset::RuleSet::ares).
+/// `refuse_selling` is
+/// [`RuleSet::refuses_selling_archive`](crate::rules::ruleset::RuleSet::refuses_selling_archive):
+/// Ares plays or VERA's Fix Original Gameplay Bugs is on.
 fn execute_archive_event(
     entities: &mut EntityStore,
     terrain_objects: &TerrainObjectStore,
@@ -2476,7 +2617,7 @@ fn execute_archive_event(
     planning: &mut PlanningState,
     entity_id: u64,
     target: Option<crate::sim::combat::TargetKind>,
-    ares: bool,
+    refuse_selling: bool,
 ) -> bool {
     planning_detach_actor(&*entities, session, houses, planning, entity_id);
     // The target resolves only for a live object (`0x004C6DCD` precedes
@@ -2491,8 +2632,8 @@ fn execute_archive_event(
     if let Some(object) = entities.get_mut(entity_id) {
         // Ares 3.0 Networking_RespondToEvent_Selling (1005CE40, hook
         // 0x4C6DDB): an object on Selling (0x13) that has no archive
-        // yet keeps none.
-        if ares
+        // yet keeps none. Fix Original Gameplay Bugs plays the same.
+        if refuse_selling
             && object.mission.current().known() == Some(crate::sim::mission::MissionType::Selling)
             && object.archive_target().is_none()
         {
@@ -2783,7 +2924,7 @@ impl Simulation {
     ///
     /// Before the setters the event flashes one object
     /// ([`Self::flash_order_object`]).
-    fn apply_megamission_command(
+    pub(crate) fn apply_megamission_command(
         &mut self,
         entity_id: u64,
         mission: MissionType,
@@ -2900,6 +3041,51 @@ impl Simulation {
                 actor.set_archive_target(archive);
             }
             return MegaMissionExecution::Executed;
+        }
+        // Phobos' 0x004C7462 hook: a Unit type with KeepTargetOnMove keeps
+        // the TarCom it already has when this ordinary Move carries no target
+        // object and the target is still in reach. It writes the destination
+        // itself and skips the SetTarget(NULL)/open-topped tail below. Every
+        // other Unit MegaMission that reaches this common path clears the
+        // latch before the setters; AreaGuard returned above.
+        let unit = self.substrate.entities.category_of(entity_id) == Some(EntityCategory::Unit);
+        let keep_target = mission == MissionType::Move
+            && target.is_none()
+            && unit
+            && super::keep_target_on_move::keep_target_on_move_keeps_move_target(
+                &self.substrate.occupancy,
+                &self.substrate.entities,
+                &self.interner,
+                &self.terrain_objects,
+                &self.house_alliances,
+                self.map.resolved_terrain.as_ref(),
+                self.map.overlay_grid.as_ref(),
+                self.session.binary_frame(),
+                entity_id,
+                rules,
+            );
+        if keep_target {
+            let destination = resolve_event_token(
+                &self.substrate.entities,
+                &self.terrain_objects,
+                self.map.resolved_terrain.as_ref(),
+                destination,
+            );
+            if let Err(cause) = self.assign_destination_represented(
+                entity_id,
+                destination.map(Into::into),
+                rules,
+                frame_effects,
+            ) {
+                log::warn!("KeepTargetOnMove destination {entity_id}: {cause}");
+            }
+            if let Some(actor) = self.substrate.entities.get_mut(entity_id) {
+                actor.keep_target_on_move = true;
+            }
+            return MegaMissionExecution::Executed;
+        }
+        if unit && let Some(actor) = self.substrate.entities.get_mut(entity_id) {
+            actor.keep_target_on_move = false;
         }
         // `0x004C745B`, then the target setter.
         let target = resolve_event_token(

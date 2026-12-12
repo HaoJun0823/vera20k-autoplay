@@ -52,6 +52,34 @@ impl SavedTeams {
         whole(&save_codec::serialize(live)?)
     }
 
+    /// A new world's: no team, and each AI trigger at its initial weight
+    /// with no team counted.
+    pub(super) fn of_new_world(definitions: &TeamDefinitions) -> Self {
+        Self {
+            ai_trigger_records: definitions
+                .ai_trigger_order()
+                .iter()
+                .filter_map(|&id| {
+                    let weight = definitions.ai_trigger(id)?.weights[0];
+                    Some((
+                        id,
+                        SavedTrackRecord {
+                            weight,
+                            successes: 0,
+                            attempts: 0,
+                        },
+                    ))
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the record holds a live team.
+    pub(super) fn has_live_teams(&self) -> bool {
+        !self.teams.is_empty()
+    }
+
     /// The team scripts' own state out of the record. Fails when that state
     /// refuses the saved values, as a damaged save's.
     pub fn restore<T: DeserializeOwned>(&self) -> Result<T, save_codec::Error> {
@@ -171,6 +199,8 @@ struct RosterOut<'a> {
     team_type_ini: &'a Definitions<TeamTypeIniMetadata>,
     ai_triggers: &'a BTreeMap<InternedId, TeamAiTriggerDefinition>,
     ai_trigger_order: &'a [InternedId],
+    member_considered_as:
+        &'a BTreeMap<super::TeamMemberTypeIdentity, Vec<super::TeamMemberTypeIdentity>>,
     teams: &'a BTreeMap<u64, SavedTeam>,
     next_team_id: u64,
     ai_trigger_records: &'a BTreeMap<InternedId, SavedTrackRecord>,
@@ -195,6 +225,9 @@ struct RosterIn {
     ai_triggers: BTreeMap<InternedId, TeamAiTriggerDefinition>,
     #[serde(default)]
     ai_trigger_order: Vec<InternedId>,
+    #[serde(default)]
+    member_considered_as:
+        BTreeMap<super::TeamMemberTypeIdentity, Vec<super::TeamMemberTypeIdentity>>,
     teams: BTreeMap<u64, SavedTeam>,
     next_team_id: u64,
     #[serde(default)]
@@ -220,6 +253,7 @@ pub(super) fn write<S: serde::Serializer>(
         team_type_ini: &definitions.team_type_ini,
         ai_triggers: &definitions.ai_triggers,
         ai_trigger_order: &definitions.ai_trigger_order,
+        member_considered_as: &definitions.member_considered_as,
         teams: &live.teams,
         next_team_id: live.next_team_id,
         ai_trigger_records: &live.ai_trigger_records,
@@ -243,6 +277,7 @@ pub(super) fn read<'de, D: serde::Deserializer<'de>>(
         team_type_ini: saved.team_type_ini,
         ai_triggers: saved.ai_triggers,
         ai_trigger_order: saved.ai_trigger_order,
+        member_considered_as: saved.member_considered_as,
     };
     let live = SavedTeams {
         teams: saved.teams,

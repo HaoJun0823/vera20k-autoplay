@@ -5,6 +5,7 @@
 use crate::rules::ares_switch::{self, AresInputs};
 use crate::rules::ini_parser::IniFile;
 use crate::rules::kratos_switch::KratosInputs;
+use crate::rules::mission_data::MissionType;
 use crate::rules::native_processing::RulesLayerStack;
 use crate::rules::phobos_switch::{self, PhobosInputs};
 use crate::rules::ruleset::RuleSet;
@@ -62,6 +63,178 @@ fn the_enemy_insignia_switch_is_shared_but_draw_insignia_is_phobos() {
 
     let draw = rules_with("[AudioVisual]\nDrawInsignia.OnlyOnSelected=yes\n");
     assert!(draw.phobos(), "DrawInsignia.OnlyOnSelected turns Phobos on");
+}
+
+/// `[AudioVisual] MissingCameo=` is a Phobos key: it selects Phobos and keeps
+/// its name with the processed rules, while `none` returns the stock
+/// `XXICON.SHP` fallback and an empty read keeps the constructor value.
+#[test]
+fn missing_cameo_is_a_phobos_key_with_the_stock_default() {
+    let types = "[BuildingTypes]\n0=TEST\n[TEST]\nStrength=1000\n";
+    let stock = rules_with(&format!("[AudioVisual]\n{types}"));
+    assert_eq!(stock.missing_cameo(), "XXICON.SHP");
+    assert!(!stock.phobos());
+
+    let configured = rules_with(&format!("[AudioVisual]\nMissingCameo=MISSING.SHP\n{types}"));
+    assert!(configured.phobos(), "MissingCameo is Phobos' own key");
+    assert_eq!(configured.missing_cameo(), "MISSING.SHP");
+
+    let cleared = rules_with(&format!("[AudioVisual]\nMissingCameo=none\n{types}"));
+    assert!(cleared.phobos());
+    assert_eq!(cleared.missing_cameo(), "");
+
+    let empty = rules_with(&format!("[AudioVisual]\nMissingCameo=\n{types}"));
+    assert_eq!(empty.missing_cameo(), "XXICON.SHP");
+}
+
+/// A TechnoType's `TeamMember.ConsideredAs=` is Phobos' own key: it selects
+/// the extension by itself and keeps the list in the processed rules.
+#[test]
+fn team_member_considered_as_is_a_phobos_key() {
+    let ini = "[InfantryTypes]\n0=E1\n1=E3\n\
+               [E1]\nStrength=100\n\
+               [E3]\nStrength=100\nTeamMember.ConsideredAs=E1\n";
+    let rules = rules_with(ini);
+    assert!(rules.phobos(), "TeamMember.ConsideredAs turns Phobos on");
+    assert_eq!(
+        rules.object("E3").unwrap().team_member_considered_as,
+        ["E1"]
+    );
+}
+
+/// The three global-default keys are Phobos' own: a mod that sets only one of
+/// them plays Phobos and its defaults. The per-type keys they back up belong
+/// to gamemd/Ares and turn neither extension on.
+#[test]
+fn the_global_default_keys_select_phobos() {
+    for ini in [
+        "[AudioVisual]\nLeptonMindControlOffset=90\n",
+        "[AudioVisual]\nMindControlRingOffset=150\n",
+        "[CombatDamage]\nWarhead.PreventScatter=yes\n",
+    ] {
+        let rules = rules_with(ini);
+        assert!(rules.phobos(), "{ini} is a Phobos key");
+    }
+    let per_type = rules_with(
+        "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=100\n\
+         LeptonMindControlOffset=90\nMindControlRingOffset=150\n",
+    );
+    assert!(
+        !per_type.phobos(),
+        "the per-type keys are Ares'/gamemd's, not Phobos'"
+    );
+}
+
+/// The launch setting is the outer answer: an Off setting keeps Phobos off
+/// even when the mod sets `MissingCameo`, so the renderer draws the stock
+/// placeholder rather than the configured file.
+#[test]
+fn the_phobos_setting_keeps_missing_cameo_from_playing_when_off() {
+    let rules = rules_with_phobos(
+        "[AudioVisual]\nMissingCameo=MISSING.SHP\n\
+         [BuildingTypes]\n0=TEST\n[TEST]\nStrength=1000\n",
+        PhobosSetting::Off,
+    );
+    assert!(!rules.phobos());
+    assert_eq!(rules.missing_cameo(), "MISSING.SHP");
+}
+
+/// The three `OreGathering.*` lists are UnitTypeExt keys: a VehicleType key
+/// alone selects Phobos, the rules projection retains the lists, and the
+/// gather-overlay asset preload follows the runtime switch rather than a build
+/// feature.
+#[test]
+fn ore_gathering_keys_are_a_runtime_phobos_feature() {
+    let ini = "[Animations]\n0=GATHER\n\
+               [VehicleTypes]\n0=HARV\n\
+               [HARV]\nStrength=300\nHarvester=yes\n\
+               OreGathering.Anims=GATHER\n\
+               OreGathering.Tiberiums=0,1\n\
+               OreGathering.FramesPerDir=12\n";
+    let rules = rules_with(ini);
+    assert!(
+        rules.phobos(),
+        "OreGathering keys turn Phobos on without [General] Phobos="
+    );
+    let harv = rules.object("HARV").expect("HARV is a VehicleType");
+    assert_eq!(harv.ore_gathering().anims, ["GATHER"]);
+    assert_eq!(harv.ore_gathering().tiberiums, [0, 1]);
+    assert_eq!(harv.ore_gathering().frames_per_dir, [12]);
+    assert_eq!(rules.harvest_overlay_anim_types(), ["GATHER"]);
+
+    let off = rules_with(&format!("[General]\nPhobos=no\n{ini}"));
+    assert!(!off.phobos(), "[General] Phobos=no keeps the extension off");
+    assert!(
+        off.harvest_overlay_anim_types().is_empty(),
+        "the custom gather overlay is not preloaded when Phobos is off"
+    );
+}
+
+/// `[General] ParadropMission`/`AIParadropMission` and their TechnoType
+/// nullable overrides belong to the runtime paradrop-mission feature: either
+/// global key alone selects Phobos, an unset type key inherits the global,
+/// and `none` clears it again.
+#[test]
+fn paradrop_mission_keys_are_a_runtime_phobos_feature() {
+    let defaults = rules_with("[General]\nPhobos=yes\n");
+    assert!(defaults.phobos());
+    assert_eq!(defaults.general.paradrop_mission, MissionType::Guard);
+    assert_eq!(defaults.general.ai_paradrop_mission, MissionType::Hunt);
+
+    let ini = "[VehicleTypes]\n0=MTNK\n\
+               [MTNK]\nStrength=300\n\
+               ParadropMission=Sleep\n\
+               AIParadropMission=Move\n";
+    let rules = rules_with(&format!(
+        "[General]\nParadropMission=Area Guard\nAIParadropMission=Hunt\n{ini}"
+    ));
+    assert!(
+        rules.phobos(),
+        "the global or type paradrop mission keys turn Phobos on"
+    );
+    assert_eq!(rules.general.paradrop_mission, MissionType::AreaGuard);
+    assert_eq!(rules.general.ai_paradrop_mission, MissionType::Hunt);
+    let tank = rules.object("MTNK").expect("MTNK is a VehicleType");
+    assert_eq!(tank.paradrop_mission(), Some(MissionType::Sleep));
+    assert_eq!(tank.ai_paradrop_mission(), Some(MissionType::Move));
+
+    let cleared = rules_with(
+        "[General]\nParadropMission=Area Guard\nAIParadropMission=Hunt\n\
+         [VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\n\
+         ParadropMission=<default>\nAIParadropMission=none\n",
+    );
+    let tank = cleared.object("MTNK").expect("MTNK is a VehicleType");
+    assert_eq!(tank.paradrop_mission(), None);
+    assert_eq!(tank.ai_paradrop_mission(), None);
+
+    let unknown = rules_with(
+        "[General]\nParadropMission=NotAMission\nAIParadropMission=NotAMission\n\
+         [VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\nAIParadropMission=NotAMission\n",
+    );
+    assert_eq!(unknown.general.paradrop_mission, MissionType::Guard);
+    assert_eq!(unknown.general.ai_paradrop_mission, MissionType::Hunt);
+    assert_eq!(
+        unknown
+            .object("MTNK")
+            .expect("MTNK is a VehicleType")
+            .ai_paradrop_mission(),
+        None
+    );
+}
+
+/// The launch setting is the outer answer for the paradrop mission too: an
+/// Off setting keeps the stock Infantry/Unit branches even when the mod sets
+/// both global keys.
+#[test]
+fn the_phobos_setting_keeps_paradrop_missions_from_playing_when_off() {
+    let rules = rules_with_phobos(
+        "[General]\nParadropMission=Sleep\nAIParadropMission=Move\n\
+         [InfantryTypes]\n0=E1\n[E1]\nStrength=100\n",
+        PhobosSetting::Off,
+    );
+    assert!(!rules.phobos());
+    assert_eq!(rules.general.paradrop_mission, MissionType::Sleep);
+    assert_eq!(rules.general.ai_paradrop_mission, MissionType::Move);
 }
 
 /// `[General] Ares=`, `Kratos=` and `Phobos=` play their extension with its
@@ -339,6 +512,48 @@ fn the_phobos_switch_keeps_art_image_swap_from_leaking_through() {
     );
 }
 
+/// `DamagedSpeed` is read during the rules pass, before the projection that
+/// decides `RuleSet::phobos`. An Off setting or `[General] Phobos=no` must keep
+/// its per-type and global values out of the movement chain.
+#[test]
+fn the_phobos_switch_keeps_damaged_speed_from_leaking_through() {
+    fn rules(source: &str, setting: PhobosSetting) -> RuleSet {
+        let processed = RulesLayerStack::new(IniFile::from_str(source))
+            .with_phobos_setting(setting)
+            .process_with_fixed_art(&IniFile::from_str(""))
+            .unwrap();
+        RuleSet::from_processed_rules(&processed).unwrap()
+    }
+
+    let source = |master: &str| {
+        format!(
+            "[General]\n{master}DamagedSpeed=0.4\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nName=Medium Tank\nStrength=100\nSpeed=6\nDamagedSpeed=0.3\n"
+        )
+    };
+    for (source, setting) in [
+        (source("Phobos=no\n"), PhobosSetting::Auto),
+        (source(""), PhobosSetting::Off),
+    ] {
+        let rules = rules(&source, setting);
+        assert!(!rules.phobos());
+        assert_eq!(
+            rules.damaged_speed_for(rules.object("MTNK").unwrap()),
+            crate::rules::phobos_damaged_speed::DEFAULT_DAMAGED_SPEED,
+            "a key without the switch must not change the damaged multiplier"
+        );
+    }
+
+    let on = rules(&source(""), PhobosSetting::On);
+    assert!(on.phobos());
+    assert_eq!(
+        on.damaged_speed_for(on.object("MTNK").unwrap()).bits(),
+        f64::from(0.3_f32).to_bits(),
+        "On still applies the type's value"
+    );
+}
+
 /// A semantic `Locomotor=` alias is a Phobos input value: it turns the
 /// extension on under Auto, and the type keeps the kind it names. A braced
 /// CLSID is stock, so it turns nothing on and keeps its alias flag false.
@@ -414,4 +629,54 @@ fn a_semantic_warhead_locomotor_alias_turns_phobos_on() {
         crate::rules::locomotor_type::DEFAULT_INSTALLED_KIND
     );
     assert!(!wh.locomotor_alias);
+}
+
+/// Every harvester key the Phobos harvester block adds is Phobos' own input,
+/// and its value reaches the type or the rules.
+#[test]
+fn the_harvester_keys_select_phobos_and_read_their_values() {
+    for key in [
+        "Harvester.CanGuardArea=yes",
+        "Harvester.CanGuardArea.RequireTarget=yes",
+        "HarvesterScanAfterUnload=yes",
+        "HarvesterLoadRate=5",
+        "HarvesterDumpRate=0.01",
+        "HarvesterDumpAmount=3",
+    ] {
+        let rules = rules_with(&format!(
+            "[VehicleTypes]\n0=HARV\n[HARV]\nStrength=300\nHarvester=yes\n{key}\n"
+        ));
+        assert!(rules.phobos(), "{key} is Phobos' own harvester key");
+    }
+
+    let rules = rules_with(
+        "[General]\nHarvesterScanAfterUnload=yes\nHarvesterDumpAmount=2.5\n\
+         [VehicleTypes]\n0=HARV\n[HARV]\nStrength=300\nHarvester=yes\n\
+         Harvester.CanGuardArea=yes\nHarvester.CanGuardArea.RequireTarget=yes\n\
+         HarvesterScanAfterUnload=yes\nHarvesterLoadRate=5\n\
+         HarvesterDumpRate=0.01\nHarvesterDumpAmount=3\n",
+    );
+    let harv = rules.object("HARV").expect("HARV is listed");
+    assert!(harv.harvester_can_guard_area);
+    assert!(harv.harvester_can_guard_area_require_target);
+    assert_eq!(harv.harvester_scan_after_unload, Some(true));
+    assert_eq!(harv.harvester_load_rate, Some(5));
+    assert_eq!(harv.harvester_dump_frames, Some(9));
+    assert_eq!(harv.harvester_dump_amount, Some(3.0));
+    assert_eq!(rules.general.phobos_harvester_dump_amount, 2.5);
+    assert!(rules.general.phobos_harvester_scan_after_unload);
+
+    // Stock data reads none of it: the type inherits the global harvester
+    // values and keeps the two globals off.
+    let stock = rules_with("[VehicleTypes]\n0=HARV\n[HARV]\nStrength=300\nHarvester=yes\n");
+    let harv = stock.object("HARV").expect("HARV is listed");
+    assert!(!stock.phobos());
+    assert!(!harv.harvester_can_guard_area);
+    assert!(!harv.harvester_can_guard_area_require_target);
+    assert_eq!(harv.harvester_scan_after_unload, None);
+    assert_eq!(harv.harvester_load_rate, None);
+    assert_eq!(harv.harvester_dump_frames, None);
+    assert_eq!(harv.harvester_dump_amount, None);
+    assert_eq!(stock.general.phobos_harvester_dump_amount, 0.0);
+    assert!(!stock.general.phobos_harvester_scan_after_unload);
 }

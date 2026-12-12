@@ -33,7 +33,7 @@ tests-root = []
 tests-ui = []
 
 [workspace]
-members = ["src", "src/architecture_guards", "src/util"]
+members = ["src", "src/sim/snapshot_crate", "src/architecture_guards", "src/util"]
 '''
 
 ARCH_GUARDS_MANIFEST = '''
@@ -78,7 +78,6 @@ path = "core_lib.rs"
 
 [package.metadata.test-groups]
 assets = ["assets"]
-release-save-tests = ["sim::snapshot::release_save_tests"]
 rules-a-n = ["rules::a", "rules::i"]
 rules-o-z = ["rules"]
 sim = ["sim"]
@@ -92,7 +91,6 @@ dev-overlays = []
 test-support = []
 test-focus = []
 tests-assets = []
-tests-release-save-tests = []
 tests-rules-a-n = []
 tests-rules-o-z = []
 tests-sim = []
@@ -102,9 +100,38 @@ tests-sim-world = []
 tests-sim-world-techno = []
 '''
 
+SNAPSHOT_MANIFEST = '''
+[package]
+name = "vera20k-sim-snapshot"
+
+[lib]
+path = "lib.rs"
+
+[package.metadata.test-groups]
+release-save-tests = ["sim::snapshot::release_save_tests"]
+sim-snapshot = ["sim::replay", "sim::snapshot"]
+
+[features]
+dev-overlays = []
+test-support = []
+test-focus = []
+tests-release-save-tests = []
+tests-sim-snapshot = []
+'''
+
 SOURCES = {
     'Cargo.toml': CLIENT_MANIFEST,
     'src/Cargo.toml': CORE_MANIFEST,
+    'src/sim/snapshot_crate/Cargo.toml': SNAPSHOT_MANIFEST,
+    'src/sim/snapshot_crate/lib.rs': '#[path = ".."]\npub mod sim {\n    pub mod replay;\n    pub mod snapshot;\n}\n',
+    'src/sim/snapshot.rs': (
+        'pub mod migration;\n'
+        '#[cfg(all(test, tests_release_save_tests))]\n'
+        '#[path = "snapshot/release_save_tests.rs"]\n'
+        'mod release_save_tests;\n'
+    ),
+    'src/sim/snapshot/migration.rs': '// snapshot migration\n',
+    'src/sim/snapshot/release_save_tests.rs': '// frozen save tests\n',
     'src/architecture_guards/Cargo.toml': ARCH_GUARDS_MANIFEST,
     'src/architecture_guards/lib.rs': '#[cfg(all(test, tests_architecture_guards))]\n#[path = "mod.rs"]\nmod architecture_guards;\n',
     'src/util/Cargo.toml': UTIL_MANIFEST,
@@ -254,7 +281,8 @@ class TestPrFastPlan(unittest.TestCase):
                 'tools/save_compatibility/fixtures/v0.4.0.sav',
             ],
         )
-        self.assertEqual(combined.run_for('vera20k-sim').groups, ('sim', 'sim-combat'))
+        self.assertEqual(combined.run_for('vera20k-sim').groups, ('sim-combat',))
+        self.assertEqual(combined.run_for('vera20k-sim-snapshot').groups, ('sim-snapshot',))
         self.assertEqual(combined.save_guard_filters, (pr_fast_plan.RELEASE_SAVE_TESTS_FILTER,))
         self.assertEqual(combined.client_diff_filters, ())
 
@@ -389,6 +417,14 @@ class TestPrFastPlan(unittest.TestCase):
                 unmatched.append((mod.package, group, mod.module, filters))
         self.assertEqual(unmatched, [], f'test modules missed by group filters: {unmatched[:10]}')
 
+    def test_motion_subgroup_keeps_the_existing_movement_gate_and_room_for_another_group(self):
+        plan = pr_fast_plan.plan_for_files(
+            REPO_ROOT, ['src/sim/movement/motion_query.rs', 'src/sim/projectile.rs'])
+        run = plan.run_for('vera20k-sim-runtime')
+        self.assertEqual(set(run.groups), {'sim-motion', 'sim-movement', 'sim-p-s'})
+        self.assertIn('sim::movement', run.filters)
+        self.assertIn('sim::p', run.filters)
+
     def test_real_repo_path_included_test_files_resolve_to_declaring_group(self):
         plan = pr_fast_plan.plan_for_files(
             REPO_ROOT,
@@ -396,9 +432,113 @@ class TestPrFastPlan(unittest.TestCase):
         )
         self.assertEqual(
             {run.package: run.groups for run in plan.crate_runs},
-            {'vera20k-rules': ('rules-o-z',), 'vera20k-headless': ('rules-in-core',)},
+            {
+                'vera20k-rules': ('rules-o-z',),
+                'vera20k-headless': ('rules-in-core',),
+                'vera20k-app-input': ('app-input-a-c',),
+            },
         )
         self.assertEqual(plan.client_groups, ('app-input-a-c',))
+
+    def test_real_repo_input_and_presentation_edit_keeps_focused_client_groups(self):
+        plan = pr_fast_plan.plan_for_files(
+            REPO_ROOT,
+            ['src/app/input/camera.rs', 'src/app/presentation/unit_motion.rs'],
+        )
+        self.assertEqual(
+            {run.package: run.groups for run in plan.crate_runs},
+            {
+                'vera20k-app-input': ('app-input-a-c',),
+                'vera20k-app-presentation': ('app-presentation',),
+            },
+        )
+        self.assertEqual(plan.client_groups, ('app-input-a-c', 'app-input-d-z'))
+
+    def test_real_repo_presentation_only_edit_runs_root_host_integration_groups(self):
+        plan = pr_fast_plan.plan_for_files(
+            REPO_ROOT,
+            ['src/app/sidebar_projection.rs', 'src/app/input/chrome_input.rs'],
+        )
+        self.assertEqual(
+            {run.package: run.groups for run in plan.crate_runs},
+            {'vera20k-app-presentation': ('app-presentation-chrome',)},
+        )
+        self.assertEqual(plan.client_groups, ('app', 'app-input-d-z'))
+
+    def test_real_repo_menus_edit_runs_menus_and_root_app_group(self):
+        plan = pr_fast_plan.plan_for_files(
+            REPO_ROOT,
+            ['src/app/input/pause_menu.rs', 'src/app/shell_saved_games.rs'],
+        )
+        self.assertEqual(
+            {run.package: run.groups for run in plan.crate_runs},
+            {'vera20k-app-menus': ('app-menus',)},
+        )
+        self.assertEqual(plan.client_groups, ('app',))
+
+    def test_real_repo_frontend_edit_runs_frontend_and_bounded_root_groups(self):
+        plan = pr_fast_plan.plan_for_files(
+            REPO_ROOT,
+            ['src/app/shell_skirmish.rs', 'src/app/frontend/menu_page_render.rs'],
+        )
+        self.assertEqual(
+            {run.package: run.groups for run in plan.crate_runs},
+            {
+                'vera20k-app-frontend': (
+                    'app-frontend-pages',
+                    'app-frontend-render',
+                ),
+            },
+        )
+        self.assertEqual(plan.client_groups, ('app', 'app-frontend'))
+
+    def test_real_repo_online_edit_runs_online_and_bounded_root_groups(self):
+        plan = pr_fast_plan.plan_for_files(
+            REPO_ROOT,
+            ['src/app/shell_wol/lobby.rs', 'src/app/frontend/shell_transition.rs'],
+        )
+        self.assertEqual(
+            {run.package: run.groups for run in plan.crate_runs},
+            {
+                'vera20k-app-online': (
+                    'app-online',
+                    'app-online-wol',
+                ),
+            },
+        )
+        self.assertEqual(plan.client_groups, ('app', 'app-frontend'))
+
+    def test_real_repo_tactical_capture_edit_runs_capture_and_frontend_parser_groups(self):
+        plan = pr_fast_plan.plan_for_files(
+            REPO_ROOT,
+            ['src/app/diagnostics/tactical_capture/request.rs'],
+        )
+        run = plan.run_for('vera20k-app-tactical-capture')
+        self.assertIsNotNone(run)
+        self.assertEqual(run.groups, ('app-tactical-capture',))
+        self.assertNotIn('video', run.features.split(','))
+        self.assertEqual(plan.client_groups, ('app', 'app-frontend'))
+
+    def test_real_repo_replay_video_edit_enables_video_feature_and_frontend_group(self):
+        plan = pr_fast_plan.plan_for_files(
+            REPO_ROOT,
+            ['src/app/diagnostics/replay_video/session.rs'],
+        )
+        run = plan.run_for('vera20k-app-tactical-capture')
+        self.assertIsNotNone(run)
+        self.assertEqual(run.groups, ('app-replay-video',))
+        self.assertIn('video', run.features.split(','))
+        self.assertEqual(plan.client_groups, ('app', 'app-frontend'))
+
+    def test_real_repo_shell_capture_edit_runs_capture_and_frontend_parser_groups(self):
+        plan = pr_fast_plan.plan_for_files(
+            REPO_ROOT,
+            ['src/app/diagnostics/shell_capture/movies.rs'],
+        )
+        run = plan.run_for('vera20k-app-shell-capture')
+        self.assertIsNotNone(run)
+        self.assertEqual(run.groups, ('app-shell-capture',))
+        self.assertEqual(plan.client_groups, ('app', 'app-frontend'))
 
     def test_real_repo_rules_change_also_runs_the_rules_tests_that_need_the_engine(self):
         plan = pr_fast_plan.plan_for_files(REPO_ROOT, ['src/rules/process_owner.rs'])
@@ -425,32 +565,32 @@ class TestPrFastPlan(unittest.TestCase):
                 {
                     'vera20k-sim-pathfinding': ('sim-pathfinding',),
                     'vera20k-sim-bridge': ('sim-bridge',),
-                    'vera20k-sim': ('sim-bridge-sim', 'sim-pathfinding-sim'),
+                    'vera20k-sim-scenario-tests': ('sim-bridge-sim', 'sim-pathfinding-sim'),
                 },
             ),
             (
                 'src/sim/overlay_grid.rs',
                 {
                     'vera20k-sim-bridge': ('sim-bridge',),
-                    'vera20k-sim': ('sim-bridge-sim',),
+                    'vera20k-sim-scenario-tests': ('sim-bridge-sim',),
                 },
             ),
             (
                 'src/sim/bridge_state/mod.rs',
                 {
                     'vera20k-sim-bridge': ('sim-bridge',),
-                    'vera20k-sim': ('sim-bridge-sim',),
+                    'vera20k-sim-scenario-tests': ('sim-bridge-sim',),
                 },
             ),
-            ('src/sim/base_plan_generation.rs', {'vera20k-sim': ('sim-a-b',)}),
+            ('src/sim/base_plan_generation.rs', {'vera20k-sim-runtime': ('sim-a-b',)}),
             ('src/net/lockstep.rs', {'vera20k-net': ('net',)}),
             ('src/skirmish_launch/mod.rs', {'vera20k-skirmish-launch': ('skirmish-launch',)}),
             ('src/play_cli/mod.rs', {'vera20k-play-cli': ('play-cli',)}),
             ('src/headless_scenario/mod.rs', {'vera20k-headless': ('vera-ai',)}),
             ('src/headless_scenario/ext_module_tests/ext_modules_bot_tests.rs',
              {'vera20k-headless': ('sim-ext-modules',)}),
-            ('src/sim/headless_scenario/mod.rs', {'vera20k-sim': ('scenario',)}),
-            ('src/sim/scenario_tests/world/ice_tests.rs', {'vera20k-sim': ('sim-headless-world',)}),
+            ('src/sim/headless_scenario/mod.rs', {'vera20k-sim-snapshot': ('scenario',)}),
+            ('src/sim/scenario_tests/world/ice_tests.rs', {'vera20k-sim-scenario-tests': ('sim-headless-world',)}),
         )
         for path, expected in cases:
             with self.subTest(path=path):
