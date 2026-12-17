@@ -1913,6 +1913,9 @@ pub(crate) fn exit_building(
     registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> BuildingExit {
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::BuildingExit,
+    );
     let Some(owner) = sim.substrate.entities.get(factory).map(|yard| yard.owner()) else {
         return BuildingExit::Failed;
     };
@@ -2343,6 +2346,9 @@ fn open_site(
     owner: InternedId,
     ty: &ObjectType,
 ) -> Option<(i16, i16)> {
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::OpenSite,
+    );
     let house = houses.get(&owner)?;
     if ty.naval && !house.commander_uses_player_rules(session.rule_policy()) {
         return None;
@@ -2701,6 +2707,9 @@ pub(crate) fn refinery_ore_site_and_value(
         })
         .flatten();
     let terrain = map.resolved_terrain.as_ref()?;
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::OreSite,
+    );
     let sites = OreSites::read(
         &OreWorld {
             entities: &substrate.entities,
@@ -2831,6 +2840,9 @@ fn safe_factory_site(
     {
         return None;
     }
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::SafeFactorySite,
+    );
     let ships: Vec<((u16, u16), i64)> = house
         .vera_commander()?
         .memory
@@ -2988,6 +3000,9 @@ fn building_site(
     ty: &ObjectType,
     node: Option<usize>,
 ) -> (i16, i16) {
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::OrdinarySite,
+    );
     let node_cell = node
         .map(|index| plan_node(&*houses, owner, index).packed_cell)
         .filter(|&packed| packed != 0);
@@ -3070,6 +3085,9 @@ fn place_building(
     registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> bool {
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::Placement,
+    );
     if !can_place_building_at(
         sim.playfield_bounds(),
         sim.object_placement_scope_depth(),

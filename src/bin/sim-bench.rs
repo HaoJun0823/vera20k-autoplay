@@ -191,7 +191,8 @@
 //! `--slow-frame-ms N` enables the same telemetry and emits one
 //! `slow_frame_profile` JSON record for each completed tick at least N ms.
 //! The one-based tick matches the CSV. Logging happens outside timed advance;
-//! missing samples and unattributed time stay explicit.
+//! missing samples and unattributed time stay explicit. The slow receipts also
+//! subdivide BUILDINGS exclusively, without changing the 30 coarse slots.
 //!
 //! `--lan` plays the frames as a LAN game: they take the multiplayer route,
 //! which stores a multiplayer sync checksum every frame. `--frame-hashes
@@ -1048,7 +1049,7 @@ impl SlowFrameProfile {
         elapsed: Duration,
         copy: Duration,
     ) -> Option<serde_json::Value> {
-        use vera20k_core::sim::frame_profile::PHASE_KEYS;
+        use vera20k_core::sim::frame_profile::{BUILDING_PHASE_KEYS, PHASE_KEYS};
         let frames = profile.frames();
         let fresh = frames == self.previous_frames.saturating_add(1);
         self.previous_frames = frames;
@@ -1069,7 +1070,7 @@ impl SlowFrameProfile {
             .enumerate()
             .map(|(index, key)| (*key, ms(phases.get(index))))
             .collect();
-        Some(serde_json::json!({
+        let mut row = serde_json::json!({
             "tick": tick,
             "tick_ms": ms(elapsed),
             "sim_ms": ms(total),
@@ -1078,7 +1079,22 @@ impl SlowFrameProfile {
             "outer_ms": ms(elapsed.saturating_sub(total).saturating_sub(copy)),
             "phases_ms": ledger,
             "sample": "ok",
-        }))
+        });
+        if let Some(detail) = phases.building_details() {
+            let times: std::collections::BTreeMap<_, _> = BUILDING_PHASE_KEYS
+                .iter()
+                .enumerate()
+                .map(|(index, key)| (*key, ms(detail.span(index))))
+                .collect();
+            let calls: std::collections::BTreeMap<_, _> = BUILDING_PHASE_KEYS
+                .iter()
+                .enumerate()
+                .map(|(index, key)| (*key, detail.calls(index)))
+                .collect();
+            row["building_phases_ms"] = serde_json::json!(times);
+            row["building_phase_calls"] = serde_json::json!(calls);
+        }
+        Some(row)
     }
 }
 
@@ -1918,7 +1934,15 @@ pub fn run(argv: impl Iterator<Item = String>) -> Result<(), String> {
     }
 
     #[cfg(feature = "telemetry")]
-    runtime.simulation.set_frame_profiling(args.frame_profile);
+    {
+        runtime.simulation.set_frame_profiling(args.frame_profile);
+        runtime
+            .simulation
+            .set_building_detail_profiling(args.slow_frame_ms.is_some());
+        if args.slow_frame_ms.is_some() {
+            println!("building_detail_profile=1");
+        }
+    }
     // A failed frame still reports the frames before it, then fails the run.
     if let Some(bots) = &mut bots {
         bots.observe(&mut runtime.simulation, 0, &mut std::io::stdout().lock())

@@ -379,9 +379,9 @@ impl Simulation {
             "a placement scope was left open between frames"
         );
         // The disabled path reads no clock and does not construct a ledger.
-        let frame_clock = self
-            .frame_profiling
-            .then(crate::sim::frame_profile::FrameClock::start);
+        let frame_clock = self.frame_profiling.then(|| {
+            crate::sim::frame_profile::FrameClock::start(self.frame_profile.building_detail_enabled())
+        });
         self.apply_debug_tools(rules);
         let mut inputs = FrameInputs::new(rules, overlay_registry, tick_ms, effects.reborrow());
         // A failed earlier frame never reached collection; drop its value.

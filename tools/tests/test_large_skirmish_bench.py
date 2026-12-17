@@ -139,6 +139,44 @@ class LargeSkirmishTests(unittest.TestCase):
             with self.assertRaises(bench.BenchError):
                 bench.parse_slow_frames(stdout.replace('274.5', '280'), csv_path, 22)
 
+    def test_building_detail_receipts_are_exclusive_and_require_fresh_binary(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            csv_path = Path(scratch) / 'ticks.csv'
+            csv_path.write_text('tick,ms,cpu_ms\n1,400,\n2,23,\n')
+            phases = dict.fromkeys(bench.BUILDING_PHASE_KEYS, 0.0)
+            phases.update(other=2.5, ordinary_site=360.0, placement=25.0)
+            calls = dict.fromkeys(bench.BUILDING_PHASE_KEYS, 0)
+            calls.update(ordinary_site=3, placement=3)
+            row = dict(tick=1, tick_ms=400, sample='ok',
+                       phases_ms={'buildings': 387.5, 'unit_ai': 12.5},
+                       building_phases_ms=phases, building_phase_calls=calls)
+            missing = dict(tick=2, tick_ms=23, sample='missing_or_ambiguous')
+
+            def parse(candidate, marker=True):
+                stdout = ('building_detail_profile=1\n' if marker else '') + '\n'.join(
+                    'slow_frame_profile ' + json.dumps(r) for r in (candidate, missing))
+                return bench.parse_slow_frames(stdout, csv_path, 22, require_building_detail=True)
+
+            result = parse(row)
+            self.assertEqual(result['building_detail_count'], 1)
+            self.assertEqual(result['building_phase_totals_ms']['ordinary_site'], 360.0)
+            self.assertEqual(result['building_phase_calls']['placement'], 3)
+            self.assertEqual(result['worst_ticks'][0]['dominant_building_phase'], 'ordinary_site')
+            self.assertEqual(result['missing_or_ambiguous'], 1)
+            for invalid in (
+                dict(row, building_phases_ms=dict(phases, placement=30.0)),
+                dict(row, building_phases_ms=dict(phases, unknown=0.0)),
+                dict(row, building_phases_ms=dict(phases, placement=float('nan'))),
+                dict(row, building_phase_calls=dict(calls, placement=-1)),
+                dict(row, building_phase_calls=dict(calls, placement=1.5)),
+                dict(row, building_phase_calls=dict(calls, other=1)),
+                {k: v for k, v in row.items() if k != 'building_phases_ms'},
+            ):
+                with self.assertRaises(bench.BenchError):
+                    parse(invalid)
+            with self.assertRaises(bench.BenchError):
+                parse(row, marker=False)
+
     def test_same_build_hashes_must_match_across_copy_modes_and_threads(self):
         rows = [{'final_hash': 'a'}, {'final_hash': 'a'}]
         self.assertEqual(bench.check_hashes(rows), 'a')

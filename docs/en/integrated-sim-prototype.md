@@ -190,6 +190,32 @@ with the original simulation arguments, after building with
   instrumentation overhead; these times must not be treated as new shipping
   baseline scores.
 
-This change is confined to the benchmark binary, Python benchmark wrapper and
-their tests/documentation. It does not change runtime rules, frame pacing,
-the application or network protocol.
+The 120-house diagnostic pass (3000 ticks, 300 warm-up, eight physical
+cores / 16 SMT threads) identified BUILDINGS as 97.5% of the 22 over-budget
+measured ticks' total wall time. At tick 2741, BUILDINGS alone was 509.094 ms.
+This attributes the bottleneck, not its exact function.
+
+The second diagnostic pass uses the same command and adds a **building-only
+exclusive subdivision** to each valid slow receipt:
+
+- `building_phases_ms`: animation/income, common AI, mission, repair/power,
+  factory dispatch/start/exit, building exit, ordinary/ore/tech/open/safe
+  site searches, placement, navigation publication, follow-up dispatch and
+  residual `other`. These values sum to `phases_ms.buildings`, not an
+  additional cost; a nested coarse phase (e.g. TARGETING) retains its time.
+- `building_phase_calls`: entries into the measured scopes, including
+  unsuccessful attempts. They are not counts of unique buildings.
+- `building_detail_count`, `building_phase_totals_ms`, and
+  `building_phase_calls` in the slow-frame summary, with the dominant
+  building subphase attached to each valid slow receipt.
+
+The wrapper checks the new binary marker and the exclusive sum, refusing an
+older executable or incoherent detailed receipts. Retest the same seed and
+map and compare the 3000-tick final hash with `a678855fd9a6def6`; the
+instrumentation introduces no gameplay change, so the observer-only change
+should preserve it for the identical scenario. Use a longer uninstrumented run to measure any subsequent
+optimization. The 3000-tick run had no unit losses and is not a mature battle.
+
+The additional instrumentation is derived-only and activated by the existing
+slow-frame flag in sim-bench. It does not modify the dashboard's 30-key
+report, gameplay state, saves/hashes, frame pacing or network protocol.

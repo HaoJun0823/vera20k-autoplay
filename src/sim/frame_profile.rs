@@ -38,7 +38,7 @@ pub(crate) struct FrameClock {
 }
 
 impl FrameClock {
-    pub(crate) fn start() -> Self {
+    pub(crate) fn start(building_detail: bool) -> Self {
         #[cfg(feature = "unit-ai-split")]
         {
             crate::sim::world::hash_profile::set_active(true);
@@ -49,7 +49,10 @@ impl FrameClock {
         Self {
             started: now,
             previous: now,
-            phases: FramePhases::default(),
+            phases: FramePhases {
+                building: building_detail.then(BuildingDetails::default),
+                ..FramePhases::default()
+            },
             particles: Duration::ZERO,
         }
     }
@@ -66,7 +69,11 @@ impl FrameClock {
         AREAS.set(Some(AreaClock {
             previous: self.previous,
             current: phase::UNIT_AI,
-            phases: FramePhases::default(),
+            building_current: BuildingPhase::Other,
+            phases: FramePhases {
+                building: self.phases.building.take(),
+                ..FramePhases::default()
+            },
             in_object_pass: true,
             particle_depth: 0,
             particle_started: None,
@@ -77,6 +84,7 @@ impl FrameClock {
             for slot in 0..PHASE_COUNT {
                 self.phases.add(slot, areas.phases.get(slot));
             }
+            self.phases.building = areas.phases.building;
             self.particles += areas.particles;
             self.previous = areas.previous;
         }
@@ -89,6 +97,7 @@ impl FrameClock {
         AREAS.set(Some(AreaClock {
             previous: self.previous,
             current: phase::EFFECTS,
+            building_current: BuildingPhase::Other,
             phases: FramePhases::default(),
             in_object_pass: false,
             particle_depth: 0,
@@ -138,6 +147,7 @@ struct AreaClock {
     previous: Instant,
     /// The slot the time since `previous` belongs to.
     current: usize,
+    building_current: BuildingPhase,
     phases: FramePhases,
     in_object_pass: bool,
     particle_depth: u32,
@@ -150,8 +160,13 @@ impl AreaClock {
     /// Returns the slot it closed.
     fn switch_to(&mut self, slot: usize) -> usize {
         let now = Instant::now();
-        self.phases
-            .add(self.current, now.duration_since(self.previous));
+        let span = now.duration_since(self.previous);
+        self.phases.add(self.current, span);
+        if self.current == phase::BUILDINGS
+            && let Some(detail) = self.phases.building.as_mut()
+        {
+            detail.spans[self.building_current as usize] += span;
+        }
         self.previous = now;
         std::mem::replace(&mut self.current, slot)
     }
@@ -185,6 +200,112 @@ pub(crate) fn area(slot: usize) -> Area {
                 .as_mut()
                 .filter(|areas| areas.in_object_pass && areas.current != slot)
                 .map(|areas| areas.switch_to(slot))
+        }),
+    }
+}
+
+/// Opt-in detail within the existing BUILDINGS phase. Its exclusive spans
+/// are a subdivision (not additional simulation time). The dashboard's
+/// fixed 30-slot wire contract stays untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildingPhase {
+    Other,
+    AnimationIncome,
+    Mission,
+    RepairPower,
+    Factory,
+    FactoryStart,
+    FactoryExit,
+    BuildingExit,
+    OrdinarySite,
+    OreSite,
+    TechSite,
+    OpenSite,
+    SafeFactorySite,
+    Placement,
+    Navigation,
+    FollowUps,
+    CommonAi,
+}
+
+/// Keys indexed by the detail slots. These belong only to bench receipts.
+pub const BUILDING_PHASE_KEYS: [&str; 17] = [
+    "other",
+    "animation_income",
+    "mission",
+    "repair_power",
+    "factory",
+    "factory_start",
+    "factory_exit",
+    "building_exit",
+    "ordinary_site",
+    "ore_site",
+    "tech_site",
+    "open_site",
+    "safe_factory_site",
+    "placement",
+    "navigation",
+    "follow_ups",
+    "common_ai",
+];
+const _: () = assert!(BUILDING_PHASE_KEYS.len() == BuildingPhase::CommonAi as usize + 1);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildingDetails {
+    spans: [Duration; BUILDING_PHASE_KEYS.len()],
+    calls: [u64; BUILDING_PHASE_KEYS.len()],
+}
+
+impl BuildingDetails {
+    pub fn span(&self, index: usize) -> Duration {
+        self.spans[index]
+    }
+
+    /// Scoped entries, not object counts. The residual "other" has no calls.
+    pub fn calls(&self, index: usize) -> u64 {
+        self.calls[index]
+    }
+}
+
+#[must_use = "a building area ends when this guard is dropped"]
+pub(crate) struct BuildingArea {
+    outer: Option<BuildingPhase>,
+}
+
+impl Drop for BuildingArea {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer {
+            AREAS.with_borrow_mut(|areas| {
+                if let Some(areas) = areas {
+                    areas.switch_to(areas.current);
+                    areas.building_current = outer;
+                }
+            });
+        }
+    }
+}
+
+/// Subdivide only the already-attributed BUILDINGS time. Existing coarse
+/// areas (e.g. TARGETING) suspend both the coarse and detail attribution,
+/// so nested areas never double count. No clock reads when disabled.
+#[inline]
+pub(crate) fn building_area(slot: BuildingPhase) -> BuildingArea {
+    if !cfg!(any(feature = "telemetry", test)) {
+        return BuildingArea { outer: None };
+    }
+    BuildingArea {
+        outer: AREAS.with_borrow_mut(|areas| {
+            let areas = areas.as_mut()?;
+            if areas.current != phase::BUILDINGS {
+                return None;
+            }
+            let detail = areas.phases.building.as_mut()?;
+            detail.calls[slot as usize] += 1;
+            if areas.building_current == slot {
+                return None;
+            }
+            areas.switch_to(areas.current);
+            Some(std::mem::replace(&mut areas.building_current, slot))
         }),
     }
 }
@@ -323,17 +444,24 @@ const TAIL_SLICE: Range<usize> = phase::COMBAT..PHASE_COUNT;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FramePhases {
     spans: [Duration; PHASE_COUNT],
+    building: Option<BuildingDetails>,
 }
 
 impl Default for FramePhases {
     fn default() -> Self {
         Self {
             spans: [Duration::ZERO; PHASE_COUNT],
+            building: None,
         }
     }
 }
 
 impl FramePhases {
+    /// The opt-in subdivision of the BUILDINGS slot for this frame.
+    pub fn building_details(&self) -> Option<&BuildingDetails> {
+        self.building.as_ref()
+    }
+
     /// Record one slot's span. A slot is stamped once per frame; a second stamp
     /// replaces the first rather than doubling it.
     pub fn set(&mut self, index: usize, span: Duration) {
@@ -385,6 +513,7 @@ impl FramePhases {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameProfile {
     frames: u64,
+    building_detail_enabled: bool,
     /// Per-phase totals, indexed by the `phase::*` slots.
     spans_ns: [u128; PHASE_COUNT],
     /// The measured span of the whole simulation frame, for the residual check.
@@ -426,12 +555,28 @@ impl FrameProfile {
 
     /// Start a fresh match's accounting.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        let building_detail_enabled = self.building_detail_enabled;
+        *self = Self {
+            building_detail_enabled,
+            ..Self::default()
+        };
         #[cfg(feature = "unit-ai-split")]
         {
             crate::sim::world::hash_profile::reset();
             crate::sim::world::per_cell_profile::reset();
             crate::sim::world::unit_ai_profile::reset();
+        }
+    }
+
+    pub(crate) fn building_detail_enabled(&self) -> bool {
+        self.building_detail_enabled
+    }
+
+    #[cfg(feature = "telemetry")]
+    pub(crate) fn set_building_detail(&mut self, enabled: bool) {
+        if self.building_detail_enabled != enabled {
+            self.building_detail_enabled = enabled;
+            self.reset();
         }
     }
 
@@ -668,7 +813,7 @@ mod tests {
 
         let nap = Duration::from_millis(4);
         let at_least = nap / 2;
-        let mut clock = FrameClock::start();
+        let mut clock = FrameClock::start(false);
         clock.split_object_pass(|| {
             let building = area(phase::BUILDINGS);
             {
@@ -697,13 +842,90 @@ mod tests {
     }
 
     #[test]
+    fn building_detail_is_exclusive_opt_in_and_fresh_per_frame() {
+        let outside = building_area(BuildingPhase::Placement);
+        assert!(outside.outer.is_none());
+        drop(outside);
+        let nap = Duration::from_millis(2);
+        let mut clock = FrameClock::start(true);
+        clock.split_object_pass(|| {
+            // A caller elsewhere in the object pass must not claim BUILDINGS.
+            let skipped = building_area(BuildingPhase::Placement);
+            assert!(skipped.outer.is_none());
+            drop(skipped);
+            let _building = area(phase::BUILDINGS);
+            let _factory = building_area(BuildingPhase::Factory);
+            std::thread::sleep(nap);
+            {
+                let _exit = building_area(BuildingPhase::FactoryExit);
+                {
+                    let _site = building_area(BuildingPhase::OrdinarySite);
+                    std::thread::sleep(nap);
+                    {
+                        let _targeting = area(phase::TARGETING);
+                        // Not building time, even though the factory is its caller.
+                        let ignored = building_area(BuildingPhase::Placement);
+                        assert!(ignored.outer.is_none());
+                        std::thread::sleep(nap);
+                    }
+                }
+                std::thread::sleep(nap);
+            }
+        });
+        clock.stamp(phase::UNIT_AI);
+        let (phases, total) = clock.finish();
+        let details = phases.building_details().unwrap();
+        let sum: Duration = (0..BUILDING_PHASE_KEYS.len())
+            .map(|index| details.span(index))
+            .sum();
+        assert_eq!(sum, phases.get(phase::BUILDINGS));
+        assert_eq!(phases.sim(), total);
+        assert_eq!(details.calls(BuildingPhase::Factory as usize), 1);
+        assert_eq!(details.calls(BuildingPhase::FactoryExit as usize), 1);
+        assert_eq!(details.calls(BuildingPhase::OrdinarySite as usize), 1);
+        assert_eq!(details.calls(BuildingPhase::Placement as usize), 0);
+        for slot in [
+            BuildingPhase::Factory,
+            BuildingPhase::FactoryExit,
+            BuildingPhase::OrdinarySite,
+        ] {
+            assert!(details.span(slot as usize) >= nap / 2);
+        }
+        assert!(phases.get(phase::TARGETING) >= nap / 2);
+
+        let mut profile = FrameProfile::default();
+        profile.record(phases, total);
+        assert_eq!(
+            profile.last_frame().unwrap().0.building_details(),
+            Some(details)
+        );
+
+        let mut disabled = FrameClock::start(false);
+        disabled.split_object_pass(|| {
+            let _building = area(phase::BUILDINGS);
+            let detail = building_area(BuildingPhase::Factory);
+            assert!(detail.outer.is_none());
+        });
+        disabled.stamp(phase::UNIT_AI);
+        let (normal, total) = disabled.finish();
+        assert!(normal.building_details().is_none());
+        assert_eq!(normal.sim(), total);
+        profile.record(normal, total);
+        assert!(profile.last_frame().unwrap().0.building_details().is_none());
+
+        let fresh = FrameClock::start(true);
+        let (fresh, _) = fresh.finish();
+        assert_eq!(fresh.building_details(), Some(&BuildingDetails::default()));
+    }
+
+    #[test]
     fn particle_area_and_split_step_accumulate_in_last_particles() {
         let outside = particle_area();
         drop(outside);
 
         let nap = Duration::from_millis(3);
         let at_least = nap / 2;
-        let mut clock = FrameClock::start();
+        let mut clock = FrameClock::start(false);
         clock.split_object_pass(|| {
             let _particles = particle_area();
             std::thread::sleep(nap);

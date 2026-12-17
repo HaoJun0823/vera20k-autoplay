@@ -1707,6 +1707,9 @@ fn techno_ai_shell(
             // update) and43FD2C ProduceCash precede the shared Techno call
             // at43FE56. A yellow-crossing selfheal must not retire damage
             // fire one native frame early.
+            let animation_income = crate::sim::frame_profile::building_area(
+                crate::sim::frame_profile::BuildingPhase::AnimationIncome,
+            );
             crate::sim::credit_income::produce_cash_step(
                 &mut sim.substrate,
                 &sim.interner,
@@ -1829,6 +1832,10 @@ fn techno_ai_shell(
                 id,
                 rules,
             );
+            drop(animation_income);
+            let common_ai = crate::sim::frame_profile::building_area(
+                crate::sim::frame_profile::BuildingPhase::CommonAi,
+            );
             // The ready check after UpdateAnimation (`0x0043FE27`).
             building_missions::ready_commence(&sim.session, &mut sim.substrate, id, true);
             if !techno_common_steps(
@@ -1878,6 +1885,7 @@ fn techno_ai_shell(
             }
             // The Gattling block after the Techno AI (`0x0043FE5B..0x0043FF8B`).
             techno_common_post(sim, id, rules, &mut ctx.effects);
+            drop(common_ai);
             // Ares BuildingClass_Update_SensorArray10016E30 (hook43FE69),
             // after Update's IsAlive test.
             if rules.ares() && ai_alive(&sim.substrate, id) {
@@ -2040,6 +2048,9 @@ fn techno_ai_shell(
                         &mut ctx.effects,
                     );
             }
+            let repair_power = crate::sim::frame_profile::building_area(
+                crate::sim::frame_profile::BuildingPhase::RepairPower,
+            );
             crate::sim::production::update_repair_and_power(
                 &mut sim.substrate,
                 &mut sim.interner,
@@ -2068,6 +2079,7 @@ fn techno_ai_shell(
                 ctx.overlay_registry,
             );
             sim.apply_call_follow_ups(rules, &mut ctx.effects);
+            drop(repair_power);
             // A `Factory=` type's own production (`0x004401BB..0x004401CD`).
             let has_factory = sim
                 .substrate

@@ -745,6 +745,9 @@ pub(crate) fn tech_site(
     if !tuning.tech_siting {
         return None;
     }
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::TechSite,
+    );
     let walls = tuning.tech_walls && !ty.cloning;
     let scene = read_scene(test)?;
     let size = foundation_size(ty);

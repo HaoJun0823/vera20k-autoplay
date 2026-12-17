@@ -1396,6 +1396,9 @@ impl Simulation {
     #[inline]
     pub fn apply_call_follow_ups(&mut self, rules: &RuleSet, frame_effects: &mut FrameEffects<'_>) {
         if !self.substrate.call_follow_ups.is_empty() {
+            let _detail = crate::sim::frame_profile::building_area(
+                crate::sim::frame_profile::BuildingPhase::FollowUps,
+            );
             self.apply_left_call_follow_ups(rules, frame_effects);
         }
     }

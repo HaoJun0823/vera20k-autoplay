@@ -670,6 +670,9 @@ pub(crate) fn publish_recalculated_cells(
     {
         return;
     }
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::Navigation,
+    );
     let blocked = navigation::structure_blocked_among(entities, interner, rules, terrain, cells);
     publish_recalculated_cells_with_presence(
         playfield_bounds,

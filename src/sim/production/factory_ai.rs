@@ -90,6 +90,9 @@ pub(crate) fn factory_ai(
     overlay_registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) {
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::Factory,
+    );
     let Some(owner) = sim.substrate.entities.get(building).map(|b| b.owner()) else {
         return;
     };
@@ -228,6 +231,9 @@ fn exit_finished_object(
     ) {
         return;
     }
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::FactoryExit,
+    );
     let Some(product_type) = sim
         .substrate
         .entities
@@ -396,6 +402,9 @@ fn start_factory(
     player_rules: bool,
     effects: &mut FrameEffects<'_>,
 ) {
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::FactoryStart,
+    );
     // The producing building's `Naval=` decides which vehicle choice
     // `Suggest_New_Object` reads (NPSE `0xC2F130`), so resolve it first.
     let factory_naval = sim

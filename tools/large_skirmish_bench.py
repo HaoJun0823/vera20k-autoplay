@@ -26,6 +26,13 @@ from tools import scale_bench, scale_bench_client, scale_map
 ROOT = scale_bench.ROOT
 BenchError = scale_bench.BenchError
 DEFAULT_SEED = 0x5EED0001
+# Matches sim::frame_profile::BUILDING_PHASE_KEYS, not the dashboard ledger.
+BUILDING_PHASE_KEYS = (
+    'other', 'animation_income', 'mission', 'repair_power', 'factory',
+    'factory_start', 'factory_exit', 'building_exit', 'ordinary_site',
+    'ore_site', 'tech_site', 'open_site', 'safe_factory_site', 'placement',
+    'navigation', 'follow_ups', 'common_ai',
+)
 LOADED = re.compile(r'^loaded .* seed 0x[0-9A-Fa-f]+ in [\d.]+s: \d+ houses \((\d+) computer\),', re.M)
 STEP = re.compile(r'^simulation_tick_ms=(\d+)$', re.M)
 COPY = re.compile(r'^presentation_copy_mean_ms=([\d.]+) frames=(\d+)$', re.M)
@@ -124,12 +131,15 @@ def parse_run(stdout: str, csv_path: Path, *, houses: int, ticks: int,
     }
 
 
-def parse_slow_frames(stdout: str, csv_path: Path, threshold: int) -> dict:
+def parse_slow_frames(stdout: str, csv_path: Path, threshold: int, *,
+                      require_building_detail: bool = False) -> dict:
     """Match opt-in telemetry receipts to completed CSV frames.
 
     The CSV rounds to 0.001 ms, so a one-microsecond band around the threshold
     is ambiguous. An explicitly missing profiler sample remains visible.
     """
+    if require_building_detail and 'building_detail_profile=1' not in stdout.splitlines():
+        raise BenchError('missing building profiler marker; rebuild sim-bench without --no-build')
     with csv_path.open(encoding='utf-8', newline='') as source:
         elapsed = {int(row['tick']): float(row['ms']) for row in csv.DictReader(source)}
     rows = []
@@ -154,6 +164,26 @@ def parse_slow_frames(stdout: str, csv_path: Path, threshold: int) -> dict:
                        for v in phases.values()):
                     raise ValueError('invalid phase duration')
                 record['dominant_phase'] = max(phases, key=phases.get)
+                if (require_building_detail or 'building_phases_ms' in record
+                        or 'building_phase_calls' in record):
+                    details = record['building_phases_ms']
+                    calls = record['building_phase_calls']
+                    keys = set(BUILDING_PHASE_KEYS)
+                    if (not isinstance(details, dict) or set(details) != keys
+                            or not isinstance(calls, dict) or set(calls) != keys):
+                        raise ValueError('missing or unknown building detail keys')
+                    if any(type(v) not in (float, int) or not math.isfinite(v) or v < 0
+                           for v in details.values()):
+                        raise ValueError('invalid building detail duration')
+                    if any(type(v) is not int or v < 0 for v in calls.values()):
+                        raise ValueError('invalid building detail call count')
+                    if calls['other'] != 0:
+                        raise ValueError('residual building time cannot have scoped calls')
+                    if not math.isclose(math.fsum(details.values()), phases['buildings'],
+                                        rel_tol=1e-9, abs_tol=1e-6):
+                        raise ValueError('building detail does not sum to buildings phase')
+                    record['dominant_building_phase'] = (
+                        max(details, key=details.get) if phases['buildings'] > 0 else None)
             elif record['sample'] != 'missing_or_ambiguous':
                 raise ValueError('unknown profiler sample status')
             rows.append(record)
@@ -163,15 +193,27 @@ def parse_slow_frames(stdout: str, csv_path: Path, threshold: int) -> dict:
     if missing:
         raise BenchError(f'missing slow-frame receipts, first ticks: {missing[:10]}')
     totals = {}
+    building_totals = {}
+    building_calls = {}
+    detail_count = 0
     for row in rows:
         if row['sample'] == 'ok':
             for name, value in row['phases_ms'].items():
                 totals[name] = totals.get(name, 0.0) + value
+            if 'building_phases_ms' in row:
+                detail_count += 1
+                for name, value in row['building_phases_ms'].items():
+                    building_totals[name] = building_totals.get(name, 0.0) + value
+                for name, value in row['building_phase_calls'].items():
+                    building_calls[name] = building_calls.get(name, 0) + value
     return {
         'threshold_ms': threshold,
         'count': len(rows),
         'missing_or_ambiguous': sum(row['sample'] != 'ok' for row in rows),
         'phase_totals_ms': totals,
+        'building_detail_count': detail_count,
+        'building_phase_totals_ms': building_totals,
+        'building_phase_calls': building_calls,
         'worst_ticks': sorted(rows, key=lambda row: row['tick_ms'], reverse=True)[:12],
         'frames': rows,
     }
@@ -203,11 +245,13 @@ def run_sim(binary: Path, directory: Path, map_path: Path, args: argparse.Namesp
     result = parse_run(stdout, csv_path, houses=args.houses, ticks=args.ticks,
                        warmup=args.warmup, presentation=presentation, adaptive=args.adaptive)
     if args.slow_frame_ms is not None:
-        result['slow_frames'] = parse_slow_frames(stdout, csv_path, args.slow_frame_ms)
+        result['slow_frames'] = parse_slow_frames(
+            stdout, csv_path, args.slow_frame_ms, require_building_detail=True)
         profile = result['slow_frames']
         for row in profile['worst_ticks'][:5]:
             print(f"slow tick={row['tick']} ms={row['tick_ms']:.2f} "
-                  f"phase={row.get('dominant_phase', row['sample'])}", flush=True)
+                  f"phase={row.get('dominant_phase', row['sample'])} "
+                  f"building={row.get('dominant_building_phase') or '-'}", flush=True)
     result.update(seconds=round(time.monotonic() - started, 2), threads=threads,
                   presentation=presentation, directory=str(directory))
     return result

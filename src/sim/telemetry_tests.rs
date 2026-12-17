@@ -108,12 +108,20 @@ fn profiled_frames_preserve_gameplay_and_reset_only_at_observer_transitions() {
     let mut observed = Simulation::with_seed(79);
     let mut control = Simulation::with_seed(79);
     observed.set_frame_profiling(true);
+    observed.set_building_detail_profiling(true);
     for _ in 0..3 {
         let actual = observed.advance_tick(&[], None, None, None, 67);
         let expected = control.advance_tick(&[], None, None, None, 67);
         assert_eq!(actual.tick, expected.tick);
         assert_eq!(actual.frame_committed, expected.frame_committed);
         assert_eq!(observed.state_hash(), control.state_hash());
+        let phases = observed.frame_profile().last_frame().unwrap().0;
+        let detail = phases.building_details().unwrap();
+        use crate::sim::frame_profile::{BUILDING_PHASE_KEYS, phase};
+        let sum = (0..BUILDING_PHASE_KEYS.len())
+            .map(|index| detail.span(index))
+            .sum::<crate::util::time::Duration>();
+        assert_eq!(sum, phases.get(phase::BUILDINGS));
         assert_eq!(
             crate::util::save_codec::serialize(&observed).unwrap(),
             crate::util::save_codec::serialize(&control).unwrap()

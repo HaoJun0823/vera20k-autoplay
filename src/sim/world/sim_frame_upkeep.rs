@@ -783,6 +783,13 @@ pub fn set_frame_profiling(
 }
 
 impl Simulation {
+    /// Benchmark-only subdivision of building update time. It remains inert
+    /// unless frame profiling is enabled as well, and starts a fresh window.
+    #[cfg(feature = "telemetry")]
+    pub fn set_building_detail_profiling(&mut self, enabled: bool) {
+        self.frame_profile.set_building_detail(enabled);
+    }
+
     pub fn frame_profile(&self) -> &crate::sim::frame_profile::FrameProfile {
         &self.frame_profile
     }

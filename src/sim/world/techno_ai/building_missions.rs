@@ -445,6 +445,9 @@ pub(super) fn dispatch(
     ctx: &mut ObjectAiCtx<'_>,
     bridge_state_changed: &mut bool,
 ) {
+    let _detail = crate::sim::frame_profile::building_area(
+        crate::sim::frame_profile::BuildingPhase::Mission,
+    );
     let Some(mut slot) = sim.substrate.entities.slot_of(id) else {
         return;
     };
