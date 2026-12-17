@@ -1298,6 +1298,8 @@ impl ZoneGrid {
     ) {
         self.invalidate_navigation_history();
         let signed_levels = resolved_terrain.terrain_deformation();
+        let timing = log::log_enabled!(log::Level::Debug)
+            .then(crate::util::time::Instant::now);
         if self.rebuilt_unchanged == Some(signed_levels)
             && self.bridge_records.as_slice() == bridge_records
         {
@@ -1318,6 +1320,10 @@ impl ZoneGrid {
                     zone_map.set_bridge_redirect(redirect.clone());
                 }
             }
+            if let Some(start) = timing {
+                log::debug!("zone_rebuild cached redirect_ms={:.3}",
+                    start.elapsed().as_secs_f64() * 1000.0);
+            }
             return;
         }
         let base_topology = zone_build::rebuild_base_zone_topology(
@@ -1329,6 +1335,7 @@ impl ZoneGrid {
             self.height,
             self.native_bridge_source_size,
         );
+        let projection_start = timing.map(|_| crate::util::time::Instant::now());
         self.maps = Self::project_movement_rows(
             &base_topology,
             path_grid,
@@ -1337,6 +1344,11 @@ impl ZoneGrid {
             self.width,
             self.height,
         );
+        if let (Some(start), Some(project)) = (timing, projection_start) {
+            log::debug!("zone_rebuild full base_ms={:.3} projection_ms={:.3}",
+                project.duration_since(start).as_secs_f64() * 1000.0,
+                project.elapsed().as_secs_f64() * 1000.0);
+        }
         self.base_topology = base_topology;
         self.bridge_records = bridge_records.to_vec();
         self.rebuilt_unchanged = Some(signed_levels);
