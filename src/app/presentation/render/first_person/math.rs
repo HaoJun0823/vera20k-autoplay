@@ -4,11 +4,25 @@
 pub(super) const LEPTONS: f32 = crate::util::lepton::LEPTONS_PER_CELL_I32 as f32;
 pub(super) const NEAR: f32 = 0.12;
 pub(super) const FAR: f32 = 32.0;
-const PIXELS_PER_CELL: f32 = 42.426_407; // 30 * sqrt(2), tactical horizontal axis
+pub(super) const PIXELS_PER_CELL: f32 = 42.426_407; // 30 * sqrt(2), tactical horizontal axis
 
 pub(super) fn billboard_size(pixels: [f32; 2], logical_height: f32) -> [f32; 2] {
     let height = (pixels[1] / PIXELS_PER_CELL).max(logical_height).max(0.05);
     [height * pixels[0] / pixels[1].max(1.0), height]
+}
+
+/// Horizontal right and toward-viewer axes, shared by flat and folded cards.
+pub(super) fn billboard_axes(
+    center: [f32; 3], eye: [f32; 3], yaw: f32,
+) -> [[f32; 2]; 2] {
+    let dx = eye[0] - center[0];
+    let dy = eye[1] - center[1];
+    let len = dx.hypot(dy);
+    if len > 1e-5 {
+        [[dy / len, -dx / len], [dx / len, dy / len]]
+    } else {
+        [[-yaw.sin(), yaw.cos()], [-yaw.cos(), -yaw.sin()]]
+    }
 }
 
 /// Cylindrical billboard: yaw only, anchored at the world-space bottom.
@@ -20,14 +34,7 @@ pub(super) fn billboard(
     yaw: f32,
     size: [f32; 2],
 ) -> [[f32; 3]; 4] {
-    let dx = eye[0] - center[0];
-    let dy = eye[1] - center[1];
-    let len = dx.hypot(dy);
-    let right = if len > 1e-5 {
-        [dy / len, -dx / len]
-    } else {
-        [-yaw.sin(), yaw.cos()]
-    };
+    let [right, _toward] = billboard_axes(center, eye, yaw);
     let half = size[0] * 0.5;
     let [x, y, z] = center;
     let [rx, ry] = [right[0] * half, right[1] * half];

@@ -48,15 +48,24 @@ or blocking UI screens. No persistent setting or simulation state changes.
   after the normal battlefield, before screenshot capture. 65-degree vertical
   field of view, 0.12-cell near plane, 32-cell far plane and distance haze.
 - TMP ground diamonds projected onto world-space terrain cells, using the
-  resolved slope and level data. Solid underlay and simple cliff seams
-  approximate steep boundaries. Terrain is real geometry.
+  resolved slope and level data. The 60x30 diamond is sampled in an affine
+  inset region of its opaque rows, not at its transparent mathematical tips;
+  the same UV plane spans both triangles. A single surface per cell avoids
+  conflicts between a textured surface and a near-coplanar underlay. A solid
+  radar-color tile remains the fallback for missing/invalid atlas entries.
+  Simple cliff seams approximate steep boundaries. Terrain is real geometry.
 - SHP actors and buildings use existing sprite atlas entries and indexed
   palette rows. Buildings use a single body frame (current frame with a
   frame-zero fallback), never select another view because of the camera.
-  A vertical, yaw-only quad faces the viewer's world position; its bottom
-  center remains fixed while its height and width preserve the sprite's
-  aspect ratio. Height is estimated from the sprite pixel scale and the
-  existing building dimensions query (not a recovered 3D model).
+  Ordinary units still use a vertical, yaw-only quad. Buildings now use a
+  subdivided camera-facing folded impostor: undo their painted, V-shaped
+  contact baseline; infer the lower silhouette from the existing indexed
+  frame (or estimate it from Foundation); give the image wings shallow
+  world-space depth; and fold a conservative lower band along the terrain.
+  The texture remains the same single SHP frame from any direction.
+  Horizontal pixel scale and vertical ART Height hint are independent,
+  with bounded correction. A soft, map-aligned foundation contact shadow
+  alpha-blends into the ground without writing depth.
 - VXL actors use bounded exposed-face meshes of the existing parsed voxel
   body, rotated by the actor's facing. Meshes are cached per map/device.
   This is true volume, but still a provisional static-body rendering path.
@@ -65,9 +74,11 @@ or blocking UI screens. No persistent setting or simulation state changes.
 
 ## Local verification checklist
 
-1. Build/check the client and run the four new first-person geometry tests.
+1. Build/check the client and run the first-person geometry tests.
    The focused tests cover orientation from four quadrants, bottom anchoring,
-   zero-distance safety, preserving sprite aspect, and camera orthogonality.
+   zero-distance safety, preserving sprite aspect, camera orthogonality,
+   the grounded building profile and its missing-mask fallback, and opaque
+   affine TMP sampling including extra-plane offsets.
 2. Run several ordinary skirmishes without the environment switch. F6 must
    keep its normal existing behavior; visuals, input and save/load remain
    unchanged. With the switch, F6 should toggle only on a normal offline
@@ -75,9 +86,15 @@ or blocking UI screens. No persistent setting or simulation state changes.
    affected. Check that WASD/arrow keys never issue RTS orders while active.
 3. With actual assets, walk a full circle around a small house, a wide
    industrial building, and a high tower. The same art should face the
-   camera throughout, remain vertical and grounded, and scale with distance.
-   Look up and down; check palette/index transparency and occlusion where
-   a vehicle passes behind or in front of a sprite.
+   camera throughout, and the folded lower edges should sit on the terrain.
+   Compare ground contact and painted facade angle, especially on a broad
+   industrial concrete pad and city buildings with V-shaped bases. Rotate
+   near a tall, narrow tower and look up: the roof is still the original
+   painted SHP, not recovered geometry. Check palette/index transparency
+   and occlusion where a vehicle passes behind or in front of a sprite.
+   For A/B screenshots with corrected terrain and the old flat building
+   cards only, restart with `VERA_FP_FLAT_BUILDINGS=1` (unset for default
+   folded geometry).
 4. Walk onto ramps and along different terrain elevations; inspect texture
    orientation, cliff seams, map edges and near clipping. Check that the
    preview cannot move outside the playable terrain.
@@ -93,14 +110,21 @@ or blocking UI screens. No persistent setting or simulation state changes.
 
 ## Known limitations / intended follow-ups
 
-This is an uncompiled prototype. The authoring environment had no Rust
-compiler or native graphics/game-data test setup; the first real build and
-visual test must happen locally.
+The initial preview was tested locally and the screenshots showed the
+original V-shaped building feet appearing to float above terrain. This
+follow-up corrects that geometry, but this revision has not been compiled
+or run by its author: the authoring environment has no Rust compiler or
+native graphics/game-data test setup. The updated build and visual test
+must happen locally.
 
-- Fixed-facing SHP buildings retain their original isometric painted roof
-  and visible sides. They are not reconstructed 3D volumes. Their flat
-  depth surface, bottom anchor and scale are approximations; broad or tall
-  foundations may need per-type visual anchor/height overrides.
+- Fixed-facing SHP buildings retain the original painted roof and visible
+  sides. They are not reconstructed 3D volumes. The folded contact profile
+  is heuristic: a shallow ground band cannot semantically distinguish all
+  paving from walls. Unusual silhouettes, overhangs, large pads, irregular
+  foundations, art with no usable indexed mask, and steep terrain may need
+  per-type visual anchor, height, fold-width or ground-mask overrides.
+  The shadow is an approximate footprint, not a reconstructed cast shadow.
+  Its single quad may clip on steep terrain. No collision changes.
 - A single body layer only. Separate building animations, walls, shadows,
   attached objects, effects, overlay terrain, bridge deck geometry, and HD
   replacement art are not implemented by this prototype.
@@ -113,8 +137,10 @@ visual test must happen locally.
   controls. The preview intentionally displays all snapshot actors rather
   than reproduce tactical fog/shroud; never expose it to multiplayer.
 - No performance claim: the regular tactical pass still runs and the
-  perspective vertices are rebuilt per frame. Geometry budgets and the
-  view radius are conservative initial guards, not tuned LOD.
+  perspective vertices are rebuilt per frame. Building silhouette profiles
+  are cached, with a bounded Foundation-only fallback when the cache is
+  full. Folded building meshes have more triangles than flat cards. Geometry
+  budgets and the view radius are conservative guards, not tuned LOD.
 - F6 and the environment flag are temporary developer controls, not a
   final UI design. The existing custom game data may require adjustments
   to visual anchors, atlas entries and transforms.

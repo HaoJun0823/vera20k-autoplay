@@ -4,6 +4,7 @@
 //! committed presentation frame, the indexed SHP atlas and TMP color atlas.
 //! No retail asset files, map formats, simulation commands or hashes change.
 
+mod buildings;
 mod math;
 mod voxels;
 
@@ -26,6 +27,7 @@ use wgpu::util::DeviceExt;
 const MAX_VERTICES: usize = 450_000;
 const MAX_VOXEL_VERTICES: usize = 160_000;
 const MAX_VOXEL_MODELS: usize = 64;
+const MAX_BUILDING_PROFILES: usize = 512;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -118,17 +120,58 @@ fn tile_corners(cell: &TerrainCell, grid: Option<&ResolvedTerrainGrid>) -> [[f32
      [x + 1.0, y + 1.0, z(255, 255)], [x, y + 1.0, z(0, 255)]]
 }
 
-/// The TMP diamond's four texture coordinates: top, right, bottom, left.
-/// Its stored image may contain cliff/shore extra planes; remove their
-/// displacement before mapping the original 60x30 diamond to the ground.
-fn tile_uv(uv: crate::render::tile_atlas::TileUV) -> [[f32; 2]; 4] {
-    [[30.0, 0.0], [60.0, 15.0], [30.0, 30.0], [0.0, 15.0]].map(|p| {
-        std::array::from_fn(|i| {
-            let size = uv.pixel_size[i].max(1.0);
-            let at = (p[i] - uv.draw_offset[i]).clamp(0.5, (size - 0.5).max(0.5));
-            uv.uv_origin[i] + at / size * uv.uv_size[i]
-        })
-    })
+/// Rectify the 60x30 TMP diamond into a world-space cell. Its encoded last
+/// row has no pixels; the widest row is 14, not 15. Sampling mathematical
+/// tips (and clamping each atlas coordinate independently) can sample the
+/// transparent mask, stretch one triangle and expose the solid underlay.
+/// Use one affine, inset parallelogram entirely inside the raster diamond.
+fn tile_uv(uv: crate::render::tile_atlas::TileUV) -> Option<[[f32; 2]; 4]> {
+    let points = [[30.0, 0.5], [58.0, 14.5], [30.0, 28.5], [2.0, 14.5]];
+    let points = points.map(|p| {
+        [p[0] - uv.draw_offset[0], p[1] - uv.draw_offset[1]]
+    });
+    if points.iter().flatten().any(|p| !p.is_finite())
+        || points.iter().any(|p| (0..2).any(|i| {
+            p[i] < 0.0 || p[i] >= uv.pixel_size[i] || !uv.pixel_size[i].is_finite()
+        }))
+    {
+        return None;
+    }
+    Some(points.map(|p| std::array::from_fn(|i| {
+        uv.uv_origin[i] + p[i] / uv.pixel_size[i] * uv.uv_size[i]
+    })))
+}
+
+/// Presentation-only terrain sample under a building or its contact shadow.
+fn ground_at(grid: Option<&ResolvedTerrainGrid>, xy: [f32; 2], fallback: f32) -> f32 {
+    let [x, y] = xy;
+    if !x.is_finite() || !y.is_finite()
+        || x < 0.0 || y < 0.0 || x >= f32::from(u16::MAX) || y >= f32::from(u16::MAX)
+    {
+        return fallback;
+    }
+    let (rx, ry) = (x.floor() as u16, y.floor() as u16);
+    let Some(cell) = grid.and_then(|g| g.cell(rx, ry)) else { return fallback; };
+    if cell.outside_playfield { return fallback; }
+    cell_height(grid, rx, ry,
+        [(x.fract() * LEPTONS) as i32, (y.fract() * LEPTONS) as i32], cell.level)
+}
+
+/// Fixed map-space foundation shadow. The SHP wings may rotate with the
+/// viewer, but the shadow footprint must not rotate with them.
+fn contact_shadow(
+    out: &mut Vec<Vertex>,
+    center: [f32; 3],
+    foundation: [f32; 2],
+    grid: Option<&ResolvedTerrainGrid>,
+) {
+    let [rx, ry] = foundation.map(|s| s.max(1.0) * 0.5 + 0.2);
+    let corners = [[-rx, -ry], [rx, -ry], [rx, ry], [-rx, ry]].map(|p| {
+        let xy = [center[0] + p[0], center[1] + p[1]];
+        [xy[0], xy[1], ground_at(grid, xy, center[2]) + 0.012]
+    });
+    quad(out, corners, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        [1.0; 3], 4, 0);
 }
 
 fn terrain_vertices(
@@ -151,14 +194,15 @@ fn terrain_vertices(
         if out.len() + 36 > MAX_VERTICES / 2 { break; }
         let corners = tile_corners(cell, grid);
         let solid = ground_color(cell);
-        // A solid underlay keeps the TMP diamond's transparent edge pixels
-        // from opening visible cracks in the preview.
-        let base = corners.map(|mut p| { p[2] -= 0.003; p });
-        quad(out, base, [[0.0; 2]; 4], solid, 0, 0);
+        // Rectified TMP samples are inside the opaque diamond. Draw exactly
+        // one surface, not a second almost-coplanar solid plane: the latter
+        // can reveal triangular depth seams at grazing camera angles.
         if let Some(uv) = atlas.get_uv(TileKey {
             tile_id: cell.tile_id, sub_tile: cell.sub_tile, variant: cell.variant,
-        }) {
-            quad(out, corners, tile_uv(uv), cell.tint, 1, 0);
+        }).and_then(tile_uv) {
+            quad(out, corners, uv, cell.tint, 1, 0);
+        } else {
+            quad(out, corners, [[0.0; 2]; 4], solid, 0, 0);
         }
         // Approximate vertical cliff faces using the adjacent cell's actual
         // corner heights. Only the higher cell emits the shared side.
@@ -215,9 +259,11 @@ fn camera_eye(
 
 pub(crate) struct FirstPersonRenderer {
     pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
     camera_layout: wgpu::BindGroupLayout,
     depth: Option<((u32, u32), wgpu::TextureView)>,
     voxel_meshes: HashMap<String, Vec<voxels::LocalVertex>>,
+    building_profiles: HashMap<(String, u16, u32, u32), buildings::Profile>,
     unit_palette: Option<Palette>,
 }
 
@@ -249,8 +295,8 @@ impl FirstPersonRenderer {
         let attributes = wgpu::vertex_attr_array![
             0 => Float32x3, 1 => Float32x2, 2 => Float32x3, 3 => Uint32, 4 => Uint32
         ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("First-person preview"),
+        let make_pipeline = |shadow: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(if shadow { "First-person contact shadow" } else { "First-person preview" }),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -267,7 +313,7 @@ impl FirstPersonRenderer {
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: renderer.gpu.surface_format(),
-                    blend: None,
+                    blend: shadow.then_some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -275,7 +321,7 @@ impl FirstPersonRenderer {
             primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
+                depth_write_enabled: Some(!shadow),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
@@ -284,7 +330,12 @@ impl FirstPersonRenderer {
             multiview_mask: None,
             cache: None,
         });
-        Self { pipeline, camera_layout, depth: None, voxel_meshes: HashMap::new(), unit_palette: palette }
+        let pipeline = make_pipeline(false);
+        let shadow_pipeline = make_pipeline(true);
+        Self {
+            pipeline, shadow_pipeline, camera_layout, depth: None,
+            voxel_meshes: HashMap::new(), building_profiles: HashMap::new(), unit_palette: palette,
+        }
     }
 
     fn draw(
@@ -306,10 +357,16 @@ impl FirstPersonRenderer {
 
         let mut vertices = Vec::new();
         terrain_vertices(&mut vertices, terrain, grid, atlas, eye);
+        let terrain_end = vertices.len() as u32;
+        let mut shadows = Vec::new();
         let mut pages: Vec<Vec<Vertex>> = (0..sprites.map_or(0, |a| a.pages.len()))
             .map(|_| Vec::new()).collect();
         let mut voxel_count = 0usize;
         let mut sprite_count = 0usize;
+        // Developer A/B: keep corrected terrain while comparing the old
+        // flat card against the new grounded building geometry.
+        let flat_buildings = std::env::var_os("VERA_FP_FLAT_BUILDINGS")
+            .is_some_and(|value| value == "1");
         for actor in frame.objects() {
             if !actor.is_object_alive() || actor.in_limbo() || actor.inside_transport || actor.in_tube {
                 continue;
@@ -338,7 +395,7 @@ impl FirstPersonRenderer {
                     let mesh = self.voxel_meshes.entry(type_id.to_owned())
                         .or_insert_with(|| voxels::surface(body));
                     if voxel_count + mesh.len() <= MAX_VOXEL_VERTICES
-                        && vertices.len() + sprite_count + mesh.len() <= MAX_VERTICES
+                        && vertices.len() + shadows.len() + sprite_count + mesh.len() <= MAX_VERTICES
                     {
                         let yaw = f32::from(actor.primary_facing) * std::f32::consts::TAU / 65536.0;
                         voxels::append_world(&mut vertices, mesh, center, yaw, self.unit_palette.as_ref());
@@ -372,30 +429,70 @@ impl FirstPersonRenderer {
             });
             let Some(entry) = entry else { continue; };
             let Some(page) = pages.get_mut(usize::from(entry.page)) else { continue; };
-            if entry.pixel_size.iter().any(|p| !p.is_finite() || *p <= 0.0)
-                || vertices.len() + sprite_count + 6 > MAX_VERTICES { continue; }
-            let logical_height = if structure {
-                kind.map_or(0.0, |kind| {
-                    let [w, d, h] = rules.building_dimensions(kind);
-                    center[0] += (w as f32 / LEPTONS - 1.0) * 0.5;
-                    center[1] += (d as f32 / LEPTONS - 1.0) * 0.5;
-                    h.max(0) as f32 / LEPTONS
-                })
-            } else { 0.0 };
-            let card = math::billboard(center, eye, camera.yaw,
-                math::billboard_size(entry.pixel_size, logical_height));
+            if entry.pixel_size.iter().any(|p| !p.is_finite() || *p < 1.0) { continue; }
             let [u, v] = entry.uv_origin;
             let [w, h] = entry.uv_size;
             // Keep sampling within the actual frame, not its neighboring
             // atlas allocation, on a close perspective view.
             let [du, dv] = [w / entry.pixel_size[0] * 0.5, h / entry.pixel_size[1] * 0.5];
-            let uv = [[u+du, v+dv], [u+w-du, v+dv], [u+w-du, v+h-dv], [u+du, v+h-dv]];
+            let uv = [[u+du, v+dv], [u+w-du, v+h-dv]];
             let mode = if source_palette_indexed(entry.source_palette) { 2 } else { 3 };
-            quad(page, card, uv, [1.0; 3], mode, entry.source_palette);
-            sprite_count += 6;
+
+            if let Some(kind) = kind.filter(|_| structure) {
+                let [fw, fd, logical_height] = rules.building_dimensions(kind);
+                let foundation = [fw as f32 / LEPTONS, fd as f32 / LEPTONS].map(|s| s.max(1.0));
+                center[0] += (foundation[0] - 1.0) * 0.5;
+                center[1] += (foundation[1] - 1.0) * 0.5;
+                if flat_buildings {
+                    if vertices.len() + shadows.len() + sprite_count + 6 > MAX_VERTICES { continue; }
+                    let card = math::billboard(center, eye, camera.yaw,
+                        math::billboard_size(entry.pixel_size, logical_height.max(0) as f32 / LEPTONS));
+                    let [[u0, v0], [u1, v1]] = uv;
+                    quad(page, card, [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+                        [1.0; 3], mode, entry.source_palette);
+                    sprite_count += 6;
+                    continue;
+                }
+                center[2] = ground_at(grid, [center[0], center[1]], center[2]);
+
+                let profile_key = (type_id.to_owned(), key.frame,
+                    entry.pixel_size[0].to_bits(), entry.pixel_size[1].to_bits());
+                let fallback;
+                let profile = if self.building_profiles.len() < MAX_BUILDING_PROFILES
+                    || self.building_profiles.contains_key(&profile_key)
+                {
+                    self.building_profiles.entry(profile_key).or_insert_with(|| {
+                        let indices = (entry.pixel_size[0] * entry.pixel_size[1] <= 2_000_000.0)
+                            .then(|| sprites.frame_indices(&key)).flatten();
+                        buildings::Profile::new(entry.pixel_size, foundation, indices.as_deref())
+                    })
+                } else {
+                    fallback = buildings::Profile::new(entry.pixel_size, foundation, None);
+                    &fallback
+                };
+                if vertices.len() + shadows.len() + sprite_count + profile.max_vertices() + 6 > MAX_VERTICES {
+                    continue;
+                }
+                let before = page.len();
+                profile.append(page, center, eye, camera.yaw, foundation,
+                    logical_height.max(0) as f32 / LEPTONS, uv, mode, entry.source_palette,
+                    |xy| ground_at(grid, xy, center[2]));
+                sprite_count += page.len() - before;
+                contact_shadow(&mut shadows, center, foundation, grid);
+            } else {
+                if vertices.len() + shadows.len() + sprite_count + 6 > MAX_VERTICES { continue; }
+                let card = math::billboard(center, eye, camera.yaw,
+                    math::billboard_size(entry.pixel_size, 0.0));
+                let [[u0, v0], [u1, v1]] = uv;
+                quad(page, card, [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+                    [1.0; 3], mode, entry.source_palette);
+                sprite_count += 6;
+            }
         }
 
-        let terrain_end = vertices.len() as u32;
+        let voxel_end = vertices.len() as u32;
+        vertices.extend(shadows);
+        let shadow_end = vertices.len() as u32;
         let mut draws = Vec::new();
         for (page, data) in pages.into_iter().enumerate() {
             if !data.is_empty() {
@@ -443,6 +540,14 @@ impl FirstPersonRenderer {
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
             if terrain_end != 0 { pass.draw(0..terrain_end, 0..1); }
+            // Contact shadows blend with terrain color, but never write
+            // depth or cover foreground units drawn after them.
+            if shadow_end > voxel_end {
+                pass.set_pipeline(&self.shadow_pipeline);
+                pass.draw(voxel_end..shadow_end, 0..1);
+                pass.set_pipeline(&self.pipeline);
+            }
+            if voxel_end > terrain_end { pass.draw(terrain_end..voxel_end, 0..1); }
             if let Some(sprites) = sprites {
                 for (page, range) in draws {
                     if let Some(page) = sprites.pages.get(page) {
@@ -492,4 +597,49 @@ pub(super) fn draw_preview(
     let _ = preview.draw(renderer, match_state.as_view(), &mut camera, size, tactical_center, encoder, view);
     match_state.input.first_person = Some(camera);
     match_state.match_presentation.first_person_renderer = Some(preview);
+}
+
+#[cfg(all(test, tests_app_presentation_render))]
+mod tests {
+    use super::*;
+    use crate::render::tile_atlas::TileUV;
+
+    #[test]
+    fn rectified_tile_uses_only_the_opaque_tmp_diamond() {
+        let uv = tile_uv(TileUV {
+            uv_origin: [0.0; 2], uv_size: [1.0; 2], pixel_size: [60.0, 30.0],
+            draw_offset: [0.0; 2],
+        }).unwrap();
+        // The diagonals coincide, so there is no independent triangle warp.
+        for axis in 0..2 {
+            assert!((uv[0][axis] + uv[2][axis] - uv[1][axis] - uv[3][axis]).abs() < 0.00001);
+        }
+        for i in 0..=100 {
+            for j in 0..=100 {
+                let (a, b) = (i as f32 / 100.0, j as f32 / 100.0);
+                let p: [f32; 2] = std::array::from_fn(|k|
+                    uv[0][k] + a * (uv[1][k] - uv[0][k]) + b * (uv[3][k] - uv[0][k]));
+                let x = (p[0] * 60.0).floor() as i32;
+                let y = (p[1] * 30.0).floor() as i32;
+                assert!((0..29).contains(&y));
+                let row_width = 4 * (y + 1).min(29 - y);
+                assert!(((60 - row_width) / 2..(60 + row_width) / 2).contains(&x),
+                    "TMP sample escaped its diamond: ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn rectified_tile_respects_extra_plane_offsets() {
+        let uv = tile_uv(TileUV {
+            uv_origin: [0.0; 2], uv_size: [1.0; 2], pixel_size: [76.0, 60.0],
+            draw_offset: [-8.0, -20.0],
+        }).unwrap();
+        assert!((uv[0][0] * 76.0 - 38.0).abs() < 0.0001);
+        assert!((uv[0][1] * 60.0 - 20.5).abs() < 0.0001);
+        assert!(tile_uv(TileUV {
+            uv_origin: [0.0; 2], uv_size: [1.0; 2], pixel_size: [12.0, 10.0],
+            draw_offset: [0.0; 2],
+        }).is_none());
+    }
 }

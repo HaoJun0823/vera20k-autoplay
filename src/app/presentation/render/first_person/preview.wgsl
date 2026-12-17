@@ -17,7 +17,7 @@ struct Vertex {
     @location(0) world: vec3f,
     @location(1) uv: vec2f,
     @location(2) tint: vec3f,
-    @location(3) mode: u32, // 0 solid, 1 encoded RGBA, 2 SHP indexed, 3 sRGB texture
+    @location(3) mode: u32, // 0 solid, 1 encoded terrain, 2 SHP indexed, 3 sRGB texture, 4 shadow
     @location(4) palette: u32,
 };
 struct Varying {
@@ -54,6 +54,12 @@ fn texel(uv: vec2f, size: vec2u) -> vec2i {
 
 @fragment
 fn fs_main(v: Varying) -> @location(0) vec4f {
+    if v.mode == 4u {
+        let edge = abs(v.uv * 2.0 - vec2f(1.0));
+        let soft = 1.0 - smoothstep(0.65, 1.0, max(edge.x, edge.y));
+        let fade = 1.0 - smoothstep(camera.projection.w * 0.5, camera.projection.w, v.view_depth);
+        return vec4f(0.018, 0.024, 0.018, soft * fade * 0.48);
+    }
     var color = vec4f(1.0);
     if v.mode == 1u || v.mode == 3u {
         color = textureLoad(colors, texel(v.uv, textureDimensions(colors)), 0);
