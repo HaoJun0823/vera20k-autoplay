@@ -480,6 +480,12 @@ impl UnitAtlas {
         self.resident.borrow().pool_bytes.get(key).copied()
     }
 
+    /// Immutable VXL body for the experimental perspective renderer. This
+    /// does not rasterize, populate or invalidate the tactical sprite cache.
+    pub fn perspective_body(&self, type_id: &str) -> Option<&VxlFile> {
+        self.models.get(type_id)?.body.as_ref().map(VoxelPart::vxl)
+    }
+
     /// The atlas entry for `key`, its picture drawn the first time any draw
     /// asks for it: `TechnoClass::Draw @ 0x00706640` renders a cache miss
     /// (`0x00706ED0`) and stores it (`0x006C89E0`) for later hits to blit

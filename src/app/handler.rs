@@ -769,6 +769,42 @@ impl App {
             &state.saved_games,
             &state.exit,
         );
+        // The preview is deliberately opt-in and local-skirmish only. It
+        // never dispatches tactical orders while the camera owns the input.
+        let preview_allowed = layer == InputLayer::Screen(ScreenPage::Battlefield)
+            && state.match_state.session_mode()
+                == crate::app::match_runtime::session::SessionMode::Skirmish
+            && std::env::var_os("VERA_FIRST_PERSON").is_some_and(|value| value == "1");
+        if !preview_allowed {
+            state.match_state.input.exit_first_person();
+        } else {
+            let input_state = &mut state.match_state.input;
+            if let Input::Key(event) = input
+                && event.state.is_pressed()
+                && !event.repeat
+                && event.physical_key == PhysicalKey::Code(KeyCode::F6)
+            {
+                if input_state.first_person.is_some() {
+                    input_state.exit_first_person();
+                } else {
+                    input_state.enter_first_person();
+                }
+                return;
+            }
+            if let Some(camera) = input_state.first_person.as_mut() {
+                if let Input::Key(event) = input
+                    && event.state.is_pressed()
+                    && let PhysicalKey::Code(code) = event.physical_key
+                {
+                    if code == KeyCode::Escape {
+                        input_state.exit_first_person();
+                    } else {
+                        camera.key_step(code);
+                    }
+                }
+                return;
+            }
+        }
         // The blocking layers take every input first.
         match (layer, input) {
             (InputLayer::HouseOutcomeWait, Input::Key(event)) => {
