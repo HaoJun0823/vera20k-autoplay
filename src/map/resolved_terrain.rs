@@ -1733,6 +1733,14 @@ impl ResolvedTerrainGrid {
         self.cells.summary().any_bridge_height_flag
     }
 
+    /// Conservative negative proof for bridge navigation products. Checks the
+    /// existing terrain summary plus pending direct/shadow cell mutations.
+    /// False means no current cell can carry the structural bridge flag.
+    #[inline]
+    pub fn may_have_structural_bridge(&self) -> bool {
+        self.cells.may_have_structural_bridge()
+    }
+
     /// Whether every cell `(x, y)` inside `[x_min..=x_max] x [y_min..=y_max]`
     /// resolves to a real allocated cell without stamping the shared fallback
     /// cell.

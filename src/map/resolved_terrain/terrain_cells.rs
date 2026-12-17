@@ -240,6 +240,24 @@ impl TerrainCells {
         }
     }
 
+    /// A negative answer proves there is no structural bridge in the current
+    /// cell view, including the shadow. The maintained summary already covers
+    /// every unmodified cell. Direct writes can only hide flags in the bounded
+    /// dirty list; whole-storage edits conservatively fail the proof.
+    pub(super) fn may_have_structural_bridge(&self) -> bool {
+        if self.summary.any_bridge_height_flag || self.hot_all_dirty {
+            return true;
+        }
+        if self.shadow.as_ref().is_some_and(|(_, cell)| {
+            cell.bridge_facts.has_structural_bridge()
+        }) {
+            return true;
+        }
+        self.hot_dirty_indices.iter().any(|&index| {
+            self.get(index).is_some_and(|cell| cell.bridge_facts.has_structural_bridge())
+        })
+    }
+
     #[inline]
     fn mark_hot_dirty(&mut self, index: usize) {
         self.recalc_noop_memo.clear();
@@ -780,6 +798,44 @@ mod tests {
         live.end_shadow();
         assert_eq!(live.hot_cell(25).level, 8);
         assert_eq!(live.hot_cell(26).level, 5);
+    }
+
+    #[test]
+    fn structural_bridge_negative_proof_checks_dirty_and_shadow_cells() {
+        let mut live = cells();
+        assert!(!live.may_have_structural_bridge());
+
+        // Non-bridge wall edits dirty the hot view but not the proof.
+        live[2].zone_type = crate::map::resolved_terrain::zone_class::WALL;
+        assert!(!live.may_have_structural_bridge());
+
+        live.begin_shadow(5);
+        assert!(!live.may_have_structural_bridge());
+        live[5].bridge_facts.raw_flags = BRIDGE_FLAG_STRUCTURAL;
+        assert!(live.may_have_structural_bridge());
+        live.end_shadow();
+        assert!(live.may_have_structural_bridge());
+
+        let mut direct = cells();
+        direct[3].bridge_facts.raw_flags = BRIDGE_FLAG_STRUCTURAL;
+        assert!(direct.may_have_structural_bridge());
+        direct.refresh_hot();
+        assert!(direct.may_have_structural_bridge());
+
+        let mut bulk = cells();
+        // Whole-storage access has no per-index dirty receipt.
+        bulk.all_mut()[4].bridge_facts.raw_flags = BRIDGE_FLAG_STRUCTURAL;
+        assert!(bulk.may_have_structural_bridge());
+        bulk.refresh_hot();
+        assert!(bulk.may_have_structural_bridge());
+
+        let mut overflow = cells();
+        for index in 0..17 {
+            overflow[index].zone_type = crate::map::resolved_terrain::zone_class::WALL;
+        }
+        assert!(overflow.may_have_structural_bridge(), "dirty overflow is conservative");
+        overflow.refresh_hot();
+        assert!(!overflow.may_have_structural_bridge());
     }
 
     #[test]

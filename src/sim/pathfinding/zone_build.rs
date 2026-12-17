@@ -541,6 +541,15 @@ pub fn build_bridge_redirect(
 ) -> Option<super::zone_map::BridgeRedirect> {
     let terrain = resolved_terrain?;
 
+    // The full scan returns None unless at least one real structural bridge
+    // cell exists, even if a high record reaches nonstructural cells. Reuse
+    // the terrain owner's conservative negative proof instead of rescanning
+    // the map at every wall repair. Dirty overflow and bridge maps retain
+    // the original scan, including the distinction Some(all None) vs None.
+    if !terrain.may_have_structural_bridge() {
+        return None;
+    }
+
     // Without high records every redirect entry is None. Preserve the
     // existing distinction between no structural cells and an all-None
     // redirect for unmatched structural cells, without allocating row
