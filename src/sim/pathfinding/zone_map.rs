@@ -710,6 +710,9 @@ impl ZoneGrid {
         // The redirect reads only the terrain and the bridge records, so one
         // table serves every row that uses bridges. The rows project
         // independently; `parallel::map` keeps them in row order.
+        #[cfg(feature = "telemetry")]
+        let redirect_timing =
+            super::zone_trace::repair_active().then(crate::util::time::Instant::now);
         let redirect = zone_build::build_bridge_redirect(
             path_grid,
             Some(terrain),
@@ -717,6 +720,10 @@ impl ZoneGrid {
             width,
             height,
         );
+        #[cfg(feature = "telemetry")]
+        if let Some(start) = redirect_timing {
+            super::zone_trace::redirect(super::zone_trace::micros(start.elapsed()));
+        }
         let rows = MovementZone::all_ground();
         let maps = crate::sim::parallel::map(rows, |&mz| {
             let mut zone_map =
@@ -1198,6 +1205,23 @@ impl ZoneGrid {
         if x >= self.width || y >= self.height {
             return false;
         }
+        #[cfg(feature = "telemetry")]
+        if super::zone_trace::capturing_publication() {
+            let index = y as usize * self.width as usize + x as usize;
+            if let (Some(&class), Some(&level)) = (
+                self.base_topology.movement_classes.get(index),
+                self.base_topology.levels.get(index),
+            ) {
+                super::zone_trace::publication(
+                    (x, y),
+                    (class, level),
+                    (
+                        zone_build::movement_class_for_cell(terrain, x, y),
+                        terrain.cell(x, y).map_or(0, |cell| cell.level),
+                    ),
+                );
+            }
+        }
         if self.base_cell_attributes_current(terrain, x, y) {
             return true;
         }
@@ -1298,8 +1322,12 @@ impl ZoneGrid {
     ) {
         self.invalidate_navigation_history();
         let signed_levels = resolved_terrain.terrain_deformation();
-        let timing = log::log_enabled!(log::Level::Debug)
-            .then(crate::util::time::Instant::now);
+        let debug_timing = log::log_enabled!(log::Level::Debug);
+        #[cfg(feature = "telemetry")]
+        let trace_timing = super::zone_trace::repair_active();
+        #[cfg(not(feature = "telemetry"))]
+        let trace_timing = false;
+        let timing = (debug_timing || trace_timing).then(crate::util::time::Instant::now);
         if self.rebuilt_unchanged == Some(signed_levels)
             && self.bridge_records.as_slice() == bridge_records
         {
@@ -1321,8 +1349,15 @@ impl ZoneGrid {
                 }
             }
             if let Some(start) = timing {
-                log::debug!("zone_rebuild cached redirect_ms={:.3}",
-                    start.elapsed().as_secs_f64() * 1000.0);
+                let redirect = start.elapsed();
+                if debug_timing {
+                    log::debug!("zone_rebuild cached redirect_ms={:.3}",
+                        redirect.as_secs_f64() * 1000.0);
+                }
+                #[cfg(feature = "telemetry")]
+                if trace_timing {
+                    super::zone_trace::rebuild("cached", 0, 0, super::zone_trace::micros(redirect));
+                }
             }
             return;
         }
@@ -1345,9 +1380,18 @@ impl ZoneGrid {
             self.height,
         );
         if let (Some(start), Some(project)) = (timing, projection_start) {
-            log::debug!("zone_rebuild full base_ms={:.3} projection_ms={:.3}",
-                project.duration_since(start).as_secs_f64() * 1000.0,
-                project.elapsed().as_secs_f64() * 1000.0);
+            let base = project.duration_since(start);
+            let projection = project.elapsed();
+            if debug_timing {
+                log::debug!("zone_rebuild full base_ms={:.3} projection_ms={:.3}",
+                    base.as_secs_f64() * 1000.0, projection.as_secs_f64() * 1000.0);
+            }
+            #[cfg(feature = "telemetry")]
+            if trace_timing {
+                super::zone_trace::rebuild(
+                    "full", super::zone_trace::micros(base), super::zone_trace::micros(projection), 0,
+                );
+            }
         }
         self.base_topology = base_topology;
         self.bridge_records = bridge_records.to_vec();

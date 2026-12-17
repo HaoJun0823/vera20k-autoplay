@@ -3085,6 +3085,9 @@ fn place_building(
     registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> bool {
+    #[cfg(feature = "telemetry")]
+    let _topology_placement =
+        crate::sim::pathfinding::zone_trace::placement(owner.index(), &ty.id, site);
     let _detail = crate::sim::frame_profile::building_area(
         crate::sim::frame_profile::BuildingPhase::Placement,
     );

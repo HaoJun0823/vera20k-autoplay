@@ -109,7 +109,7 @@ enum BaseRepairDecision {
     OutsideNoOp,
     SentinelNoOp,
     Adopt(ZoneId),
-    FullRebuild,
+    FullRebuild(&'static str),
 }
 
 /// Apply one verified base-cluster repair and then the shared local hierarchy
@@ -138,6 +138,8 @@ pub fn repair_zone_cell(
     bridge_records: &[crate::sim::sim_geo::BridgeEndpointRecord],
 ) -> ZoneRepairOutcome {
     let coord = packed_coord.unpack();
+    #[cfg(feature = "telemetry")]
+    let _trace = super::zone_trace::begin_repair(coord, kind);
     let width = zone_grid.width();
     let height = zone_grid.height();
     //56D460/56D5A0 read retained attributes only. Publication belongs to the
@@ -162,6 +164,13 @@ pub fn repair_zone_cell(
         BaseRepairDecision::OutsideNoOp // No native storage in compatibility fixtures.
     };
 
+    #[cfg(feature = "telemetry")]
+    super::zone_trace::decision(match decision {
+        BaseRepairDecision::OutsideNoOp => "outside",
+        BaseRepairDecision::SentinelNoOp => "sentinel",
+        BaseRepairDecision::Adopt(_) => "adopt",
+        BaseRepairDecision::FullRebuild(reason) => reason,
+    });
     let outcome = match decision {
         BaseRepairDecision::OutsideNoOp => ZoneRepairOutcome::OutsideNoOp,
         BaseRepairDecision::SentinelNoOp => ZoneRepairOutcome::SentinelNoOp,
@@ -171,7 +180,7 @@ pub fn repair_zone_cell(
             zone_grid.project_adopted_base_cell(index);
             ZoneRepairOutcome::Adopted { cluster }
         }
-        BaseRepairDecision::FullRebuild => {
+        BaseRepairDecision::FullRebuild(_reason) => {
             zone_grid.rebuild_base_connectivity_preserving_hierarchy(
                 path_grid,
                 resolved_terrain,
@@ -182,7 +191,18 @@ pub fn repair_zone_cell(
     };
 
     // Every native caller invokes584550 independently of base eligibility.
+    #[cfg(feature = "telemetry")]
+    let hierarchy_timing = super::zone_trace::repair_active().then(|| {
+        (crate::util::time::Instant::now(), zone_grid.hierarchy_generation().0)
+    });
     repair_zone_hierarchy_around_cell(zone_grid, coord, bounds, resolved_terrain, bridge_records);
+    #[cfg(feature = "telemetry")]
+    if let Some((started, previous)) = hierarchy_timing {
+        super::zone_trace::hierarchy(
+            super::zone_trace::micros(started.elapsed()),
+            previous != zone_grid.hierarchy_generation().0,
+        );
+    }
     outcome
 }
 
@@ -289,7 +309,7 @@ fn decide_base_zone_repair(
         ZoneRepairKind::MergeAdjacent => neighbor_type == target_type,
     });
     let Some(&(_, candidate_cluster)) = candidate else {
-        return BaseRepairDecision::FullRebuild;
+        return BaseRepairDecision::FullRebuild("no_candidate");
     };
 
     let row0 = &base.raw_zone_ids_by_row[0];
@@ -310,10 +330,10 @@ fn decide_base_zone_repair(
             previous_cluster = cluster;
         }
     }
-    if transitions >= 4
-        || (kind == ZoneRepairKind::AssignOrphaned && target_type != zone_class::GROUND)
-    {
-        BaseRepairDecision::FullRebuild
+    if transitions >= 4 {
+        BaseRepairDecision::FullRebuild("transitions_ge_4")
+    } else if kind == ZoneRepairKind::AssignOrphaned && target_type != zone_class::GROUND {
+        BaseRepairDecision::FullRebuild("assign_non_ground")
     } else {
         BaseRepairDecision::Adopt(candidate_cluster)
     }

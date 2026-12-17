@@ -24,6 +24,8 @@ pub mod terrain_speed;
 pub mod zone_build;
 pub mod zone_hierarchy;
 pub mod zone_incremental;
+#[cfg(feature = "telemetry")]
+pub mod zone_trace;
 pub mod zone_map;
 pub mod zone_search;
 

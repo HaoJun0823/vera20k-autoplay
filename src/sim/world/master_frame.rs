@@ -416,7 +416,12 @@ impl Simulation {
             lane,
             poll_triggers,
         };
-        self.run_logic_suffix(&mut inputs, request, frame, 0, None, frame_clock)
+        #[cfg(feature = "telemetry")]
+        let topology_trace = crate::sim::pathfinding::zone_trace::begin_frame(frame.execute_tick);
+        let result = self.run_logic_suffix(&mut inputs, request, frame, 0, None, frame_clock);
+        #[cfg(feature = "telemetry")]
+        topology_trace.finish(result.as_ref().is_ok_and(|out| out.tick.frame_committed));
+        result
     }
 
     fn run_logic_suffix(

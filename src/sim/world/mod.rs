@@ -1743,6 +1743,8 @@ pub(crate) fn repair_zone_after_recalc(
         return;
     }
     if let Some(zone_grid) = zone_grid.as_mut() {
+        #[cfg(feature = "telemetry")]
+        let _topology_publication = crate::sim::pathfinding::zone_trace::publication_scope();
         let _ = zone_grid.refresh_base_cell_attributes_at(terrain, cell.0, cell.1);
         let _ = repair_zone_cell(
             zone_grid,

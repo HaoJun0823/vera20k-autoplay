@@ -411,6 +411,8 @@ impl OverlayMarkHost for SimulationMarkHost<'_> {
     }
 
     fn wall_cleanup(&mut self, anchor: NativeCellIdentity) -> Result<(), RuntimeOverlayError> {
+        #[cfg(feature = "telemetry")]
+        let _topology_source = crate::sim::pathfinding::zone_trace::callsite("wall_cleanup");
         let registry = self.registry;
         self.with_wall_host(|grid, terrain, host| {
             let target = crate::sim::overlay_grid::WallPointerTarget::from_cell(terrain, anchor);
@@ -422,6 +424,8 @@ impl OverlayMarkHost for SimulationMarkHost<'_> {
     }
 
     fn merge_wall_zones(&mut self, anchor: NativeCellIdentity) -> Result<(), RuntimeOverlayError> {
+        #[cfg(feature = "telemetry")]
+        let _topology_source = crate::sim::pathfinding::zone_trace::callsite("merge_wall_zones");
         let (x, y) = self.coord(anchor);
         self.with_wall_host(|grid, terrain, host| {
             use crate::sim::overlay_grid::WallDamageTransactionHost;
