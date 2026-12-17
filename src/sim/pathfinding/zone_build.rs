@@ -301,6 +301,9 @@ pub fn build_zone_map_from_base_topology(
         .matrix_row()
         .expect("ZoneGrid builds only the 13 concrete movement rows");
     let derived_by_base = &base.raw_zone_ids_by_row[row_index];
+    let invalid = super::zone_map::raw_zone_invalid(
+        crate::map::cell_index::CellGrid::for_extent(width, height),
+    );
     let zone_ids: Vec<ZoneId> = base
         .zone_ids
         .iter()
@@ -309,12 +312,7 @@ pub fn build_zone_map_from_base_topology(
                 return ZONE_INVALID;
             }
             let derived = derived_by_base[base_id as usize];
-            if derived > 1
-                && derived
-                    != super::zone_map::raw_zone_invalid(
-                        crate::map::cell_index::CellGrid::for_extent(width, height),
-                    )
-            {
+            if derived > 1 && derived != invalid {
                 derived
             } else {
                 ZONE_INVALID
@@ -542,6 +540,21 @@ pub fn build_bridge_redirect(
     height: u16,
 ) -> Option<super::zone_map::BridgeRedirect> {
     let terrain = resolved_terrain?;
+
+    // Without high records every redirect entry is None. Preserve the
+    // existing distinction between no structural cells and an all-None
+    // redirect for unmatched structural cells, without allocating row
+    // buffers or dispatching worker jobs for ordinary bridge-free maps.
+    if !bridge_records.iter().any(|record| record.is_high()) {
+        let structural = (0..height).any(|y| {
+            (0..width).any(|x| {
+                terrain.cell(x, y).is_some_and(|cell| {
+                    cell.bridge_facts.has_structural_bridge()
+                })
+            })
+        });
+        return structural.then(|| vec![None; usize::from(width) * usize::from(height)].into());
+    }
 
     // Each cell's entry reads only the terrain and the records, so the rows
     // run on the worker pool; `parallel::map` keeps them in row order.
@@ -841,6 +854,26 @@ mod tests {
 
         assert_eq!(zone_ids, vec![1, 2]);
         assert_eq!(zone_count, 2);
+    }
+
+    #[test]
+    fn bridge_redirect_without_high_records_preserves_structural_presence() {
+        let grid = PathGrid::new(5, 3);
+        let flat = redirect_terrain(5, 3, None, None, |_| {});
+        let structural = redirect_terrain(5, 3, None, None, |cell| {
+            if (cell.rx, cell.ry) == (2, 1) {
+                cell.bridge_facts.raw_flags =
+                    crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL;
+            }
+        });
+        let low = [bridge_record(BridgeRecordKind::Low)];
+        for records in [&[][..], &low[..]] {
+            assert!(build_bridge_redirect(&grid, Some(&flat), records, 5, 3).is_none());
+            let redirect = build_bridge_redirect(&grid, Some(&structural), records, 5, 3)
+                .expect("unmatched structural cells retain an empty redirect");
+            assert_eq!(redirect.len(), 15);
+            assert!(redirect.iter().all(Option::is_none));
+        }
     }
 
     #[test]
