@@ -39,6 +39,7 @@ struct Event {
     rebuild: &'static str,
     base_us: u64,
     projection_us: u64,
+    projection_cells: Option<usize>,
     redirect_us: u64,
     hierarchy_us: u64,
     hierarchy_replaced: bool,
@@ -120,12 +121,12 @@ impl Drop for Frame {
                     None => (None, None, "-", None),
                 };
                 log::debug!(target: TARGET,
-                    "zone_trace tick={} ordinal={} placement={:?} house={:?} building={:?} site={:?} callsite={} cell={:?} kind={:?} old={:?} new={:?} decision={} rebuild={} base_us={} projection_us={} redirect_us={} hierarchy_us={} hierarchy_replaced={} total_us={}",
+                    "zone_trace tick={} ordinal={} placement={:?} house={:?} building={:?} site={:?} callsite={} cell={:?} kind={:?} old={:?} new={:?} decision={} rebuild={} base_us={} projection_us={} projection_cells={:?} redirect_us={} hierarchy_us={} hierarchy_replaced={} total_us={}",
                     receipt.tick, event.ordinal, placement, house, building, site,
                     event.callsite, event.cell, event.kind,
                     event.publication.map(|p| p.old), event.publication.map(|p| p.new),
                     event.decision, event.rebuild, event.base_us, event.projection_us,
-                    event.redirect_us, event.hierarchy_us, event.hierarchy_replaced, event.total_us);
+                    event.projection_cells, event.redirect_us, event.hierarchy_us, event.hierarchy_replaced, event.total_us);
             }
         }
     }
@@ -251,6 +252,7 @@ pub(super) fn begin_repair(cell: (i16, i16), kind: ZoneRepairKind) -> Repair {
             rebuild: "none",
             base_us: 0,
             projection_us: 0,
+            projection_cells: None,
             redirect_us: 0,
             hierarchy_us: 0,
             hierarchy_replaced: false,
@@ -288,6 +290,10 @@ pub(super) fn rebuild(mode: &'static str, base_us: u64, projection_us: u64, redi
             event.redirect_us = redirect_us;
         }
     });
+}
+
+pub(super) fn projection_cells(count: usize) {
+    current_event(|event| event.projection_cells = Some(count));
 }
 
 pub(super) fn redirect(us: u64) {

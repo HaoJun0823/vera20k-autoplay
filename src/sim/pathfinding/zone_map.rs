@@ -302,6 +302,10 @@ pub struct ZoneGrid {
     /// the bridge records and the fixed sizes, so a rebuild with the same
     /// flag and records would produce them again and is skipped. Not saved.
     rebuilt_unchanged: Option<bool>,
+    /// Ground projections exactly match the retained IDs/raw rows from the
+    /// last base rebuild. Publishing only class/level bytes leaves this true.
+    /// Arbitrary base/map writes and native adoption clear it. Not saved.
+    projection_exact: bool,
     width: u16,
     height: u16,
 }
@@ -390,6 +394,7 @@ impl<'de> serde::Deserialize<'de> for ZoneGrid {
             bridge_records: Vec::new(),
             native_bridge_source_size,
             rebuilt_unchanged: None,
+            projection_exact: false,
             width: retained.width,
             height: retained.height,
         })
@@ -442,6 +447,7 @@ impl ZoneGrid {
         }
         self.invalidate_navigation_history();
         self.rebuilt_unchanged = None;
+        self.projection_exact = false;
         self.maps = Self::project_movement_rows(
             &self.base_topology,
             path,
@@ -634,6 +640,7 @@ impl ZoneGrid {
             bridge_records: bridge_records.to_vec(),
             native_bridge_source_size: source_size,
             rebuilt_unchanged: None,
+            projection_exact: false,
             width: self.width,
             height: self.height,
         }
@@ -692,6 +699,7 @@ impl ZoneGrid {
             bridge_records: bridge_records.to_vec(),
             native_bridge_source_size,
             rebuilt_unchanged: None,
+            projection_exact: false,
             width,
             height,
         }
@@ -755,6 +763,7 @@ impl ZoneGrid {
     pub fn map_mut(&mut self, mz: MovementZone) -> Option<&mut ZoneMap> {
         self.invalidate_navigation_history();
         self.rebuilt_unchanged = None;
+        self.projection_exact = false;
         self.maps.get_mut(&mz)
     }
 
@@ -1254,6 +1263,7 @@ impl ZoneGrid {
     pub(super) fn base_topology_mut(&mut self) -> &mut zone_build::BaseZoneTopology {
         self.invalidate_navigation_history();
         self.rebuilt_unchanged = None;
+        self.projection_exact = false;
         &mut self.base_topology
     }
 
@@ -1279,6 +1289,7 @@ impl ZoneGrid {
     pub fn project_adopted_base_cell(&mut self, cell_index: usize) {
         self.invalidate_navigation_history();
         self.rebuilt_unchanged = None;
+        self.projection_exact = false;
         let Some(&cluster) = self.base_topology.zone_ids.get(cell_index) else {
             return;
         };
@@ -1312,6 +1323,88 @@ impl ZoneGrid {
         self.hierarchy_replaces = self.hierarchy_replaces.wrapping_add(1);
     }
 
+    /// Reuse exact ground projections after the canonical base pass. Compare
+    /// both the cell labels and every raw movement row: identical base IDs
+    /// alone do not imply identical movement-zone IDs. No writes occur before
+    /// the complete diff fits the deterministic budget. Large diffs, missing
+    /// rows or arbitrary prior map edits fall back to normal full projection.
+    fn try_patch_movement_rows(&mut self, next: &zone_build::BaseZoneTopology) -> Option<usize> {
+        if !self.projection_exact {
+            return None;
+        }
+        let old = &self.base_topology;
+        let len = usize::from(self.width) * usize::from(self.height);
+        let rows = MovementZone::all_ground();
+        if old.zone_ids.len() != len || next.zone_ids.len() != len
+            || self.maps.len() != rows.len()
+            || rows.iter().any(|movement| {
+                self.maps.get(movement).is_none_or(|map| {
+                    map.width != self.width || map.height != self.height || map.zone_ids.len() != len
+                })
+            })
+        {
+            return None;
+        }
+        let old_count = old.raw_zone_ids_by_row[0].len();
+        let next_count = next.raw_zone_ids_by_row[0].len();
+        if old_count == 0 || next_count == 0
+            || old.raw_zone_ids_by_row.iter().any(|row| row.len() != old_count)
+            || next.raw_zone_ids_by_row.iter().any(|row| row.len() != next_count)
+        {
+            return None;
+        }
+        // Compare the much smaller cluster->movement maps once, not once per
+        // cell. A raw difference can overestimate work (reserved labels can
+        // normalize equally), but never misses a changed projected cell.
+        let mut changed_label = vec![false; old_count.min(next_count)];
+        for (before, after) in old.raw_zone_ids_by_row.iter().zip(&next.raw_zone_ids_by_row) {
+            for ((changed, a), b) in changed_label.iter_mut().zip(before).zip(after) {
+                *changed |= a != b;
+            }
+        }
+        let limit = (len / 16).clamp(1, 4096);
+        let mut changed_cells = Vec::new();
+        for (index, (&a, &b)) in old.zone_ids.iter().zip(&next.zone_ids).enumerate() {
+            if a != b || changed_label.get(b as usize).copied().unwrap_or(true) {
+                if changed_cells.len() == limit || (b != ZONE_INVALID && b as usize >= next_count) {
+                    return None;
+                }
+                changed_cells.push(index);
+            }
+        }
+        let invalid = raw_zone_invalid(crate::map::cell_index::CellGrid::for_extent(
+            self.width, self.height,
+        ));
+        for &movement in rows {
+            let row = &next.raw_zone_ids_by_row[movement.matrix_row().expect("concrete row")];
+            let map = self.maps.get_mut(&movement).expect("validated movement row");
+            for &index in &changed_cells {
+                let cluster = next.zone_ids[index];
+                let raw = if cluster == ZONE_INVALID { ZONE_INVALID } else { row[cluster as usize] };
+                map.zone_ids[index] = if raw > 1 && raw != invalid { raw } else { ZONE_INVALID };
+            }
+        }
+        Some(changed_cells.len())
+    }
+
+    /// Refresh redirects independently from ground projection, including on
+    /// the cached base path. No bridge input is assumed unchanged.
+    fn refresh_movement_redirects(
+        &mut self,
+        path_grid: &PathGrid,
+        terrain: &ResolvedTerrainGrid,
+        bridge_records: &[crate::sim::sim_geo::BridgeEndpointRecord],
+    ) {
+        let redirect = zone_build::build_bridge_redirect(
+            path_grid, Some(terrain), bridge_records, self.width, self.height,
+        );
+        for (movement, map) in &mut self.maps {
+            if movement.can_use_bridges() {
+                map.set_bridge_redirect(redirect.clone());
+            }
+        }
+    }
+
     /// Rebuild the products owned by the base connectivity pass while retaining
     /// the hierarchy's append-only identifiers for the following local patch.
     pub fn rebuild_base_connectivity_preserving_hierarchy(
@@ -1336,18 +1429,7 @@ impl ZoneGrid {
             // the same base topology and rows. Only the rows' bridge redirect
             // also reads the terrain, so it is projected again as
             // `project_movement_rows` does.
-            let redirect = zone_build::build_bridge_redirect(
-                path_grid,
-                Some(resolved_terrain),
-                bridge_records,
-                self.width,
-                self.height,
-            );
-            for (movement_zone, zone_map) in &mut self.maps {
-                if movement_zone.can_use_bridges() {
-                    zone_map.set_bridge_redirect(redirect.clone());
-                }
-            }
+            self.refresh_movement_redirects(path_grid, resolved_terrain, bridge_records);
             if let Some(start) = timing {
                 let redirect = start.elapsed();
                 if debug_timing {
@@ -1371,14 +1453,31 @@ impl ZoneGrid {
             self.native_bridge_source_size,
         );
         let projection_start = timing.map(|_| crate::util::time::Instant::now());
-        self.maps = Self::project_movement_rows(
-            &base_topology,
-            path_grid,
-            resolved_terrain,
-            bridge_records,
-            self.width,
-            self.height,
-        );
+        if let Some(patched) = self.try_patch_movement_rows(&base_topology) {
+            #[cfg(feature = "telemetry")]
+            let redirect_timing =
+                super::zone_trace::repair_active().then(crate::util::time::Instant::now);
+            self.refresh_movement_redirects(path_grid, resolved_terrain, bridge_records);
+            #[cfg(feature = "telemetry")]
+            {
+                super::zone_trace::projection_cells(patched);
+                if let Some(start) = redirect_timing {
+                    super::zone_trace::redirect(super::zone_trace::micros(start.elapsed()));
+                }
+            }
+            #[cfg(not(feature = "telemetry"))]
+            let _ = patched;
+        } else {
+            self.maps = Self::project_movement_rows(
+                &base_topology,
+                path_grid,
+                resolved_terrain,
+                bridge_records,
+                self.width,
+                self.height,
+            );
+        }
+        self.projection_exact = true;
         if let (Some(start), Some(project)) = (timing, projection_start) {
             let base = project.duration_since(start);
             let projection = project.elapsed();

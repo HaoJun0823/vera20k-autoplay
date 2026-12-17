@@ -235,6 +235,7 @@ fn cached_base_rebuild_matches_forced_full_reference() {
         // retained inputs. Verify both, including all 13 derived rows.
         for _ in 0..2 {
             reference.rebuilt_unchanged = None;
+            reference.projection_exact = false;
             reference.rebuild_base_connectivity_preserving_hierarchy(&path, &terrain, &[]);
             candidate.rebuild_base_connectivity_preserving_hierarchy(&path, &terrain, &[]);
             assert_eq!(
@@ -255,4 +256,39 @@ fn cached_base_rebuild_matches_forced_full_reference() {
             assert_eq!(hash(&candidate), hash(&reference), "navigation digest");
         }
     }
+}
+
+#[test]
+fn sparse_projection_matches_all_full_rows_and_rejects_large_diffs() {
+    let (terrain, mut candidate) = fixture();
+    let path = PathGrid::from_resolved_terrain(&terrain);
+    candidate.rebuild_base_connectivity_preserving_hierarchy(&path, &terrain, &[]);
+    let original = candidate.base_topology.clone();
+    let mut next = original.clone();
+    // One cell becomes invalid without changing the row maps. This is a
+    // projection test, not a claim about the native topology selector.
+    let index = 5 * 16 + 5;
+    assert_ne!(next.zone_ids[index], ZONE_INVALID);
+    next.zone_ids[index] = ZONE_INVALID;
+    assert_eq!(candidate.try_patch_movement_rows(&next), Some(1));
+    let full = ZoneGrid::project_movement_rows(&next, &path, &terrain, &[], 16, 16);
+    for &movement in MovementZone::all_ground() {
+        assert_eq!(candidate.maps[&movement].zone_ids, full[&movement].zone_ids);
+    }
+    candidate.base_topology = next;
+    let mut changed_row = candidate.base_topology.clone();
+    let cluster = changed_row.zone_ids[0] as usize;
+    // Change a raw row without changing the base ID plane. A dense change
+    // must take the fallback before any of the maps have been touched.
+    assert_ne!(cluster, 0);
+    changed_row.raw_zone_ids_by_row[0][cluster] ^= 16;
+    let before = hash(&candidate);
+    assert_eq!(candidate.try_patch_movement_rows(&changed_row), None);
+    assert_eq!(hash(&candidate), before);
+    for &movement in MovementZone::all_ground() {
+        assert_eq!(candidate.maps[&movement].zone_ids, full[&movement].zone_ids);
+    }
+    // Arbitrary map fixture edits cannot take the sparse path.
+    let _ = candidate.map_mut(MovementZone::Normal);
+    assert_eq!(candidate.try_patch_movement_rows(&candidate.base_topology.clone()), None);
 }
