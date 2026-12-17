@@ -1,0 +1,146 @@
+# Integrated simulation server: 120-house prototype
+
+**Status:** experimental design and baseline measurement tooling, not an implemented
+replacement for the simulation host. No change to default gameplay or lockstep.
+
+## Decision
+
+The immediate goal is a smoother **offline skirmish of one human and 119 AI
+houses** on a single machine. Treat an integrated authority and a standalone
+dedicated authority as two deployments of the same simulation service, rather
+than independently implementing two game engines. Start with a local,
+in-process runtime; the user should not have to run a network daemon to play
+alone. Preserve the existing traditional and network modes.
+
+The earlier mention of 1,200 players was illustrative. Even approximately
+1,024 connected players is a future capacity question, not a requirement or
+promise for this prototype. A network connection and a House are distinct.
+The current 120 offline House slots, signed-byte native House IDs, and
+30-source lockstep mask must not be repurposed as a specification for that
+future service.
+
+## Minimal design and sequencing
+
+```text
+                  shared SimRuntime (rules, AI, movement, combat)
+                                     |
+                      authoritative simulation owner
+                         /                        \
+             integrated host                  standalone host
+             local command/view              remote command/view
+                         \                        /
+                        existing input / presentation
+```
+
+- Reuse the existing frame transaction, headless loader, worker pool, SimHost,
+  presentation records and world copy. Do not duplicate rules or mutate the
+  runtime from client reads. SimHost already lends the runtime to a separate
+  simulation thread and retains a local presentation view. Before extracting
+  an interface, measure the actual cost of that seam.
+- The local transport should be an in-process, bounded command handoff and
+  immutable/reusable presentation state, not serialized saves through localhost.
+  Preserve singleplayer pause, lifecycle, game speed and command semantics.
+- In the eventual standalone mode, only the authority advances the game clock.
+  Missing input is empty; late commands are validated and assigned to a legal
+  future frame or refused. Slow viewers may discard superseded pictures or
+  reconnect; they must not drive global pacing. Server overrun remains a
+  separate performance problem. Do not change the existing relay/lockstep
+  protocol for this experiment.
+- Reuse the existing order-preserving worker pool and deterministic commits.
+  First profile and improve the expensive stages; spatial regions may aid
+  local queries and divide jobs, with one authority resolving cross-region
+  conflicts. Do not permanently assign one thread per chunk, redefine world
+  coordinates, or introduce independent region clocks until measured load
+  justifies it.
+- Snapshot for persistence and projection for presentation are different
+  contracts. A local reader should not pay for serialization and a remote
+  reader should not receive a full save at frame rate. Security, fog filtering,
+  reconnect, and 24-hour round rotation are later server responsibilities.
+
+## P0: establish the measurement, without engine changes
+
+`tools.large_skirmish_bench` uses the existing deterministic map generator,
+`sim-bench --scenario skirmish` and the client spawn helpers. There are no
+new dependencies, modules in the simulation, changes to default rules,
+or new network behavior. Its generated large-map AI settings are explicit
+and local to the fixture (`AINearestEnemy=yes`, `AIMassTeamPhase=yes`);
+`--stock-ai-rules` omits those two keys.
+
+The two principal measurements are the same headless skirmish with and
+without `--presentation-frame`. The latter measures what the existing
+world copy adds, not the complete render/scene capture or a new server
+implementation. Both use the client's step duration, the same seed,
+roster and map, and compare final simulation hashes for each worker
+count and capture mode. CSV rows exclude the requested warm-up when
+computing the distribution. They and the original logs remain available.
+The headless local seat sits out, so treat this as an AI-load baseline,
+not a human command/latency test.
+
+The client option uses the existing hidden-window spawn benchmark; the
+prepared spawn folder can also be played normally by a human. Headless
+and client spawn launch rosters/identities are not guaranteed
+byte-for-byte identical, so do not compare their hashes or subtract
+their mean tick times as if they were the same trace.
+
+Record the actual computer House rows (not the total reported House
+count, which also includes special Houses), end-state population,
+defeats, built objects and losses to identify idle/disappearing loads.
+For mature load tests compare the population/time-series and use a
+separate controlled combat audit as well. A 119-AI launch and an equal
+hash by themselves do not establish a sustained 120-House battle.
+
+## Running
+
+From the engine checkout, Python 3.12+, with the local game assets:
+
+```sh
+export RA2_DIR="/path/to/game"
+# Prepare an ordinary playable, offline 120-house test launch.
+python -m tools.large_skirmish_bench prepare
+# Baseline: simulation only versus simulation + presentation copy.
+python -m tools.large_skirmish_bench compare --houses 120 --pools 4,all
+# Capture actual client costs too (requires a supported client graphics environment).
+python -m tools.large_skirmish_bench client --houses 120
+# Quick smoke test; does not represent a mature full-scale war.
+python -m tools.large_skirmish_bench compare --houses 120 --ticks 600 --warmup 100 --pools 4 --runs 1
+# Compare an already built shipping binary rather than building again.
+python -m tools.large_skirmish_bench compare --no-build --houses 120 --pools 4,all
+```
+
+Windows PowerShell: set `$env:RA2_DIR = 'C:\Games\YR'` and use the same Python
+commands. `prepare` produces a new run directory under `target/large-skirmish`,
+with `launch/spawn.ini`, `spawnmap.ini` and a local `VERA.INI`. Launch your
+normal built game from that folder with `-SPAWN` for a manual playtest.
+On a slower machine the 9,000-tick runs can take substantially longer
+than their simulated time; limit ticks or thread cases for early smoke tests.
+
+Use `--houses 30`, `60`, `120` and the same `--size` (default 450), seed,
+AI profile and build for comparisons. The generator changes starting
+positions with count; report the map hash and both House and unit counts.
+Use the existing 20k/70k benchmark for a more controlled unit-load
+comparison. A passing result denotes complete measurement, not a
+speed target. Compare mean, p95, p99, budget overrun, copy cost, active
+Houses, work and final hashes on the same build/hardware. Repeated
+run spread above 5% is flagged as noisy, not an engine regression.
+
+## Next steps and merge gate
+
+1. Collect baseline CSVs and actual rendered/input observations on the
+   user's machine. Define the desired simulation rate and frame-time targets
+   using those data, not an arbitrary promised speedup.
+2. If simulation is the bottleneck, profile AI, pathing, scans, combat,
+   and vision; optimize the measured work with existing deterministic
+   stage jobs. If capture blocks the main thread, experiment on the host
+   boundary with reusable latest views and bounded commands. Change one
+   factor at a time, repeat the same benchmark, keep the default route.
+3. Only after the local host moves autonomously and its command/presentation
+   boundary is proven, extract the minimal shared runner. Keep no duplicated
+   gameplay. Validate pause/resume, save/restore, input and default modes.
+4. Extend that runner through a separate standalone transport. Test that
+   frozen/slow/disconnected clients cannot lower or stop the authority's
+   clock; bound queues. Add per-view projections and test 24-hour soak
+   and recovery only after the local 120-house gate.
+
+No performance result is claimed until a real build with game assets runs.
+No experimental gameplay or server code is admitted upstream just because
+this baseline tooling runs.
