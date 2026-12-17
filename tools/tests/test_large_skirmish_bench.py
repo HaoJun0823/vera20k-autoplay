@@ -101,7 +101,7 @@ class LargeSkirmishTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             args = argparse.Namespace(houses=120, ticks=4, warmup=1, seed=bench.DEFAULT_SEED,
-                                      timeout=5, adaptive=True)
+                                      timeout=5, adaptive=True, slow_frame_ms=None)
             def fake_run(command, *, cwd, stdout, stderr, timeout):
                 Path(command[command.index('--csv') + 1]).write_text(
                     'tick,ms,cpu_ms\n1,100,\n2,10,\n3,20,\n4,40,\n')
@@ -118,6 +118,26 @@ class LargeSkirmishTests(unittest.TestCase):
                     self.assertNotIn('--lan', command)
                     self.assertEqual('--presentation-frame' in command, mode)
                     self.assertEqual(row['presentation'], mode)
+
+    def test_slow_phase_receipts_preserve_tick_identity_and_missing_samples(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            csv_path = Path(scratch) / 'ticks.csv'
+            csv_path.write_text('tick,ms,cpu_ms\n1,5,\n2,274.5,\n3,23,\n4,22,\n')
+            row = dict(tick=2, tick_ms=274.5, sample='ok',
+                       phases_ms={'team_ai': 260.1, 'unit_ai': 10})
+            missing = dict(tick=3, tick_ms=23, sample='missing_or_ambiguous')
+            stdout = '\n'.join('slow_frame_profile ' + json.dumps(r) for r in (row, missing))
+            result = bench.parse_slow_frames(stdout, csv_path, 22)
+            self.assertEqual(result['count'], 2)
+            self.assertEqual(result['missing_or_ambiguous'], 1)
+            self.assertEqual(result['worst_ticks'][0]['dominant_phase'], 'team_ai')
+            self.assertEqual(result['phase_totals_ms']['team_ai'], 260.1)
+            with self.assertRaises(bench.BenchError):
+                bench.parse_slow_frames(stdout.splitlines()[0], csv_path, 22)
+            with self.assertRaises(bench.BenchError):
+                bench.parse_slow_frames(stdout + '\n' + stdout, csv_path, 22)
+            with self.assertRaises(bench.BenchError):
+                bench.parse_slow_frames(stdout.replace('274.5', '280'), csv_path, 22)
 
     def test_same_build_hashes_must_match_across_copy_modes_and_threads(self):
         rows = [{'final_hash': 'a'}, {'final_hash': 'a'}]

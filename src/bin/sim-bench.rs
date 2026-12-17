@@ -188,6 +188,10 @@
 //! cell arrivals, inside the objects bucket. It needs a build with
 //! `--features telemetry` (`--features unit-ai-split` adds AI-visit, hash, and
 //! per-cell arrival splits).
+//! `--slow-frame-ms N` enables the same telemetry and emits one
+//! `slow_frame_profile` JSON record for each completed tick at least N ms.
+//! The one-based tick matches the CSV. Logging happens outside timed advance;
+//! missing samples and unattributed time stay explicit.
 //!
 //! `--lan` plays the frames as a LAN game: they take the multiplayer route,
 //! which stores a multiplayer sync checksum every frame. `--frame-hashes
@@ -275,6 +279,7 @@ struct Args {
     no_sleep: bool,
     sleep_check: bool,
     frame_profile: bool,
+    slow_frame_ms: Option<NonZeroU64>,
     lan: bool,
     watchers: usize,
     /// `--original-ai`: the computer houses, from 1, that play Original AI.
@@ -351,6 +356,7 @@ fn parse_args_from(mut argv: impl Iterator<Item = String>) -> Result<Args, Strin
         no_sleep: false,
         sleep_check: false,
         frame_profile: false,
+        slow_frame_ms: None,
         lan: false,
         watchers: 0,
         original_ai: Vec::new(),
@@ -428,6 +434,12 @@ fn parse_args_from(mut argv: impl Iterator<Item = String>) -> Result<Args, Strin
             "--csv" => args.csv = Some(PathBuf::from(value()?)),
             "--serial-paths" => args.serial_paths = true,
             "--frame-profile" => args.frame_profile = true,
+            "--slow-frame-ms" => {
+                args.slow_frame_ms = Some(
+                    NonZeroU64::new(number(value()?)?).ok_or("--slow-frame-ms must be positive")?,
+                );
+                args.frame_profile = true;
+            }
             "--lan" => args.lan = true,
             "--watchers" => args.watchers = number(value()?)? as usize,
             "--fix-original-bugs" => args.fix_original_bugs = true,
@@ -567,6 +579,11 @@ fn parse_args_from(mut argv: impl Iterator<Item = String>) -> Result<Args, Strin
             "--isolation-humans" => args.isolation_humans = number(value()?)? as usize,
             other => return Err(format!("unrecognised argument {other}")),
         }
+    }
+    if args.slow_frame_ms.is_some()
+        && (args.isolation_report.is_some() || args.skirmish_replay.is_some())
+    {
+        return Err("--slow-frame-ms requires ordinary benchmark frames".into());
     }
     if args.frame_profile && !cfg!(feature = "telemetry") {
         return Err("--frame-profile needs a build with --features telemetry".to_string());
@@ -1000,11 +1017,69 @@ struct Bench<'a> {
     frame: Option<SimRuntime>,
     /// Time spent inside `--presentation-frame`'s copy, one per frame.
     copy_times: Vec<Duration>,
+    slow_profile: Option<SlowFrameProfile>,
     paths: PathTotals,
     /// `--watchers`: the match's defeats and decision, reported as they happen.
     watch: Option<Watch>,
     /// `--bot`: the bot seats, watched after every frame.
     bots: Option<sim_bench_bots::BotWatch>,
+}
+
+/// Diagnostic only: never modifies or hashes simulation state.
+struct SlowFrameProfile {
+    threshold: Duration,
+    previous_frames: u64,
+}
+
+impl SlowFrameProfile {
+    fn new(threshold_ms: NonZeroU64) -> Self {
+        Self {
+            threshold: Duration::from_millis(threshold_ms.get()),
+            previous_frames: 0,
+        }
+    }
+
+    /// Observe every completed outer tick so an absent or repeated sample
+    /// cannot be mistaken for this tick's phase costs.
+    fn observe(
+        &mut self,
+        profile: &vera20k_core::sim::frame_profile::FrameProfile,
+        tick: u64,
+        elapsed: Duration,
+        copy: Duration,
+    ) -> Option<serde_json::Value> {
+        use vera20k_core::sim::frame_profile::PHASE_KEYS;
+        let frames = profile.frames();
+        let fresh = frames == self.previous_frames.saturating_add(1);
+        self.previous_frames = frames;
+        if elapsed < self.threshold {
+            return None;
+        }
+        let ms = |span: Duration| span.as_secs_f64() * 1000.0;
+        let Some((phases, total)) = profile.last_frame().filter(|_| fresh) else {
+            return Some(serde_json::json!({
+                "tick": tick,
+                "tick_ms": ms(elapsed),
+                "copy_ms": ms(copy),
+                "sample": "missing_or_ambiguous",
+            }));
+        };
+        let ledger: std::collections::BTreeMap<_, _> = PHASE_KEYS
+            .iter()
+            .enumerate()
+            .map(|(index, key)| (*key, ms(phases.get(index))))
+            .collect();
+        Some(serde_json::json!({
+            "tick": tick,
+            "tick_ms": ms(elapsed),
+            "sim_ms": ms(total),
+            "copy_ms": ms(copy),
+            "unmarked_ms": ms(total.saturating_sub(phases.sim())),
+            "outer_ms": ms(elapsed.saturating_sub(total).saturating_sub(copy)),
+            "phases_ms": ledger,
+            "sample": "ok",
+        }))
+    }
 }
 
 /// The Houses already reported defeated, and whether the match is decided.
@@ -1421,6 +1496,17 @@ impl Frames for Bench<'_> {
     }
 
     fn completed(&mut self, tick: u64, times: &[Duration]) {
+        if let Some(profiler) = &mut self.slow_profile {
+            let copy = self.copy_times.last().copied().unwrap_or_default();
+            if let Some(record) = profiler.observe(
+                self.runtime.simulation.frame_profile(),
+                tick + 1,
+                times.last().copied().unwrap_or_default(),
+                copy,
+            ) {
+                println!("slow_frame_profile {record}");
+            }
+        }
         if let Some(bots) = &mut self.bots {
             // A closed standard output fails the run's own report later.
             let _ = bots.observe(
@@ -1635,7 +1721,7 @@ pub fn run(argv: impl Iterator<Item = String>) -> Result<(), String> {
                  [--ticks 300 (match: 1800, skirmish: 9000, battle: 3000)] \
                  [--types E1,E2,MTNK,HTNK] [--order-spread 30] [--return-at T] (march) \
                  [--hash-every N] [--frame-hash-every 15] [--csv <path>] [--serial-paths] [--serial-scans] \
-                 [--shared-stream] [--frame-profile] [--lan] [--watchers N (skirmish)] \
+                 [--shared-stream] [--frame-profile] [--slow-frame-ms N] [--lan] [--watchers N (skirmish)] \
                  [--original-ai 1,2 (skirmish)] [--previous-vera 2 (skirmish)] [--legacy-commander 2 (skirmish)] \
                  [--income-cut 1:10 (skirmish)] [--seat-vera-ai-ini 2:<path> (skirmish)] \
                  [--difficulty hard|normal|easy|vera or list (skirmish or battle)] [--teams 1,1,2,2 (skirmish)] \
@@ -1846,6 +1932,7 @@ pub fn run(argv: impl Iterator<Item = String>) -> Result<(), String> {
             keep_frame: args.presentation_frame,
             frame: None,
             copy_times: Vec::new(),
+            slow_profile: args.slow_frame_ms.map(SlowFrameProfile::new),
             paths: PathTotals::default(),
             watch: (args.watchers > 0).then(Watch::default),
             bots,
@@ -2292,6 +2379,64 @@ mod partial_report_tests {
 }
 
 #[cfg(test)]
+mod slow_frame_profile_tests {
+    use super::*;
+    use vera20k_core::sim::frame_profile::{FramePhases, FrameProfile, phase};
+
+    #[test]
+    fn reports_hot_frame_without_reusing_a_stale_sample() {
+        let mut profiler = SlowFrameProfile::new(NonZeroU64::new(22).unwrap());
+        let mut profile = FrameProfile::default();
+        let mut phases = FramePhases::default();
+        phases.set(phase::TEAM_AI, Duration::from_millis(300));
+        profile.record(FramePhases::default(), Duration::from_millis(5));
+        assert!(
+            profiler
+                .observe(&profile, 1, Duration::from_millis(6), Duration::ZERO)
+                .is_none()
+        );
+        profile.record(phases, Duration::from_millis(310));
+        let row = profiler
+            .observe(
+                &profile,
+                2,
+                Duration::from_millis(314),
+                Duration::from_millis(2),
+            )
+            .unwrap();
+        assert_eq!(row["tick"], 2);
+        assert_eq!(row["sample"], "ok");
+        assert_eq!(row["phases_ms"]["team_ai"], 300.0);
+        assert_eq!(row["unmarked_ms"], 10.0);
+        assert_eq!(row["outer_ms"], 2.0);
+        let stale = profiler
+            .observe(&profile, 3, Duration::from_millis(25), Duration::ZERO)
+            .unwrap();
+        assert_eq!(stale["sample"], "missing_or_ambiguous");
+        assert!(stale.get("phases_ms").is_none());
+    }
+
+    #[test]
+    fn slow_profile_requires_positive_threshold_and_telemetry() {
+        let parse = |flag| {
+            parse_args_from(
+                ["--ra2-dir", ".", "--slow-frame-ms", flag]
+                    .map(str::to_owned)
+                    .into_iter(),
+            )
+        };
+        assert!(parse("0").is_err());
+        if cfg!(feature = "telemetry") {
+            let args = parse("22").unwrap();
+            assert!(args.frame_profile);
+            assert_eq!(args.slow_frame_ms.unwrap().get(), 22);
+        } else {
+            assert!(parse("22").is_err());
+        }
+    }
+}
+
+#[cfg(test)]
 mod bot_seat_tests {
     use std::path::Path;
 
@@ -2677,6 +2822,7 @@ mod bot_seat_tests {
                 keep_frame: false,
                 frame: None,
                 copy_times: Vec::new(),
+                slow_profile: None,
                 paths: PathTotals::default(),
                 watch: None,
                 bots,

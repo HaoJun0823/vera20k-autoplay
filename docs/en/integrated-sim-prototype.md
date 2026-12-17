@@ -144,3 +144,52 @@ run spread above 5% is flagged as noisy, not an engine regression.
 No performance result is claimed until a real build with game assets runs.
 No experimental gameplay or server code is admitted upstream just because
 this baseline tooling runs.
+
+## Slow-frame diagnostic pass
+
+The first supplied 120-house baseline (8 physical cores, 16 logical threads,
+9,000 ticks, fixed seed/map) had low mean tick cost but repeatable long ticks
+at one-based CSV ticks 2237, 2405, 2573, 2581 and 2741. The last was over 400 ms
+in every pure-simulation and capture run. These repeatable positions do not
+identify a specific phase; they motivate an opt-in per-tick diagnostic.
+
+Use the same checkout, map generation settings, seed, difficulty, CPU affinity
+and thread count as the baseline. To avoid confounding baseline timing with
+instrumentation, run a separate profiling pass:
+
+```sh
+python -m tools.large_skirmish_bench sim --houses 120 --pools 16 --ticks 3000 --warmup 300 --runs 1 --slow-frame-ms 22
+```
+
+With the user's existing affinity wrapper, substitute
+`python target/bench_8c.py` for `python -m tools.large_skirmish_bench`. Do
+**not** use `--no-build` the first time; this flag automatically builds the
+shipping-profile sim-bench with its existing `telemetry` feature. That may
+replace the non-telemetry shipping binary. For an uninstrumented baseline,
+build again without the profiling flag. For repeat instrumented runs only,
+`--no-build` reuses the telemetry-enabled executable.
+
+Direct invocation is also available: use `sim-bench --slow-frame-ms 22`
+with the original simulation arguments, after building with
+`--features telemetry`.
+
+- The profiler reuses `FrameProfile::last_frame()`. A one-based tick at or
+  above the threshold produces a `slow_frame_profile` JSON receipt in the
+  benchmark log, outside timed advance. It includes the existing phase
+  ledger (all 30 named spans), simulation span, world-copy time (if enabled),
+  unmarked time and residual outer time. No per-frame telemetry output or
+  gameplay changes occur without the explicit flag.
+- `report.json` contains `sim_runs[].slow_frames` with all receipts, aggregate
+  phase totals across slow ticks and the worst twelve ticks. The CSV and
+  receipt IDs are cross-checked; incomplete or duplicate receipts fail the
+  run. An absent/ambiguous phase sample is explicitly recorded, not attributed
+  to the previous frame. Warm-up frames are intentionally included in the
+  diagnostic receipts, independently of the measured-window summary.
+- A dominant named phase is a lead for further profiling, not proof of the
+  exact hot function. Compare unmarked/outer time as well, and account for
+  instrumentation overhead; these times must not be treated as new shipping
+  baseline scores.
+
+This change is confined to the benchmark binary, Python benchmark wrapper and
+their tests/documentation. It does not change runtime rules, frame pacing,
+the application or network protocol.

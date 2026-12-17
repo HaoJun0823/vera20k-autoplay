@@ -124,6 +124,59 @@ def parse_run(stdout: str, csv_path: Path, *, houses: int, ticks: int,
     }
 
 
+def parse_slow_frames(stdout: str, csv_path: Path, threshold: int) -> dict:
+    """Match opt-in telemetry receipts to completed CSV frames.
+
+    The CSV rounds to 0.001 ms, so a one-microsecond band around the threshold
+    is ambiguous. An explicitly missing profiler sample remains visible.
+    """
+    with csv_path.open(encoding='utf-8', newline='') as source:
+        elapsed = {int(row['tick']): float(row['ms']) for row in csv.DictReader(source)}
+    rows = []
+    seen = set()
+    for line in stdout.splitlines():
+        if not line.startswith('slow_frame_profile '):
+            continue
+        try:
+            record = json.loads(line.removeprefix('slow_frame_profile '))
+            tick = record['tick']
+            time_ms = float(record['tick_ms'])
+            if (type(tick) is not int or tick not in elapsed or tick in seen
+                    or not math.isfinite(time_ms) or time_ms < threshold
+                    or abs(time_ms - elapsed[tick]) > 0.001):
+                raise ValueError('invalid, duplicate or unmatched slow frame')
+            seen.add(tick)
+            if record['sample'] == 'ok':
+                phases = record['phases_ms']
+                if not isinstance(phases, dict) or not phases:
+                    raise ValueError('missing phase ledger')
+                if any(not isinstance(v, (float, int)) or not math.isfinite(v) or v < 0
+                       for v in phases.values()):
+                    raise ValueError('invalid phase duration')
+                record['dominant_phase'] = max(phases, key=phases.get)
+            elif record['sample'] != 'missing_or_ambiguous':
+                raise ValueError('unknown profiler sample status')
+            rows.append(record)
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            raise BenchError(f'invalid slow-frame receipt: {error}') from error
+    missing = sorted(tick for tick, ms in elapsed.items() if ms > threshold + 0.001 and tick not in seen)
+    if missing:
+        raise BenchError(f'missing slow-frame receipts, first ticks: {missing[:10]}')
+    totals = {}
+    for row in rows:
+        if row['sample'] == 'ok':
+            for name, value in row['phases_ms'].items():
+                totals[name] = totals.get(name, 0.0) + value
+    return {
+        'threshold_ms': threshold,
+        'count': len(rows),
+        'missing_or_ambiguous': sum(row['sample'] != 'ok' for row in rows),
+        'phase_totals_ms': totals,
+        'worst_ticks': sorted(rows, key=lambda row: row['tick_ms'], reverse=True)[:12],
+        'frames': rows,
+    }
+
+
 def run_sim(binary: Path, directory: Path, map_path: Path, args: argparse.Namespace,
             threads: int | None, presentation: bool) -> dict:
     directory.mkdir()
@@ -137,6 +190,8 @@ def run_sim(binary: Path, directory: Path, map_path: Path, args: argparse.Namesp
         command += ['--threads', str(threads)]
     if presentation:
         command += ['--presentation-frame']
+    if args.slow_frame_ms is not None:
+        command += ['--slow-frame-ms', str(args.slow_frame_ms)]
     (directory / 'command.json').write_text(json.dumps(command, indent=2) + '\n', encoding='utf-8')
     started = time.monotonic()
     with (directory / 'stdout.log').open('w', encoding='utf-8') as log:
@@ -144,9 +199,15 @@ def run_sim(binary: Path, directory: Path, map_path: Path, args: argparse.Namesp
                               timeout=args.timeout)
     if done.returncode != 0:
         raise BenchError(f'sim-bench exited {done.returncode}; see {directory / "stdout.log"}')
-    result = parse_run((directory / 'stdout.log').read_text(encoding='utf-8', errors='replace'),
-                       csv_path, houses=args.houses, ticks=args.ticks, warmup=args.warmup,
-                       presentation=presentation, adaptive=args.adaptive)
+    stdout = (directory / 'stdout.log').read_text(encoding='utf-8', errors='replace')
+    result = parse_run(stdout, csv_path, houses=args.houses, ticks=args.ticks,
+                       warmup=args.warmup, presentation=presentation, adaptive=args.adaptive)
+    if args.slow_frame_ms is not None:
+        result['slow_frames'] = parse_slow_frames(stdout, csv_path, args.slow_frame_ms)
+        profile = result['slow_frames']
+        for row in profile['worst_ticks'][:5]:
+            print(f"slow tick={row['tick']} ms={row['tick_ms']:.2f} "
+                  f"phase={row.get('dominant_phase', row['sample'])}", flush=True)
     result.update(seconds=round(time.monotonic() - started, 2), threads=threads,
                   presentation=presentation, directory=str(directory))
     return result
@@ -173,6 +234,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--adaptive', action='store_true')
     p.add_argument('--stock-ai-rules', action='store_true')
     p.add_argument('--no-build', action='store_true')
+    p.add_argument('--slow-frame-ms', type=int, help='opt-in per-tick phase receipts at/above N ms; builds telemetry')
     p.add_argument('--out', type=Path, help='new output directory; must not exist')
     p.add_argument('--timeout', type=float, default=7200.0, help='per-run wall-clock timeout in seconds')
     p.add_argument('--wait-seconds', type=float, default=3600.0)
@@ -188,6 +250,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             or not math.isfinite(args.wait_seconds) or args.wait_seconds < 0
             or len(set(args.pools)) != len(args.pools)):
         p.error('invalid Houses, ticks/warm-up, repetitions, seed, timeout, wait or duplicate pools')
+    if args.slow_frame_ms is not None and (
+            args.slow_frame_ms < 1 or args.mode not in ('sim', 'copy', 'compare')):
+        p.error('--slow-frame-ms must be positive and is supported by sim, copy or compare')
     if not os.environ.get('RA2_DIR') or not Path(os.environ['RA2_DIR']).is_dir():
         p.error('RA2_DIR must name your local game directory')
     os.environ['RA2_DIR'] = str(Path(os.environ['RA2_DIR']).resolve())
@@ -206,6 +271,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         'ticks': args.ticks, 'warmup': args.warmup, 'pools': args.pools,
         'ai': 'adaptive' if args.adaptive else 'mixed',
         'large_ai_rules': not args.stock_ai_rules,
+        'slow_frame_ms': args.slow_frame_ms,
+        'telemetry': args.slow_frame_ms is not None,
         'commit': scale_bench.cargo_run.git(ROOT, 'rev-parse', 'HEAD'),
         'dirty': bool(scale_bench.cargo_run.git(ROOT, 'status', '--porcelain')),
         'machine': scale_bench.machine(), 'profile': 'shipping', 'sim_runs': [], 'client_runs': [],
@@ -221,8 +288,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=args.seed, adaptive=args.adaptive, fixed_starts=True)
         print(f'Manual playtest: launch the game with -SPAWN from {launch}', flush=True)
         if args.mode in ('sim', 'copy', 'compare', 'all'):
-            binary = (scale_bench.built_binary('sim-bench') if args.no_build else
-                      scale_bench.shipping_binary('vera20k-core', 'sim-bench'))
+            if args.no_build:
+                binary = scale_bench.built_binary('sim-bench')
+            elif args.slow_frame_ms is not None:
+                binary = scale_bench.shipping_binary('vera20k-core', 'sim-bench', ('--features', 'telemetry'))
+            else:
+                binary = scale_bench.shipping_binary('vera20k-core', 'sim-bench')
             modes = (False, True) if args.mode in ('compare', 'all') else (args.mode == 'copy',)
             for threads in args.pools:
                 for presentation in modes:
