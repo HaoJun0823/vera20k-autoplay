@@ -275,7 +275,23 @@ fn sparse_projection_matches_all_full_rows_and_rejects_large_diffs() {
     for &movement in MovementZone::all_ground() {
         assert_eq!(candidate.maps[&movement].zone_ids, full[&movement].zone_ids);
     }
+    // Create a single-cell synthetic cluster and then change only one raw
+    // movement row for that cluster. Same base labels must still be patched.
+    let isolated_id = next.raw_zone_ids_by_row[0].len() as ZoneId;
+    next.zone_ids[index] = isolated_id;
+    for row in &mut next.raw_zone_ids_by_row {
+        row.push(3);
+    }
+    candidate.maps = ZoneGrid::project_movement_rows(&next, &path, &terrain, &[], 16, 16);
     candidate.base_topology = next;
+    let mut changed_row = candidate.base_topology.clone();
+    changed_row.raw_zone_ids_by_row[0][isolated_id as usize] = 4;
+    assert_eq!(candidate.try_patch_movement_rows(&changed_row), Some(1));
+    let full = ZoneGrid::project_movement_rows(&changed_row, &path, &terrain, &[], 16, 16);
+    for &movement in MovementZone::all_ground() {
+        assert_eq!(candidate.maps[&movement].zone_ids, full[&movement].zone_ids);
+    }
+    candidate.base_topology = changed_row;
     let mut changed_row = candidate.base_topology.clone();
     let cluster = changed_row.zone_ids[0] as usize;
     // Change a raw row without changing the base ID plane. A dense change
@@ -290,5 +306,6 @@ fn sparse_projection_matches_all_full_rows_and_rejects_large_diffs() {
     }
     // Arbitrary map fixture edits cannot take the sparse path.
     let _ = candidate.map_mut(MovementZone::Normal);
-    assert_eq!(candidate.try_patch_movement_rows(&candidate.base_topology.clone()), None);
+    let unchanged = candidate.base_topology.clone();
+    assert_eq!(candidate.try_patch_movement_rows(&unchanged), None);
 }

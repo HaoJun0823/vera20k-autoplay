@@ -813,8 +813,11 @@ mod tests {
         assert!(!live.may_have_structural_bridge());
         live[5].bridge_facts.raw_flags = BRIDGE_FLAG_STRUCTURAL;
         assert!(live.may_have_structural_bridge());
+        // Structural flags are not a Recalc-owned field; restore the synthetic
+        // shadow edit before publishing it (end_shadow asserts that contract).
+        live[5].bridge_facts.raw_flags = 0;
         live.end_shadow();
-        assert!(live.may_have_structural_bridge());
+        assert!(!live.may_have_structural_bridge());
 
         let mut direct = cells();
         direct[3].bridge_facts.raw_flags = BRIDGE_FLAG_STRUCTURAL;
