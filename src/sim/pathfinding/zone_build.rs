@@ -556,6 +556,17 @@ pub fn build_bridge_redirect(
         return structural.then(|| vec![None; usize::from(width) * usize::from(height)].into());
     }
 
+    build_bridge_redirect_full(terrain, bridge_records, width, height)
+}
+
+// Keep the original scan as the slow path and the test reference. It retains
+// the distinction between None and a present all-None redirect.
+fn build_bridge_redirect_full(
+    terrain: &ResolvedTerrainGrid,
+    bridge_records: &[BridgeEndpointRecord],
+    width: u16,
+    height: u16,
+) -> Option<super::zone_map::BridgeRedirect> {
     // Each cell's entry reads only the terrain and the records, so the rows
     // run on the worker pool; `parallel::map` keeps them in row order.
     let rows: Vec<u16> = (0..height).collect();
@@ -873,6 +884,41 @@ mod tests {
                 .expect("unmatched structural cells retain an empty redirect");
             assert_eq!(redirect.len(), 15);
             assert!(redirect.iter().all(Option::is_none));
+        }
+    }
+
+    #[test]
+    fn bridge_redirect_matches_full_scan_across_dirty_and_reconciled_terrain() {
+        let grid = PathGrid::new(5, 3);
+        let mut terrain = redirect_terrain(5, 3, None, None, |_| {});
+        let low = [bridge_record(BridgeRecordKind::Low)];
+        let mut high = [BridgeEndpointRecord {
+            endpoint_a: (0, 1),
+            endpoint_b: (4, 1),
+            active: true,
+            bridge_kind: BridgeRecordKind::High,
+        }];
+        for flags in [
+            0,
+            crate::map::bridge_facts::BRIDGE_FLAG_ANCHOR_SELF,
+            crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL,
+            0,
+        ] {
+            terrain.cell_mut_for_test(2, 1).unwrap().bridge_facts.raw_flags = flags;
+            for reconcile in [false, true] {
+                if reconcile {
+                    terrain.refresh_hot_cells();
+                }
+                for active in [true, false] {
+                    high[0].active = active;
+                    for records in [&[][..], &low[..], &high[..]] {
+                        let actual = build_bridge_redirect(&grid, Some(&terrain), records, 5, 3);
+                        let expected = build_bridge_redirect_full(&terrain, records, 5, 3);
+                        assert_eq!(actual.as_deref(), expected.as_deref(),
+                            "flags={flags:x}, reconcile={reconcile}, active={active}, records={records:?}");
+                    }
+                }
+            }
         }
     }
 

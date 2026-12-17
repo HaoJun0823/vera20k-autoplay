@@ -207,3 +207,52 @@ fn parallel_regions_cover_the_last_cell_and_distinguish_zero_bridge_coordinates(
     Arc::make_mut(map.bridge_redirect.as_mut().unwrap())[at] = Some((0xffff, 0));
     assert_ne!(with_origin, compare(&zones));
 }
+
+
+// The current production cache and an unconditionally recomputed base
+// topology must agree byte-for-byte at the same native rebuild boundary.
+// This does not force a hierarchy rebuild (the cell repair owns that step).
+#[test]
+fn cached_base_rebuild_matches_forced_full_reference() {
+    use crate::map::resolved_terrain::zone_class;
+    let (mut terrain, mut candidate) = fixture();
+    let mut reference = candidate.clone();
+    for class in [
+        zone_class::GROUND,
+        zone_class::WALL,
+        zone_class::WALL,
+        zone_class::GROUND,
+        zone_class::IMPASSABLE,
+        zone_class::GROUND,
+    ] {
+        terrain.cell_mut_for_test(5, 5).unwrap().zone_type = class;
+        terrain.refresh_hot_cells();
+        let path = PathGrid::from_resolved_terrain(&terrain);
+        for zones in [&mut candidate, &mut reference] {
+            assert!(zones.refresh_base_cell_attributes_at(&terrain, 5, 5));
+        }
+        // First call may be a full rebuild, second has exactly the same
+        // retained inputs. Verify both, including all 13 derived rows.
+        for _ in 0..2 {
+            reference.rebuilt_unchanged = None;
+            reference.rebuild_base_connectivity_preserving_hierarchy(&path, &terrain, &[]);
+            candidate.rebuild_base_connectivity_preserving_hierarchy(&path, &terrain, &[]);
+            assert_eq!(
+                serde_json::to_vec(&candidate).unwrap(),
+                serde_json::to_vec(&reference).unwrap(),
+                "retained state differs with class {class}"
+            );
+            for &movement in MovementZone::all_ground() {
+                let a = candidate.map_for(movement).unwrap();
+                let b = reference.map_for(movement).unwrap();
+                assert_eq!(a.zone_ids_slice(), b.zone_ids_slice(), "{movement:?}");
+                assert_eq!(
+                    a.bridge_redirect_for_test().map(|r| r.as_ref()),
+                    b.bridge_redirect_for_test().map(|r| r.as_ref()),
+                    "{movement:?}"
+                );
+            }
+            assert_eq!(hash(&candidate), hash(&reference), "navigation digest");
+        }
+    }
+}
