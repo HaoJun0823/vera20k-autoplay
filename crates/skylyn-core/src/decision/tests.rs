@@ -538,3 +538,16 @@ fn ap046_readiness_has_positive_l1_evidence_and_can_be_recalled(){
     assert!(recall_allowed(muster,attack));
     assert!(choose(Facts{existing_line:3,..f},&[]).iter().any(|n|n.goal==Goal::Muster&&n.max_new==0));
 }
+
+#[test]
+fn ap048_pure_support_stock_has_a_no_purchase_standby(){
+    let goals=choose(Facts{existing_line:0,existing_support:2,..base()},&[]);
+    let standby=goals.iter().find(|n|n.goal==Goal::MobileStandby).unwrap();
+    assert_eq!(standby.key.capability,Capability::CombatSupport);
+    assert_eq!(standby.max_new,0);
+    let support=Need{goal:Goal::SupportFront(8),key:NeedKey{capability:Capability::CombatSupport,area:Area::Target(8)},
+        purpose:Purpose::Defense,threshold:1,max_new:0,priority:89,window:Some(900),requires_forces:true};
+    assert!(recall_allowed(*standby,support));
+    assert!(!recall_allowed(support,*standby));
+    assert!(!goals.iter().any(|n|matches!(n.goal,Goal::SupportFront(_))));
+}

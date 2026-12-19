@@ -38,7 +38,7 @@ impl Field{
         }
         out
     }
-    fn pressure(&self,rules:&RuleSet,obs:&Observation<'_>,actor:u64,at:Cell)->Option<Fire>{
+    pub(super) fn pressure(&self,rules:&RuleSet,obs:&Observation<'_>,actor:u64,at:Cell)->Option<Fire>{
         if !obs.is_cell_visible(at.0,at.1)||!obs.owns_object(actor){return None;}
         let mut total=Fire{unknown:self.incomplete,..Fire::default()};
         let mut local=0;
@@ -63,6 +63,23 @@ impl Field{
             total=total.plus(one);
         }
         Some(total)
+    }
+    pub(super) fn prospective_pressure(&self,rules:&RuleSet,obs:&Observation<'_>,
+        ty:&crate::rules::object_type::ObjectType,at:Cell)->Option<Fire>{
+        if self.incomplete{return None;}
+        if !obs.is_cell_visible(at.0,at.1){return None;}
+        let contacts:Vec<_>=self.threats.iter().filter(|t|
+            cell_distance(t.contact.cell,at)<=t.broad.saturating_add(t.margin))
+            .map(|t|t.contact).take(129).collect();
+        if contacts.len()>128{return None;}
+        let mut p=super::combat_value::exposure(rules,obs,ty,at,&contacts);
+        // Unmodeled occupied weapons, specialist/psychic effects are not zero.
+        if self.threats.iter().any(|t|{
+            let d=cell_distance(t.contact.cell,at);
+            t.occupied.is_some_and(|r|d<=r.saturating_add(1))
+                ||t.control.is_some_and(|r|d<=r.saturating_add(t.margin))
+        }){p.unknown=true;}
+        (!p.unknown).then_some(p)
     }
 }
 
@@ -167,21 +184,7 @@ pub(super) fn prospective_rows(rules:&RuleSet,obs:&Observation<'_>,ty:&crate::ru
                 Some((f.range_cells().max(1),f.minimum_range_leptons.max(0).saturating_add(255)/256)),
             _=>None}).min_by_key(|&(reach,minimum)|(reach,std::cmp::Reverse(minimum)))else{return Vec::new();};
     let center=safety::approach_post(from,target.cell,reach);
-    let pressure=|at:Cell|{
-        if !obs.is_cell_visible(at.0,at.1){return None;}
-        let contacts:Vec<_>=field.threats.iter().filter(|t|
-            cell_distance(t.contact.cell,at)<=t.broad.saturating_add(t.margin))
-            .map(|t|t.contact).take(129).collect();
-        if contacts.len()>128{return None;}
-        let mut p=super::combat_value::exposure(rules,obs,ty,at,&contacts);
-        // Unmodeled occupied weapons, specialist/psychic effects are not zero.
-        if field.threats.iter().any(|t|{
-            let d=cell_distance(t.contact.cell,at);
-            t.occupied.is_some_and(|r|d<=r.saturating_add(1))
-                ||t.control.is_some_and(|r|d<=r.saturating_add(t.margin))
-        }){p.unknown=true;}
-        (!p.unknown).then_some(p)
-    };
+    let pressure=|at:Cell|field.prospective_pressure(rules,obs,ty,at);
     let Some(current)=pressure(from)else{return Vec::new();};
     let offsets=[(0,0),(1,0),(-1,0),(0,1),(0,-1),(2,2),(-2,2),(2,-2),(-2,-2)];
     let mut rows:Vec<_>=offsets.into_iter().filter_map(|(dx,dy)|{

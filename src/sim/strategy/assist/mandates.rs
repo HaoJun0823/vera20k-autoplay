@@ -18,6 +18,8 @@ mod portfolio_adapter;
 use portfolio_adapter::apply_portfolio;
 #[path="mandates_initiative.rs"]
 mod initiative_adapter;
+#[path="mandates_support.rs"]
+mod support_adapter;
 
 const REVIEW_TICKS:u64=120;
 const MAX_VISIBLE_ASSETS:usize=32;
@@ -47,6 +49,8 @@ pub(super) struct State {
     available_lines:Option<[bool;6]>,
     front:Option<initiative_adapter::Front>,
     exhausted_front:Option<(u64,u64)>,
+    support:Option<super::front_support::Plan>,
+    support_purchase_window:Option<(u64,u64)>,
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -76,6 +80,10 @@ impl State {
         self.front.as_ref().filter(|p|p.target==target&&p.window.live(now))
             .map(|p|(p.window.until,p.preparing()))
     }
+    pub(super) fn support_plan(&self,front:u64,now:u64)->Option<&super::front_support::Plan>{
+        self.support.as_ref().filter(|p|p.live(front,now)&&self.front.as_ref()
+            .is_some_and(|f|f.target==front&&f.window.live(now)&&f.window.started==p.started))
+    }
     pub(super) fn approved_producer(&self,demand:DemandRef,product:Provider)->Option<u64>{
         self.producers.get(&(demand.decision,product)).copied()
     }
@@ -85,7 +93,7 @@ impl State {
     pub(super) fn report_task_blocked(&mut self,now:u64,goal:Goal,demand:DemandRef)->bool{
         if self.council.demand(now,goal)!=Some(demand){return false;}
         if !matches!(goal,Goal::Capture(_)|Goal::Contest(_)|Goal::SurveyAsset(_)|Goal::Attack(_)
-            |Goal::Breach(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::BridgeRepair(_)|Goal::Garrison(_)|Goal::ProtectIncome(_)){return false;}
+            |Goal::Breach(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::BridgeRepair(_)|Goal::Garrison(_)|Goal::ProtectIncome(_)|Goal::SupportFront(_)){return false;}
         if self.task_blocked.len()>=32&&!self.task_blocked.contains_key(&goal){return false;}
         if !self.task_blocked.contains_key(&goal){
             self.task_blocked.insert(goal,now.saturating_add(360));
@@ -134,6 +142,7 @@ pub(super) fn fits(rules:&RuleSet,ty:&ObjectType,tr:Traits,c:C)->bool{
         C::Engineer=>tr.engineer,
         C::Occupier=>tr.occupier&&basic_combat(ty,tr)&&super::orders::occupier_range(rules,ty)>0,
         C::AntiAir=>basic_combat(ty,tr)&&positive_air(rules,ty),
+        C::CombatSupport=>basic_combat(ty,tr)&&(positive_ground(rules,ty)||positive_air(rules,ty)),
         C::Escort=>basic_combat(ty,tr)&&positive_ground(rules,ty)
             &&super::siege_counter::ground_reach(rules,ty)<7,
         C::Screen|C::LineCombat|C::Raider=>basic_combat(ty,tr)&&positive_ground(rules,ty),
@@ -477,7 +486,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let recovery=!signals.field_without_builder&&(brain.director.recovering_income()||objective==Objective::RecoverYard
         ||brain.director.rebuilding_force());
     if brain.director.l1.council.scope()!=scope {brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.owned_income_sites=None;
-        brain.director.l1.front=None;brain.director.l1.exhausted_front=None;}
+        brain.director.l1.front=None;brain.director.l1.exhausted_front=None;
+        brain.director.l1.support=None;brain.director.l1.support_purchase_window=None;}
     let lines=[ProductionCategory::Building,ProductionCategory::Defense,ProductionCategory::Infantry,
         ProductionCategory::Vehicle,ProductionCategory::Aircraft,ProductionCategory::Ship]
         .map(|line|super::procurement::line_available(&brain.procurement,obs,line));
@@ -606,6 +616,21 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }else{None};
     brain.director.l1.front=front;
     let offensive=brain.director.l1.front.as_ref().map(|p|p.target);
+    let support_plan=if stock_allowed{
+        support_adapter::review(brain,rules,obs,visible,&catalog,&region_field,free,purchase_allowed)
+    }else{None};
+    if let Some(old)=brain.director.l1.support.as_ref().filter(|old|
+        support_plan.as_ref().is_none_or(|p|p.front!=old.front||p.started!=old.started)){
+        log::info!("auto play: ap048_support_release {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"front":old.front,"started":old.started,
+            "stock":old.stock,"paid":old.paid,"reason":if offensive==Some(old.front){"NoCurrentSupportQuote"}else{"PrimaryChanged"}
+        }));
+    }
+    brain.director.l1.support=support_plan;
+    if brain.director.l1.support_purchase_window.is_some_and(|(id,start)|
+        brain.director.l1.front.as_ref().is_none_or(|p|p.target!=id||p.window.started!=start)){
+        brain.director.l1.support_purchase_window=None;
+    }
     let power_plants=count(brain.census.units.iter().filter(|u|u.slot==Slot::Building&&obs.owns_object(u.entity_id)
         &&obs.observed_object_cell(u.entity_id).is_some()&&obs.object_type(rules,u.type_id).is_some_and(|t|t.power>0)).count());
     let factory=|kind|brain.census.units.iter().any(|u|u.slot==Slot::Building&&obs.owns_object(u.entity_id)
@@ -669,6 +694,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }else{None};
     let existing_line=count(brain.census.units.iter().filter(|u|u.controllable()
         &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat))).count());
+    let existing_support=count(brain.census.units.iter().filter(|u|u.controllable()
+        &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::CombatSupport))).count());
     let reserve_allowed=scope.production&&economy_stable&&!recovery&&!emergency&&harmful==0
         &&!brain.director.rebuilding_force()&&!signals.field_without_builder;
     let readiness_size=if reserve_allowed&&offensive.is_none()&&breach.is_none(){
@@ -696,7 +723,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         offensive_preparation:brain.director.l1.front.as_ref().is_some_and(|p|p.buy()),
         offensive_window:brain.director.l1.front.as_ref().map(|p|p.window.until.saturating_sub(p.window.started).max(1)),
         readiness_size,
-        existing_engineers,existing_scouts,bridge_target,existing_line,garrison,preferred_asset,
+        existing_engineers,existing_scouts,bridge_target,existing_line,existing_support,garrison,preferred_asset,
         committed_capture:committed_capture.filter(|(id,_)|!blocked(Goal::Capture(*id))),
         intercept_target:intercept_target.filter(|&id|!blocked(Goal::Intercept(id))),
         breach_target:breach.filter(|&id|!blocked(Goal::Breach(id))),
@@ -718,7 +745,11 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         !blocked(Goal::SurveyAsset(a.target))
             ||a.entry_candidate&&a.risk_known_acceptable||a.remembered||a.contestable
     });
-    let goals=decision::choose(facts,&assets);
+    let mut goals=decision::choose(facts,&assets);
+    if let Some(p)=brain.director.l1.support.as_ref().filter(|p|
+        goals.iter().any(|n|n.goal==Goal::Attack(p.front))){
+        goals.push(support_adapter::need(p,p.product.is_some()&&!p.paid));
+    }else{brain.director.l1.support=None;}
     let front_review=brain.director.l1.front.as_ref().map(|p|serde_json::json!({
         "target":p.target,"phase":format!("{:?}",p.phase),"required":p.required,
         "physical":p.stock.len(),"actors":p.stock,"paid":p.paid,
@@ -783,6 +814,10 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             let plan=brain.director.l1.front.as_ref().filter(|p|p.target==id);
             Proposal{need,stock_hint:plan.map_or(0,|p|count(p.stock.len())),
                 products:if need.max_new>0{plan.and_then(|p|p.product).into_iter().collect()}else{Vec::new()}}
+        }else if let Goal::SupportFront(id)=need.goal{
+            let plan=brain.director.l1.support_plan(id,now);
+            Proposal{need,stock_hint:plan.map_or(0,|p|count(p.stock.len())),
+                products:plan.and_then(|p|p.product).into_iter().collect()}
         }else if let Goal::Intercept(id)=need.goal{
             Proposal{need,stock_hint:count(intercept.filter(|r|r.target==id).map_or(0,|r|r.stock)),products:Vec::new()}
         }else if matches!(need.goal,Goal::Raid(_)){
@@ -850,6 +885,29 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         }
     }
     apply_portfolio(brain,rules,obs,&facts,&assets,signals,&catalog,funds,&chains,&mut proposals);
+    // Mark a selected support authorization even before a native receipt.
+    // No second purchase tranche in this exact primary window; a rejected
+    // ticket is a research result, not permission to spam another.
+    if let Some(p)=brain.director.l1.support.as_mut(){
+        if let Some(product)=p.product.filter(|_|!p.paid){
+            if brain.director.l1.selected_purchases.contains(&(Goal::SupportFront(p.front),product.key)){
+                brain.director.l1.support_purchase_window=Some((p.front,p.started));
+                log::info!("auto play: ap048_support_authority {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"front":p.front,"started":p.started,
+                    "until":p.until,"product":product.key.type_id.index(),"cost":product.price,
+                    "arrival":p.arrival,"target":p.purchase_target,"quantity":1
+                }));
+            }else{
+                // A portfolio rejection must not leave a fictitious gap.
+                p.product=None;p.arrival=None;p.purchase_target=None;p.required=count(p.stock.len());
+                for proposal in proposals.iter_mut().filter(|r|r.need.goal==Goal::SupportFront(p.front)){
+                    proposal.need.threshold=p.required;proposal.need.max_new=0;proposal.products.clear();
+                }
+            }
+        }
+    }
+    proposals.retain(|p|p.need.threshold>0);
+    if brain.director.l1.support.as_ref().is_some_and(|p|p.required==0){brain.director.l1.support=None;}
     let usage=brain.procurement.authorization_usage();
     let chosen_goals=brain.director.l1.selected_purchases.iter().map(|&(goal,_)|goal).collect();
     let mut changes=brain.director.l1.council.reconcile_batch(now,scope,&proposals,funds,&complete,&usage,&chosen_goals);

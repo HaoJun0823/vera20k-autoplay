@@ -14,6 +14,7 @@ pub mod leverage;
 pub mod mining;
 pub mod initiative;
 pub mod formation;
+pub mod support;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {

@@ -88,6 +88,7 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
         }
         Goal::Contest(_)|Goal::Raid(_)|Goal::Intercept(_)=>(Intent::Force,900),
         Goal::Breach(_)|Goal::Attack(_)|Goal::ScreenBreach(_)=>(Intent::Force,950),
+        Goal::SupportFront(_)=>(Intent::Protect,500),
         Goal::Muster|Goal::Rebuild=>(Intent::Force,if facts.rebuild_force{850}else{500}),
         Goal::Expansion=>(Intent::ExpandIncome,300),
         Goal::Reserve=>(Intent::Force,250),
@@ -164,6 +165,14 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                         x.utility=600u64.saturating_add(front.value.useful().min(2400))
                             .saturating_add(product.suitability.min(240));
                         tail=q.tail_hold.min(x.total_cost.saturating_sub(x.first_cost));
+                    }
+                    if let Goal::SupportFront(id)=root{
+                        let Some(plan)=brain.director.l1.support_plan(id,now).filter(|p|!p.paid
+                            &&p.product.is_some_and(|p|p.key==product.key))else{continue;};
+                        let Some(arrival)=plan.arrival else{continue;};
+                        let Some(time)=TickRange::new(ticks,arrival.max(ticks))else{continue;};
+                        x.time=time;x.utility=plan.utility.min(2000);
+                        x.conditional=true;
                     }
                     let staged=!attack&&!(matches!(root,Goal::Muster|Goal::Reserve)&&facts.readiness_size.is_some())
                         &&working_income&&measured&&quantity>1&&matches!(x.intent,Intent::Force|Intent::Protect);

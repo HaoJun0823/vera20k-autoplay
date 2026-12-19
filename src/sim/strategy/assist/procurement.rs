@@ -27,7 +27,7 @@ struct Switch {
     demand:DemandRef,product:Provider,producer:u64,at:u64,
 }
 #[derive(Debug,Clone,Copy)]
-struct Arrival{key:NeedKey,product:Provider,at:u64}
+struct Arrival{key:NeedKey,product:Provider,at:u64,origin:DemandRef,beneficiary:DemandRef,proposed:u64}
 #[derive(Debug,Default)]
 pub(super) struct State{
     ledger:Ledger,
@@ -84,6 +84,13 @@ impl State{
         (in_flight,delivered)
     }
 
+    /// Exact mobile arrival identity, including a native door handoff. An
+    /// arrival is not yet a usable guard and its pressure remains zero.
+    pub(super) fn arrivals_for(&self,demand:DemandRef,product:Provider,since:u64,obs:&Observation<'_>)->BTreeSet<u64>{
+        self.arrivals.iter().filter(|(actor,a)|a.product==product&&a.proposed>=since
+            &&(a.origin==demand||a.beneficiary==demand)&&obs.owns_object(**actor)&&!obs.owned_by_hand(**actor))
+            .map(|(&id,_)|id).collect()
+    }
     pub(super) fn release_actor(&mut self,now:u64,actor:u64){
         if let Some(lease)=self.ledger.book().stock_lease(actor){
             self.ledger.release_stock(now,lease,StockRelease::ScopeReleased);
@@ -162,7 +169,8 @@ impl State{
         self.owner=Some(obs.house());
         self.arrivals.retain(|actor,a|obs.owns_object(*actor)&&!obs.owned_by_hand(*actor)
             &&obs.observed_object_cell(*actor).is_some()
-            &&(now.saturating_sub(a.at)<EXIT_GRACE||obs.own_factory_handoff(rules,*actor).is_some()));
+            &&(now.saturating_sub(a.at)<(if a.key.capability==decision::Capability::CombatSupport{360}else{EXIT_GRACE})
+                ||obs.own_factory_handoff(rules,*actor).is_some()));
         self.recent_delivery.retain(|_,(_,at)|now.saturating_sub(*at)<360);
         let before=self.ledger.tickets().count();
         self.ledger.expire_receipts(now,PERIOD,ADMISSION_TIMEOUT);
@@ -188,7 +196,8 @@ impl State{
                     }
                     if delivery==Delivery::Present&&t.quote.product.category!=ObjectCategory::Building
                         &&let Some(p)=prior{
-                        self.arrivals.insert(actor,Arrival{key:p.key,product:t.quote.product,at:now});
+                        self.arrivals.insert(actor,Arrival{key:p.key,product:t.quote.product,at:now,
+                            origin:p.origin,beneficiary:p.beneficiary,proposed:p.proposed_at});
                     }
                     self.dirty=true;
                     log::info!("auto play: ap032_purchase_terminal tick={now} purchase={} actor={actor} effect={delivery:?}",t.id.0);
@@ -360,6 +369,11 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
                     ||state.ledger.book().stock_owner(u.entity_id)==Some(demand)
                     ||state.arrivals.get(&u.entity_id).is_some_and(|a|
                         a.key==record.need.key&&a.product.type_id==u.type_id)
+            }else if let Goal::SupportFront(front)=record.need.goal{
+                brain.director.l1.support_plan(front,now).is_some_and(|p|
+                    p.stock.contains(&u.entity_id)||p.product.is_some_and(|prod|
+                        state.arrivals.get(&u.entity_id).is_some_and(|a|
+                            a.key==record.need.key&&a.product==prod.key&&a.product.type_id==u.type_id)))
             }else{true}
         }).map(|u|u.entity_id).collect();
         Some(Row{demand,record:record.clone(),usable,external:0})
@@ -371,7 +385,13 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
             // A live exact duty on a temporarily unsafe/low-health physical
             // actor is held recovery supply, not available stock. L3 must
             // report its outcome before L2 buys a replacement.
-            if brain.tasking.matches_lease(lease)&&obs.owns_object(lease.actor)
+            let support_removed=rows.iter().find(|r|r.demand==lease.demand).is_some_and(|r|
+                if let Goal::SupportFront(front)=r.goal(){
+                    brain.director.l1.support_plan(front,now).is_none_or(|p|
+                        !p.stock.contains(&lease.actor)&&!p.product.is_some_and(|prod|
+                            state.arrivals.get(&lease.actor).is_some_and(|a|a.key==r.key()&&a.product==prod.key)))
+                }else{false});
+            if !support_removed&&brain.tasking.matches_lease(lease)&&obs.owns_object(lease.actor)
                 &&!obs.owned_by_hand(lease.actor)&&obs.observed_object_cell(lease.actor).is_some()
                 &&obs.health(lease.actor).is_some_and(|h|h>0){
                 if let Some(row)=rows.iter_mut().find(|r|r.demand==lease.demand){
@@ -381,7 +401,7 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
             }
             // Truncated census is not proof a lease vanished. Directly
             // verify its existing actor before releasing it.
-            if !complete&&rows.iter().any(|r|r.demand==lease.demand&&brain.census.unit(lease.actor)
+            if !support_removed&&!complete&&rows.iter().any(|r|r.demand==lease.demand&&brain.census.unit(lease.actor)
                 .is_some_and(|u|supply::stock_qualified(brain,rules,obs,r.record.need,u,visible))){continue;}
             state.ledger.release_stock(now,lease,StockRelease::NoLongerUsable);
         }
@@ -397,6 +417,9 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
                 &&row.usable.contains(&l.actor)).collect();
             if let Goal::Attack(target)=row.goal(){
                 excess.sort_by_key(|l|(brain.director.l1.front_preferred(target,l.actor),Reverse(l.actor)));
+            }else if let Goal::SupportFront(front)=row.goal(){
+                excess.sort_by_key(|l|(brain.director.l1.support_plan(front,now)
+                    .is_some_and(|p|p.stock.contains(&l.actor)),Reverse(l.actor)));
             }else{excess.reverse();}
             for lease in excess.into_iter().take(surplus){
                 state.ledger.release_stock(now,lease,StockRelease::Reassigned);
@@ -416,6 +439,12 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
             // then validated same-product arrivals. No new lease authority.
             available.sort_by_key(|&id|(!brain.director.l1.front_preferred(target,id),
                 at.zip(obs.observed_object_cell(id)).map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),id));
+        }
+        if let Goal::SupportFront(front)=row.goal(){
+            if let Some(p)=brain.director.l1.support_plan(front,now){
+                available.sort_by_key(|&id|(!p.stock.contains(&id),
+                    obs.observed_object_cell(id).map_or(i32::MAX,|at|super::advance::cell_distance(at,p.anchor.cell)),id));
+            }
         }
         for actor in available{
             if missing==0{break;}
@@ -492,6 +521,19 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
             let Ok(p)=state.ledger.book().progress(now,c.mandates(),row.demand,&row.usable)else{continue;};p
         };
         if progress.procurement_gap()<=row.external||progress.unallocated!=0||row.record.need.max_new==0{continue;}
+        if let Goal::SupportFront(front)=row.goal(){
+            // run() temporarily owns the broker in state; never read the
+            // empty AssistBrain procurement slot as if it were actual stock.
+            let Some(plan)=brain.director.l1.support_plan(front,now)else{continue;};
+            let Some(parent)=brain.director.l1.council().demand(now,Goal::Attack(front))else{continue;};
+            let ids=state.ledger.book().stock_leases().filter(|l|l.demand==parent&&plan.primary.contains(&l.actor))
+                .map(|l|l.actor).collect();
+            let Some(a)=super::front_support::anchor(brain,rules,obs,&ids,front)else{continue;};
+            if !super::front_support::opponents(brain,rules,obs,&a,front,visible).iter().any(|e|
+                Some(e.quote.target)==plan.purchase_target&&e.quote.hp.saturating_sub(e.quote.responding90.saturating_mul(2))>=e.quote.hp.div_ceil(3)){
+                continue;
+            }
+        }
         if !row.record.candidates.iter().any(|c|brain.director.l1.purchase_selected(row.goal(),c.key)){continue;}
         let mut made=false;let mut busy=false;let mut switched=false;let mut route_blocked=false;
         let mut no_cash=false;let mut exhausted=false;let mut wait=false;
@@ -549,6 +591,13 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
                         "slot":row.demand.slot,"goal":format!("{:?}",row.goal()),"type_id":sub.product.type_id.index(),
                         "category":format!("{:?}",sub.product.category),"line":format!("{line:?}"),
                         "producer":producer,"cost":price}));
+                    if let Goal::SupportFront(front)=row.goal(){
+                        log::info!("auto play: ap048_support_queue {}",serde_json::json!({
+                            "tick":now,"house":obs.house().index(),"front":front,"purchase":id.0,
+                            "product":sub.product.type_id.index(),"cost":price,
+                            "started":brain.director.l1.support_plan(front,now).map(|p|p.started)
+                        }));
+                    }
                     made=true;break; // at most one new purchase per requirement per review
                 }
                 Err(demand::Error::AllowanceExceeded)=>exhausted=true,

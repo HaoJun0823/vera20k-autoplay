@@ -26,6 +26,11 @@ pub(super) fn route_from(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     need:Need,from:Cell)->bool{
     if ty.category==ObjectCategory::Building{return true;}
     let zone=ty.movement_zone;
+    if let Goal::SupportFront(front)=need.goal{
+        let Some(plan)=brain.director.l1.support_plan(front,obs.tick())else{return false;};
+        let Some(anchor)=super::front_support::anchor(brain,rules,obs,&plan.primary,front)else{return false;};
+        return super::front_support::route(obs,ty,from,anchor.cell);
+    }
     if let Goal::ProtectIncome(target)=need.goal{
         let Some(at)=super::economic_control::own_subject(rules,obs,target)else{return false;};
         return obs.has_zone_grid()&&super::orders::building_approachable(obs,zone,from,at);
@@ -70,7 +75,7 @@ pub(super) fn route_from(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         }else{
             // A field/yard-loss force may lack a base anchor. Native own
             // on-map stock is still evidence, never a fictitious base.
-            matches!(need.key.capability,C::YardMaker|C::Scout|C::LineCombat)
+            matches!(need.key.capability,C::YardMaker|C::Scout|C::LineCombat|C::CombatSupport)
         }
     }
 }
@@ -135,6 +140,15 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     }
     if !u.controllable()||obs.owned_by_hand(u.entity_id)
         ||brain.census.factory_handoffs.contains_key(&u.entity_id){return false;}
+    if let Goal::SupportFront(front)=need.goal{
+        let Some(plan)=brain.director.l1.support_plan(front,obs.tick())else{return false;};
+        if !plan.stock_or_product(u.entity_id,Provider{category:ty.category,type_id:u.type_id}){return false;}
+        // A current target-specific compatible gun, not merely the class
+        // name or an old paid production receipt.
+        if !visible.iter().any(|&e|plan.threats.contains(&e.entity_id)
+            &&obs.visible_enemy_contains(e.entity_id)&&obs.is_hostile(e.entity_id)
+            &&super::front_support::direct(rules,obs,u,e).is_some()){return false;}
+    }
     if let Goal::Attack(target)=need.goal{
         if !brain.director.l1.front_stock(target,u.entity_id,Provider{category:ty.category,type_id:u.type_id},
             u.health_permille){return false;}
@@ -212,7 +226,7 @@ pub(super) fn product_matches(rules:&RuleSet,obs:&Observation<'_>,need:Need,p:Pr
     candidates:&[vera20k_skylyn_core::decision::Product<Provider>])->bool{
     let Some(ty)=exact_type(rules,obs,p)else{return false;};
     if let Area::Support{step,..}|Area::Infrastructure{step,..}=need.key.area{return provider_step(p)==step;}
-    if matches!(need.key.capability,C::Raider)||matches!(need.goal,Goal::Attack(_)|Goal::Breach(_)|Goal::Contest(_)|Goal::Defense|Goal::AirDefense){
+    if matches!(need.key.capability,C::Raider)||matches!(need.goal,Goal::Attack(_)|Goal::Breach(_)|Goal::Contest(_)|Goal::Defense|Goal::AirDefense|Goal::SupportFront(_)){
         // L1 queried these candidates against its local target context.
         return candidates.iter().any(|c|c.key==p);
     }
@@ -227,6 +241,18 @@ pub(super) fn producer_appropriate(brain:&AssistBrain,rules:&RuleSet,obs:&Observ
     if !obs.owns_object(producer)||obs.owned_by_hand(producer)
         ||obs.observed_object_cell(producer).is_none(){return false;}
     if ty.category==ObjectCategory::Building{return true;}
+    if let Goal::SupportFront(front)=need.goal{
+        let Some(plan)=brain.director.l1.support_plan(front,obs.tick())else{return false;};
+        let Some(target)=plan.purchase_target else{return false;};
+        let Some(anchor)=super::front_support::anchor(brain,rules,obs,&plan.primary,front)else{return false;};
+        // Recheck that the quoted threat actually still endangers the
+        // protected force and has not been answered. This is a purchase
+        // admission witness, not an instruction to chase that contact.
+        if !super::front_support::opponents(brain,rules,obs,&anchor,front,visible).iter().any(|e|
+            e.quote.target==target&&e.quote.hp.saturating_sub(e.quote.responding90.saturating_mul(2))>=e.quote.hp.div_ceil(3)){
+            return false;
+        }
+    }
     if let Goal::Raid(id)=need.goal{
         if visible.len()>512{return false;}
         let Some(contact)=obs.current_contact(rules,id).filter(|c|!c.own)else{return false;};

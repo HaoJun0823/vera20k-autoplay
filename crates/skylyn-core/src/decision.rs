@@ -9,7 +9,7 @@ use crate::{ActorId,Tick,contracts::{DecisionRef,DemandRef},
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Capability {
     YardMaker,PowerPlant,Refinery,Harvester,InfantryFactory,VehicleFactory,
-    Screen,AntiAir,Scout,Engineer,LineCombat,Siege,Raider,Naval,Technology,Occupier,Escort,
+    Screen,AntiAir,Scout,Engineer,LineCombat,Siege,Raider,Naval,Technology,Occupier,Escort,CombatSupport,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Area { Home,Delivery,Target(ActorId),Field,Support{target:ActorId,step:u64},Infrastructure{capability:Capability,step:u64} }
@@ -23,7 +23,7 @@ pub enum Goal {
     Capture(ActorId),Contest(ActorId),SurveyAsset(ActorId),Intercept(ActorId),Raid(ActorId),Breach(ActorId),Attack(ActorId),
     Muster,Rebuild,Expansion,Technology{target:ActorId,step:u64},
     Infrastructure{capability:Capability,step:u64},
-    EngineerStandby,BridgeRepair(ActorId),MobileStandby,Garrison(ActorId),ScreenBreach(ActorId),ProtectIncome(ActorId),
+    EngineerStandby,BridgeRepair(ActorId),MobileStandby,Garrison(ActorId),ScreenBreach(ActorId),ProtectIncome(ActorId),SupportFront(ActorId),
 }
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
 pub struct Scope { pub production:bool,pub forces:bool,pub abilities:bool }
@@ -119,7 +119,7 @@ pub struct Facts {
     pub home_raiders:u32,pub air_threats:u32,pub economy_stable:bool,
     pub survey_needed:bool,pub expand:bool,pub rebuild_force:bool,
     pub existing_engineers:u32,pub existing_scouts:u32,pub bridge_target:Option<ActorId>,
-    pub existing_line:u32,pub garrison:Option<(ActorId,u32)>,
+    pub existing_line:u32,pub existing_support:u32,pub garrison:Option<(ActorId,u32)>,
     pub preferred_asset:Option<ActorId>,
     pub committed_capture:Option<(ActorId,u32)>,pub committed_contest:Option<(ActorId,u32)>,
     pub offensive_target:Option<ActorId>,pub offensive_size:u32,
@@ -346,8 +346,8 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
     if f.scope.forces {
         // Explicit L1 stock-only mobile staging/recall authority; a surplus
         // fighter is not an excuse to produce another one.
-        if f.existing_line>0 {
-            goals.push(need(Goal::MobileStandby,C::LineCombat,Area::Field,
+        if f.existing_line>0||f.existing_support>0 {
+            goals.push(need(Goal::MobileStandby,C::CombatSupport,Area::Field,
                 Purpose::Recovery,32,0,30,None,true));
         }
         if !f.emergency&&!f.recovery {
@@ -403,9 +403,9 @@ pub fn recall_allowed(from:Need,to:Need)->bool{
         Goal::Survey=>matches!(to.goal,Goal::Intercept(_)|Goal::SurveyAsset(_)),
         Goal::MobileStandby|Goal::Reserve=>matches!(to.goal,Goal::Defense|Goal::AirDefense|
             Goal::Attack(_)|Goal::Breach(_)|Goal::Contest(_)|Goal::Muster|Goal::Rebuild|
-            Goal::Garrison(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::ScreenBreach(_)|Goal::ProtectIncome(_)),
-        Goal::Muster|Goal::Rebuild=>matches!(to.goal,Goal::Defense|Goal::AirDefense|Goal::Contest(_)|Goal::ScreenBreach(_)|Goal::ProtectIncome(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::Attack(_)),
-        Goal::ProtectIncome(_)=>matches!(to.goal,Goal::Defense|Goal::AirDefense),
+            Goal::Garrison(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::ScreenBreach(_)|Goal::SupportFront(_)|Goal::ProtectIncome(_)),
+        Goal::Muster|Goal::Rebuild=>matches!(to.goal,Goal::Defense|Goal::AirDefense|Goal::Contest(_)|Goal::ScreenBreach(_)|Goal::SupportFront(_)|Goal::ProtectIncome(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::Attack(_)),
+        Goal::ProtectIncome(_)|Goal::SupportFront(_)=>matches!(to.goal,Goal::Defense|Goal::AirDefense),
         _=>false,
     }
 }

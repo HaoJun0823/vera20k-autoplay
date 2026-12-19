@@ -142,3 +142,16 @@ fn ap047_single_replacement_requires_observed_arrival_beside_a_live_front(){
     assert_eq!(c.join_supported(&members,&BTreeSet::from([3,99])),BTreeSet::from([1,2,3]));
     assert_eq!(c.join_supported(&BTreeSet::from([3,4]),&BTreeSet::from([4])),BTreeSet::from([3]));
 }
+
+#[test]
+fn ap048_support_duty_cannot_adopt_an_assault_or_other_front(){
+    let mut book=Book::default();let s=spec(1,10,1,Goal::SupportFront(8));
+    book.sync(0,[s],true);let d=book.get(1).unwrap();
+    assert!(d.allows(1,s.lease,true,step(Action::Move,Local::SupportFront(8))));
+    assert!(d.allows(1,s.lease,true,step(Action::Attack,Local::SupportFront(8))));
+    assert!(!d.allows(1,s.lease,true,step(Action::Attack,Local::Assault(8))));
+    assert!(!d.allows(1,s.lease,true,step(Action::Move,Local::SupportFront(9))));
+    assert!(!d.allows(1,s.lease,true,step(Action::Move,Local::Rally)));
+    assert!(!d.allows(1,s.lease,true,Step{extra_cost:1,..step(Action::Attack,Local::SupportFront(8))}));
+    assert!(!d.allows(1,s.lease,false,step(Action::Move,Local::SupportFront(8))));
+}
