@@ -37,7 +37,7 @@ impl Memory{
         for (&id,s) in &self.sites{
             if assets.iter().any(|a|a.target==id){continue;}
             assets.push(Asset{remembered:true,entry_candidate:false,risk_known_acceptable:false,
-                contestable:false,denial:None,..s.asset});
+                contestable:false,control_stock:0,denial:None,..s.asset});
         }
         assets
     }
@@ -53,7 +53,7 @@ mod tests{
     fn sample(now:u64,safe:bool)->Sighting{
         Sighting{asset:Asset{target:7,kind:AssetKind::Income,
             own_net:Some(MoneyRange::exact(500)),denial:Some(MoneyRange::exact(1000)),
-            distance:10,entry_candidate:true,risk_known_acceptable:safe,contestable:!safe,remembered:false},
+            distance:10,entry_candidate:true,risk_known_acceptable:safe,contestable:!safe,control_stock:0,remembered:false},
             cell:(10,10),posts:vec![(9,10)],seen_at:now}
     }
     #[test]

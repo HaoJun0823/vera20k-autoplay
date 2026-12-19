@@ -26,6 +26,10 @@ pub(super) fn route_from(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     need:Need,from:Cell)->bool{
     if ty.category==ObjectCategory::Building{return true;}
     let zone=ty.movement_zone;
+    if let Goal::ProtectIncome(target)=need.goal{
+        let Some(at)=super::economic_control::own_subject(rules,obs,target)else{return false;};
+        return obs.has_zone_grid()&&super::orders::building_approachable(obs,zone,from,at);
+    }
     if let Goal::Garrison(target)=need.goal{
         return obs.observed_object_cell(target).is_some_and(|at|obs.is_cell_visible(at.0,at.1))
             &&obs.has_zone_grid()&&super::orders::building_perimeter_reachable(rules,obs,zone,from,target);
@@ -103,6 +107,18 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     let Some(ty)=obs.object_type(rules,u.type_id)else{return false;};
     if let Area::Support{step,..}|Area::Infrastructure{step,..}=need.key.area{
         return u.slot==Slot::Building&&provider_step(Provider{category:ty.category,type_id:u.type_id})==step;
+    }
+    if let Goal::Contest(id)=need.goal{
+        if !u.controllable()||!super::mandates::fits(rules,ty,u.traits,C::Screen)
+            ||obs.observed_object_cell(id).is_none_or(|at|cell_distance(u.cell,at)>24){return false;}
+        return obs.forces_enabled()&&super::economic_control::contest_defender(brain,rules,obs,id,visible)
+            .is_some_and(|e|super::economic_control::contest_actor(brain,rules,obs,u,id,e));
+    }
+    if let Goal::ProtectIncome(id)=need.goal{
+        if !u.controllable()||!super::mandates::fits(rules,ty,u.traits,C::Screen)
+            ||obs.observed_object_cell(id).is_none_or(|at|cell_distance(u.cell,at)>24){return false;}
+        let opponents=super::economic_control::threats(rules,obs,id,visible);
+        return obs.forces_enabled()&&super::economic_control::guard_actor(brain,rules,obs,u,id,&opponents,visible);
     }
     if let Goal::Garrison(id)=need.goal{
         return obs.forces_enabled()&&obs.observed_object_cell(id).is_some_and(|at|
@@ -207,6 +223,12 @@ pub(super) fn producer_appropriate(brain:&AssistBrain,rules:&RuleSet,obs:&Observ
     if !obs.owns_object(producer)||obs.owned_by_hand(producer)
         ||obs.observed_object_cell(producer).is_none(){return false;}
     if ty.category==ObjectCategory::Building{return true;}
+    if let Goal::Raid(id)=need.goal{
+        if visible.len()>512{return false;}
+        let Some(contact)=obs.current_contact(rules,id).filter(|c|!c.own)else{return false;};
+        return obs.is_hostile(id)&&super::regional_production::ground_route(rules,obs,ty,
+            producer,contact.cell,None,visible,true);
+    }
     if let Goal::Capture(id)=need.goal{
         if visible.len()>512||!super::site_risk::capture_site_safe(&brain.census,rules,obs,id,visible){return false;}
         let Some(site)=obs.current_contact(rules,id)else{return false;};

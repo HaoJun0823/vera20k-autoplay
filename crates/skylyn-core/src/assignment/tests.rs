@@ -118,3 +118,17 @@ fn ap034_cohort_revisions_keep_only_matching_actual_members(){
     changed.inherit(&old,&BTreeSet::from([1,4,5]),3);
     assert!(changed.released().is_empty());
 }
+
+#[test]
+fn ap044_guard_requires_exact_site_and_lease_and_has_no_capture_authority(){
+    let mut book=Book::default();
+    let s=spec(5,12,1,Goal::ProtectIncome(90));
+    book.sync(1,[s],true);
+    let d=book.get(5).unwrap();
+    assert!(d.allows(2,s.lease,true,step(Action::Move,Local::ProtectIncome(90))));
+    assert!(d.allows(2,s.lease,true,step(Action::Attack,Local::ProtectIncome(90))));
+    assert!(!d.allows(2,s.lease,true,step(Action::Move,Local::ProtectIncome(91))));
+    assert!(!d.allows(2,s.lease,true,step(Action::Capture,Local::Capture(90))));
+    assert!(!d.allows(2,StockLease{id:13,..s.lease},true,step(Action::Move,Local::ProtectIncome(90))));
+    assert!(!d.allows(2,s.lease,false,step(Action::Move,Local::ProtectIncome(90))));
+}

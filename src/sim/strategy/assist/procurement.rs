@@ -391,7 +391,13 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
             progress=state.ledger.book().progress(now,council.mandates(),row.demand,&row.usable).unwrap_or(progress);
         }
         let mut missing=progress.actual_gap().saturating_sub(row.external);
-        for &actor in &row.usable{
+        let mut available:Vec<_>=row.usable.iter().copied().collect();
+        if let Goal::ProtectIncome(target)|Goal::Raid(target)|Goal::Intercept(target)=row.goal(){
+            let at=obs.observed_object_cell(target);
+            available.sort_by_key(|&id|(at.zip(obs.observed_object_cell(id))
+                .map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),id));
+        }
+        for actor in available{
             if missing==0{break;}
             if let Some(old)=state.ledger.book().stock_lease(actor){
                 if old.demand==row.demand{continue;}

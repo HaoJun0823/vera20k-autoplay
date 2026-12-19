@@ -376,6 +376,7 @@ mod field_service;
 mod asset_intel;
 mod action_tools;
 mod regional_advantage;
+mod economic_control;
 mod supply;
 pub(super) mod tactics;
 pub(super) mod tasks;

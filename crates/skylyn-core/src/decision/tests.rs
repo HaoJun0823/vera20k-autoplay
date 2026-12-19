@@ -12,7 +12,7 @@ fn proposal(need:Need,stock_hint:u32,products:Vec<Product<u8>>)->Proposal<u8>{
 }
 fn oil(id:u64,net:i64,entry:bool,safe:bool)->Asset{Asset{target:id,kind:AssetKind::Income,
     own_net:Some(MoneyRange::exact(net)),denial:None,distance:8,entry_candidate:entry,
-    risk_known_acceptable:safe,contestable:!safe,remembered:false}}
+    risk_known_acceptable:safe,contestable:!safe,control_stock:if safe{0}else{3},remembered:false}}
 
 #[test]
 fn first_income_is_a_requirement_not_infinite_building() {
@@ -446,4 +446,47 @@ fn ap043_contextual_force_demand_is_not_rounded_to_fixed_batch(){
     let f=Facts{offensive_target:Some(8),offensive_size:3,existing_line:3,..base()};
     let needs=choose(f,&[]);
     assert!(needs.iter().any(|n|n.goal==Goal::Attack(8)&&n.threshold==3));
+}
+
+#[test]
+fn ap044_income_protection_is_exact_stock_only_and_releases_for_emergency(){
+    let f=Facts{protect_income:Some((44,8)),..base()};
+    let rows=choose(f,&[]);
+    let protect=*rows.iter().find(|r|r.goal==Goal::ProtectIncome(44)).unwrap();
+    assert_eq!(protect.key.area,Area::Target(44));
+    assert_eq!((protect.threshold,protect.max_new),(3,0));
+    assert!(!choose(Facts{emergency:true,..f},&[]).iter().any(|n|n.goal==protect.goal));
+    assert!(!choose(Facts{scope:Scope{production:true,..Scope::default()},..f},&[])
+        .iter().any(|n|n.goal==protect.goal));
+}
+#[test]
+fn ap044_early_existing_raider_not_a_purchase_script(){
+    let f=Facts{scope:full(),yard:true,raid_target:Some(55),raid_stock_only:true,..Facts::default()};
+    assert!(choose(f,&[]).iter().any(|n|n.goal==Goal::Raid(55)&&n.max_new==0));
+    assert!(!choose(Facts{raid_stock_only:false,..f},&[]).iter().any(|n|n.goal==Goal::Raid(55)));
+    assert!(!choose(Facts{emergency:true,..f},&[]).iter().any(|n|n.goal==Goal::Raid(55)));
+}
+
+#[test]
+fn ap044_take_safe_income_before_unqualified_remote_prize(){
+    let unsafe_big=Asset{control_stock:0,..oil(7,4000,true,false)};
+    let safe=oil(8,600,true,true);
+    let f=Facts{opening:true,economy_stable:false,..base()};
+    let plans=choose(f,&[unsafe_big,safe]);
+    assert!(plans.iter().any(|n|n.goal==Goal::Capture(8)));
+    let plans=choose(f,&[unsafe_big]);
+    assert!(!plans.iter().any(|n|n.goal==Goal::Contest(7)));
+    assert!(plans.iter().any(|n|n.goal==Goal::SurveyAsset(7)));
+    let plans=choose(f,&[Asset{control_stock:2,..unsafe_big}]);
+    assert!(plans.iter().any(|n|n.goal==Goal::Contest(7)&&n.threshold==2&&n.max_new==0));
+}
+
+#[test]
+fn ap044_committed_contest_keeps_exact_stock_duty_through_temporary_bad_quotation(){
+    let contested=Asset{control_stock:0,..oil(11,800,true,false)};
+    let f=Facts{committed_contest:Some((11,2)),..base()};
+    let rows=choose(f,&[contested,oil(12,2000,true,true)]);
+    assert!(rows.iter().any(|n|n.goal==Goal::Contest(11)&&n.threshold==2&&n.max_new==0));
+    let rows=choose(f,&[oil(11,800,true,true)]);
+    assert!(rows.iter().any(|n|n.goal==Goal::Capture(11)));
 }

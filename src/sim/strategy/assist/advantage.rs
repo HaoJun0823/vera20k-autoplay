@@ -161,33 +161,45 @@ fn eligible_target(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,ty:&ObjectType,
     if !obs.visible_enemy_contains(id)||!obs.is_hostile(id)||obs.visible_enemy_invulnerable(id)
         ||cell_distance(u.cell,cell)>24 {return false;}
     let parasite=Pilot::of(rules,ty)==Pilot::Parasite;
-    let compatible=if super::opportunity_enabled()&&target.engineer
-        &&target.category==ObjectCategory::Infantry&&!parasite {
-        obs.can_hurt(rules,u.entity_id,id)
-    }else if super::opportunity_enabled()&&!parasite&&!u.traits.scout
-        &&target.resource_gatherer&&target.category==ObjectCategory::Vehicle {
-        // A nearby idle conventional fighter may take an immediate safe
-        // shot at a miner, never chase it beyond native ready range.
-        cell_distance(u.cell,cell)<=8&&obs.can_hurt(rules,u.entity_id,id)
-            &&obs.engage(rules,u.entity_id,id)==crate::sim::control::observation::Engage::Ready
-    }else if parasite {
-        target.resource_gatherer&&target.category==ObjectCategory::Vehicle
-            &&obs.parasite_reach_against(rules,u.entity_id,id)>0
-    }else{
+    // Dogs and terror drones share the native Parasite tag. Do not classify
+    // the dog as a vehicle hunter just because the effect is called parasite.
+    use vera20k_skylyn_core::knowledge::leverage::{pressure_method,PressureMethod};
+    let method=pressure_method(u.traits.scout,parasite,target.category==ObjectCategory::Infantry,
+        target.engineer,target.resource_gatherer&&target.category==ObjectCategory::Vehicle,
         u.traits.scout&&target.category==ObjectCategory::Infantry
-            &&(target.engineer||(cell_distance(u.cell,cell)<=8
-                &&obs.visible_enemy_entities().any(|asset|cell_distance(asset.cell,cell)<=12
-                    &&obs.object_type(rules,asset.type_id).is_some_and(|t|
-                        t.resource_destination||t.resource_gatherer))))
+            &&super::economic_control::contested_income(rules,obs,cell)>0);
+    let bite=if method==Some(PressureMethod::ScoutBite){
+        obs.parasite_reach_against(rules,u.entity_id,id)
+    }else{0};
+    let compatible=match method{
+        Some(PressureMethod::ScoutBite)=>bite>0,
+        Some(PressureMethod::InfantryIntercept)=>obs.can_hurt(rules,u.entity_id,id),
+        Some(PressureMethod::ReadyFire)=>cell_distance(u.cell,cell)<=8
             &&obs.can_hurt(rules,u.entity_id,id)
+            &&obs.engage(rules,u.entity_id,id)==crate::sim::control::observation::Engage::Ready,
+        Some(PressureMethod::VehicleParasite)=>obs.parasite_reach_against(rules,u.entity_id,id)>0,
+        None=>false,
     };
-    compatible&&super::micro::raid_target_reachable(rules,obs,u.entity_id,target,cell)
-        &&super::micro::safe_mining_raid_leg(rules,obs,u.entity_id,u.cell,cell)
+    if !compatible||!super::micro::raid_target_reachable(rules,obs,u.entity_id,target,cell){return false;}
+    if super::micro::safe_mining_raid_leg(rules,obs,u.entity_id,u.cell,cell){return true;}
+    // One native-legal bite already within reach can be worthwhile against
+    // an armed isolated infantryman. Never invent a DPS for the special
+    // effect or exempt an entire approach through infantry/tower fire.
+    if bite<=0||cell_distance(u.cell,cell)>bite||u.health_permille<800
+        ||obs.engage(rules,u.entity_id,id)!=crate::sim::control::observation::Engage::Ready
+        ||super::tactics::actor_control_reach(rules,obs,id).is_some(){return false;}
+    let visible:Vec<_>=obs.visible_enemy_entities().take(513).collect();
+    if visible.len()>512{return false;}
+    let other:Vec<_>=visible.into_iter().filter(|e|e.entity_id!=id).collect();
+    let own_hp=obs.health(u.entity_id).unwrap_or(0).max(0) as u64*1000;
+    let retaliation=obs.fire_estimate(rules,id,u.entity_id);
+    own_hp>0&&!retaliation.uncertain&&retaliation.volley_milli<own_hp/2
+        &&super::safety::safe_leg(&super::safety::envelopes(rules,obs,u.entity_id,&other,true),u.cell,cell,false)
 }
 
-fn pressure_kind(rules:&RuleSet,ty:&ObjectType,target:&ObjectType)->vera20k_skylyn_core::opportunity::PressureKind {
+fn pressure_kind(target:&ObjectType)->vera20k_skylyn_core::opportunity::PressureKind {
     use vera20k_skylyn_core::opportunity::PressureKind;
-    if target.engineer&&target.category==ObjectCategory::Infantry&&Pilot::of(rules,ty)!=Pilot::Parasite{
+    if target.category==ObjectCategory::Infantry{
         PressureKind::LocalIntercept
     }else{PressureKind::EconomicRaid}
 }
@@ -198,7 +210,7 @@ fn pressure_gate(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
         return core_safe(brain)&&chain(brain)&&screen(brain,rules,obs,u.entity_id)>=2;
     }
     use vera20k_skylyn_core::opportunity::{self as policy,PressureKind};
-    let kind=pressure_kind(rules,ty,target);
+    let kind=pressure_kind(target);
     let home_distance=|at|brain.census.home_cells.iter().map(|home|cell_distance(*home,at)).min().unwrap_or(i32::MAX);
     // An engineer is itself classified as a raider by the director. Allow
     // the intercept only when that is the entire local threat, not when
@@ -214,8 +226,20 @@ fn pressure_gate(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
     // A first-income intercept must stay within home response range; a
     // later local intercept can occur during the income stabilization window.
     let safe=if kind==PressureKind::LocalIntercept {local_safe}else{core_safe(brain)};
+    let distance=cell_distance(u.cell,cell);
+    // AP044 existing stock has no acquisition cost. A safely reachable
+    // contender near a seen oil prize need not be near our construction yard.
+    // Ordinary economic raids do not remove an actively required defender;
+    // exact stock ownership and safe native approach are checked below.
+    if local_safe {
+        if kind==PressureKind::LocalIntercept&&distance<=8
+            &&super::economic_control::contested_income(rules,obs,cell)>0{return true;}
+        if kind==PressureKind::EconomicRaid&&distance<=24
+            &&(Pilot::of(rules,ty)==Pilot::Parasite
+                ||!u.traits.scout&&distance<=8){return true;}
+    }
     policy::pressure_allowed(kind,safe,chain(brain),brain.director.before_first_income(),
-        screen(brain,rules,obs,u.entity_id),cell_distance(u.cell,cell),
+        screen(brain,rules,obs,u.entity_id),distance,
         home_distance(cell),home_distance(u.cell))
 }
 
@@ -294,11 +318,14 @@ fn raid_purchase_inner<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation
 /// A positive currently usable raid witness, including an existing exact
 /// assignment. Reuse L4/legacy safety and compatibility rules, not a second
 /// approximation. L2 will later reserve the actual eligible member.
-pub(super) fn raid_stock_for(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,target:u64)->usize{
-    let Some(cell)=obs.observed_object_cell(target)else{return 0;};
-    brain.census.units.iter().filter(|u|u.controllable()&&!u.in_service()&&u.health_permille>=600
-        &&cell_distance(u.cell,cell)<=24).take(64)
-        .filter(|u|raid_actor_eligible(brain,rules,obs,u,target)).count()
+pub(super) fn raid_witness_for(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,target:u64)->Option<u32>{
+    let cell=obs.observed_object_cell(target)?;
+    let mut units:Vec<_>=brain.census.units.iter().filter(|u|u.controllable()&&!u.in_service()
+        &&(u.traits.combat||u.traits.scout)&&u.health_permille>=600
+        &&cell_distance(u.cell,cell)<=24).take(128).collect();
+    units.sort_by_key(|u|(cell_distance(u.cell,cell),u.entity_id));
+    units.into_iter().take(16).find(|u|raid_actor_eligible(brain,rules,obs,u,target))
+        .map(|u|cell_distance(u.cell,cell).max(0) as u32)
 }
 
 /// Exact per-actor witness shared by L1 inventory and L2 allocation.
@@ -307,11 +334,32 @@ pub(super) fn raid_actor_eligible(brain:&AssistBrain,rules:&RuleSet,obs:&Observa
     let Some(cell)=obs.observed_object_cell(target)else{return false;};
     if !obs.intelligence_contact(rules,target){return false;}
     let Some(victim)=obs.entity_type(rules,target)else{return false;};
-    u.controllable()&&!u.in_service()&&u.health_permille>=600
-        &&brain.tracked.tasks.get(u.entity_id).is_none_or(|job|
-            job.kind==JobKind::EconomicRaid&&job.target==Some(target))
-        &&cell_distance(u.cell,cell)<=24
-        &&obs.entity_type(rules,u.entity_id).is_some_and(|ty|
-            pressure_gate(brain,rules,obs,u,ty,victim,cell)
-                &&eligible_target(rules,obs,u,ty,target,victim,cell))
+    use vera20k_skylyn_core::decision::Goal;
+    let goal=if victim.category==ObjectCategory::Infantry{Goal::Intercept(target)}else{Goal::Raid(target)};
+    let assigned=brain.tasking.goal(u.entity_id);
+    let same=assigned==Some(goal);
+    let flexible=match assigned{
+        None=>!brain.census.exclusive.contains(&u.entity_id)&&brain.procurement.stock_lease(u.entity_id).is_none(),
+        Some(Goal::Survey)=>victim.category==ObjectCategory::Infantry&&u.traits.scout,
+        Some(Goal::MobileStandby|Goal::Reserve|Goal::Muster)=>true,
+        Some(Goal::Rebuild)=>victim.category==ObjectCategory::Infantry,
+        _=>same,
+    };
+    if !flexible||(!same&&obs.attack_target(u.entity_id).is_some())
+        ||!super::regional_advantage::usable(brain,obs,u)||u.health_permille<600
+        ||!obs.owns_object(u.entity_id)||brain.joint_ops.reserves(u.entity_id)
+        ||u.traits.harvester||u.traits.yard_maker||u.traits.irreplaceable||u.traits.captures
+        ||u.traits.carries||u.traits.suicide||u.traits.aircraft
+        ||brain.tracked.tasks.get(u.entity_id).is_some_and(|job|
+            job.kind!=JobKind::EconomicRaid||job.target!=Some(target))
+        ||cell_distance(u.cell,cell)>24||!obs.has_zone_grid(){return false;}
+    // A stock-only order is not a license to send a weak gun into a losing
+    // exchange. Parasites have native ability matching, not synthetic DPS.
+    obs.entity_type(rules,u.entity_id).is_some_and(|ty|
+        (u.traits.combat||u.traits.scout||Pilot::of(rules,ty)==Pilot::Parasite)
+        &&pressure_gate(brain,rules,obs,u,ty,victim,cell)
+        &&eligible_target(rules,obs,u,ty,target,victim,cell)
+        &&(Pilot::of(rules,ty)==Pilot::Parasite&&!obs.has_parasite(target)
+            ||Pilot::of(rules,ty)!=Pilot::Parasite
+                &&!super::tactics::unfavourable_direct_trade(rules,obs,u.entity_id,target)))
 }

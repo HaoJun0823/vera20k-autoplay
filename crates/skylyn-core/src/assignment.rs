@@ -11,7 +11,7 @@ use crate::{ActorId,Tick,contracts::{DemandRef,EndReason,TaskId,TaskIds},
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Local {
     Capture(ActorId),Survey,Mining,Rally,Assault(ActorId),Contest(ActorId),
-    Raid(ActorId),Defense,Deploy,Standby,Shelter,LocalFire,Disarm,Garrison(ActorId),Screen(ActorId),
+    Raid(ActorId),Defense,Deploy,Standby,Shelter,LocalFire,Disarm,Garrison(ActorId),Screen(ActorId),ProtectIncome(ActorId),
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Action { Move,Attack,Capture,Harvest,Guard,Deploy,Stop }
@@ -27,6 +27,7 @@ impl Spec {
             Goal::Capture(id)|Goal::BridgeRepair(id)=>Local::Capture(id),
             Goal::Garrison(id)=>Local::Garrison(id),
             Goal::ScreenBreach(id)=>Local::Screen(id),
+            Goal::ProtectIncome(id)=>Local::ProtectIncome(id),
             Goal::Survey|Goal::SurveyAsset(_)=>Local::Survey,
             Goal::Foundation(Capability::Harvester)=>Local::Mining,
             Goal::Foundation(Capability::YardMaker)|Goal::Expansion=>Local::Deploy,
@@ -51,7 +52,7 @@ fn contract(spec:Spec,id:TaskId,objective:Local)->TaskContract<Action,Method,Loc
         L::Survey=>{actions.push(A::Attack);goals.push(L::LocalFire);}
         L::Mining=>actions.push(A::Harvest),
         L::Deploy=>actions.push(A::Deploy),
-        L::Assault(_)|L::Contest(_)|L::Raid(_)|L::Defense|L::Rally|L::Screen(_)=>{
+        L::Assault(_)|L::Contest(_)|L::Raid(_)|L::Defense|L::Rally|L::Screen(_)|L::ProtectIncome(_)=>{
             actions.push(A::Attack);goals.push(L::LocalFire);
             goals.push(L::Rally);
         }
@@ -105,7 +106,7 @@ impl Duty {
             Local::Disarm=>step.action==Action::Attack&&step.method==Method::Safety,
             Local::Shelter=>matches!(step.action,Action::Move|Action::Guard|Action::Stop),
             Local::Rally|Local::Standby=>matches!(step.action,Action::Move|Action::Guard|Action::Stop),
-            Local::Survey|Local::Assault(_)|Local::Contest(_)|Local::Raid(_)|Local::Defense|Local::Screen(_)=>
+            Local::Survey|Local::Assault(_)|Local::Contest(_)|Local::Raid(_)|Local::Defense|Local::Screen(_)|Local::ProtectIncome(_)=>
                 matches!(step.action,Action::Move|Action::Attack|Action::Guard|Action::Stop),
         };
         if !shape{return false;}

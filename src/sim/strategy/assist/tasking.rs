@@ -222,7 +222,7 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
                     }
                 }
                 if obs.forces_enabled()&&obs.owns_object(actor)&&!obs.owned_by_hand(actor)
-                    &&matches!(spec.objective(),Some(Local::Capture(_)|Local::Raid(_)|Local::Assault(_)|Local::Contest(_)|Local::Garrison(_))){
+                    &&matches!(spec.objective(),Some(Local::Capture(_)|Local::Raid(_)|Local::Assault(_)|Local::Contest(_)|Local::Garrison(_)|Local::ProtectIncome(_))){
                     state.returning.insert(actor,now.saturating_add(360));
                 }
             }
@@ -230,7 +230,7 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
                 let actor=spec.lease.actor;
                 state.returning.remove(&actor);
                 // Old strategic fronts must not also pursue a different target.
-                if matches!(spec.objective(),Some(Local::Assault(_)|Local::Contest(_)|Local::Rally|Local::Defense|Local::Raid(_)|Local::Screen(_))){
+                if matches!(spec.objective(),Some(Local::Assault(_)|Local::Contest(_)|Local::Rally|Local::Defense|Local::Raid(_)|Local::Screen(_)|Local::ProtectIncome(_))){
                     super::advance::ordinary::forget_actor(brain,actor);
                 }
             }
@@ -812,11 +812,7 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
     }
     let target=match local{
         Local::Assault(id)=>visible.iter().find(|e|e.entity_id==id).copied(),
-        Local::Contest(prize)=>obs.observed_object_cell(prize).and_then(|at|
-            visible.iter().copied().filter(|e|e.entity_id!=prize&&cell_distance(e.cell,at)<=12
-                &&!orders::active_capture_prize(brain,rules,obs,*e)
-                &&units.iter().any(|u|attack_ok(brain,rules,obs,u,*e)))
-                .min_by_key(|e|(cell_distance(e.cell,at),e.entity_id))),
+        Local::Contest(prize)=>super::economic_control::contest_defender(brain,rules,obs,prize,visible),
         _=>None,
     };
     if matches!(local,Local::Assault(_))&&target.is_some_and(|e|pressure(brain,rules,obs,spec,e,units)){
@@ -1130,6 +1126,115 @@ fn screen_breach(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:
     }
 }
 
+/// AP044: follow the *observed* protected income subject. A guard exists
+/// to protect a bounded region, not to chase enemies into their own base.
+/// Native fire and orders continue through the same duty/lease arbiter.
+fn protect_income(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
+    u:&Unit,site:u64,visible:&[EnemyEntity],region_field:&super::regional_advantage::Field){
+    use super::economic_control as control;
+    let id=u.entity_id;let now=obs.tick();
+    let Some(task)=brain.tasking.book.get(id).map(|d|d.id)else{return;};
+    let Some(anchor)=control::own_subject(rules,obs,site)else{
+        blocked(brain,now,id,EndReason::TargetChanged);
+        shelter(brain,rules,obs,out,u,visible,true);return;
+    };
+    let opponents=control::threats(rules,obs,site,visible);
+    // Do not continue an old enemy click after the mobile protected subject
+    // has withdrawn or the rival left the protection region.
+    if let Some(e)=best_local_fire(brain,rules,obs,u,opponents.iter().copied().filter(|e|
+        cell_distance(u.cell,anchor)<=control::GUARD_RADIUS+2
+        &&cell_distance(e.cell,anchor)<=control::GUARD_RADIUS+6),None,true){
+        let cohort:Vec<_>=brain.tasking.book.iter().filter(|d|d.spec.goal==Strategic::ProtectIncome(site))
+            .filter_map(|d|brain.census.unit(d.spec.lease.actor).copied())
+            .filter(|v|cell_distance(v.cell,anchor)<=control::GUARD_RADIUS+2).collect();
+        let q=super::regional_advantage::quote(brain,rules,obs,e,&cohort,region_field,|v|
+            local_fire(rules,obs,v.entity_id,e.entity_id));
+        if q.verdict==Verdict::Favorable&&q.eligible(id){
+            brain.tasking.front_veto.remove(&(id,e.entity_id));
+            brain.tasking.front_moves.remove(&id);
+            brain.tasking.front_excluded.remove(&id);
+            brain.tasking.recovery.remove(&id);
+            if obs.attack_target(id)!=Some(e.entity_id){
+                let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
+                    Goal::Attack{target:e.entity_id},step(Action::Attack,Local::ProtectIncome(site),Method::Local));
+            }
+            return;
+        }
+        brain.tasking.front_veto.insert((id,e.entity_id),(task,now.saturating_add(30)));
+    }
+    if !super::regional_advantage::usable(brain,obs,u)
+        ||!safety::safe_attack_leg(rules,obs,u,u.cell,visible){
+        blocked(brain,now,id,EndReason::SafetyBlocked);
+        shelter(brain,rules,obs,out,u,visible,true);return;
+    }
+    if let Some(motion)=brain.tasking.front_moves.get_mut(&id){
+        match motion.observe(now,u.cell,false){
+            Progress::Stalled=>{
+                let post=motion.waypoint;
+                brain.tasking.front_moves.remove(&id);
+                brain.tasking.front_excluded.insert(id,post);
+                let r=brain.tasking.recovery.entry(id)
+                    .or_insert_with(||vera20k_skylyn_core::execution::Recovery::new(task,now));
+                r.retry();
+                log::info!("auto play: ap044_guard_stall tick={now} actor={id} site={site} task={} post={post:?}",task.0);
+            }
+            Progress::Reached=>{brain.tasking.front_moves.remove(&id);}
+            _=>{}
+        }
+    }
+    // Keep a currently legal post while its owner is moving to it, rather
+    // than re-pathing on each small change in the miner's position.
+    let post=brain.tasking.front_moves.get(&id).map(|m|m.waypoint)
+        .filter(|&at|control::valid_post(rules,obs,u,anchor,at,visible))
+        .or_else(||control::guard_post(rules,obs,u,anchor,&opponents,visible,
+            brain.tasking.front_excluded.get(&id).copied()));
+    if post.is_none()||brain.tasking.recovery.get(&id).is_some_and(|r|r.exhausted(now)){
+        let recovery=brain.tasking.recovery.entry(id)
+            .or_insert_with(||vera20k_skylyn_core::execution::Recovery::new(task,now));
+        if recovery.exhausted(now){blocked(brain,now,id,EndReason::NoProgress);}
+        shelter(brain,rules,obs,out,u,visible,true);return;
+    }
+    let at=post.unwrap();
+    // When the safe post cannot deliver useful fire and the subject is
+    // actually being attacked, holding forever is not successful defence.
+    let covering=opponents.iter().any(|e|obs.can_hurt(rules,id,e.entity_id)
+        &&cell_distance(at,e.cell)<=super::tactics::actual_threat_reach(rules,obs,id,e.entity_id));
+    if !covering&&opponents.iter().any(|e|obs.attack_target(e.entity_id)==Some(site)){
+        let recovery=brain.tasking.recovery.entry(id)
+            .or_insert_with(||vera20k_skylyn_core::execution::Recovery::new(task,now));
+        if recovery.exhausted(now){
+            blocked(brain,now,id,EndReason::NoProgress);
+            shelter(brain,rules,obs,out,u,visible,true);return;
+        }
+    }else if at==u.cell{
+        brain.tasking.recovery.remove(&id);
+        brain.tasking.front_excluded.remove(&id);
+    }
+    if out.ordered_this_frame(id){return;}
+    if at==u.cell{
+        // Clear the old moving attack or waypoint; do not churn native Guard.
+        if obs.attack_target(id).is_some()||obs.destination(id).is_some(){
+            brain.tracked.forget_primary(id);
+            let _=propose(brain,rules,obs,out,id,TrackedKind::Guard,None,None,Goal::Stop,
+                step(Action::Stop,Local::ProtectIncome(site),Method::Safety));
+        }
+        return;
+    }
+    if obs.destination(id)==Some(at)&&brain.tasking.front_moves.contains_key(&id){return;}
+    if propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(at),Goal::Move{cell:at},
+        step(Action::Move,Local::ProtectIncome(site),Method::Native)){
+        if brain.tasking.front_moves.get(&id).is_none_or(|m|m.task!=task||m.waypoint!=at){
+            let eta=vera20k_skylyn_core::knowledge::time::TickRange::exact(
+                (cell_distance(u.cell,at).max(1) as u64).saturating_mul(12));
+            brain.tasking.front_moves.insert(id,Motion::new(task,now,u.cell,at,eta));
+        }
+        log::info!("auto play: ap044_guard_step {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"actor":id,"task":task.0,"site":site,
+            "anchor":anchor,"post":at,"distance":cell_distance(anchor,at),
+            "covering":covering,"owned":obs.owns_object(site)}));
+    }
+}
+
 /// AP034: all new garrison entrants share one exact L1 target. Current
 /// installed own occupants are observed, not inferred from commands.
 fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
@@ -1181,6 +1286,7 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,vis
     observe_local_pressure(brain,rules,obs,out,visible);
     // Subtask refusals/no-progress are fed back to L1 before any repeat.
     let duties:Vec<_>=brain.tasking.book.iter().map(|d|(d.spec,d.phase)).collect();
+    let region_field=super::regional_advantage::Field::read(rules,obs,visible);
     let mut groups:BTreeMap<DemandRef,(Spec,Vec<Unit>)>=BTreeMap::new();
     for (spec,phase) in duties{
         let id=spec.lease.actor;
@@ -1193,6 +1299,7 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,vis
         match spec.objective(){
             Some(Local::Capture(target))=>capture(brain,rules,obs,out,&u,target,visible),
             Some(Local::Raid(target))=>raid(brain,rules,obs,out,&u,target,visible),
+            Some(Local::ProtectIncome(site))=>protect_income(brain,rules,obs,out,&u,site,visible,&region_field),
             Some(Local::Survey) if matches!(spec.goal,Strategic::SurveyAsset(_))=>{
                 if let Strategic::SurveyAsset(target)=spec.goal{
                     if let Some(at)=obs.observed_object_cell(target)
@@ -1224,7 +1331,6 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,vis
             _=>{}, // native miner, scout, yard and safe reserve execution
         }
     }
-    let region_field=super::regional_advantage::Field::read(rules,obs,visible);
     for (_, (spec,units)) in groups{
         if let Strategic::Garrison(target)=spec.goal{garrison(brain,rules,obs,out,spec,&units,target,visible);}
         else if let Strategic::ScreenBreach(target)=spec.goal{screen_breach(brain,rules,obs,out,target,&units,visible);}
@@ -1290,7 +1396,15 @@ fn delegated(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,actor:u64,go
             &&brain.tracked.tasks.get(actor).is_some_and(|j|j.kind==JobKind::Disarm&&j.target==Some(target)){
             return Some(step(Action::Attack,Local::Disarm,Method::Safety));
         }
-        if local_fire(rules,obs,actor,target)&&!obs.visible_enemy_invulnerable(target)
+        let guard_context=match objective{
+            Local::ProtectIncome(site)=>super::economic_control::own_subject(rules,obs,site)
+                .is_some_and(|at|cell_distance(u.cell,at)<=super::economic_control::GUARD_RADIUS+2
+                    &&obs.observed_object_cell(target).is_some_and(|p|cell_distance(at,p)<=super::economic_control::GUARD_RADIUS+6)
+                    &&(obs.attack_target(target)==Some(actor)
+                        ||super::economic_control::threats(rules,obs,site,visible).iter().any(|e|e.entity_id==target))),
+            _=>true,
+        };
+        if guard_context&&local_fire(rules,obs,actor,target)&&!obs.visible_enemy_invulnerable(target)
             &&visible.iter().find(|e|e.entity_id==target).is_some_and(|e|!orders::active_capture_prize(brain,rules,obs,*e)){
             return Some(step(Action::Attack,Local::LocalFire,Method::Local));
         }

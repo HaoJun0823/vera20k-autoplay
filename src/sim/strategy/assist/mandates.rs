@@ -28,6 +28,9 @@ pub(super) struct State {
     last:Option<u64>,
     signal:Option<(Scope,Objective,bool,bool,usize,usize,usize)>,
     seen_public:BTreeSet<u64>,
+    income_threats:BTreeSet<(u64,u64)>,
+    pressure_contacts:BTreeSet<u64>,
+    owned_income_sites:Option<BTreeSet<u64>>,
     // L2 may submit facts about an exact blocked mandate, but cannot supply
     // a new product, priority, purpose, quantity or purchasing authorization.
     reviews:BTreeMap<Goal,decision::Review>,
@@ -65,7 +68,7 @@ impl State {
     pub(super) fn report_task_blocked(&mut self,now:u64,goal:Goal,demand:DemandRef)->bool{
         if self.council.demand(now,goal)!=Some(demand){return false;}
         if !matches!(goal,Goal::Capture(_)|Goal::Contest(_)|Goal::SurveyAsset(_)|Goal::Attack(_)
-            |Goal::Breach(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::BridgeRepair(_)|Goal::Garrison(_)){return false;}
+            |Goal::Breach(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::BridgeRepair(_)|Goal::Garrison(_)|Goal::ProtectIncome(_)){return false;}
         if self.task_blocked.len()>=32&&!self.task_blocked.contains_key(&goal){return false;}
         if !self.task_blocked.contains_key(&goal){
             self.task_blocked.insert(goal,now.saturating_add(360));
@@ -181,19 +184,18 @@ fn read_product(key:Provider,score:u64,q:&PrerequisiteQuote)->Product<Provider>{
     Product{key,price:u64::try_from(q.build.price).unwrap_or(u64::MAX),base_ticks:q.base_build_ticks,
         suitability:score,readiness}
 }
-fn target_for(need:Need,primary:Option<u64>,air:Option<u64>,defender:Option<u64>)->Option<u64>{
+fn target_for(need:Need,primary:Option<u64>,air:Option<u64>)->Option<u64>{
     match need.goal{
         Goal::Defense=>primary,Goal::AirDefense=>air,
         Goal::Breach(id)|Goal::Raid(id)|Goal::Attack(id)=>Some(id),
-        // Contesting a structure means force against its defenders, not
-        // razing the economic prize. The defender must be a distinct contact.
-        Goal::Contest(prize)=>defender.filter(|&id|id!=prize),
+        // AP044 control projects are stock-only. Their prize is never a
+        // production fire target; the L0/L3 shared defender query owns it.
         _=>None,
     }
 }
 fn products(rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,
-    catalog:&[Catalog<'_>],primary:Option<u64>,air:Option<u64>,defender:Option<u64>)->Vec<Product<Provider>>{
-    let target=target_for(need,primary,air,defender);
+    catalog:&[Catalog<'_>],primary:Option<u64>,air:Option<u64>)->Vec<Product<Provider>>{
+    let target=target_for(need,primary,air);
     let mut rows:Vec<_>=catalog.iter().copied()
         .filter(|r|fits(rules,r.ty,r.traits,need.key.capability)).collect();
     // Limit expensive native queries, not the number of displayed options.
@@ -244,7 +246,8 @@ fn products(rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,
 }
 
 fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
-    visible:&[EnemyEntity],catalog:&[Catalog<'_>],recovery:bool)->Vec<super::asset_intel::Sighting>{
+    visible:&[EnemyEntity],catalog:&[Catalog<'_>],recovery:bool,
+    region_field:&super::regional_advantage::Field)->Vec<super::asset_intel::Sighting>{
     let Some(base)=home(brain)else{return Vec::new();};
     let engineer=catalog.iter().filter(|r|r.traits.engineer).min_by_key(|r|(r.price,r.key));
     let engineer_cost=engineer.map(|r|r.price);
@@ -292,6 +295,7 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     let mut query=Query::new(obs,rules,QueryBudget::new(192));
     let mut result=Vec::new();
     let mut detour_queries=4usize;
+    let mut control_quotes=4usize;
     for (e,kind,_) in sites.into_iter().take(MAX_VISIBLE_ASSETS){
         let distance=cell_distance(base,e.cell).max(0) as u32;
         let perimeter=super::orders::building_perimeter(rules,obs,e.entity_id);
@@ -338,9 +342,15 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                     hold:TickRange::exact(1800),costs:MoneyRange::exact(cost),denied:denial}).own_net;
             }
         }
+        let contestable=!(safe&&route_risk)&&risk_complete&&(pressure
+            ||super::economic_control::contest_defender(brain,rules,obs,e.entity_id,visible).is_some());
+        let control_stock=if contestable&&risk_complete&&control_quotes>0{
+            control_quotes-=1;
+            super::economic_control::contest_stock(brain,rules,obs,e.entity_id,visible,region_field)
+        }else{0};
         result.push(super::asset_intel::Sighting{asset:Asset{target:e.entity_id,kind,own_net,denial,distance,
             entry_candidate:entry,risk_known_acceptable:safe&&route_risk,
-            contestable:pressure&&!safe,remembered:false},cell:e.cell,posts:perimeter,seen_at:obs.tick()});
+            contestable,control_stock,remembered:false},cell:e.cell,posts:perimeter,seen_at:obs.tick()});
     }
     result
 }
@@ -449,7 +459,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let emergency=signals.core_at_risk;
     let recovery=!signals.field_without_builder&&(brain.director.recovering_income()||objective==Objective::RecoverYard
         ||brain.director.rebuilding_force());
-    if brain.director.l1.council.scope()!=scope {brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;}
+    if brain.director.l1.council.scope()!=scope {brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.owned_income_sites=None;}
     let lines=[ProductionCategory::Building,ProductionCategory::Defense,ProductionCategory::Infantry,
         ProductionCategory::Vehicle,ProductionCategory::Aircraft,ProductionCategory::Ship]
         .map(|line|super::procurement::line_available(&brain.procurement,obs,line));
@@ -469,18 +479,49 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let changed=seen.iter().any(|id|!brain.director.l1.seen_public.contains(id));
         brain.director.l1.seen_public=seen;changed
     }else{false};
+    let income_threat_changed=if scope.forces&&(now%30==0||brain.director.l1.last.is_none()){
+        let signal=super::economic_control::threat_signal(rules,obs,visible);
+        let changed=signal!=brain.director.l1.income_threats;
+        brain.director.l1.income_threats=signal;changed
+    }else{false};
+    let pressure_changed=if scope.forces&&(now%15==0||brain.director.l1.last.is_none()){
+        let signal=super::economic_control::pressure_signal(brain,rules,obs,visible);
+        let changed=signal.iter().any(|id|!brain.director.l1.pressure_contacts.contains(id));
+        brain.director.l1.pressure_contacts=signal;changed
+    }else{false};
     let asset_satisfied=brain.director.l1.council.records().any(|r|match r.need.goal{
-        Goal::Capture(id)|Goal::Contest(id)|Goal::SurveyAsset(id)=>obs.owns_object(id),_=>false});
-    if !new_asset&&!asset_satisfied&&!line_released&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
+        Goal::Capture(id)|Goal::Contest(id)|Goal::SurveyAsset(id)=>obs.owns_object(id),
+        Goal::ProtectIncome(id)=>!obs.owns_object(id)||obs.observed_object_cell(id).is_none(),_=>false});
+    if !new_asset&&!income_threat_changed&&!pressure_changed&&!asset_satisfied&&!line_released&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
         .is_some_and(|at|now>=at&&now-at<REVIEW_TICKS){return;}
     brain.director.l1.last=Some(now);brain.director.l1.signal=Some(stamp);brain.director.l1.task_review_dirty=false;
     let complete:Vec<_>=brain.director.l1.council.records().filter_map(|r|{
         let id=match r.need.goal{Goal::Capture(id)|Goal::Contest(id)|Goal::SurveyAsset(id)=>id,_=>return None};
         obs.owns_object(id).then_some(r.need.goal)
     }).collect();
+    // Actual ownership transitions are evidence, unlike a capture click or
+    // a rule-defined income forecast. The first observation is a baseline.
+    if scope.forces||scope.production{
+        let sites:BTreeSet<_>=obs.own_entities().filter(|e|e.health>0
+            &&obs.object_type(rules,e.type_id).is_some_and(|t|t.category==ObjectCategory::Building
+                &&(t.produce_cash_startup>0||t.produce_cash_amount>0)))
+            .map(|e|e.entity_id).collect();
+        let previous=brain.director.l1.owned_income_sites.replace(sites.clone());
+        let gained:Vec<_>=previous.as_ref().map_or_else(Vec::new,|old|sites.difference(old).copied().collect());
+        let lost:Vec<_>=previous.as_ref().map_or_else(Vec::new,|old|old.difference(&sites).copied()
+            .filter(|&id|!obs.owns_object(id)).collect());
+        let observed_capture:Vec<_>=complete.iter().filter_map(|g|match *g{
+            Goal::Capture(id) if sites.contains(&id)=>Some(id),_=>None}).collect();
+        if previous.is_none()||!gained.is_empty()||!lost.is_empty()||!observed_capture.is_empty()||now%600<REVIEW_TICKS{
+            log::info!("auto play: ap044_income_snapshot {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"baseline":previous.is_none(),
+                "owned":sites,"gained":gained,"lost":lost,"capture_goal_owned":observed_capture,
+                "miners":signals.harvesters,"refineries":signals.refineries,
+                "cash":obs.credits(),"spent":obs.spent_credits()}));
+        }
+    }
     let catalog=if scope.production||scope.forces{catalog(rules,obs)}else{Vec::new()};
     let mut primary=None;let mut air=None;let mut air_count=0u32;
-    let mut raid=None;let mut intercept=None;
     let base=home(brain);
     for e in visible {
         let Some(ty)=obs.object_type(rules,e.type_id)else{continue;};
@@ -488,13 +529,6 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         if near_home(brain,e.cell)&&super::orders::is_combat_unit(rules,ty){
             let pick=if flying(ty){air_count=air_count.saturating_add(1);&mut air}else{&mut primary};
             if pick.is_none_or(|old:(i32,u64)|(d,e.entity_id)<old){*pick=Some((d,e.entity_id));}
-        }
-        if obs.visible_enemy_invulnerable(e.entity_id){continue;}
-        if ty.engineer&&d<=24&&intercept.is_none_or(|old:(i32,u64)|(d,e.entity_id)<old){
-            intercept=Some((d,e.entity_id));
-        }
-        if ty.resource_gatherer&&d<=24&&raid.is_none_or(|old:(i32,u64)|(d,e.entity_id)<old){
-            raid=Some((d,e.entity_id));
         }
     }
     // Keep an actual committed front until L3 reports a strategic exception.
@@ -601,21 +635,46 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         &&obs.observed_object_cell(u.entity_id).is_some()&&obs.object_type(rules,u.type_id).is_some_and(|t|t.power>0)).count());
     let factory=|kind|brain.census.units.iter().any(|u|u.slot==Slot::Building&&obs.owns_object(u.entity_id)
         &&obs.observed_object_cell(u.entity_id).is_some()&&obs.object_type(rules,u.type_id).is_some_and(|t|t.factory_type()==Some(kind)&&!t.naval));
-    let raid_target=if scope.forces&&economy_stable&&signals.harvesters>=2&&signals.fighters>=4{
-        raid.map(|r|r.1).filter(|&id|!obs.has_parasite(id))
+    let blocked_now=|goal|brain.director.l1.task_blocked.get(&goal).is_some_and(|&until|now<until);
+    let committed_protection=if scope.forces&&!emergency{
+        brain.director.l1.council.records().find_map(|r|{
+            let Goal::ProtectIncome(id)=r.need.goal else{return None;};
+            if blocked_now(r.need.goal)||super::economic_control::threats(rules,obs,id,visible).is_empty(){return None;}
+            let demand=brain.director.l1.council.demand(now,r.need.goal)?;
+            brain.procurement.stock_leases().any(|l|l.demand==demand&&obs.owns_object(l.actor)
+                &&!obs.owned_by_hand(l.actor)&&obs.observed_object_cell(l.actor).is_some())
+                .then_some((id,r.need.threshold))
+        })
     }else{None};
-    let raid_stock=raid_target.map_or(0,|id|super::advantage::raid_stock_for(brain,rules,obs,id));
-    let raid_product=if scope.production&&raid_stock==0{
-        raid_target.and_then(|id|super::advantage::raid_purchase_for(brain,rules,obs,free,id))
+    let protect=if scope.forces&&!emergency&&committed_protection.is_none(){
+        super::economic_control::protection(brain,rules,obs,visible,blocked_now)
     }else{None};
-    let intercept_target=if scope.forces&&!emergency{intercept.map(|r|r.1)
-        .filter(|&id|super::advantage::raid_stock_for(brain,rules,obs,id)>0)}else{None};
+    let protect_income=committed_protection.or_else(||protect.map(|p|(p.site,p.count())));
+    let raid=if scope.forces&&!emergency{
+        super::economic_control::pressure(brain,rules,obs,visible,free,
+            scope.production&&economy_stable&&!recovery,false,blocked_now)
+    }else{None};
+    let intercept=if scope.forces&&!emergency{
+        super::economic_control::pressure(brain,rules,obs,visible,free,false,true,blocked_now)
+    }else{None};
+    let raid_target=raid.map(|r|r.target);
+    let raid_stock=raid.map_or(0,|r|r.stock);
+    let raid_product=raid.and_then(|r|r.product);
+    let raid_stock_only=raid.is_some_and(|r|r.stock_only);
+    let intercept_target=intercept.map(|r|r.target);
     let preferred_asset=brain.director.l1.council.records().find_map(|r|match r.need.goal{
         Goal::Capture(id)|Goal::Contest(id)|Goal::SurveyAsset(id) if r.decision.is_some()=>Some(id),_=>None});
     let committed_capture=brain.director.l1.council.records().find_map(|r|{
         let Goal::Capture(id)=r.need.goal else{return None;};
         let demand=brain.director.l1.council.demand(now,r.need.goal)?;
         brain.procurement.has_commitment(demand,r.need.key,obs).then_some((id,r.need.max_new))
+    });
+    let committed_contest=brain.director.l1.council.records().find_map(|r|{
+        let Goal::Contest(id)=r.need.goal else{return None;};
+        let demand=brain.director.l1.council.demand(now,r.need.goal)?;
+        brain.procurement.stock_leases().any(|l|l.demand==demand&&obs.owns_object(l.actor)
+            &&!obs.owned_by_hand(l.actor)&&obs.observed_object_cell(l.actor).is_some())
+            .then_some((id,r.need.threshold))
     });
     brain.director.l1.task_blocked.retain(|_,until|now<*until);
     let blocked=|goal|brain.director.l1.task_blocked.contains_key(&goal);
@@ -657,10 +716,11 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         committed_capture:committed_capture.filter(|(id,_)|!blocked(Goal::Capture(*id))),
         intercept_target:intercept_target.filter(|&id|!blocked(Goal::Intercept(id))),
         breach_target:breach.filter(|&id|!blocked(Goal::Breach(id))),
-        raid_target:raid_target.filter(|&id|!blocked(Goal::Raid(id))&&(raid_stock>0||raid_product.is_some()))};
+        raid_target:raid_target.filter(|&id|!blocked(Goal::Raid(id))),
+        raid_stock_only,protect_income,committed_contest:committed_contest.filter(|(id,_)|!blocked(Goal::Contest(*id)))};
     // Maintain L0 evidence even during a home defense. Only L1 decides
     // whether it can act on it, never the memory itself.
-    let fresh=if scope.forces{assets(brain,rules,obs,visible,&catalog,recovery)}else{Vec::new()};
+    let fresh=if scope.forces{assets(brain,rules,obs,visible,&catalog,recovery,&region_field)}else{Vec::new()};
     let mut assets=brain.asset_intel.update(obs,fresh);
     if !scope.forces||emergency{assets.clear();}
     let remembered=assets.iter().filter(|a|a.remembered).count();
@@ -670,7 +730,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         if blocked(Goal::Capture(a.target)){
             a.entry_candidate=false;a.risk_known_acceptable=false;a.remembered=false;
         }
-        if blocked(Goal::Contest(a.target)){a.contestable=false;}
+        if blocked(Goal::Contest(a.target)){a.contestable=false;a.control_stock=0;}
         !blocked(Goal::SurveyAsset(a.target))
             ||a.entry_candidate&&a.risk_known_acceptable||a.remembered||a.contestable
     });
@@ -678,13 +738,13 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     if now%600<REVIEW_TICKS || new_asset || committed_capture.is_some(){
         let options:Vec<_>=assets.iter().map(|a|serde_json::json!({
             "id":a.target,"kind":format!("{:?}",a.kind),"remembered":a.remembered,
-            "entry":a.entry_candidate,"safe":a.risk_known_acceptable,"contestable":a.contestable,
+            "entry":a.entry_candidate,"safe":a.risk_known_acceptable,"contestable":a.contestable,"control_stock":a.control_stock,
             "net_low":a.own_net.map(|m|m.low()),"net_high":a.own_net.map(|m|m.high()),
             "rule":obs.current_contact(rules,a.target).and_then(|e|obs.object_type(rules,e.type_id))
                 .map(|t|serde_json::json!({"type":&t.id,"startup":t.produce_cash_startup,"periodic":t.produce_cash_amount}))
         })).collect();
         log::info!("auto play: ap035_asset_review {}",serde_json::json!({
-            "tick":now,"house":obs.house().index(),"remembered":remembered,"committed":committed_capture,
+            "tick":now,"house":obs.house().index(),"remembered":remembered,"committed":committed_capture,"committed_contest":facts.committed_contest,
             "emergency":emergency,"options":options,
             "selected":goals.iter().filter(|n|matches!(n.goal,Goal::Capture(_)|Goal::Contest(_)|Goal::SurveyAsset(_)))
                 .map(|n|format!("{:?}",n.goal)).collect::<Vec<_>>()
@@ -703,7 +763,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let funds=u64::try_from(free.max(0)).unwrap_or(0);
     for need in goals{
         let mut p=if let Goal::Intercept(id)=need.goal{
-            Proposal{need,stock_hint:count(super::advantage::raid_stock_for(brain,rules,obs,id)),products:Vec::new()}
+            Proposal{need,stock_hint:count(intercept.filter(|r|r.target==id).map_or(0,|r|r.stock)),products:Vec::new()}
         }else if matches!(need.goal,Goal::Raid(_)){
             // Parasite is a specialist capability with no direct-fire DPS.
             // Only the existing exact-target native-compatible purchase
@@ -717,16 +777,13 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 }
             }
             Proposal{need,stock_hint:count(raid_stock),products}
+        }else if let Goal::ProtectIncome(site)=need.goal{
+            Proposal{need,stock_hint:protect.filter(|p|p.site==site).map_or(0,|p|p.available),products:Vec::new()}
+        }else if let Goal::Contest(site)=need.goal{
+            Proposal{need,stock_hint:assets.iter().find(|a|a.target==site).map_or(0,|a|a.control_stock),products:Vec::new()}
         }else{
-            let defender=if let Goal::Contest(prize)=need.goal{
-                obs.current_contact(rules,prize).and_then(|site|visible.iter().filter(|e|
-                    e.entity_id!=prize&&cell_distance(e.cell,site.cell)<=16
-                    &&obs.object_type(rules,e.type_id).is_some_and(|ty|super::orders::is_combat_unit(rules,ty))
-                    &&!obs.visible_enemy_invulnerable(e.entity_id))
-                    .min_by_key(|e|(cell_distance(e.cell,site.cell),e.entity_id)).map(|e|e.entity_id))
-            }else{None};
             Proposal{need,stock_hint:stock_hint(brain,rules,obs,need,visible),products:if scope.production&&need.max_new>0{
-                products(rules,obs,need,facts.opening,&catalog,primary.map(|t|t.1),air.map(|t|t.1),defender)}
+                products(rules,obs,need,facts.opening,&catalog,primary.map(|t|t.1),air.map(|t|t.1))}
                 else{Vec::new()}}
         };
         // If additional stock is requested for an Attack, each product must
@@ -903,10 +960,10 @@ mod tests {
         let f=Facts{scope:Scope{production:true,forces:true,abilities:true},yard:true,
             refineries:1,active_miners:2,economy_stable:true,..Facts::default()};
         let a=Asset{target:9,kind:AssetKind::Income,own_net:Some(MoneyRange::exact(1000)),
-            denial:None,distance:10,entry_candidate:true,risk_known_acceptable:false,contestable:true,remembered:false};
+            denial:None,distance:10,entry_candidate:true,risk_known_acceptable:false,contestable:true,control_stock:3,remembered:false};
         let n=decision::choose(f,&[a]).into_iter().find(|n|n.goal==Goal::Contest(9)).unwrap();
-        assert_eq!(target_for(n,Some(11),Some(12),Some(9)),None);
-        assert_eq!(target_for(n,Some(11),Some(12),Some(13)),Some(13));
+        assert_eq!(target_for(n,Some(11),Some(12)),None);
+        assert_eq!(n.max_new,0);
         assert_eq!(n.key.capability,C::Screen);
     }
 }
