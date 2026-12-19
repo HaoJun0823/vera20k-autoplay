@@ -18,7 +18,7 @@ def snapshots(lines):
     version_seen = False
     malformed = 0
     for line in lines:
-        version_seen |= "skylyn_revision" in line and "candidate=AP-034 " in line
+        version_seen |= "skylyn_revision" in line and any(f"candidate={v} " in line for v in ("AP-034","AP-035"))
         if MARKER + "{" not in line:
             continue
         try:

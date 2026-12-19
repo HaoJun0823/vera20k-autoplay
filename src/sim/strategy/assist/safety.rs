@@ -2905,6 +2905,12 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
             let job=brain.tracked.tasks.get(id);
             let actual_capture=native_capture_target(obs,unit);
             let native=native_goal(obs,unit);
+            let memory_post=|cell:Cell|unit.traits.engineer&&!agent
+                &&brain.tasking.goal(id).is_some_and(|g|match g{
+                    vera20k_skylyn_core::decision::Goal::Capture(target)=>brain.asset_intel.remembered(obs,target)
+                        .is_some_and(|s|s.posts.contains(&cell)),
+                    _=>false,
+                });
             let capture_path=matches!(native,Some(Goal::Capture{..}))
                 &&!agent&&(unit.traits.engineer||garrison_entry);
             let capture_risk=(!agent&&(unit.traits.engineer||garrison_entry)
@@ -2949,7 +2955,7 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                     }else{false};
                     if let Goal::Move{cell}=g{
                         if unit.traits.engineer&&!agent
-                            &&brain.specialist_waypoints.get(&id).is_some_and(|(_,post,_,_,_)|*post==cell)
+                            &&(memory_post(cell)||brain.specialist_waypoints.get(&id).is_some_and(|(_,post,_,_,_)|*post==cell))
                         {
                             return learned||!capture_leg_safe(rules,obs,id,unit.cell,cell,&visible)
                                 ||!valid_cell(rules,obs,unit,cell);
@@ -2982,7 +2988,10 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
             // Other combat/retreat orders still use the original envelopes.
             let leg=|at,escape|if agent {orders::spy_leg_safe(guns,unit.cell,at,escape)}
                 else{safe_leg(guns,unit.cell,at,escape)};
-            let waypoint=brain.specialist_waypoints.get(&id).map(|(_,post,_,_,_)|*post);
+            let waypoint=brain.specialist_waypoints.get(&id).map(|(_,post,_,_,_)|*post)
+                .or_else(||next.or(native).and_then(|g|match g{
+                    Goal::Move{cell} if memory_post(cell)=>Some(cell),_=>None,
+                }));
             let safe_waypoint=unit.traits.engineer&&!agent&&waypoint.is_some_and(|post|
                 (next==Some(Goal::Move{cell:post})&&!next_bad)
                 ||(native==Some(Goal::Move{cell:post})&&!native_bad));

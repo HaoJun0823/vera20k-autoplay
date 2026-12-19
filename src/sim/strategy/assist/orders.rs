@@ -931,7 +931,7 @@ pub(super) fn resume_specialist_jobs(
     let mut resumed = 0;
     for (actor, job) in jobs {
         if resumed >= FORCE_ORDERS_PER_FRAME { break; }
-        if job.kind == JobKind::Yard||brain.specialist_waypoints.contains_key(&actor)
+        if brain.tasking.owns(actor)||job.kind == JobKind::Yard||brain.specialist_waypoints.contains_key(&actor)
             || out.ordered_this_frame(actor)
             || !brain.tracked.tasks.needs_retry(tick, actor, obs.destination(actor))
             || brain.tracked.live_kind(tick, actor)

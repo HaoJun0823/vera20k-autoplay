@@ -36,3 +36,5 @@ mod tests;
 mod contract_tests;
 
 pub mod integration;
+
+pub mod asset_memory;

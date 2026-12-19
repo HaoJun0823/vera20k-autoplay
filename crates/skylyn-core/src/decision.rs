@@ -71,6 +71,9 @@ pub struct Asset {
     pub distance:u32,pub entry_candidate:bool,pub risk_known_acceptable:bool,
     /// Current hostile pressure, not merely absence of route evidence.
     pub contestable:bool,
+    /// Previously observed, currently out of sight. This licenses a bounded
+    /// investigation/approach, never a new hidden native Capture or spending.
+    pub remembered:bool,
 }
 impl Asset {
     fn rank(self,recovery:bool)->Option<(u8,i64,std::cmp::Reverse<u32>,std::cmp::Reverse<ActorId>)> {
@@ -108,6 +111,7 @@ pub struct Facts {
     pub existing_engineers:u32,pub existing_scouts:u32,pub bridge_target:Option<ActorId>,
     pub existing_line:u32,pub garrison:Option<(ActorId,u32)>,
     pub preferred_asset:Option<ActorId>,
+    pub committed_capture:Option<(ActorId,u32)>,
     pub offensive_target:Option<ActorId>,pub offensive_size:u32,
     pub breach_target:Option<ActorId>,pub raid_target:Option<ActorId>,pub intercept_target:Option<ActorId>,
 }
@@ -135,29 +139,41 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                 let mut p=foundation(C::PowerPlant,f.power_plants.saturating_add(1),118);
                 p.max_new=1;goals.push(p);
             }
+            // Opening is a dependency plan, not a collection of parallel
+            // maximum-capacity goals. First barracks outranks first refinery
+            // when native prerequisites permit it. A ruleset that genuinely
+            // requires a refinery can still take its lower-priority step.
+            if !f.infantry_factory {
+                goals.push(foundation(C::InfantryFactory,1,117));
+            } else {
+                goals.push(foundation(C::InfantryFactory,1,106));
+            }
             if !f.alternate_income {
-                let bays=if f.economy_stable&&!f.emergency&&!f.mining_stalled {
-                    f.refinery_capacity.unwrap_or(1).clamp(1,2)
-                }else{1};
-                // Threshold persists for the chain, even after the first
-                // facility is delivered.
-                goals.push(foundation(C::Refinery,bays,116));
+                let mature=f.infantry_factory&&f.vehicle_factory&&!f.opening
+                    &&f.economy_stable&&!f.emergency&&!f.recovery;
+                let expand_bays=mature&&!f.income_strained&&!f.mining_stalled
+                    &&f.active_miners>=2&&f.refinery_capacity.is_some_and(|n|n>=2);
+                // A delivered bay remains inventory; no second bay during
+                // the opening or before the initial production chain.
+                let bays=if f.refineries>=2||expand_bays{2}else{1};
+                goals.push(foundation(C::Refinery,bays,if bays>1&&f.refineries>0{82}else{116}));
                 if f.refineries>0 {
-                    let miners=if f.active_miners==0{1}
-                        else if f.mining_stalled||f.emergency {1}
-                        else if f.income_strained||f.economy_stable {
-                            f.mining_capacity.unwrap_or(2).clamp(1,4)
-                        }else{f.mining_capacity.unwrap_or(2).clamp(1,2)};
-                    goals.push(foundation(C::Harvester,miners,114));
+                    let desired=if !f.vehicle_factory||!f.infantry_factory||f.mining_stalled||f.emergency||f.recovery{1}
+                        else if mature&&!f.income_strained {
+                            f.mining_capacity.unwrap_or(2).clamp(1,4).min(f.active_miners.saturating_add(1).max(2))
+                        }else{2};
+                    // Existing trucks remain assigned even during a stall;
+                    // a stall is not a reason to revoke productive stock.
+                    let miners=desired.max(f.active_miners.min(4));
+                    let mut work=foundation(C::Harvester,miners,if f.active_miners==0{114}else{83});
+                    if f.active_miners>0&&(f.mining_stalled||f.emergency||f.recovery||!f.vehicle_factory){
+                        work.max_new=0;
+                    }
+                    goals.push(work);
                 }
             }
-            // After income established, explicitly request delivery lines;
-            // a lab, luxury structure or mass infantry is not a baseline.
-            if f.refineries>0||f.alternate_income {
-                goals.push(foundation(C::InfantryFactory,1,106));
-                if !f.opening||f.active_miners>0||f.alternate_income {
-                    goals.push(foundation(C::VehicleFactory,1,103));
-                }
+            if f.infantry_factory&&(f.refineries>0||f.alternate_income) {
+                goals.push(foundation(C::VehicleFactory,1,105));
             }
         }
     } else if f.scope.forces&&!f.field_only&&!f.alternate_income&&f.refineries>0 {
@@ -169,7 +185,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
         let area=if f.scope.forces{Area::Home}else{Area::Delivery};
         let ground=f.home_raiders.saturating_sub(f.air_threats);
         if ground>0||f.air_threats==0 {
-            let n=ground.saturating_add(2).clamp(2,8);
+            let n=if ground<=2{4}else if ground<=5{6}else{8};
             goals.push(need(Goal::Defense,C::Screen,area,Purpose::Defense,n,n.min(3),119,None,f.scope.forces));
         }
         if f.air_threats>0 {
@@ -182,16 +198,16 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
             // Existing qualified scout/fighter only. Do not order new troops
             // for a fleeting engineer whose capture window may already close.
             goals.push(need(Goal::Intercept(target),C::Raider,Area::Target(target),
-                Purpose::Defense,1,0,113,Some(450),true));
+                Purpose::Defense,1,0,115,Some(450),true));
         }
-        let opening_scout=f.opening&&f.infantry_factory&&(f.refineries>0||f.alternate_income);
+        let opening_scout=f.opening&&f.infantry_factory&&f.yard;
         if f.survey_needed||f.existing_scouts>0||opening_scout {
             // Existing dogs continue to explore even when the first box or
             // initial intelligence goal is gone. Only buy for a real gap.
             let scouts=f.existing_scouts.clamp(1,4);
             goals.push(need(Goal::Survey,C::Scout,Area::Field,Purpose::ImmediateTask,
-                scouts,u32::from(f.survey_needed||opening_scout&&f.existing_scouts==0),
-                if opening_scout{108}else{81},Some(1200),true));
+                scouts,u32::from(f.existing_scouts==0&&(f.survey_needed||opening_scout)),
+                if opening_scout{113}else{81},None,true));
         }
         // At most one new capture project; the stock reservation must be
         // qualified by L2 for THIS target, never a universal engineer quota.
@@ -199,16 +215,24 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
             .max_by_key(|(r,_)|*r);
         let preferred=assets.iter().copied().find(|a|Some(a.target)==f.preferred_asset)
             .and_then(|a|a.rank(f.recovery).map(|r|(r,a)));
-        let selected=match (best,preferred) {
+        // Keep paid or physically assigned exact capture while its latest
+        // evidence is not disproved. Loss of sight is not evidence of loss.
+        let committed=f.committed_capture.and_then(|(id,_)|assets.iter().copied()
+            .find(|a|a.target==id&&(a.remembered||a.entry_candidate&&a.risk_known_acceptable))
+            .filter(|a|a.rank(f.recovery).is_some()));
+        let selected=committed.or_else(||match (best,preferred) {
             (Some((best_rank,best)),Some((old_rank,old))) if best_rank.0==old_rank.0
                 &&best_rank.1.saturating_sub(old_rank.1)<500
                 &&old.distance<=best.distance.saturating_add(8)=>Some(old),
             (best,_)=>best.map(|(_,a)|a),
-        };
+        });
         if let Some(asset)=selected {
-            if asset.entry_candidate&&asset.risk_known_acceptable {
+            if asset.entry_candidate&&asset.risk_known_acceptable
+                ||asset.remembered&&(f.existing_engineers>0||committed.is_some()){
+                let max_new=f.committed_capture.filter(|(id,_)|*id==asset.target)
+                    .map_or(u32::from(!asset.remembered),|(_,max_new)|max_new);
                 goals.push(need(Goal::Capture(asset.target),C::Engineer,Area::Target(asset.target),
-                    Purpose::AssetControl,1,1,112,Some(1800),true));
+                    Purpose::AssetControl,1,max_new,112,Some(1800),true));
             }else if asset.contestable&&f.economy_stable&&!f.recovery {
                 // The economic prize remains a strategic goal. First request
                 // a bounded escort/control capability, not a doomed engineer.
@@ -216,13 +240,14 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                     Purpose::AssetControl,3,2,111,Some(1800),true));
             }else{
                 goals.push(need(Goal::SurveyAsset(asset.target),C::Scout,Area::Target(asset.target),
-                    Purpose::AssetControl,1,1,96,Some(1200),true));
+                    Purpose::AssetControl,1,u32::from(f.existing_scouts==0),if opening_scout{114}else{96},Some(1200),true));
             }
         }
         // A surplus engineer may receive another exact *stock-only* capture
         // directive. L3 cannot pick a hospital or repair depot on its own.
         // Select positive-value safe targets through the same L1 ordering.
-        let used=u32::from(selected.is_some_and(|a|a.entry_candidate&&a.risk_known_acceptable));
+        let used=u32::from(selected.is_some_and(|a|a.entry_candidate&&a.risk_known_acceptable
+            ||a.remembered&&(f.existing_engineers>0||committed.is_some())));
         let extra=f.existing_engineers.saturating_sub(used).min(3);
         let mut alternatives:Vec<_>=assets.iter().copied()
             .filter(|a|selected.is_none_or(|first|first.target!=a.target)
@@ -259,9 +284,9 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
             }else if f.scope.production&&(f.infantry_factory||f.vehicle_factory) {
                 // A concrete group-readiness objective, distinct from a
                 // strategic reserve. L2 must deliver a coherent force.
-                let n=if f.opening{4}else{f.offensive_size.clamp(4,16).div_ceil(4)*4};
+                let n=if !f.vehicle_factory{2}else if f.opening{4}else{f.offensive_size.clamp(4,16).div_ceil(4)*4};
                 goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
-                    Purpose::ImmediateTask,n,3,87,None,true));
+                    Purpose::ImmediateTask,n,n.min(3),87,None,true));
             }
             if let Some(target)=f.raid_target {
                 goals.push(need(Goal::Raid(target),C::Raider,Area::Target(target),
@@ -283,14 +308,14 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
         // Lower priority than every exact capture. This is a stock-only
         // safe staging/availability duty, never permission to build more.
         goals.push(need(Goal::EngineerStandby,C::Engineer,Area::Home,
-            Purpose::Recovery,f.existing_engineers.min(8),0,40,None,true));
+            Purpose::Recovery,8,0,40,None,true));
     }
     if f.scope.forces {
         // Explicit L1 stock-only mobile staging/recall authority; a surplus
         // fighter is not an excuse to produce another one.
         if f.existing_line>0 {
             goals.push(need(Goal::MobileStandby,C::LineCombat,Area::Field,
-                Purpose::Recovery,f.existing_line.min(32),0,30,None,true));
+                Purpose::Recovery,32,0,30,None,true));
         }
         if !f.emergency&&!f.recovery {
             if let Some((site,count))=f.garrison.filter(|(_,n)|*n>0){

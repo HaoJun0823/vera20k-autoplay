@@ -35,7 +35,15 @@ pub(super) fn route_from(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             &&super::orders::building_perimeter_reachable(rules,obs,zone,from,target);
     }
     if let Area::Target(target)=need.key.area{
-        let Some(contact)=obs.current_contact(rules,target)else{return false;};
+        let Some(contact)=obs.current_contact(rules,target)else{
+            // Known perimeter coordinates can qualify a survey route or
+            // the arrival of already purchased stock. Actual new Capture
+            // procurement separately requires a current visible contact.
+            return matches!(need.goal,Goal::SurveyAsset(_)|Goal::Capture(_))
+                &&brain.asset_intel.remembered(obs,target).is_some_and(|s|
+                    zone==MovementZone::Fly||obs.has_zone_grid()&&s.posts.iter().any(|&(x,y)|
+                        obs.is_ground_walkable(x,y)&&obs.can_reach(zone,from,(x,y))));
+        };
         if contact.own{return false;}
         let Some(victim)=obs.object_type(rules,contact.type_id)else{return false;};
         if matches!(need.goal,Goal::Capture(_))&&(!victim.capturable
@@ -133,6 +141,20 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     }
     if matches!(need.goal,Goal::Defense|Goal::AirDefense)
         &&!brain.census.home_cells.iter().any(|&at|cell_distance(at,u.cell)<=18){return false;}
+    // A last-seen asset can hold or allocate EXISTING engineer stock
+    // for a safe bounded approach. Native purchase/capture gates below
+    // remain current-contact-only; no fog lookup is authorized.
+    if let Goal::Capture(target)=need.goal{
+        if obs.current_contact(rules,target).is_none(){
+            if obs.owns_object(target)||visible.len()>512{return false;}
+            let ongoing=assigned&&task==Some(true)
+                &&super::safety::native_capture_target(obs,u)==Some(target)
+                &&brain.tracked.tasks.get(u.entity_id).and_then(|j|j.cell).is_some_and(|at|
+                    !obs.is_cell_visible(at.0,at.1)
+                    &&super::safety::capture_leg_safe(rules,obs,u.entity_id,u.cell,at,visible));
+            return ongoing||super::asset_intel::approach(&brain.asset_intel,rules,obs,u,target,visible).is_some();
+        }
+    }
     if !(native_mining||survey||route_from(brain,rules,obs,ty,need,u.cell))
         ||!target_combat_compatible(rules,obs,need,u){return false;}
     if let Goal::BridgeRepair(id)=need.goal{

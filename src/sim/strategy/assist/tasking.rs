@@ -329,6 +329,36 @@ fn capture(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut O
         obs.engineering_sites(rules).find(|(e,repair)|!*repair&&e.entity_id==target).map(|(e,_)|e.cell)
     };
     let Some(site)=site else{
+        if !bridge&&!obs.owns_object(target){
+            // Native Capture already has the target and its exact job has
+            // a previously observed footprint. A brief loss of sight is not
+            // a new Capture proposal or proof of failure.
+            let ongoing=safety::native_capture_target(obs,u)==Some(target)
+                &&brain.tracked.tasks.get(id).filter(|j|j.kind==job_kind&&j.target==Some(target))
+                    .and_then(|j|j.cell).is_some_and(|at|!obs.is_cell_visible(at.0,at.1)
+                        &&safety::capture_leg_safe(rules,obs,id,u.cell,at,visible));
+            if ongoing&&!brain.safety.specialist_returning(id){return;}
+            if let Some(post)=super::asset_intel::approach(&brain.asset_intel,rules,obs,u,target,visible){
+                if !brain.safety.specialist_returning(id)&&brain.safety.specialist_route(false,u.cell,post)
+                    &&cell_distance(u.cell,post)>0{
+                    if !out.ordered_this_frame(id)&&!u.in_service()&&obs.destination(id)!=Some(post){
+                        let remembered=brain.asset_intel.remembered(obs,target).map(|s|s.cell);
+                        let goal=Goal::Move{cell:post};
+                        if propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(post),
+                            goal,step(Action::Move,Local::Capture(target),Method::Native)){
+                            // Use the same exact native subtask progress/
+                            // outcome journal, with a Move rather than a
+                            // speculative Capture against a hidden object.
+                            brain.tracked.tasks.claim_requested(now,id,job_kind,Some(target),remembered,u.cell,goal);
+                            log::info!("auto play: ap035_asset_approach tick={now} actor={id} target={target} post={post:?}");
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        log::info!("auto play: ap035_capture_review tick={now} actor={id} target={target} reason=no_current_legal_site observed={} remembered={} native={:?}",
+            obs.current_contact(rules,target).is_some(),brain.asset_intel.remembered(obs,target).is_some(),safety::native_capture_target(obs,u));
         blocked(brain,now,id,EndReason::Unconfirmed);shelter(brain,rules,obs,out,u,visible,true);return;
     };
     // Re-evaluate current individual exposure, legal entry and actual
@@ -338,6 +368,10 @@ fn capture(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut O
         &&safety::specialist_approach_safe(rules,obs,id,target)
         &&safety::capture_leg_safe(rules,obs,id,u.cell,site,visible);
     if !safe||brain.safety.specialist_returning(id){
+        log::info!("auto play: ap035_capture_review tick={now} actor={id} target={target} reason=preflight_safe_failure native_legal={} site_safe={} route_safe={} returning={}",
+            obs.can_take_building(rules,id,target),bridge||super::site_risk::capture_site_safe(&brain.census,rules,obs,target,visible),
+            safety::specialist_approach_safe(rules,obs,id,target)&&safety::capture_leg_safe(rules,obs,id,u.cell,site,visible),
+            brain.safety.specialist_returning(id));
         blocked(brain,now,id,EndReason::SafetyBlocked);
         if let Some(job)=brain.tracked.tasks.get(id).filter(|j|j.kind==job_kind){
             brain.tracked.tasks.release_with_reason(id,EndReason::SafetyBlocked);
@@ -687,7 +721,9 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,vis
             Some(Local::Raid(target))=>raid(brain,rules,obs,out,&u,target,visible),
             Some(Local::Survey) if matches!(spec.goal,Strategic::SurveyAsset(_))=>{
                 if let Strategic::SurveyAsset(target)=spec.goal{
-                    if let Some(at)=obs.observed_object_cell(target).and_then(|at|safe_post(brain,rules,obs,&u,at,visible)){
+                    if let Some(at)=obs.observed_object_cell(target)
+                        .or_else(||brain.asset_intel.remembered(obs,target).map(|s|s.cell))
+                        .and_then(|at|safe_post(brain,rules,obs,&u,at,visible)){
                         if cell_distance(u.cell,at)>3&&obs.destination(id)!=Some(at){
                             let _=propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(at),Goal::Move{cell:at},
                                 step(Action::Move,Local::Survey,Method::Native));

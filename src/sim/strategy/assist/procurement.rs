@@ -55,6 +55,16 @@ impl State{
     pub(super) fn stock_owner(&self,actor:u64)->Option<DemandRef>{self.ledger.book().stock_owner(actor)}
     pub(super) fn stock_lease(&self,actor:u64)->Option<demand::StockLease>{self.ledger.book().stock_lease(actor)}
     pub(super) fn stock_leases(&self)->impl Iterator<Item=demand::StockLease>+'_ {self.ledger.book().stock_leases()}
+    /// An actual reserved actor or admitted/executing exact purchase is
+    /// continuity evidence; a bare authorization is not.
+    pub(super) fn has_commitment(&self,demand:DemandRef,key:NeedKey,obs:&Observation<'_>)->bool{
+        self.stock_leases().any(|l|l.demand==demand)
+            ||self.ledger.tickets().any(|t|t.attempt.is_some()
+                &&self.ledger.book().purchase(t.id).is_some_and(|p|p.beneficiary==demand))
+            ||self.arrivals.iter().any(|(&actor,a)|a.key==key&&obs.owns_object(actor)
+                &&!obs.owned_by_hand(actor)&&obs.tick().saturating_sub(a.at)<240)
+    }
+
     pub(super) fn release_actor(&mut self,now:u64,actor:u64){
         if let Some(lease)=self.ledger.book().stock_lease(actor){
             self.ledger.release_stock(now,lease,StockRelease::ScopeReleased);

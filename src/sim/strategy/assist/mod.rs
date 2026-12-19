@@ -373,6 +373,7 @@ mod mandates;
 mod procurement;
 mod tasking;
 mod field_service;
+mod asset_intel;
 mod supply;
 pub(super) mod tactics;
 pub(super) mod tasks;
@@ -463,6 +464,7 @@ pub struct AssistBrain {
     pub(super) regional_production:regional_production::Director,
     procurement:procurement::State,
     tasking:tasking::State,
+    asset_intel:asset_intel::State,
     work_scope:Option<(bool,bool,bool)>,
     /// The army's teams: what each unit is for, and what it is held to. The
     /// layer between "push there" and "walk here" — rebuilt from the ledger on
@@ -922,6 +924,7 @@ impl AssistBrain {
             regional_production:regional_production::Director::default(),
             procurement:procurement::State::default(),
             tasking:tasking::State::default(),
+            asset_intel:asset_intel::State::default(),
             work_scope:None,
             squads: squads::Squads::new(),
             director: strategy::Director::default(),
@@ -1828,7 +1831,8 @@ impl Brain for AssistBrain {
             // post before the engineer's actual Capture is considered safe.
             // AP034: exact L1 Contest and ScreenBreach own field support.
             orders::captures(self, rules, obs, out);
-            orders::repair_garrisons(self,rules,obs,out);
+            // AP035: do not let legacy cover repair commandeer L1 engineers
+            // or stage solitary garrison entries. Existing native safety remains.
         }
         if obs.production_enabled() {
             orders::pack_captured_yard(self, rules, obs, out);
@@ -2105,7 +2109,7 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-034 parent=AP-033 contract=5",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-035 parent=AP-034 contract=5",obs.tick());
             log::info!("auto play: skylyn_commitment_policy tick={} enabled={}",obs.tick(),commitment_enabled());
             log::info!("auto play: skylyn_tempo_policy tick={} enabled={}",obs.tick(),tempo_enabled());
             log::info!("auto play: skylyn_combat_value_policy tick={} enabled={}",obs.tick(),combat_value_enabled());
