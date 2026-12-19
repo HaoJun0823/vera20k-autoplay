@@ -1,5 +1,5 @@
 {
-  "candidate": "AP-025",
+  "candidate": "AP-026",
   "expected_test_names": [
     "ap003_only_screen_requests_the_engineer_handoff",
     "ap003_visible_garrison_without_authored_gun_blocks_capture",
@@ -191,7 +191,8 @@
     "ap023_cross_pause_keeps_exact_inflight_product_and_requires_fresh_target",
     "ap023_facility_receipt_requires_original_product_identity",
     "ap024_raid_lease_is_exact_and_bounded",
-    "ap025_first_income_never_reopens_after_loss"
+    "ap025_first_income_never_reopens_after_loss",
+    "ap026_ordinary_attack_with_cycles_and_no_hp_effect_needs_review"
   ],
   "required_client_tests": [
     "autoplay_v4_borrowed_cameo_ids_match_saved_order",
@@ -232,6 +233,11 @@
     "ap025_first_income_quote_is_not_double_committed",
     "ap025_intercept_is_local_not_a_raiding_exemption",
     "ap025_missing_mining_samples_do_not_prove_stall",
-    "ap025_core_lead_requires_credible_aim_and_range"
+    "ap025_core_lead_requires_credible_aim_and_range",
+    "ap026_startup_requires_passive_owner_and_is_not_future_cash",
+    "ap026_fire_activity_is_not_effect",
+    "ap026_gap_is_unknown_not_repair",
+    "ap026_deployment_requires_actual_group_or_local_support",
+    "ap026_aba_without_motion_does_not_replace"
   ]
 }

@@ -399,3 +399,18 @@ class RunnerTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class Ap026Diagnostics(unittest.TestCase):
+    def test_ap026_policy_and_events_do_not_alias_parent(self):
+        log = ("auto play: skylyn_revision tick=0 candidate=AP-026 parent=AP-025 contract=2\n"
+               "auto play: skylyn_policy tick=0 strategic_projects=true\n"
+               "auto play: skylyn_advantage_policy tick=0 enabled=true\n"
+               "auto play: skylyn_opportunity_policy tick=0 enabled=true\n"
+               "auto play: skylyn_commitment_policy tick=0 enabled=true\n"
+               "auto play: ap026_combat_no_net_effect tick=450 actor=2 target=3\n")
+        row=b.skylyn_diagnostics(log)
+        self.assertEqual(row["skylyn_candidate"],"AP-026")
+        self.assertIs(row["skylyn_opportunity_observed"],True)
+        self.assertIs(row["skylyn_commitment_observed"],True)
+        self.assertEqual(row["ap026_combat_no_net_effect"],1)
+        self.assertIsNone(b.skylyn_diagnostics(log+"auto play: skylyn_commitment_policy tick=600 enabled=false\n")["skylyn_commitment_observed"])

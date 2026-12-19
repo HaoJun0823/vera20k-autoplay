@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod contracts;
+pub mod commitment;
 pub mod advantage;
 pub mod opportunity;
 pub mod cognition;

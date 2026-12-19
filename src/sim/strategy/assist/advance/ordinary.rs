@@ -53,6 +53,8 @@ struct Job {
     progress_cell: (u16,u16),
     last_rearm_start: Option<i32>,
     last_ammo: Option<i32>,
+    effect: vera20k_skylyn_core::commitment::EffectWindow,
+    no_net_effect: bool,
 }
 
 /// An assigned front with no admitted Attack has no Job yet. Observe
@@ -111,7 +113,8 @@ impl Job {
         rearm:Option<i32>,ammo:Option<i32>)->Self {
         Self {target,best_hp:hp,best_distance:cell_distance(cell,target_cell),
             progress:now,last_cell:cell,progress_cell:cell,
-            last_rearm_start:rearm,last_ammo:ammo}
+            last_rearm_start:rearm,last_ammo:ammo,
+            effect:Default::default(),no_net_effect:false}
     }
 
     /// Only this actor's forward travel or observable weapon activity can
@@ -141,7 +144,30 @@ impl Job {
         self.last_ammo=ammo;
     }
 
+    fn effect_sample(&mut self,now:u64,hp:Option<i32>,ready:bool,rearm:Option<i32>,ammo:Option<i32>) {
+        // Sampling must precede sample(), which changes the previous cycle.
+        let cycle=rearm.zip(self.last_rearm_start).is_some_and(|(a,b)|a>b)
+            ||ammo.zip(self.last_ammo).is_some_and(|(a,b)|a>=0&&b>=0&&a<b);
+        self.no_net_effect=self.effect.observe(now,hp,ready,cycle)
+            ==vera20k_skylyn_core::commitment::CombatEffect::NoNetEffect;
+    }
+
     fn stalled(self,now:u64)->bool {now.saturating_sub(self.progress)>=STALL}
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn ap026_ordinary_attack_with_cycles_and_no_hp_effect_needs_review(){
+    let mut job=Job::new(0,7,500,(10,10),(15,10),Some(0),None);
+    for tick in (15..=465).step_by(15){
+        let rearm=Some(tick as i32);
+        job.effect_sample(tick,Some(500),true,rearm,None);
+        job.sample(tick,500,(10,10),(15,10),rearm,None,true);
+    }
+    assert!(!job.stalled(465));
+    assert!(job.no_net_effect);
+    job.effect_sample(480,Some(495),true,Some(480),None);
+    assert!(!job.no_net_effect);
 }
 
 /// Actual cohorts are disjoint and retain their assembly point until
@@ -350,6 +376,7 @@ pub(in crate::sim::strategy::assist) struct Director {
     roster:BTreeSet<u64>,
     jobs:BTreeMap<u64,Job>,
     retry:BTreeMap<(u64,u64),u64>,
+    effect_retry:BTreeMap<(u64,u64),(u64,i32)>,
     returning:BTreeMap<u64,((u16,u16),u64)>,
     focus:Option<u64>,
     groups:BTreeMap<u64,Front>,
@@ -426,6 +453,7 @@ fn clear_gathering(brain:&mut AssistBrain,actor:u64)->bool {
 }
 
 pub(in crate::sim::strategy::assist) fn forget_actor(brain:&mut AssistBrain,actor:u64) {
+    brain.continuity.release(actor);
     brain.ordinary.reserve_loans.remove(&actor);
     release_ordinary_lease(brain,actor);
     let had=brain.ordinary.roster.remove(&actor)
@@ -437,6 +465,7 @@ pub(in crate::sim::strategy::assist) fn forget_actor(brain:&mut AssistBrain,acto
         | brain.ordinary.returning.remove(&actor).is_some()
         | brain.ordinary.deliveries.remove(&actor).is_some();
     brain.ordinary.retry.retain(|(id,_),_|*id!=actor);
+    brain.ordinary.effect_retry.retain(|(id,_),_|*id!=actor);
     if had {brain.ordinary.last_plan=None;}
 }
 
@@ -623,6 +652,7 @@ pub(in crate::sim::strategy::assist) fn observe(
         .chain(brain.ordinary.returning.keys().filter(|id|!roster.contains(id)).copied())
         .collect();
     for id in departed {
+        brain.continuity.release(id);
         release_ordinary_lease(brain,id);
         brain.ordinary.jobs.remove(&id);
         brain.ordinary.unstarted.remove(&id);
@@ -653,6 +683,14 @@ pub(in crate::sim::strategy::assist) fn observe(
         let roster=&brain.ordinary.roster;
         let now=obs.tick();
         brain.ordinary.retry.retain(|(id,_),until|roster.contains(id) && now<*until);
+        brain.ordinary.effect_retry.retain(|(id,target),(until,hp)|{
+            if !roster.contains(id) || now>=*until{return false;}
+            // Reinforcements or a changed repair balance may have made
+            // this objective productive again. Only fresh visible HP can
+            // reopen it early, not a forecast or mere retargeting.
+            !(obs.visible_enemy_contains(*target) && obs.health(*target)
+                .is_some_and(|current|current<hp.saturating_sub((*hp/20).max(1))))
+        });
     }
     if brain.ordinary.roster.is_empty() {
         brain.ordinary.reserve_loans.clear();
@@ -680,6 +718,12 @@ fn ready(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool {
 
 fn blocked(brain:&AssistBrain,now:u64,actor:u64,target:u64)->bool {
     brain.ordinary.retry.get(&(actor,target)).is_some_and(|until|now<*until)
+        || effect_blocked(brain,now,actor,target)
+}
+
+fn effect_blocked(brain:&AssistBrain,now:u64,actor:u64,target:u64)->bool {
+    super::super::commitment_enabled()
+        && brain.ordinary.effect_retry.get(&(actor,target)).is_some_and(|(until,_)|now<*until)
 }
 
 fn route_possible(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool {
@@ -1485,9 +1529,17 @@ pub(in crate::sim::strategy::assist) fn run(
         if let Some(mut job)=brain.ordinary.jobs.get(&id).copied()
             && let Some(e)=by_id.get(&job.target).copied()
             && let Some(hp)=obs.health(job.target) {
+            if super::super::commitment_enabled() {
+                let building=obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category==ObjectCategory::Building);
+                job.effect_sample(now,Some(hp),building && obs.attack_target(id)==Some(e.entity_id)
+                    && ready(rules,obs,u,e),obs.own_rearm_start(id),obs.own_ammo(id));
+            }
             job.sample(now,hp,u.cell,e.cell,obs.own_rearm_start(id),obs.own_ammo(id),
                 native_attack_observed(obs.attack_target(id),job.target));
             brain.ordinary.jobs.insert(id,job);
+        } else if let Some(job)=brain.ordinary.jobs.get_mut(&id) {
+            job.effect=Default::default();
+            job.no_net_effect=false;
         }
         let already_ordered=capacity_full || out.ordered_this_frame(id);
         let owner_ready=!already_ordered
@@ -1510,9 +1562,31 @@ pub(in crate::sim::strategy::assist) fn run(
             }
             continue;
         }
+        // Release a failed offensive effect only when the actor owns this
+        // review and the opponent is not an immediate home/self threat.
+        // An emergency order or real defensive engagement remains eligible.
+        if super::super::commitment_enabled()
+            && let Some(job)=brain.ordinary.jobs.get(&id).copied()
+            && job.no_net_effect
+            && let Some(e)=by_id.get(&job.target).copied()
+            && obs.attack_target(id)==Some(job.target)
+            && !home_threat(brain,rules,obs,e)
+            && obs.attack_target(e.entity_id)!=Some(id)
+            && u.health_permille>=600
+        {
+            retire_stalled_job(brain,now,id,job);
+            // This is an effect-only cooldown; do not stack the old
+            // movement-stall retry on top of the newer evidence contract.
+            brain.ordinary.retry.remove(&(id,job.target));
+            brain.ordinary.effect_retry.insert((id,job.target),
+                (now.saturating_add(450),obs.health(job.target).unwrap_or(job.best_hp)));
+            log::info!("auto play: ap026_combat_no_net_effect tick={now} actor={id} target={} hp={:?} action=replan",job.target,obs.health(job.target));
+        }
         let native=obs.attack_target(id).and_then(|t|by_id.get(&t).copied())
             .filter(|e|*admission.entry(e.entity_id).or_insert_with(||allowed(brain,rules,obs,*e)));
-        let native_ready=native.is_some_and(|e|ready(rules,obs,u,e)
+        let ineffective_native=native.is_some_and(|e|effect_blocked(brain,now,id,e.entity_id)
+            && !home_threat(brain,rules,obs,e) && obs.attack_target(e.entity_id)!=Some(id));
+        let native_ready=!ineffective_native && native.is_some_and(|e|ready(rules,obs,u,e)
             && (route_ok(brain,rules,obs,u,e)
                 || tactics::finish_window(rules,obs,id,e.entity_id,u.cell,&visible))
             && !super::super::advanced::protect_controlled_friend(brain,rules,obs,id,e.entity_id));
@@ -1537,6 +1611,7 @@ pub(in crate::sim::strategy::assist) fn run(
         let mut local_shots=Vec::new();
         for e in obs.visible_enemies_in_box(u.cell,CONTACT as u16) {
             let aims=obs.attack_target(e.entity_id)==Some(id);
+            if effect_blocked(brain,now,id,e.entity_id) && !aims && !home_threat(brain,rules,obs,e){continue;}
             // An ordinary healthy shooter keeps its existing firing cycle;
             // only an immediate threat or a plausible finish may interrupt.
             if native_ready && !aims && u.health_permille>600 && weak.is_none() {continue;}
@@ -1838,6 +1913,13 @@ pub(in crate::sim::strategy::assist) fn run(
                 continue;
             }
             brain.ordinary.unstarted.remove(&id);
+            if ineffective_native {
+                // Keep the existing firing position if there is no viable
+                // alternative; don't send a GI on a blind approach.
+                if orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,
+                    id,TrackedKind::Move,None,None,Goal::Stop){issued+=1;}
+                continue;
+            }
             if reobserve_target(brain,obs,id).is_some() {
                 // This regional objective is awaiting sight, not an empty
                 // front. Recon may borrow an observer from the cohort.

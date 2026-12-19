@@ -69,13 +69,16 @@ def assess(text, plan, exit_code, wall_limit=False, launch_error=None):
     for key, pat in [
         ("AUTOPLAY_SKYLYN_AP023", r"auto play: skylyn_policy tick=\d+ strategic_projects=(true|false)\b"),
         ("AUTOPLAY_SKYLYN_AP024", r"auto play: skylyn_advantage_policy tick=\d+ enabled=(true|false)\b"),
+        ("AUTOPLAY_SKYLYN_AP026", r"auto play: skylyn_commitment_policy tick=\d+ enabled=(true|false)\b"),
         ("AUTOPLAY_SKYLYN_AP025", r"auto play: skylyn_opportunity_policy tick=\d+ enabled=(true|false)\b"),
         ("AUTOPLAY_BARRACKS_FIRST", r"auto play: ap020_revision [^\n]*\bbarracks_first=(true|false)\b"),
     ]:
+        if key == "AUTOPLAY_SKYLYN_AP026" and plan["candidate"] != "AP-026":
+            continue
         if key == "AUTOPLAY_SKYLYN_AP025" and plan["candidate"] == "AP-024":
             continue
         values = set(re.findall(pat, text))
-        flag_checks[key] = values == {"true" if expected[key] == "1" else "false"}
+        flag_checks[key] = expected.get(key) in ("0", "1") and values == {"true" if expected[key] == "1" else "false"}
     ends = END.findall(text)
     terminal_tick = int(ends[0][1]) if len(ends) == 1 else None
     native_terminal = ends[0][0] if len(ends) == 1 else None
@@ -125,10 +128,11 @@ def main(argv=None):
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--ra2-dir", type=Path)
     parser.add_argument("--profile", choices=["default", "original"], help="explicitly choose profile; default is not historical identity")
-    parser.add_argument("--candidate", default="AP-025")
+    parser.add_argument("--candidate", default="AP-026")
     parser.add_argument("--ticks", type=int, help="short review cap; omitting uses per-case suggestion")
     parser.add_argument("--progress", type=int, default=300)
     parser.add_argument("--barracks-first", choices=["0", "1"], default="0")
+    parser.add_argument("--ap026", choices=["0", "1"], default="1")
     parser.add_argument("--ap025", choices=["0", "1"], default="1")
     parser.add_argument("--ap024", choices=["0", "1"], default="1")
     parser.add_argument("--run-dir", type=Path, help="execute; new directory only; omit to print plan")
@@ -156,6 +160,10 @@ def main(argv=None):
     binary, ra2 = a.binary.resolve(), a.ra2_dir.resolve()
     env = {**os.environ, "RUST_LOG": "info", "AUTOPLAY_SKYLYN_AP023": "1",
            "AUTOPLAY_SKYLYN_AP025": a.ap025, "AUTOPLAY_SKYLYN_AP024": a.ap024, "AUTOPLAY_BARRACKS_FIRST": a.barracks_first}
+    if a.candidate == "AP-026":
+        env["AUTOPLAY_SKYLYN_AP026"] = a.ap026
+    else:
+        env.pop("AUTOPLAY_SKYLYN_AP026", None)
     env.pop("VERA20K_TRACE", None)
     cmd = command(binary, ra2, case, data["config"], ticks, a.progress, a.profile,
                   run_dir / "replay.json" if a.replay else None)

@@ -217,11 +217,12 @@ SKYLYN_AP025_EVENTS = ("skylyn_opening_barracks_proposed", "skylyn_opening_detai
                       "skylyn_opening_screen_proposed", "skylyn_pressure_proposed",
                       "skylyn_pressure_admitted", "skylyn_pressure_target_health",
                       "skylyn_mining_window", "skylyn_core_lead")
+SKYLYN_AP026_EVENTS = ("ap026_income_investment", "ap026_asset_owned", "ap026_asset_lost", "ap026_combat_no_net_effect", "ap026_soft_reversal_held", "ap026_manifest_rejected", "ap026_economy_window")
 SKYLYN_FIELDS = ("skylyn_candidate", "skylyn_candidate_observed", "skylyn_operation_opens",
                  "skylyn_operation_withdrawals", "skylyn_operation_deliveries",
                  "skylyn_operation_unconfirmed", "skylyn_backup_proposals",
                  "skylyn_backup_bound", "skylyn_exact_placements",
-                 "skylyn_policy_observed", *SKYLYN_AP023_EVENTS, "skylyn_advantage_observed", *SKYLYN_AP024_EVENTS, "skylyn_opportunity_observed", *SKYLYN_AP025_EVENTS)
+                 "skylyn_policy_observed", *SKYLYN_AP023_EVENTS, "skylyn_advantage_observed", *SKYLYN_AP024_EVENTS, "skylyn_opportunity_observed", *SKYLYN_AP025_EVENTS, "skylyn_commitment_observed", *SKYLYN_AP026_EVENTS)
 
 
 def skylyn_diagnostics(text: str) -> dict:
@@ -234,7 +235,7 @@ def skylyn_diagnostics(text: str) -> dict:
     deliveries = set(re.findall(
         r"auto play: skylyn_operation_delivery tick=\d+ id=(\d+) actor=(\d+)", text))
     policies = set(re.findall(r"auto play: skylyn_policy tick=\d+ strategic_projects=(true|false)\b", text))
-    policy = next(iter(policies)) == "true" if len(policies) == 1 and revisions in (["AP-023"], ["AP-024"], ["AP-025"]) else None
+    policy = next(iter(policies)) == "true" if len(policies) == 1 and revisions in (["AP-023"], ["AP-024"], ["AP-025"], ["AP-026"]) else None
     events = dict.fromkeys(SKYLYN_AP023_EVENTS)
     if policy is not None:
         tags = ("skylyn_project_hold", "skylyn_project_attempt", "skylyn_project_receipt",
@@ -245,7 +246,7 @@ def skylyn_diagnostics(text: str) -> dict:
         events["skylyn_project_proposals"] = len(re.findall(
             r"auto play: skylyn_project_attempt tick=\d+ [^\n]*?proposed=true\b", text))
     advantage_policies = set(re.findall(r"auto play: skylyn_advantage_policy tick=\d+ enabled=(true|false)\b", text))
-    advantage = next(iter(advantage_policies)) == "true" if len(advantage_policies) == 1 and revisions in (["AP-024"], ["AP-025"]) else None
+    advantage = next(iter(advantage_policies)) == "true" if len(advantage_policies) == 1 and revisions in (["AP-024"], ["AP-025"], ["AP-026"]) else None
     ae = dict.fromkeys(SKYLYN_AP024_EVENTS)
     if advantage is not None:
         for key, tag in zip(SKYLYN_AP024_EVENTS[:4], ("economy", "raid_proposed", "raid_purchase", "raid_activity")):
@@ -254,11 +255,16 @@ def skylyn_diagnostics(text: str) -> dict:
         ae["skylyn_advantage_raid_effects"] = ends.count("EffectObserved")
         ae["skylyn_advantage_raid_unconfirmed"] = len(ends) - ends.count("EffectObserved")
     opportunity_policies = set(re.findall(r"auto play: skylyn_opportunity_policy tick=\d+ enabled=(true|false)\b", text))
-    opportunity = next(iter(opportunity_policies)) == "true" if len(opportunity_policies) == 1 and revisions == ["AP-025"] else None
+    opportunity = next(iter(opportunity_policies)) == "true" if len(opportunity_policies) == 1 and revisions in (["AP-025"], ["AP-026"]) else None
     oe = dict.fromkeys(SKYLYN_AP025_EVENTS)
     if opportunity is not None:
         oe = {tag: text.count(f"auto play: {tag} tick=") for tag in SKYLYN_AP025_EVENTS}
-    return dict(skylyn_opportunity_observed=opportunity, **oe, skylyn_advantage_observed=advantage, **ae, skylyn_policy_observed=policy, **events, skylyn_candidate=revisions[0] if len(revisions) == 1 else None,
+    commitment_policies = set(re.findall(r"auto play: skylyn_commitment_policy tick=\d+ enabled=(true|false)\b", text))
+    commitment = next(iter(commitment_policies)) == "true" if len(commitment_policies) == 1 and revisions == ["AP-026"] else None
+    ce = dict.fromkeys(SKYLYN_AP026_EVENTS)
+    if commitment is not None:
+        ce = {tag: text.count(f"auto play: {tag} tick=") for tag in SKYLYN_AP026_EVENTS}
+    return dict(skylyn_commitment_observed=commitment, **ce, skylyn_opportunity_observed=opportunity, **oe, skylyn_advantage_observed=advantage, **ae, skylyn_policy_observed=policy, **events, skylyn_candidate=revisions[0] if len(revisions) == 1 else None,
                 skylyn_candidate_observed=",".join(revisions),
                 skylyn_operation_opens=operation_states.count("open"),
                 skylyn_operation_withdrawals=operation_states.count("withdrawn"),
@@ -737,6 +743,11 @@ def run_case(binary: Path, ra2: Path, case: dict, config: dict, run_dir: Path,
                                           if opportunity_policy is not None else None)
     if row["outcome"] in OUTCOMES[:4] and row["skylyn_opportunity_verified"] is False:
         row.update(outcome="protocol_error", error="AP-025 policy receipt missing, mixed or mismatched")
+    commitment_policy = os.environ.get("AUTOPLAY_SKYLYN_AP026", "1" if required_candidate == "AP-026" else None)
+    row["skylyn_commitment_verified"] = (row.get("skylyn_commitment_observed") is (commitment_policy == "1")
+                                         if commitment_policy is not None else None)
+    if row["outcome"] in OUTCOMES[:4] and row["skylyn_commitment_verified"] is False:
+        row.update(outcome="protocol_error", error="AP-026 policy receipt missing, mixed or mismatched")
     if row["outcome"] in OUTCOMES[:4] and row["p3_integration_verified"] is False:
         row.update(outcome="protocol_error", error="integration policy receipt missing or mismatched")
     if row["outcome"] in OUTCOMES[:4] and any(row[k] is False for k in (
@@ -793,7 +804,7 @@ def load_receipts(run_dir: Path, cases: list[dict], run_id: str) -> dict:
     return rows
 
 
-CSV_FIELDS = ("seed", "map", "local", "opponent", "outcome", "tick", "tick_source", "seconds", "exit_code", "opening_matches", "last_sample_tick", "own", "enemy", "credits", "power", "peak_pts", "last_yards", "negative_power_samples", "wall_warnings", "site_release_requests", "recovery_entries", "recovery_ready_exits", "recovery_timeout_exits", "wall_product_departures", *MOBILIZATION_FIELDS, *SAFETY_FIELDS, *READINESS_FIELDS, *CONVERGENCE_FIELDS, *FACTORY_FIELDS, *ASSAULT_FIELDS, *ECONOMY_FIELDS, *FEEDBACK_FIELDS, *P3_FIELDS, *CONTINUITY_FIELDS, *CORE_FIELDS, *ASSET_FIELDS, *ENDGAME_FIELDS, *TRANSPORT_FIELDS, *P3_ECONOMY_FIELDS, *RECOVERY_FIELDS, *SKYLYN_FIELDS, "skylyn_policy_verified", "skylyn_advantage_verified", "skylyn_opportunity_verified", "p3_recovery_revision", "p3_economy_revision", "p3_economy_observed", "p3_economy_verified", "p3_transport_observed", "p3_transport_verified", "p3_endgame_observed", "p3_endgame_verified", "p3_asset_observed", "p3_asset_verified", "p3_core_observed", "p3_core_verified", "p3_continuity_observed", "p3_continuity_verified", "ai_profile_requested", "ai_profile_observed", "profile_rules_hash", "profile_verified", "p3_policy_observed", "p3_policy_verified", "run_id", "log", "log_sha256", "p3_integration_observed", "p3_integration_verified")
+CSV_FIELDS = ("seed", "map", "local", "opponent", "outcome", "tick", "tick_source", "seconds", "exit_code", "opening_matches", "last_sample_tick", "own", "enemy", "credits", "power", "peak_pts", "last_yards", "negative_power_samples", "wall_warnings", "site_release_requests", "recovery_entries", "recovery_ready_exits", "recovery_timeout_exits", "wall_product_departures", *MOBILIZATION_FIELDS, *SAFETY_FIELDS, *READINESS_FIELDS, *CONVERGENCE_FIELDS, *FACTORY_FIELDS, *ASSAULT_FIELDS, *ECONOMY_FIELDS, *FEEDBACK_FIELDS, *P3_FIELDS, *CONTINUITY_FIELDS, *CORE_FIELDS, *ASSET_FIELDS, *ENDGAME_FIELDS, *TRANSPORT_FIELDS, *P3_ECONOMY_FIELDS, *RECOVERY_FIELDS, *SKYLYN_FIELDS, "skylyn_policy_verified", "skylyn_advantage_verified", "skylyn_opportunity_verified", "skylyn_commitment_verified", "p3_recovery_revision", "p3_economy_revision", "p3_economy_observed", "p3_economy_verified", "p3_transport_observed", "p3_transport_verified", "p3_endgame_observed", "p3_endgame_verified", "p3_asset_observed", "p3_asset_verified", "p3_core_observed", "p3_core_verified", "p3_continuity_observed", "p3_continuity_verified", "ai_profile_requested", "ai_profile_observed", "profile_rules_hash", "profile_verified", "p3_policy_observed", "p3_policy_verified", "run_id", "log", "log_sha256", "p3_integration_observed", "p3_integration_verified")
 
 
 def export_csv(path: Path, rows: dict) -> None:
@@ -809,7 +820,7 @@ def execute(args) -> int:
     ai_profile = getattr(args, "ai_profile", None)
     if ai_profile not in (None, "original", "vera"):
         raise ValueError("invalid AI profile")
-    for key in ("AUTOPLAY_SKYLYN_AP025", "AUTOPLAY_SKYLYN_AP024", "AUTOPLAY_SKYLYN_AP023", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE"):
+    for key in ("AUTOPLAY_SKYLYN_AP026", "AUTOPLAY_SKYLYN_AP025", "AUTOPLAY_SKYLYN_AP024", "AUTOPLAY_SKYLYN_AP023", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE"):
         if os.environ.get(key) not in (None, "0", "1"):
             raise ValueError(f"{key} must be 0 or 1")
     custom_seeds = getattr(args, "stage_seeds", None)
@@ -845,7 +856,7 @@ def execute(args) -> int:
                         **source_provenance(args.source_dir.resolve()),
                         python=sys.version, platform=sys.platform, cpu_count=os.cpu_count(),
                         performance_env={k: os.environ.get(k) for k in (
-                             "RAYON_NUM_THREADS", "VERA20K_IDLE_SLEEP", "AUTOPLAY_SKYLYN_AP025", "AUTOPLAY_SKYLYN_AP024", "AUTOPLAY_SKYLYN_AP023", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE", "AUTOPLAY_TRACE",
+                             "RAYON_NUM_THREADS", "VERA20K_IDLE_SLEEP", "AUTOPLAY_SKYLYN_AP026", "AUTOPLAY_SKYLYN_AP025", "AUTOPLAY_SKYLYN_AP024", "AUTOPLAY_SKYLYN_AP023", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE", "AUTOPLAY_TRACE",
                              "AUTOPLAY_UCA", "AUTOPLAY_SBE", "AUTOPLAY_HONEST", "AUTOPLAY_BARRACKS_FIRST", "VERA20K_BRAIN",
                              "AUTOPLAY_U13_CACHE", "AUTOPLAY_U13_PROFILE",
                              "AUTOPLAY_P1_SHOT_CACHE", "AUTOPLAY_P1_PERIMETER_CACHE",
@@ -1091,7 +1102,7 @@ def compare(args) -> int:
                     **{key: median(key) for key in ("native_spent_delta","peak_committed_credits","peak_investment_bank","assault_max_retry_cooldown")},
                     **{key: total(key) for key in ("p3_standoff_samples", "psychic_escape_requests", "counter_commitment_reports")},
                     median_p3_standoff_peak_pairs=median("p3_standoff_peak_pairs"),
-                    **{key: total(key) for key in (*CONTINUITY_FIELDS, *CORE_FIELDS, *ASSET_FIELDS, *ENDGAME_FIELDS, *TRANSPORT_FIELDS, *P3_ECONOMY_FIELDS, *RECOVERY_FIELDS, *SKYLYN_FIELDS[2:9], *SKYLYN_AP023_EVENTS, *SKYLYN_AP024_EVENTS, *SKYLYN_AP025_EVENTS)},
+                    **{key: total(key) for key in (*CONTINUITY_FIELDS, *CORE_FIELDS, *ASSET_FIELDS, *ENDGAME_FIELDS, *TRANSPORT_FIELDS, *P3_ECONOMY_FIELDS, *RECOVERY_FIELDS, *SKYLYN_FIELDS[2:9], *SKYLYN_AP023_EVENTS, *SKYLYN_AP024_EVENTS, *SKYLYN_AP025_EVENTS, *SKYLYN_AP026_EVENTS)},
                     median_observed_tick_rate=median("observed_tick_rate"),
                     losses_without_yard_sample=sum(r["outcome"] == "lost" and r.get("last_yards") == 0 for r in rows))
     print("paired diagnostics before:", diagnostic_summary([a for _, a, _ in valid]))

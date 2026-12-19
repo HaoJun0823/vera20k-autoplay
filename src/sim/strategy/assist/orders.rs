@@ -163,6 +163,13 @@ pub(super) fn observe_capture_receipts(brain:&mut AssistBrain,rules:&RuleSet,obs
             brain.engineers.note_captured();
         }
         brain.capturable_last.remove(&id);
+        if super::commitment_enabled() {
+            brain.tracked.cancel_capture_purchase(now,id);
+            if let Some(ty)=obs.entity_type(rules,id) {
+                log::info!("auto play: ap026_asset_owned tick={now} target={id} type={} configured_startup={} recurring={} engineer_claim={engineer}",
+                    ty.id,ty.produce_cash_startup,ty.produce_cash_amount);
+            }
+        }
         brain.projects.recovery_landed(now,id,engineer);
         log::info!("auto play: stable_u11_asset_owned tick={now} asset={id} engineering_claim={engineer}");
     }
@@ -626,21 +633,22 @@ pub(super) fn captures(
                 .or_else(|| brain.joint_ops.screened_prize().and_then(|prize|
                     free.iter().find(|site|site.entity_id==prize).copied()))
                 .or_else(|| free.iter().filter(|site|
-                    brain.tracked.capture_purchase_live(tick,site.entity_id))
+                    if super::commitment_enabled(){brain.tracked.direct_capture_purchase_live(tick,site.entity_id)}
+                    else{brain.tracked.capture_purchase_live(tick,site.entity_id)})
                     .max_by_key(|site|(super::asset_ops::capture_priority(rules,obs,site,
                         unit.cell,brain.census.refineries<2),std::cmp::Reverse(site.entity_id)))
                     .copied())
-                .or_else(||free.iter().filter(|site|obs.is_hostile(site.entity_id)
+                .or_else(||(!super::commitment_enabled()).then(||free.iter().filter(|site|obs.is_hostile(site.entity_id)
                     &&obs.object_type(rules,site.type_id).is_some_and(|ty|
                         ty.construction_yard && ty.undeploys_into.is_some()))
                     .max_by_key(|site|(super::asset_ops::capture_priority(rules,obs,site,unit.cell,false),
-                        std::cmp::Reverse(site.entity_id))).copied())
-                .or_else(||free.iter().filter(|site|obs.is_hostile(site.entity_id)
+                        std::cmp::Reverse(site.entity_id))).copied()).flatten())
+                .or_else(||(!super::commitment_enabled()).then(||free.iter().filter(|site|obs.is_hostile(site.entity_id)
                     &&cell_distance(unit.cell,site.cell)<=24
                     &&obs.object_type(rules,site.type_id).is_some_and(|ty|
                         super::asset_ops::strategic_enemy_capital(rules,ty)))
                     .max_by_key(|site|(super::asset_ops::capture_priority(rules,obs,site,unit.cell,false),
-                        std::cmp::Reverse(site.entity_id))).copied())
+                        std::cmp::Reverse(site.entity_id))).copied()).flatten())
                 .or_else(|| brain.asset_ops.preferred_target(
                     rules, obs, unit.entity_id, unit.cell, &free, &guards, &structures,
                     brain.joint_ops.prize(), &brain.tracked,
@@ -1015,7 +1023,7 @@ pub(super) fn public_map_technology(ty:&ObjectType)->bool {
         && !ty.can_be_occupied && !ty.bridge_repair_hut && !ty.wall
         && !ty.is_base_defense && !ty.build_const_eligible() && !ty.construction_yard
         && ty.factory_type().is_none() && !ty.resource_destination && !ty.refinery
-        && ((ty.capturable && ty.unsellable) || ty.produce_cash_amount>0 || ty.hospital || ty.unit_repair
+        && ((ty.capturable && ty.unsellable) || ty.produce_cash_amount>0 || (super::commitment_enabled() && ty.produce_cash_startup>0) || ty.hospital || ty.unit_repair
             || ty.radar || ty.power>0 || ty.super_weapon.is_some() || ty.super_weapon2.is_some())
 }
 
@@ -1939,6 +1947,35 @@ pub(super) fn campaign_repair_needed(brain:&AssistBrain,rules:&RuleSet,
         || cover_partner(brain,rules,obs,site,visible).is_some()
 }
 
+/// Conservative AP026 prerequisite for newly exposing an occupier or a
+/// small combat cargo. This deliberately does not replace native admission.
+fn local_deployment_support(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    at:(u16,u16),visible:&[EnemyEntity],exclude:&BTreeSet<u64>,target:Option<u64>)->usize {
+    brain.census.units.iter().filter(|ally|
+        !exclude.contains(&ally.entity_id) && brain.census.main_available(ally)
+        && super::census::ground_combatant(rules,obs,ally)
+        && ally.health_permille>=600 && obs.inside_transport(ally.entity_id).is_none()
+        && cell_distance(ally.cell,at)<=10
+        && visible.iter().any(|e|target.is_none_or(|id|id==e.entity_id) && cell_distance(e.cell,at)<=18
+            && obs.can_contribute_attack(rules,ally.entity_id,e.entity_id)))
+        .take(4).count()
+}
+fn exposed_billet(at:(u16,u16),rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity])->bool {
+    visible.iter().any(|e|cell_distance(e.cell,at)<=12
+        || (cell_distance(e.cell,at)<=18
+            && obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category==ObjectCategory::Building)))
+}
+fn billet_commitment_ready(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    id:u64,at:(u16,u16),visible:&[EnemyEntity])->bool {
+    if !super::commitment_enabled(){return true;}
+    if !exposed_billet(at,rules,obs,visible){return true;}
+    let exclude=BTreeSet::new();
+    // An already installed firing group can be reinforced. New approaches
+    // rely on witnessed nearby support, not hypothetical future purchases.
+    vera20k_skylyn_core::commitment::exposed_group_ready(true,
+        obs.passengers(id),1,local_deployment_support(brain,rules,obs,at,visible,&exclude,None).saturating_sub(1))
+}
+
 /// A bounded purchase opportunity, not permission to enter a hidden or
 /// occupied building. Check only known ore/our captured strategic assets,
 /// actual open neutral/owned seats, and a plausible reachable barracks exit.
@@ -1966,6 +2003,7 @@ pub(super) fn garrison_recruitment_site(brain:&AssistBrain,rules:&RuleSet,
     let reserve=defence_mobile_reserve(brain,mobile,visible.len());
     let mut candidates:Vec<_>=obs.occupiable_buildings(rules).filter(|b|
         obs.is_cell_visible(b.cell.0,b.cell.1)
+            && billet_commitment_ready(brain,rules,obs,b.building_id,b.cell,&visible)
             && (obs.owns_object(b.building_id) || neutral.contains(&b.building_id))
             && obs.entity_type(rules,b.building_id).is_some_and(|ty|
                 obs.health(b.building_id).is_some_and(|hp|
@@ -2219,6 +2257,10 @@ pub(super) fn garrison(
     // The policy cap is not a native occupant. Only seats consumed by
     // accepted proposals during this pass increment the assignment count.
     let room_at_start=room_left.clone();
+    let commitment_sites:BTreeSet<_>=if super::commitment_enabled(){
+        billets.iter().filter(|b|billet_commitment_ready(brain,rules,obs,b.building_id,b.cell,&visible))
+            .map(|b|b.building_id).collect()
+    }else{BTreeSet::new()};
     let spare_occupiers=occupier_cells.len();
     let solvent=obs.credits()>=4500 || (obs.credits()>=2000
         && brain.income.per_minute().is_some_and(|rate|rate>=900));
@@ -2314,6 +2356,7 @@ pub(super) fn garrison(
                     MAP_GARRISON_REACH_CELLS * MAP_GARRISON_REACH_CELLS
                 } else { HOME_REACH_CELLS.pow(2) }))
             .filter(|billet|room_left.get(&billet.building_id).copied().unwrap_or(0)>0)
+            .filter(|billet|!super::commitment_enabled() || commitment_sites.contains(&billet.building_id))
             .filter(|billet|!regional || (reach>0
                 && (ore_cover_cache.get(&(billet.building_id,reach)).is_some_and(|(count,_)|*count>=4)
                     || tactical_cover.contains(&(billet.building_id,unit.type_id))
@@ -2874,7 +2917,7 @@ fn engineer_preference(
 /// captures it. Use rules data rather than remembered neutral ownership: an
 /// oil derrick still has ProduceCashAmount after the enemy takes it.
 pub(super) fn strategic_public_asset(ty: &ObjectType) -> bool {
-    public_capture_asset(ty) || ty.capturable && (ty.produce_cash_amount > 0 || ty.hospital
+    public_capture_asset(ty) || ty.capturable && (ty.produce_cash_amount > 0 || (super::commitment_enabled() && ty.produce_cash_startup>0) || ty.hospital
         || ty.unit_repair || ty.refinery || ty.radar
         || ty.super_weapon.is_some() || ty.super_weapon2.is_some()
         || (ty.category==ObjectCategory::Building && ty.tech_level<0
@@ -5651,18 +5694,29 @@ pub(super) fn specialist_transports(
             && plan.passengers.iter().all(|p|
                 ferry_leg(rules,obs,p.actor,&visible,plan.drop,
                     if plan.capture {plan.target_cell}else{plan.drop}));
+        let actual=plan.passengers.iter().filter(|p|
+            obs.inside_transport(p.actor)==Some(carrier)).count();
+        let exclude:BTreeSet<_>=plan.passengers.iter().map(|p|p.actor).collect();
+        let support=if super::commitment_enabled() && !plan.capture && !plan.departed{
+            local_deployment_support(brain,rules,obs,plan.drop,&visible,&exclude,Some(plan.target))
+        }else{0};
+        let manifest_ready=!super::commitment_enabled() || plan.departed
+            || vera20k_skylyn_core::commitment::combat_departure_ready(plan.capture,actual,support);
         if target_invalid || !safe_drop || now>=plan.until || stalled {
             if !loaded {
                 plan.returning=true;
                 plan.departed=true;
                 brain.ferry_retry.insert(carrier,now.saturating_add(600));
             }
-            // A partially loaded cohort can depart after waiting passengers
-            // stall; a genuinely unsafe destination requires a return.
-            if loaded && stalled && !plan.departed && safe_drop && !target_invalid && now<plan.until {
+            // Timeout does not lower the minimum viable actual manifest.
+            // A partial but mission-capable cargo may still depart.
+            if loaded && stalled && !plan.departed && safe_drop && !target_invalid && now<plan.until && manifest_ready {
                 plan.departed=true;
                 plan.progress=now;
             }else{
+                if super::commitment_enabled() && loaded && stalled && !manifest_ready {
+                    log::info!("auto play: ap026_manifest_rejected tick={now} carrier={carrier} actual={actual} support={support} target={} reason=partial_timeout",plan.target);
+                }
                 plan.returning=true;
                 plan.departed=true;
             }
@@ -5681,7 +5735,13 @@ pub(super) fn specialist_transports(
                 false
             });
         }
-        if plan.passengers.iter().all(|p|p.boarded){plan.departed=true;}
+        if !plan.departed && plan.passengers.iter().all(|p|p.boarded) {
+            if !manifest_ready {
+                plan.returning=true;
+                log::info!("auto play: ap026_manifest_rejected tick={now} carrier={carrier} actual={actual} support={support} target={}",plan.target);
+            }
+            plan.departed=true;
+        }
         if plan.departed!=was_departed||plan.returning!=was_returning{
             plan.last_carrier=cell;
             plan.progress=now;
@@ -5907,7 +5967,11 @@ pub(super) fn specialist_transports(
                             && cell_distance(ally.cell,drop)<=12
                             && !cohort.iter().any(|p|p.actor==ally.entity_id)
                             && obs.can_contribute_attack(rules,ally.entity_id,site.entity_id));
-                    if contested && cohort.len()<2 && !local{continue;}
+                    if super::commitment_enabled() {
+                        let exclude:BTreeSet<_>=cohort.iter().map(|p|p.actor).collect();
+                        let support=local_deployment_support(brain,rules,obs,drop,&visible,&exclude,Some(site.entity_id));
+                        if !vera20k_skylyn_core::commitment::combat_departure_ready(false,cohort.len(),support){continue;}
+                    } else if contested && cohort.len()<2 && !local{continue;}
                 }
                 let ids:Vec<_>=cohort.iter().map(|p|p.actor).collect();
                 brain.specialist_shuttles.insert(id,SpecialistShuttle{

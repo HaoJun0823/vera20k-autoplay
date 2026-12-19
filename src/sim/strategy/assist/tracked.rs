@@ -341,6 +341,12 @@ impl Tracker {
         self.capture_purchases.get(&target).is_none_or(|(_,retry)|now>=*retry)
     }
 
+    /// A paid/accepted purchase appointment is not a related capital
+    /// protection hint. Only the former may outrank new asset objectives.
+    pub(super) fn direct_capture_purchase_live(&self,now:u64,target:u64)->bool {
+        self.capture_purchases.get(&target).is_some_and(|(until,_)|now<*until)
+    }
+
     pub(super) fn capture_purchase_live(&self,now:u64,target:u64)->bool {
         self.capture_purchases.get(&target).is_some_and(|(until,_)|now<*until)
             || self.capture_related.get(&target).is_some_and(|(until,_)|now<*until)

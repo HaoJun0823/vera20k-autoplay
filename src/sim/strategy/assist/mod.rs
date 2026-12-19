@@ -151,6 +151,12 @@ pub(super) fn advantage_enabled() -> bool {
     *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_SKYLYN_AP024").ok().as_deref()))
 }
 
+/// AP026 can be compared with the same executable's frozen AP025 path.
+pub(super) fn commitment_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_SKYLYN_AP026").ok().as_deref()))
+}
+
 /// AP-025 opportunity policy, reversible independently of earlier candidates.
 pub(super) fn opportunity_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -338,6 +344,7 @@ mod regional_production;
 mod operations;
 mod strategic_projects;
 mod advantage;
+mod autonomy;
 mod opening;
 mod recovery_planning;
 mod super_ops;
@@ -431,6 +438,7 @@ pub struct AssistBrain {
     /// the reason a toggle cannot undo itself and a walk-in is not restarted
     /// every frame. One owner for "does it need telling", whatever asked.
     pub(super) tracked: Tracker,
+    continuity: autonomy::Continuity,
     pub(super) safety: safety::Director,
     factory_delivery: factory_handoff::Director,
     pub(super) regional_production:regional_production::Director,
@@ -881,6 +889,7 @@ impl AssistBrain {
             experimental_label(p3_front_retry_setting()),experimental_label(p3_counter_route_setting()));
         Self {
             tracked: Tracker::new(),
+            continuity: autonomy::Continuity::default(),
             safety: safety::Director::default(),
             factory_delivery: factory_handoff::Director::default(),
             regional_production:regional_production::Director::default(),
@@ -1221,6 +1230,7 @@ impl AssistBrain {
     }
 
     fn release_actor_to_player(&mut self, actor: u64) {
+        self.continuity.release(actor);
         self.operations.release_actor(actor);
         self.advantage.release_actor(actor);
         self.expansion_deploy_attempt.remove(&actor);
@@ -1326,6 +1336,10 @@ impl Brain for AssistBrain {
         // than walking the entity store again.
         self.income.sample(obs.tick(), obs.earned());
         self.rebuild_census(rules,obs);
+        if commitment_enabled() && obs.tick()%60==0 {
+            let census=&self.census;
+            self.continuity.retain(|id|census.unit(id).is_some_and(|u|u.controllable()));
+        }
         safety::observe_controllers(self,rules,obs);
         composition::observe_engineer_purchase(self,rules,obs);
         orders::observe_capture_receipts(self,rules,obs);
@@ -1483,6 +1497,15 @@ impl Brain for AssistBrain {
         // numbers every step below is gated on, so they are read once.
         let mut budget = plan::budget(rules, obs, &self.census, self.income.per_minute());
         let initial_free = budget.free;
+        if commitment_enabled() && obs.tick()%600==0 {
+            let cash_assets=obs.own_entities().filter(|e|obs.object_type(rules,e.type_id)
+                .is_some_and(|ty|ty.produce_cash_amount>0)).count();
+            // The actual wallet and original outstanding factory debt are
+            // distinct from asset forecasts and tactical purchasing policy.
+            log::info!("auto play: ap026_economy_window tick={} cash={} free={} committed={} income={:?} cash_assets={} miners={} refineries={} lines={:?}",
+                obs.tick(),obs.credits(),budget.free,budget.committed,budget.income,
+                cash_assets,self.census.harvesters,self.census.refineries,self.census.lines);
+        }
         if self.director.emergency_spending(obs) {
             budget = budget.without_reserve(obs.credits());
         } else if let Some(price)=composition::basic_miner_floor(self,rules,obs)
@@ -1911,6 +1934,9 @@ impl Brain for AssistBrain {
         }
         // Remember only actual winning attack proposals. Backup candidates
         // have no L2 command, no Tracker claim and no task owner yet.
+        if obs.forces_enabled() && commitment_enabled() {
+            autonomy::review(self,rules,obs,out);
+        }
         let before_review: BTreeMap<u64,Goal>=out.orders.iter()
             .filter(|o|out.backup_attacks.contains_key(&o.actor))
             .map(|o|(o.actor,o.goal)).collect();
@@ -2058,7 +2084,8 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-025 parent=AP-024 contract=1",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-026 parent=AP-025 contract=2",obs.tick());
+            log::info!("auto play: skylyn_commitment_policy tick={} enabled={}",obs.tick(),commitment_enabled());
             log::info!("auto play: skylyn_policy tick={} strategic_projects={}",obs.tick(),strategic_projects_enabled());
             log::info!("auto play: skylyn_advantage_policy tick={} enabled={}",obs.tick(),advantage_enabled());
             log::info!("auto play: skylyn_opportunity_policy tick={} enabled={}",obs.tick(),opportunity_enabled());
@@ -2265,6 +2292,7 @@ impl Brain for AssistBrain {
     }
 
     fn work_scope_changed(&mut self, production: bool, forces: bool, _abilities: bool) {
+        if !forces{self.continuity.clear();}
         self.operations.scope_changed(self.last_tick,production,forces);
         if advantage_enabled() && !forces {
             self.advantage.release_forces();
@@ -2320,6 +2348,12 @@ impl Brain for AssistBrain {
         self.joint_ops.observe_receipts(self.last_tick,queued,true);
         self.joint_ops.observe_receipts(self.last_tick,standing,true);
         for &(actor,goal) in queued {
+            if commitment_enabled() {
+                if let Some(unit)=self.census.unit(actor) {
+                    let kind=self.tracked.recorded_kind_for(self.last_tick,actor,goal);
+                    self.continuity.admitted(actor,goal,kind,self.last_tick,unit.cell);
+                }
+            }
             if opportunity_enabled() && let Goal::Attack{target}=goal
                 && let Some(job)=self.tracked.tasks.get(actor)
                 && job.kind==tasks::JobKind::EconomicRaid && job.target==Some(target) {

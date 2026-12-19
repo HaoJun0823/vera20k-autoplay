@@ -504,12 +504,26 @@ pub(super) fn fill_lines(
             || (brain.director.recovering_income() && independent_recovery))
         && brain.operations.capture_due(obs.tick());
     let capture_purchase=if recovery_capture {
-        asset_engineer_choice(brain,rules,obs,budget.free,true,true)
+        asset_engineer_choice(brain,rules,obs,budget.free,true,true,false)
             .map(|(ty,id,site)|{capture_target=Some(site);(ty,id)})
     } else if capture_line_open && engineering_allowed
         && !brain.director.recovering_income() {
-        asset_engineer_choice(brain,rules,obs,capture_free,true,false)
-            .map(|(ty,id,site)|{capture_target=Some(site);(ty,id)})
+        // A real reachable income prize may use the discretionary quality
+        // hold, never the underlying native debt or protected operating
+        // reserve. Check the actual return against the actual engineer price.
+        let income_detail=if super::commitment_enabled() && obs.forces_enabled() && !hard_emergency
+            && !brain.board.core_at_risk() && budget.free>capture_free {
+            asset_engineer_choice(brain,rules,obs,budget.free,true,false,true)
+        }else{None};
+        if let Some((ty,id,site))=income_detail {
+            log::info!("auto play: ap026_income_investment tick={} target={} quote={} free={} quality_hold={}",
+                obs.tick(),site.entity_id,obs.cost_of(rules,ty),budget.free,prior_quality_hold);
+            capture_target=Some(site);
+            Some((ty,id))
+        }else{
+            asset_engineer_choice(brain,rules,obs,capture_free,true,false,false)
+                .map(|(ty,id,site)|{capture_target=Some(site);(ty,id)})
+        }
     }else{None};
     let capture_purchase=capture_purchase.or_else(||{
         if capture_line_open && engineering_allowed {
@@ -1814,7 +1828,7 @@ fn engineering_demand<'r>(brain:&mut AssistBrain,rules:&'r RuleSet,
 /// not consult shrouded neutral structures to plan spending or navigation.
 fn asset_engineer_choice<'r>(
     brain: &AssistBrain, rules: &'r RuleSet, obs: &Observation<'_>, free: i32,
-    regional:bool, recovery_only:bool,
+    regional:bool, recovery_only:bool, income_only:bool,
 ) -> Option<(&'r ObjectType, InternedId, crate::sim::control::observation::EnemyEntity)> {
     if brain.director.under_attack_now() || (!recovery_only && brain.director.recovering_income())
         || !brain.engineers.may_buy(obs.tick()) { return None; }
@@ -1842,6 +1856,16 @@ fn asset_engineer_choice<'r>(
             .filter_map(|(site,repair)|(!repair).then_some(site)) {
             let Some(ty)=obs.object_type(rules,site.type_id) else {continue;};
             let target=site.entity_id;
+            if income_only {
+                if !obs.is_cell_visible(site.cell.0,site.cell.1){continue;}
+                let prize=vera20k_skylyn_core::commitment::IncomePrize{
+                    startup:ty.produce_cash_startup,recurring:ty.produce_cash_amount,
+                    interval:ty.produce_cash_delay.max(1) as u64,
+                    passive_owner:obs.visible_passive_structure(target),competitive:false};
+                let from=brain.census.base_cell.unwrap_or(site.cell);
+                let travel=(super::advance::cell_distance(from,site.cell).max(0) as u64).saturating_mul(12);
+                if prize.value(1800,travel)<obs.cost_of(rules,engineer){continue;}
+            }
             let recovery_rank=if recovery_only&&super::strategic_projects_enabled(){
                 recovery.rank(rules,ty,site.type_id)
             }else{0};
@@ -1893,8 +1917,8 @@ fn asset_engineer_choice<'r>(
             let risk=super::site_risk::engineer_route_risk(rules,obs,engineer,&visible,from,site.cell);
             let priority=super::asset_ops::capture_priority(rules,obs,&site,from,brain.census.refineries<2);
             let score=(recovery_rank,brain.joint_ops.screened_prize()==Some(target),
-                obs.is_hostile(target)&&ty.construction_yard&&ty.undeploys_into.is_some(),
-                obs.is_hostile(target)&&super::asset_ops::strategic_capture_value(rules,ty)
+                !super::commitment_enabled()&&obs.is_hostile(target)&&ty.construction_yard&&ty.undeploys_into.is_some(),
+                !super::commitment_enabled()&&obs.is_hostile(target)&&super::asset_ops::strategic_capture_value(rules,ty)
                     &&brain.census.near_controllable_combat(site.cell,24),
                 priority.saturating_sub(i32::from(risk)*300),std::cmp::Reverse(risk),
                 std::cmp::Reverse(obs.cost_of(rules,engineer)),
@@ -1938,7 +1962,7 @@ fn initial_map_engineer<'r>(
 fn neutral_asset_engineer<'r>(
     brain: &AssistBrain, rules: &'r RuleSet, obs: &Observation<'_>, free: i32,
 ) -> Option<(&'r ObjectType, InternedId)> {
-    asset_engineer_choice(brain,rules,obs,free,false,false).map(|(ty,id,_)|(ty,id))
+    asset_engineer_choice(brain,rules,obs,free,false,false,false).map(|(ty,id,_)|(ty,id))
 }
 
 /// Field count includes a fresh product still awaiting its factory handoff;
@@ -1974,7 +1998,7 @@ fn urgent_engineer<'r>(
     let target_count = if free >= 3_500 { 2 } else { 1 };
     if !brain.engineers.siege_retry_ready(obs.tick()){return None;}
     if live<target_count {
-        if let Some((ty,id,_))=asset_engineer_choice(brain,rules,obs,free,false,false){
+        if let Some((ty,id,_))=asset_engineer_choice(brain,rules,obs,free,false,false,false){
             return Some((ty,id));
         }
     }
@@ -2411,6 +2435,11 @@ fn expedition_carrier<'r>(
                 if !person.size.is_finite()||(ty.size_limit>0.0&&person.size>ty.size_limit)
                     ||person.size.ceil().max(1.0)>f64::from(ty.passengers){continue;}
                 for &(site,capture) in &objectives{
+                    // AP026 does not buy expensive combat taxis from a
+                    // one-passenger ETA estimate. Existing boats can still
+                    // perform reviewed combat reinforcement; AP027 will
+                    // price complete newly procured assault manifests.
+                    if super::commitment_enabled() && !capture {continue;}
                     if !super::orders::ferry_passenger_for(brain,rules,obs,u,site,capture)
                         ||(capture&&brain.census.ferry_capture_prizes.contains(&site.entity_id))
                     {continue;}

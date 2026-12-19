@@ -67,9 +67,12 @@ pub(super) fn interest<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation
                 ||!(if require_producer {orders::engineer_recruitment_route(rules,obs,engineer,&site,&visible)}
                     else{orders::building_perimeter_reachable(rules,obs,engineer.movement_zone,from,site.entity_id)})
             {continue;}
-            let income=obs.object_type(rules,site.type_id).is_some_and(|ty|ty.produce_cash_amount>0);
+            let income=obs.object_type(rules,site.type_id).is_some_and(|ty|ty.produce_cash_amount>0
+                ||(super::commitment_enabled()&&ty.produce_cash_startup>0));
             let evidence=if income{OpeningEvidence::VisibleIncome}else{OpeningEvidence::VisibleUtility};
-            let rank=(if income{0}else{1},cell_distance(from,site.cell),obs.cost_of(rules,engineer),site.entity_id,type_id);
+            let rank=(if income{0}else{1},
+                if super::commitment_enabled(){-asset_ops::capture_priority(rules,obs,&site,from,true)}
+                else{cell_distance(from,site.cell)},obs.cost_of(rules,engineer),site.entity_id,type_id);
             if best.as_ref().is_none_or(|(old,_)|rank<*old){
                 best=Some((rank,Interest{engineer,type_id,evidence,target:Some(site)}));
             }

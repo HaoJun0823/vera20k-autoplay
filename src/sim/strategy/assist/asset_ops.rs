@@ -114,6 +114,7 @@ struct Site {
     type_id: InternedId,
     value: Value,
     hostile: bool,
+    liquid_income: bool,
     last_seen: u64,
     phase: Phase,
     claimant: Option<u64>,
@@ -159,6 +160,9 @@ fn capture_travel_penalty(value:Option<Value>,distance:i32)->i32 {
 
 pub(super) fn capture_priority(rules:&RuleSet,obs:&Observation<'_>,
     target:&EnemyEntity,from:(u16,u16),short_income:bool)->i32 {
+    if super::commitment_enabled() && !obs.is_cell_visible(target.cell.0,target.cell.1) {
+        return i32::MIN/2;
+    }
     let Some(ty)=obs.object_type(rules,target.type_id) else {return i32::MIN;};
     let strategic=value_of(rules,ty);
     let value=strategic.map_or(10,Value::score);
@@ -170,20 +174,39 @@ pub(super) fn capture_priority(rules:&RuleSet,obs:&Observation<'_>,
         (i64::from(ty.produce_cash_amount)*900/i64::from(ty.produce_cash_delay.max(1)))
             .clamp(0,6000) as i32
     }else{0};
+    if super::commitment_enabled() && (ty.produce_cash_amount>0
+        || (ty.produce_cash_startup>0 && obs.visible_passive_structure(target.entity_id))) {
+        let distance_ticks=(distance.max(0) as u64).saturating_mul(12);
+        let passive=obs.visible_passive_structure(target.entity_id);
+        // Competition is a witnessed nearby hostile mobile presence, not an
+        // omniscient claim that the opponent is already dispatching an engineer.
+        let competitive=passive && obs.visible_enemies_in_box(target.cell,12).iter().any(|e|
+            obs.object_type(rules,e.type_id).is_some_and(|kind|kind.engineer));
+        let prize=vera20k_skylyn_core::commitment::IncomePrize{
+            startup:ty.produce_cash_startup,recurring:ty.produce_cash_amount,
+            interval:ty.produce_cash_delay.max(1) as u64,passive_owner:passive,competitive};
+        let cash_value=prize.value(1800,distance_ticks);
+        // Public income is liquid economic leverage rather than a guessed
+        // replacement construction price; retain the real travel penalty.
+        return 8000i32.saturating_add(cash_value.saturating_mul(5))
+            .saturating_add(if short_income {3000}else{0})
+            .saturating_add(if hostile {1500}else{0})
+            .saturating_sub(capture_travel_penalty(strategic,distance));
+    }
     let foreign_yard=ty.build_const_eligible() && super::build::foreign_yard(rules,obs,ty);
     // Capturing denies the enemy the same facility as destroying it, but
     // preserves its remaining capital and usable rule-defined capabilities.
     // Use the visible HP fraction, not an assumed pristine replacement.
     let remaining=obs.health(target.entity_id).unwrap_or(0).clamp(0,ty.strength.max(0));
-    let capital=(i64::from(obs.cost_of(rules,ty).max(0))*i64::from(remaining)
-        /i64::from(ty.strength.max(1))).min(4000) as i32;
+    let capital=if super::commitment_enabled() && public && (ty.hospital||ty.unit_repair) {0} else {(i64::from(obs.cost_of(rules,ty).max(0))*i64::from(remaining)
+        /i64::from(ty.strength.max(1))).min(4000) as i32};
     value*100+capital
         + if hostile && obs.easy_capture_candidate(rules,target.entity_id) {1800}else{0}
         + if foreign_yard {3500}else{0}
         + if public {4500}else{0}
         + if income && short_income {4000}else{0}
         + if recurring>0 {3000+recurring.min(4000)}else{0}
-        + if ty.hospital || ty.unit_repair {1500}else{0}
+        + if !super::commitment_enabled() && (ty.hospital || ty.unit_repair) {1500}else{0}
         + if !hostile {1800}else{0}
         - capture_travel_penalty(strategic,distance)
 }
@@ -217,7 +240,11 @@ pub(super) fn initial_public_post(
         let (w,h)=ty.foundation.dimensions();
         let w=i32::from(w.max(1));
         let h=i32::from(h.max(1));
-        let value=if ty.super_weapon.is_some() || ty.super_weapon2.is_some(){12}
+        let value=if super::commitment_enabled() && ty.produce_cash_startup>0 {
+            // Initial map prior is only a survey preference, not a present
+            // ownership claim or assumed startup payment.
+            9+ty.produce_cash_startup.min(1500)/100
+        }else if ty.super_weapon.is_some() || ty.super_weapon2.is_some(){12}
             else if ty.produce_cash_amount>0 {9}else{4};
         // A real perimeter, not the blocked building anchor.
         for dy in -1..=h {
@@ -305,7 +332,7 @@ impl Director {
             let nearest=front.iter().copied().min_by_key(|at|squared_distance(*at,site.cell));
             let from=nearest.unwrap_or(home);
             let priority=joint_security_priority(site.value,ty.produce_cash_amount>0
-                ||ty.resource_destination,distance,local)
+                ||ty.resource_destination||(super::commitment_enabled()&&site.liquid_income),distance,local)
                 .or_else(||(local>0).then_some(site.value.score()))
                 // A visible, strategically useful public facility already
                 // within attainable distance of the active front may earn a
@@ -354,7 +381,9 @@ impl Director {
     pub(super) fn recon_request(&self, _obs: &Observation<'_>) -> Option<(u16, u16)> {
         self.sites.values().filter(|site|site.phase==Phase::Recon
             && (!site.hostile || site.value>=Value::Factory || site.value==Value::Public))
-            .max_by_key(|site| (site.value.score(), std::cmp::Reverse(site.cell)))
+            .max_by_key(|site| (site.value.score()
+                + if super::commitment_enabled() && site.liquid_income {65}else{0},
+                std::cmp::Reverse(site.cell)))
             .map(|site| site.cell)
     }
 
@@ -411,15 +440,21 @@ impl Director {
             let Some(value) = value_of(rules, ty) else { continue };
             visible.insert(target.entity_id);
             let hostile = obs.is_hostile(target.entity_id);
+            let liquid_income=ty.produce_cash_amount>0
+                ||(ty.produce_cash_startup>0 && obs.visible_passive_structure(target.entity_id));
             let site = self.sites.entry(target.entity_id).or_insert(Site {
-                cell: target.cell, type_id: target.type_id, value, hostile,
+                cell: target.cell, type_id: target.type_id, value, hostile,liquid_income,
                 last_seen: now, phase: Phase::Ready, claimant: None,
                 submitted_at: 0, retry_after: 0, failures: 0,
             });
+            if super::commitment_enabled() && site.phase==Phase::Owned {
+                log::info!("auto play: ap026_asset_lost tick={now} target={} current_visible=true",target.entity_id);
+            }
             site.cell = target.cell;
             site.type_id = target.type_id;
             site.last_seen = now;
             site.hostile = hostile;
+            site.liquid_income=liquid_income;
             site.value = value;
             if matches!(site.phase,Phase::Recon|Phase::Owned) {
                 site.phase=if now<site.retry_after {Phase::Cooldown}else{Phase::Ready};
@@ -429,7 +464,13 @@ impl Director {
         // A loss of visibility is not target destruction, nor permission to
         // query its true hidden status. Confirm ownership only for OUR assets.
         for (id, site) in &mut self.sites {
+            if super::commitment_enabled() && site.phase==Phase::Owned && !owned.contains(id) {
+                log::info!("auto play: ap026_asset_lost tick={now} target={id} current_visible={}",obs.is_cell_visible(site.cell.0,site.cell.1));
+            }
             if owned.contains(id) {
+                // Our own property is a current observation even outside
+                // sight. Retain the commitment while the asset is ours.
+                if super::commitment_enabled() {site.last_seen=now;}
                 if site.phase != Phase::Owned {
                     log::info!("auto play: asset operation confirmed ownership of {} at {:?}", id, site.cell);
                     if let Some(ty)=obs.object_type(rules,site.type_id) {
@@ -552,7 +593,8 @@ impl Director {
                     && super::advance::cell_distance(from,target.cell)<=18 {1000}else{0};
                 (capture_priority(rules,obs,target,from,home<2)+bonus
                         + if obs.engineer_takes_in_one(rules,engineer,target.entity_id){1800}else{0}
-                        + if tracked.capture_purchase_live(obs.tick(),target.entity_id){3500}else{0}
+                        + if (if super::commitment_enabled(){tracked.direct_capture_purchase_live(obs.tick(),target.entity_id)}
+                            else{tracked.capture_purchase_live(obs.tick(),target.entity_id)}){3500}else{0}
                         -i32::from(risk)*600,
                     std::cmp::Reverse(risk),std::cmp::Reverse(target.entity_id))
             }).copied()
@@ -670,7 +712,7 @@ impl Director {
                 let ty=obs.object_type(rules,site.type_id)?;
                 let distance=squared_distance(home,site.cell);
                 let priority=security_priority(site.value,ty.produce_cash_amount>0
-                    || ty.resource_destination,distance)?;
+                    || ty.resource_destination||(super::commitment_enabled()&&site.liquid_income),distance)?;
                 Some((priority*200-distance/12,std::cmp::Reverse(*id),site.cell))
             }).max_by_key(|(score,id,_)|(*score,*id))
             .map(|(_,id,cell)|(id.0,cell)) else {return;};
@@ -747,7 +789,7 @@ mod tests {
         let mut op = Director::default();
         let id = 11;
         op.sites.insert(id, Site { cell: (9,9), type_id: InternedId::default(),
-            value: Value::Yard, hostile: false, last_seen: 10,
+            value: Value::Yard, hostile: false, liquid_income:false, last_seen: 10,
             phase: Phase::Ready, claimant: None, submitted_at: 0,
             retry_after: 0, failures: 0 });
         assert!(op.purchase_ready(id));
@@ -865,7 +907,7 @@ fn u24_unsubmitted_capture_restores_claim_without_failure(){
     let mut op=Director::default();
     let id=11;
     op.sites.insert(id,Site{cell:(9,9),type_id:InternedId::default(),
-        value:Value::Yard,hostile:false,last_seen:10,phase:Phase::Ready,
+        value:Value::Yard,hostile:false,liquid_income:false,last_seen:10,phase:Phase::Ready,
         claimant:None,submitted_at:0,retry_after:0,failures:0});
     op.submitted(20,8,id);
     assert!(op.settle_proposal(20,8,id,false));

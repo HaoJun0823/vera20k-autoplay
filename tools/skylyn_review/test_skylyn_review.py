@@ -51,6 +51,13 @@ class TestReview(unittest.TestCase):
         off=dict(PLAN,environment=dict(PLAN["environment"],AUTOPLAY_SKYLYN_AP025="0"))
         self.assertTrue(assess(bad,off,0)["eligible_for_review"])
         self.assertFalse(assess(LOG+"auto play: skylyn_opportunity_policy tick=1200 enabled=false\n",PLAN,0)["eligible_for_review"])
+    def test_ap026_policy_is_required_and_independent(self):
+        plan=dict(PLAN,candidate="AP-026",environment=dict(PLAN["environment"],AUTOPLAY_SKYLYN_AP026="1"))
+        log=LOG.replace("candidate=AP-025 parent=AP-024 contract=1","candidate=AP-026 parent=AP-025 contract=2")
+        flag="auto play: skylyn_commitment_policy tick=600 enabled=true\n"
+        self.assertFalse(assess(log,plan,0)["eligible_for_review"])
+        self.assertTrue(assess(log+flag,plan,0)["eligible_for_review"])
+        self.assertFalse(assess(log+flag+flag.replace("true","false"),plan,0)["eligible_for_review"])
     def test_other_policy(self):
         self.assertFalse(assess(LOG.replace("barracks_first=false","barracks_first=true"),PLAN,0)["eligible_for_review"])
 
