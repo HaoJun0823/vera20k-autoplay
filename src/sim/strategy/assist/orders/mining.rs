@@ -6,11 +6,18 @@
 use super::*;
 
 type Cell = (u16,u16);
+use vera20k_skylyn_core::assignment::Receipt;
+use vera20k_skylyn_core::knowledge::mining::{self as model,Activity,Diagnosis,Fleet,Sample,Watch};
 
 #[derive(Debug, Default)]
 pub(in crate::sim::strategy::assist) struct Director {
-    native_watch: BTreeMap<u64,vera20k_skylyn_core::tempo::MinerWatch>,
-    pending:BTreeMap<u64,(u64,Goal)>,
+    native_watch: BTreeMap<u64,Watch>,
+    pending:BTreeMap<u64,(u64,Goal,Option<Cell>,bool)>,
+    fleet:Fleet,
+    last_sample:Option<u64>,
+    bay_customers:BTreeMap<u64,u32>,
+    bay_queue_since:BTreeMap<u64,u64>,
+    spare_route_at:Option<u64>,
     fields: BTreeMap<u64,Cell>,
     standby: BTreeMap<u64,Cell>,
     // Local economy hazard observations survive loss of sight; these
@@ -46,16 +53,40 @@ impl Director {
         self.fields.iter().map(|(&actor,&field)|(actor,field))
     }
 
-    pub(in crate::sim::strategy::assist) fn settle(&mut self,now:u64,rows:&[(u64,Goal)],attempted:bool){
+    pub(in crate::sim::strategy::assist) fn settle(&mut self,now:u64,rows:&[(u64,Goal)],receipt:Receipt){
         for &(actor,goal) in rows{
-            if self.pending.get(&actor)!=Some(&(now,goal)){continue;}
+            let Some(&(tick,request,failed,scan))=self.pending.get(&actor)else{continue;};
+            if tick!=now||request!=goal{continue;}
             self.pending.remove(&actor);
-            if attempted{if let Some(w)=self.native_watch.get_mut(&actor){w.attempted(now);}}
+            if let Some(w)=self.native_watch.get_mut(&actor){
+                if matches!(receipt,Receipt::Queued|Receipt::Standing){w.attempted(now,failed,scan);}
+                else{w.refused(now);}
+            }
+            log::info!("auto play: ap045_miner_receipt {}",serde_json::json!({
+                "tick":now,"actor":actor,"goal":format!("{goal:?}"),"receipt":format!("{receipt:?}")
+            }));
         }
+    }
+    /// Exact scoped service request only. No other caller gains an Enter
+    /// allowance from the general mining duty.
+    pub(in crate::sim::strategy::assist) fn pending_service(&self,now:u64,actor:u64,target:u64)->bool{
+        self.pending.get(&actor).is_some_and(|(at,goal,_,_)|
+            *at==now&&*goal==(Goal::Enter{target}))
     }
     pub(in crate::sim::strategy::assist) fn release_actor(&mut self,id:u64){
         self.native_watch.remove(&id);self.pending.remove(&id);
         self.fields.remove(&id);self.standby.remove(&id);
+    }
+
+    pub(in crate::sim::strategy::assist) fn fleet(&self)->Fleet{self.fleet}
+    pub(in crate::sim::strategy::assist) fn worker_growth(&self)->bool{
+        self.fleet.workers==0||self.fleet.more_workers()
+            &&self.last_sample.zip(self.spare_route_at).is_some_and(|(now,at)|
+                now.saturating_sub(at)<=150)
+    }
+    pub(in crate::sim::strategy::assist) fn bay_pressure(&self,now:u64)->bool{
+        self.fleet.more_bays(self.bay_queue_since.values().any(|&since|
+            now.saturating_sub(since)>=180))
     }
 
     pub(in crate::sim::strategy::assist) fn note_raid(&mut self,now:u64,at:Cell) {
@@ -248,9 +279,6 @@ pub(in crate::sim::strategy::assist) fn harvester_safety(
     let now = obs.tick();
     brain.miner_avoid_until.retain(|_,until| *until > now);
     brain.mining.expire_raids(now,true);
-    if brain.census.refinery_cells.is_empty() {
-        return;
-    }
     let visible: Vec<_> = brain.census.enemies.iter()
         .filter(|enemy| obs.is_cell_visible(enemy.cell.0, enemy.cell.1))
         .map(|enemy| (enemy.entity_id,enemy.cell))
@@ -263,6 +291,9 @@ pub(in crate::sim::strategy::assist) fn harvester_safety(
         if !unit.traits.harvester || !unit.controllable() || unit.in_service()
             || obs.is_deployed(id) || brain.miner_avoid_until.contains_key(&id)
             || out.ordered_this_frame(id)
+            || ore_truck(rules,obs,unit)&&(obs.own_miner_service(rules,id).1
+                ||obs.own_miner_phase(id)==Some(3)
+                ||unit.mission.known()==Some(MissionType::Unload))
         {
             continue;
         }
@@ -313,47 +344,203 @@ pub(in crate::sim::strategy::assist) fn harvester_safety(
     }
 }
 
-/// Ore selection is local-service first, not global district
-/// balancing. Stock is last-observed, and all candidates use actual ore cells
-/// rather than the one representative of an entire 8x8 bucket.
-/// Native-first worker recovery, based on actual movement/cargo evidence.
+/// Observe before L1. This is also run in production-only assistance:
+/// a human-driven truck is still a source of income, never a command target.
+/// Native docking (including tether/radio contact) has absolute priority.
+pub(in crate::sim::strategy::assist) fn observe_mining(brain:&mut AssistBrain,
+    rules:&RuleSet,obs:&Observation<'_>){
+    let now=obs.tick();
+    if now%15!=0{return;}
+    if brain.mining.last_sample.is_some_and(|at|now<=at||now-at>15){
+        brain.mining.bay_queue_since.clear();
+        brain.mining.spare_route_at=None;
+    }
+    brain.mining.last_sample=Some(now);
+    let mut rows=Vec::new();
+    let mut customers:BTreeMap<u64,u32>=BTreeMap::new();
+    for u in &brain.census.units{
+        let id=u.entity_id;
+        if !ore_truck(rules,obs,u)||obs.observed_object_cell(id).is_none(){continue;}
+        let cargo=obs.miner_cargo_bales(id);
+        let phase=obs.own_miner_phase(id);
+        let mission=u.mission.known();
+        let (bay,tethered)=obs.own_miner_service(rules,id);
+        let docking=phase==Some(3)||bay.is_some()&&
+            (tethered||matches!(mission,Some(MissionType::Enter|MissionType::Unload)));
+        let suspended=!docking&&(tethered||u.in_service()||obs.is_deployed(id)
+            ||matches!(mission,Some(MissionType::Unload))
+            ||brain.census.factory_handoffs.contains_key(&id)
+            ||brain.miner_avoid_until.get(&id).is_some_and(|&until|now<until)
+            ||brain.avoid_retreat_until.get(&id).is_some_and(|&until|now<until));
+        let returning=phase==Some(2);
+        if let Some(b)=bay.filter(|_|docking||returning&&cargo.is_some_and(|n|n>0)){
+            *customers.entry(b).or_default()+=1;
+        }
+        rows.push((*u,cargo,phase,bay,docking,suspended));
+    }
+    let live:BTreeSet<_>=rows.iter().map(|(u,..)|u.entity_id).collect();
+    brain.mining.native_watch.retain(|id,_|live.contains(id));
+    brain.mining.pending.retain(|id,(at,_,_,_)|live.contains(id)&&*at>=now);
+    brain.mining.fields.retain(|id,_|live.contains(id));
+    brain.mining.standby.retain(|id,_|live.contains(id));
+
+    let mut fleet=Fleet::default();
+    let mut queues=BTreeSet::new();
+    for (u,cargo,phase,bay,docking,suspended) in rows{
+        let id=u.entity_id;
+        let destination=obs.destination(id);
+        let bay_cell=bay.and_then(|b|obs.own_mining_bay(rules,b));
+        // A real native staging destination near an occupied compatible
+        // bay can witness a local queue even without an object NavCom.
+        // It is not recorded as an assigned bay or a docking contact.
+        let staging=if bay.is_none()&&phase==Some(2)&&!suspended{
+            destination.and_then(|post|customers.keys().filter_map(|&b|{
+                let at=obs.own_mining_bay(rules,b)?;
+                let compatible=obs.object_type(rules,u.type_id).zip(obs.entity_type(rules,b))
+                    .is_some_and(|(truck,berth)|truck.dock.iter().any(|id|
+                        id.eq_ignore_ascii_case(&berth.id)));
+                (compatible&&cell_distance(at,post)<=6&&cell_distance(at,u.cell)<=6)
+                    .then_some((cell_distance(at,post),b))
+            }).min().map(|(_,b)|b))
+        }else{None};
+        let queue_bay=bay.filter(|b|customers.get(b).copied().unwrap_or(0)>=2
+            &&bay_cell.is_some_and(|at|cell_distance(at,u.cell)<=6)).or(staging);
+        let queued=phase==Some(2)&&cargo.is_some_and(|n|n>0)&&queue_bay.is_some();
+        let activity=if docking{Activity::Dock}
+            else if suspended{Activity::Suspended}
+            else if queued{Activity::Queue}
+            else{match phase{
+                Some(0)=>Activity::Outbound,Some(1)=>Activity::Collect,
+                Some(2)=>Activity::Return,Some(4)=>Activity::Idle,
+                _ if u.mission.known()==Some(MissionType::Harvest)=>Activity::Unknown,
+                _ if destination.is_some_and(|at|at!=u.cell)
+                    ||obs.own_destination_object(id).is_some()=>Activity::Transit,
+                _=>Activity::Idle,
+            }};
+        let target=if phase==Some(2)||docking{destination.or(bay_cell)}
+            else if matches!(activity,Activity::Outbound|Activity::Collect){destination.or(Some(u.cell))}
+            else{destination.or_else(||obs.own_destination_object(id).and_then(|at|
+                obs.observed_object_cell(at)))};
+        if queued&&!suspended{if let Some(b)=queue_bay{queues.insert(b);}}
+        if matches!(activity,Activity::Outbound|Activity::Collect){
+            if let Some(field)=target.filter(|at|brain.ore_known.contains_key(at)){
+                brain.mining.fields.insert(id,field);
+            }else{brain.mining.fields.remove(&id);}
+            brain.mining.standby.remove(&id);
+        }else{brain.mining.fields.remove(&id);}
+        let sample=Sample{tick:now,cell:u.cell,cargo,activity,target};
+        let w=brain.mining.native_watch.entry(id).or_insert_with(||Watch::new(sample));
+        let prior=w.diagnosis(w.sample().tick);
+        w.observe(sample);
+        let diagnosis=w.diagnosis(now);
+        if prior!=diagnosis||now%600==0{
+            let (collected,unload_candidate,unexplained)=w.totals();
+            log::info!("auto play: ap045_miner_state {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"actor":id,"phase":phase,"cargo":cargo,
+                "state":format!("{diagnosis:?}"),"bay":bay,"queue_bay":queue_bay,"target":target,
+                "collected":collected,"unload_candidate":unload_candidate,"unexplained":unexplained,
+                "cell":u.cell,"delivered_recent":w.delivered_recently(now)
+            }));
+        }
+        fleet.add(w,now);
+    }
+    brain.mining.bay_queue_since.retain(|id,_|queues.contains(id));
+    for bay in queues{brain.mining.bay_queue_since.entry(bay).or_insert(now);}
+    brain.mining.bay_customers=customers;
+    brain.mining.fleet=fleet;
+    // A delivered load proves that a route existed. It does not prove
+    // room for one more worker. Require a recent separate serviceable seam.
+    if !fleet.more_workers()||fleet.workers==0{
+        brain.mining.spare_route_at=None;
+    }else if now%150==0{
+        // Failed searches are also sampled, not run every mining sample.
+        let found=spare_route(brain,rules,obs);
+        brain.mining.spare_route_at=found.then_some(now);
+    }
+    if now%600==0&&fleet.workers>0{
+        log::info!("auto play: ap045_mining_fleet {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"workers":fleet.workers,
+            "observed":fleet.observed,"unknown":fleet.unknown,"delivery_recent":fleet.delivery_recent,
+            "blocked":fleet.blocked,"queued":fleet.queued,"docking":fleet.docking,
+            "healthy_receipts":fleet.healthy_receipts,
+            "more_workers":brain.mining.worker_growth(),"spare_route":brain.mining.spare_route_at,
+            "bay_pressure":brain.mining.bay_pressure(now)
+        }));
+    }
+}
+
+/// Bounded positive witness for incremental capacity. This deliberately
+/// does not replace the density survey: an additional truck needs both
+/// available stock AND some presently safe, uncrowded serviceable ore.
+fn spare_route(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>)->bool{
+    // can_reach defaults permissively when the host has no zone grid;
+    // that is useful for native recovery, not positive investment evidence.
+    if !obs.has_zone_grid()||!obs.has_ground_grid(){return false;}
+    let Some(u)=brain.census.units.iter().filter(|u|ore_truck(rules,obs,u))
+        .find(|u|brain.mining.native_watch.get(&u.entity_id).is_some_and(|w|
+            w.delivered_recently(obs.tick())))else{return false;};
+    let Some(ty)=obs.object_type(rules,u.type_id)else{return false;};
+    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let guns=super::super::safety::envelopes(rules,obs,u.entity_id,&visible,true);
+    let mut bays:Vec<_>=obs.own_entities().filter_map(|e|{
+        let at=obs.own_mining_bay(rules,e.entity_id)?;
+        let b=obs.object_type(rules,e.type_id)?;
+        ty.dock.iter().any(|id|id.eq_ignore_ascii_case(&b.id))
+            .then_some((cell_distance(u.cell,at),e.entity_id))
+    }).collect();
+    bays.sort_unstable();
+    let posts:Vec<_>=bays.into_iter().take(8).flat_map(|(_,id)|
+        obs.building_perimeter_rows(rules,id).as_slice().to_vec()).filter(|&p|
+        super::super::safety::safe_leg(&guns,p,p,false)).collect();
+    let mut fields:Vec<_>=brain.expansion_ore.range((u.cell.0.saturating_sub(40),0)..=(u.cell.0.saturating_add(40),u16::MAX)).filter_map(|(&at,&stage)|{
+        let d=cell_distance(at,u.cell);
+        (d<=40&&obs.is_cell_visible(at.0,at.1)
+            &&!brain.mining.fields.values().any(|&f|cell_distance(f,at)<=3)
+            &&!brain.mining.raid_at(at)).then_some((d-i32::from(stage.min(15)),at))
+    }).collect();
+    fields.sort_unstable();
+    fields.into_iter().take(48).any(|(_,at)|
+        super::super::ore::at(rules,obs,at)
+        &&obs.is_ground_walkable(at.0,at.1)
+        &&super::super::orders::reachable(rules,obs,u.entity_id,at)
+        &&super::super::safety::safe_leg(&guns,u.cell,at,false)
+        &&posts.iter().any(|&p|cell_distance(at,p)<=24
+            &&(ty.teleporter||obs.can_reach(ty.movement_zone,at,p)
+                &&super::super::safety::safe_leg(&guns,at,p,false))))
+}
+
+/// Native-first worker recovery. A failed query is deferred, not a new
+/// mission. One candidate may be selected only for a diagnosed problem.
 fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox){
-    use vera20k_skylyn_core::tempo::MinerWatch;
     let now=obs.tick();
     let units:Vec<_>=brain.census.units.iter().copied()
         .filter(|u|ore_truck(rules,obs,u)&&u.controllable()).collect();
-    let live:BTreeSet<_>=units.iter().map(|u|u.entity_id).collect();
-    brain.mining.native_watch.retain(|id,_|live.contains(id));
-    brain.mining.pending.retain(|id,(at,_)|live.contains(id)&&*at>=now);
-    brain.mining.fields.retain(|id,_|live.contains(id));
-    brain.mining.standby.retain(|id,_|live.contains(id));
-    if brain.census.refinery_cells.is_empty(){return;}
     let visible:Vec<_>=obs.visible_enemy_entities().collect();
-    for u in units {
+    for u in units{
         let id=u.entity_id;
-        let Some(cargo)=obs.miner_cargo_bales(id)else{continue;};
-        let native=u.mission.known()==Some(MissionType::Harvest);
+        let Some(w)=brain.mining.native_watch.get(&id)else{continue;};
+        let diagnosis=w.diagnosis(now);
+        let sample=w.sample();
+        let due=w.due(now);
+        let Some(cargo)=sample.cargo else{continue;};
         let phase=obs.own_miner_phase(id).unwrap_or(255);
-        let watch=brain.mining.native_watch.entry(id)
-            .or_insert_with(||MinerWatch::new(now,u.cell,cargo,phase));
-        watch.observe(now,u.cell,cargo,phase);
-        let due=watch.due(now,native);
-        if now%600==0 {
-            log::info!("auto play: ap028_miner_observation tick={now} actor={id} phase={phase} cargo={cargo} native={native} retry_due={due} cell={:?}",u.cell);
-        }
-        if native {
-            let field=obs.destination(id).unwrap_or(u.cell);
-            if phase<=1&&brain.ore_known.contains_key(&field){brain.mining.fields.insert(id,field);}
-            else if phase>1{brain.mining.fields.remove(&id);}
-            brain.mining.standby.remove(&id);
-        }else{brain.mining.fields.remove(&id);}
+        let native=u.mission.known()==Some(MissionType::Harvest);
+        let failed=diagnosis.field_stalled().then_some(sample.target).flatten();
+        let scan_available=w.scan_available();
         if !due || u.in_service() || obs.is_deployed(id) || out.ordered_this_frame(id)
             || brain.census.factory_handoffs.contains_key(&id)
             || brain.mining.pending.contains_key(&id)
             || matches!(u.mission.known(),Some(MissionType::Enter|MissionType::Unload))
+            || obs.own_miner_service(rules,id).1
             || brain.miner_avoid_until.get(&id).is_some_and(|&until|now<until)
             || brain.avoid_retreat_until.get(&id).is_some_and(|&until|now<until)
             || !super::super::mission::owner_ready(brain,obs,id,u.cell){continue;}
+        // No current service means no extra mining expedition. Keep the
+        // diagnosis, allow L1 recovery to restore the missing foundation.
+        if brain.census.refinery_cells.is_empty(){
+            if let Some(w)=brain.mining.native_watch.get_mut(&id){w.no_route(now,failed);}
+            continue;
+        }
         let guns=super::super::safety::envelopes(rules,obs,id,&visible,true);
         // Do not send a recovering truck through live compatible fire.
         // Old raid memory is advisory here, not an arbitrary district ban.
@@ -361,17 +548,59 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             &&super::super::orders::reachable(rules,obs,id,at)
             &&super::super::safety::safe_leg(&guns,u.cell,at,false);
         let Some(ty)=obs.object_type(rules,u.type_id)else{continue;};
-        let bays:Vec<_>=obs.own_entities().filter(|e|obs.object_type(rules,e.type_id).is_some_and(|t|t.resource_destination)
-            &&obs.observed_object_cell(e.entity_id).is_some()).take(16)
-            .flat_map(|e|obs.building_perimeter_rows(rules,e.entity_id).as_slice().to_vec()).collect();
-        let return_distance=|at:Cell|bays.iter().filter(|&&bay|
-            (ty.teleporter||obs.can_reach(ty.movement_zone,at,bay))
-                &&super::super::safety::safe_leg(&guns,bay,bay,false))
-            .filter(|&&bay|ty.teleporter||super::super::safety::safe_leg(&guns,at,bay,false))
-            .map(|&bay|if ty.teleporter{0}else{u32::try_from(cell_distance(at,bay)).unwrap_or(u32::MAX)})
-            .min();
-        let target=if cargo>0 && obs.miner_cargo_full(id)==Some(true){
+        // Respect this chassis' actual Dock= list. A captured incompatible
+        // refinery is not a usable berth. Ordinary field choices are only
+        // projections. A loaded, stalled ground truck may explicitly click
+        // a current compatible bay through the ordinary native Enter path.
+        let mut bays:Vec<_>=obs.own_entities().filter_map(|e|{
+            let at=obs.own_mining_bay(rules,e.entity_id)?;
+            let bay=obs.object_type(rules,e.type_id)?;
+            ty.dock.iter().any(|kind|kind.eq_ignore_ascii_case(&bay.id))
+                .then_some((cell_distance(u.cell,at),e.entity_id))
+        }).collect();
+        bays.sort_unstable();
+        let bays:Vec<_>=bays.into_iter().take(16).map(|(_,id)|{
+            let posts:Vec<_>=obs.building_perimeter_rows(rules,id).as_slice().iter().copied()
+                .filter(|&p|super::super::safety::safe_leg(&guns,p,p,false)).collect();
+            (id,posts)
+        }).collect();
+        let actual_bay=obs.own_miner_service(rules,id).0;
+        let projected_bay=|at:Cell|model::choose_bay(bays.iter().filter_map(|(bay,posts)|{
+            let distance=posts.iter().filter(|&&post|
+                ty.teleporter||obs.can_reach(ty.movement_zone,at,post))
+                .filter(|&&post|ty.teleporter||super::super::safety::safe_leg(&guns,at,post,false))
+                .map(|&post|if ty.teleporter{0}else{u32::try_from(cell_distance(at,post)).unwrap_or(u32::MAX)})
+                .min()?;
+            let customers=brain.mining.bay_customers.get(bay).copied().unwrap_or(0)
+                .saturating_sub(u32::from(actual_bay==Some(*bay)));
+            Some(model::Bay{id:*bay,distance,customers})
+        }));
+        let return_distance=|at:Cell|projected_bay(at).map(|bay|bay.cost());
+        let full=obs.miner_cargo_full(id)==Some(true);
+        let service=if cargo>0&&!ty.teleporter&&obs.has_zone_grid()
+            &&matches!(diagnosis,Diagnosis::StalledReturn|Diagnosis::StalledTransit|Diagnosis::Idle)&&safe(u.cell){
+            projected_bay(u.cell).and_then(|b|obs.own_mining_bay(rules,b.id).map(|at|(b.id,at)))
+        }else{None};
+        if let Some((bay,at))=service{
+            let goal=Goal::Enter{target:bay};
+            if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+                TrackedKind::Enter,Some(bay),Some(at),goal){
+                brain.mining.pending.insert(id,(now,goal,None,false));
+                log::info!("auto play: ap045_miner_recovery {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"actor":id,"state":format!("{diagnosis:?}"),
+                    "phase":phase,"cargo":cargo,"native":native,"cell":at,"projected_bay":bay,
+                    "failed_field":null,"method":"Enter","native_scan":false
+                }));
+            }else if let Some(w)=brain.mining.native_watch.get_mut(&id){w.refused(now);}
+            continue;
+        }
+        let mut native_scan=false;
+        let target=if cargo>0 && full{
             (safe(u.cell)&&return_distance(u.cell).is_some()).then_some(u.cell)
+        }else if matches!(diagnosis,Diagnosis::StalledReturn|Diagnosis::StalledTransit)&&cargo>0{
+            // Native Harvest at a field cannot promise to unload a partial
+            // hold. Do not send it back out just to claim a new attempt.
+            None
         }else{
             use vera20k_skylyn_core::knowledge::actions::{self,MiningField};
             let mut candidates:Vec<_>=brain.ore_known.range((u.cell.0.saturating_sub(40),0)..=(u.cell.0.saturating_add(40),u16::MAX))
@@ -383,8 +612,13 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             // richer seams rather than sorting solely on nearest distance.
             candidates.sort_by_key(|&(d,at,stage)|(d.saturating_sub(i32::from(stage.min(15))*2),at));
             let fields:Vec<_>=candidates.into_iter().take(128).filter_map(|(distance,at,stage)|{
-                if !super::super::ore::at(rules,obs,at)||!safe(at){return None;}
-                let returning=return_distance(at)?;
+                if !super::super::ore::at(rules,obs,at)||!safe(at)
+                    ||failed.is_some_and(|bad|cell_distance(bad,at)<=2)
+                    ||brain.mining.native_watch.get(&id).is_some_and(|w|w.failed_near(now,at)){
+                    return None;
+                }
+                let returning=return_distance(at)?.saturating_add(
+                    if brain.mining.raid_at(at)||!brain.mining.raid_leg(u.cell,at){20}else{0});
                 let competitors=brain.mining.fields.iter().filter(|(actor,field)|
                     **actor!=id&&cell_distance(**field,at)<=3).count().min(8) as u32;
                 Some(MiningField{cell:at,stage,outbound:distance as u32,returning:Some(returning),competitors})
@@ -397,15 +631,33 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             chosen
                 // A fresh idle miner can defer to the native ore scanner
                 // only from a verified local return region.
-                .or_else(||(!native&&safe(u.cell)&&return_distance(u.cell).is_some()).then_some(u.cell))
+                .or_else(||{
+                    let possible=!native&&diagnosis==Diagnosis::Idle&&scan_available&&safe(u.cell)
+                        &&return_distance(u.cell).is_some()
+                        &&brain.mining.native_watch.get(&id).is_some_and(|w|!w.failed_near(now,u.cell));
+                    native_scan=possible;possible.then_some(u.cell)
+                })
         };
-        let Some(at)=target else{continue;};
-        brain.tracked.void(id,TrackedKind::Harvest);
+        let Some(at)=target else{
+            if let Some(w)=brain.mining.native_watch.get_mut(&id){w.no_route(now,failed);}
+            log::info!("auto play: ap045_miner_deferred {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"actor":id,"state":format!("{diagnosis:?}"),
+                "cargo":cargo,"compatible_bays":bays.len()
+            }));
+            continue;
+        };
+        let bay_hint=projected_bay(at).map(|b|b.id);
+        // The normal 450-tick intent/cooldown already permits recovery.
+        // Do not pre-emptively erase a valid intent before L2 admission.
         if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
             TrackedKind::Harvest,None,Some(at),Goal::Harvest{cell:at}){
-            brain.mining.pending.insert(id,(now,Goal::Harvest{cell:at}));
-            log::info!("auto play: ap028_miner_resume tick={now} actor={id} phase={phase} cargo={cargo} native={native} cell={at:?}");
-        }
+            brain.mining.pending.insert(id,(now,Goal::Harvest{cell:at},failed,native_scan));
+            log::info!("auto play: ap045_miner_recovery {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"actor":id,"state":format!("{diagnosis:?}"),
+                "phase":phase,"cargo":cargo,"native":native,"cell":at,"projected_bay":bay_hint,
+                "failed_field":failed,"method":"Harvest","native_scan":native_scan
+            }));
+        }else if let Some(w)=brain.mining.native_watch.get_mut(&id){w.refused(now);}
     }
 }
 
@@ -417,6 +669,23 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
 #[cfg(all(test,tests_sim_p_s))]
 mod field_feedback_tests {
     use super::*;
+
+    #[test]
+    fn ap045_service_is_exact_and_refusal_does_not_blacklist(){
+        let mut d=Director::default();
+        let s=Sample{tick:0,cell:(3,3),cargo:Some(5),activity:Activity::Idle,target:None};
+        d.native_watch.insert(7,Watch::new(s));
+        let goal=Goal::Enter{target:22};
+        d.pending.insert(7,(150,goal,None,false));
+        assert!(d.pending_service(150,7,22));
+        assert!(!d.pending_service(149,7,22));
+        assert!(!d.pending_service(150,7,23));
+        d.settle(150,&[(7,Goal::Enter{target:23})],Receipt::Queued);
+        assert!(d.pending_service(150,7,22));
+        d.settle(150,&[(7,goal)],Receipt::Refused);
+        assert!(!d.pending_service(150,7,22));
+        assert!(!d.native_watch[&7].failed_near(150,(3,3)));
+    }
 
     #[test]
     fn ap020_p3_mine_clear_requires_separated_positive_observations(){

@@ -71,7 +71,7 @@ mod mining;
 // deployment is a different native capability, not a mode-specific policy.
 pub(in crate::sim::strategy::assist) use mining::{
     Director as MiningDirector, ore_truck, harvesters, harvester_safety,
-    stand_miner_down, review_raid_districts,
+    stand_miner_down, review_raid_districts, observe_mining,
 };
 
 /// The admission half, re-exported so every caller keeps the path it had.

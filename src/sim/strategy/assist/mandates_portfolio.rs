@@ -54,7 +54,7 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
             // not a synthetic cash forecast; avoid valuing an extra bay as a
             // first revenue channel.
             (if facts.refineries==0||facts.active_miners==0{Intent::RestoreIncome}else{Intent::ExpandIncome},
-                if facts.refineries==0{1500}else{400})
+                if facts.refineries==0{1500}else if facts.refinery_pressure{750}else{400})
         }
         Goal::Foundation(C::Harvester)=>{
             if facts.refineries==0{return None;}
@@ -107,8 +107,10 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
             crate::sim::mission::MissionType::Unload|crate::sim::mission::MissionType::Enter)));
     let recurring=obs.own_entities().any(|e|obs.object_type(rules,e.type_id).is_some_and(|t|t.produce_cash_amount>0));
     let measured=signals.income_per_minute.is_some_and(|v|v>0);
+    let witnessed=super::advantage::ordinary_income_witness(brain)
+        .unwrap_or(working_miners&&!facts.mining_stalled);
     let working_income=signals.alternate_income||measured&&(recurring||
-        facts.refineries>0&&working_miners&&!facts.mining_stalled);
+        facts.refineries>0&&witnessed);
     // Advance prior projects only on exact L2 receipts. The root must still
     // be demanded, and a delivered step is re-quoted, not charged twice.
     let mut plans=std::mem::take(&mut brain.director.l1.plans);

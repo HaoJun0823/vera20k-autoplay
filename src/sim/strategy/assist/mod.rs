@@ -1307,7 +1307,7 @@ impl AssistBrain {
         advanced::settle_guard_proposal(self,actor,goal,false);
         let now=self.last_tick;
         self.recon.reject_new_step(now,actor,goal);
-        self.mining.settle(now,&[(actor,goal)],false);
+        self.mining.settle(now,&[(actor,goal)],vera20k_skylyn_core::assignment::Receipt::Deferred);
         orders::settle_ferry_handoff(self,now,actor,goal,false);
         match goal{
             Goal::Deploy=>{
@@ -1498,6 +1498,7 @@ impl Brain for AssistBrain {
         let change=self.director.observe(obs.tick(), signals);
         operations::observe(self,rules,obs);
         self.projects.observe(obs);
+        orders::observe_mining(self,rules,obs);
         if advantage_enabled() { advantage::observe(self,rules,obs); }
         // Invalidate promises on a new core alarm even if an ordinary raid
         // already put the director in HoldBase. Never cancel paid queues.
@@ -2390,7 +2391,7 @@ impl Brain for AssistBrain {
     }
 
     fn orders_suppressed(&mut self, suppressed: &[(u64, Goal)]) {
-        self.mining.settle(self.last_tick,suppressed,false);
+        self.mining.settle(self.last_tick,suppressed,vera20k_skylyn_core::assignment::Receipt::Suppressed);
         self.tasking.receipts(self.last_tick,suppressed,vera20k_skylyn_core::assignment::Receipt::Suppressed);
         self.fallback_receipts.observe(self.last_tick,suppressed,fallback::ReceiptKind::Suppressed);
         self.joint_ops.observe_receipts(self.last_tick,suppressed,false);
@@ -2408,8 +2409,8 @@ impl Brain for AssistBrain {
     }
 
     fn orders_admitted(&mut self,queued:&[(u64,Goal)],standing:&[(u64,Goal)]){
-        self.mining.settle(self.last_tick,queued,true);
-        self.mining.settle(self.last_tick,standing,true);
+        self.mining.settle(self.last_tick,queued,vera20k_skylyn_core::assignment::Receipt::Queued);
+        self.mining.settle(self.last_tick,standing,vera20k_skylyn_core::assignment::Receipt::Standing);
         self.tasking.receipts(self.last_tick,queued,vera20k_skylyn_core::assignment::Receipt::Queued);
         self.tasking.receipts(self.last_tick,standing,vera20k_skylyn_core::assignment::Receipt::Standing);
         self.fallback_receipts.observe(self.last_tick,queued,fallback::ReceiptKind::Queued);
@@ -2491,7 +2492,7 @@ impl Brain for AssistBrain {
     }
 
     fn orders_deferred(&mut self,deferred:&[(u64,Goal)]){
-        self.mining.settle(self.last_tick,deferred,false);
+        self.mining.settle(self.last_tick,deferred,vera20k_skylyn_core::assignment::Receipt::Deferred);
         self.tasking.receipts(self.last_tick,deferred,vera20k_skylyn_core::assignment::Receipt::Deferred);
         self.fallback_receipts.observe(self.last_tick,deferred,fallback::ReceiptKind::Deferred);
         self.joint_ops.observe_receipts(self.last_tick,deferred,false);
@@ -2513,7 +2514,7 @@ impl Brain for AssistBrain {
     }
 
     fn orders_refused(&mut self, refused: &[(u64, Goal)]) {
-        self.mining.settle(self.last_tick,refused,true);
+        self.mining.settle(self.last_tick,refused,vera20k_skylyn_core::assignment::Receipt::Refused);
         self.tasking.receipts(self.last_tick,refused,vera20k_skylyn_core::assignment::Receipt::Refused);
         self.fallback_receipts.observe(self.last_tick,refused,fallback::ReceiptKind::Refused);
         self.joint_ops.observe_receipts(self.last_tick,refused,false);

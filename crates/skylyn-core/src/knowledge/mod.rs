@@ -11,6 +11,7 @@ pub mod navigation;
 pub mod actions;
 pub mod region;
 pub mod leverage;
+pub mod mining;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {

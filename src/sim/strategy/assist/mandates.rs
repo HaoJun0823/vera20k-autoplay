@@ -702,7 +702,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         power_short:obs.power_balance()<0&&!obs.power_blackout_active(),power_plants,refineries:count(signals.refineries),
         active_miners:count(signals.harvesters),mining_capacity:brain.census.ore_targets.map(|t|count(t.harvesters)),
         refinery_capacity:brain.census.ore_targets.map(|t|count(t.refineries)),
-        mining_stalled:!super::advantage::optional_miner_allowed(brain),
+        mining_stalled:super::advantage::mining_stalled(brain),
+        miner_growth_ready:super::advantage::optional_miner_allowed(brain),
         income_strained:super::advantage::income_priority(brain,rules,obs),
         refinery_pressure:super::advantage::refinery_pressure(brain,now),
         observed_opponents:count(visible.iter().filter_map(|e|obs.visible_enemy_house(e.entity_id)).collect::<BTreeSet<_>>().len()),
@@ -753,6 +754,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             "tick":now,"house":obs.house().index(),"opening":facts.opening,
             "barracks":facts.infantry_factory,"vehicle_factory":facts.vehicle_factory,
             "refineries":facts.refineries,"miners":facts.active_miners,"stalled":facts.mining_stalled,
+            "miner_growth_ready":facts.miner_growth_ready,"refinery_pressure":facts.refinery_pressure,
             "foundations":goals.iter().filter(|n|matches!(n.goal,Goal::Foundation(_)))
                 .map(|n|serde_json::json!({"goal":format!("{:?}",n.goal),"threshold":n.threshold,
                     "max_new":n.max_new,"priority":n.priority})).collect::<Vec<_>>()

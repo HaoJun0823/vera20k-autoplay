@@ -1420,6 +1420,9 @@ fn delegated(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,actor:u64,go
             Some(step(Action::Attack,Local::Survey,Method::Local)),
         (Local::Survey,Goal::Guard|Goal::Stop)=>Some(step(Action::Stop,Local::Survey,Method::Native)),
         (Local::Mining,Goal::Harvest{..})=>Some(step(Action::Harvest,Local::Mining,Method::Native)),
+        (Local::Mining,Goal::Enter{target}) if brain.mining.pending_service(now,actor,target)
+            &&orders::ore_truck(rules,obs,u)&&obs.own_mining_bay(rules,target).is_some()=>
+            Some(step(Action::Harvest,Local::Mining,Method::Native)),
         (Local::Mining,Goal::Move{cell}) if safety::withdrawal_leg_safe(rules,obs,u,cell,visible)=>
             Some(step(Action::Move,Local::Shelter,Method::Safety)),
         (Local::Deploy,Goal::Deploy)=>Some(step(Action::Deploy,Local::Deploy,Method::Native)),

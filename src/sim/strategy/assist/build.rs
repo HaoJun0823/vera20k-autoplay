@@ -1763,7 +1763,8 @@ fn income_investment(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     // Two trucks per bay is enough to justify the next unloading bay if
     // observed ore supports it. Do not wait for the entire three-truck quota.
     // A second bay also supplies the native free miner when rules grant one.
-    let refinery=(screen && bays<brain.census.investment.refineries)
+    let refinery=(screen && bays<brain.census.investment.refineries
+        &&(bays==0||brain.mining.fleet().workers==0||super::advantage::refinery_pressure(brain,now)))
         .then(||available_core(rules,obs,&rules.build_refinery_types,Group::Proc,&ready))
         .flatten();
     let miner=(super::advantage::optional_miner_allowed(brain)&&targets.is_some_and(|t|miners<t.harvesters))

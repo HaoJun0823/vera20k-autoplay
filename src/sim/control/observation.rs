@@ -1481,6 +1481,34 @@ impl<'a> Observation<'a> {
         e.miner_state(self.sim.miner(id),mission).map(|state|state.cursor() as u8)
     }
 
+    /// AP045: current compatible own refinery, excluding incomplete/selling
+    /// buildings. This is an observation, not the native CanEnter handshake.
+    pub(crate) fn own_mining_bay(&self,rules:&RuleSet,bay:u64)->Option<(u16,u16)>{
+        let e=self.sim.entities().get(bay)?;
+        let ty=self.sim.object_type(e.type_ref(),rules)?;
+        if e.owner()!=self.house||ty.category!=ObjectCategory::Building
+            ||!ty.resource_destination||e.in_construction_bstate()
+            ||self.em(e).effective().known()==Some(crate::sim::mission::MissionType::Selling){
+            return None;
+        }
+        self.observed_object_cell(bay)
+    }
+
+    /// A current native contact/target is useful for diagnosis, not a
+    /// reservation. Never reveal a foreign object's position via a pointer.
+    pub(crate) fn own_miner_service(&self,rules:&RuleSet,id:u64)->(Option<u64>,bool){
+        let Some(e)=self.sim.entities().get(id)else{return (None,false);};
+        if e.owner()!=self.house{return (None,false);}
+        let Some(ty)=self.sim.object_type(e.type_ref(),rules)else{return (None,false);};
+        let compatible=|bay:u64|self.own_mining_bay(rules,bay).is_some()
+            &&self.entity_type(rules,bay).is_some_and(|b|
+                ty.dock.iter().any(|kind|kind.eq_ignore_ascii_case(&b.id)));
+        let tether=e.seldom.tether.partner().filter(|&id|compatible(id));
+        let bay=tether.or_else(||e.seldom.radio_contacts.iter_live().find(|&id|compatible(id)))
+            .or_else(||self.own_destination_object(id).filter(|&id|compatible(id)));
+        (bay,e.is_tethered())
+    }
+
     /// The bales in a harvester's hold.
     ///
     /// A harvester that is filling its hold changes this every frame; one that

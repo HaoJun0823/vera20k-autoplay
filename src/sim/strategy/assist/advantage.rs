@@ -113,15 +113,27 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }
 }
 
-/// A fully observed nonproductive fleet should be diagnosed before optional
-/// extra trucks. Missing telemetry and last/second worker are never vetoed.
+/// Ordinary ore trucks use the AP045 local work witness. The older
+/// aggregate remains diagnostic and the fallback for other economy types
+/// (e.g. Enslaves=); never apply truck-specific vetoes to those roles.
 pub(super) fn refinery_pressure(brain:&AssistBrain,now:u64)->bool{
+    if brain.mining.fleet().workers>0{return brain.mining.bay_pressure(now);}
     brain.advantage.congested_since.is_some_and(|at|now.saturating_sub(at)>=90)
 }
-
+pub(super) fn mining_stalled(brain:&AssistBrain)->bool{
+    let fleet=brain.mining.fleet();
+    if fleet.workers>0{fleet.blocked>0}else{brain.advantage.fleet_stalled}
+}
+pub(super) fn ordinary_income_witness(brain:&AssistBrain)->Option<bool>{
+    let fleet=brain.mining.fleet();
+    (fleet.workers>0).then_some(fleet.healthy_receipts>0)
+}
 pub(super) fn optional_miner_allowed(brain:&AssistBrain)->bool {
-    !super::opportunity_enabled()||!super::advantage_enabled()
-        ||brain.census.harvesters<2||!brain.advantage.fleet_stalled
+    if !super::opportunity_enabled()||!super::advantage_enabled()||brain.census.harvesters==0{
+        return true;
+    }
+    if brain.mining.fleet().workers>0{return brain.mining.worker_growth();}
+    brain.census.harvesters<2||!brain.advantage.fleet_stalled
 }
 
 pub(super) fn income_priority(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>)->bool {

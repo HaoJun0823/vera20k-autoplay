@@ -2,7 +2,7 @@ use super::*;
 use crate::{budget::Budget,demand::{DemandBook,Error as DemandError}};
 fn full()->Scope{Scope{production:true,forces:true,abilities:true}}
 fn base()->Facts{Facts{scope:full(),yard:true,refineries:1,active_miners:2,
-    infantry_factory:true,vehicle_factory:true,economy_stable:true,..Facts::default()}}
+    infantry_factory:true,vehicle_factory:true,economy_stable:true,miner_growth_ready:true,..Facts::default()}}
 fn ready(key:u8,price:u64)->Product<u8>{Product{key,price,base_ticks:Some(120),
     suitability:100,readiness:Readiness::Ready}}
 fn reserve()->Need{need(Goal::Reserve,Capability::LineCombat,Area::Delivery,
@@ -350,7 +350,7 @@ fn ap041_foundation_candidates_not_fixed_order_and_expand_on_pressure(){
     let refinery=*plans.iter().find(|n|n.goal==Goal::Foundation(Capability::Refinery)).unwrap();
     assert_eq!(power.priority,barracks.priority);assert_eq!(barracks.priority,refinery.priority);
     let f=Facts{refineries:1,active_miners:1,refinery_capacity:Some(2),mining_capacity:Some(4),
-        infantry_factory:true,economy_stable:true,power_short:false,..f};
+        infantry_factory:true,economy_stable:true,power_short:false,miner_growth_ready:true,..f};
     let plans=choose(f,&[]);
     assert_eq!(plans.iter().find(|n|n.goal==Goal::Foundation(Capability::Refinery)).unwrap().threshold,1);
     assert_eq!(plans.iter().find(|n|n.goal==Goal::Foundation(Capability::Harvester)).unwrap().max_new,1);
@@ -489,4 +489,20 @@ fn ap044_committed_contest_keeps_exact_stock_duty_through_temporary_bad_quotatio
     assert!(rows.iter().any(|n|n.goal==Goal::Contest(11)&&n.threshold==2&&n.max_new==0));
     let rows=choose(f,&[oil(11,800,true,true)]);
     assert!(rows.iter().any(|n|n.goal==Goal::Capture(11)));
+}
+
+
+#[test]
+fn ap045_incremental_income_requires_positive_worker_witness(){
+    let f=Facts{active_miners:1,mining_capacity:Some(5),refinery_capacity:Some(3),
+        mining_stalled:false,miner_growth_ready:false,..base()};
+    let work=|f:Facts|choose(f,&[]).into_iter().find(|n|n.goal==Goal::Foundation(Capability::Harvester)).unwrap();
+    assert_eq!(work(f).max_new,0); // unknown evidence is not a stall or purchase.
+    assert_eq!(work(Facts{active_miners:0,..f}).max_new,1); // last-worker recovery
+    assert_eq!(work(Facts{miner_growth_ready:true,..f}).max_new,1);
+    let q=Facts{active_miners:2,miner_growth_ready:true,refinery_pressure:true,..f};
+    assert_eq!(work(q).max_new,0);
+    assert_eq!(choose(q,&[]).iter().find(|n|n.goal==Goal::Foundation(Capability::Refinery)).unwrap().max_new,1);
+    assert_eq!(choose(Facts{mining_stalled:true,..q},&[]).iter().find(|n|
+        n.goal==Goal::Foundation(Capability::Refinery)).unwrap().max_new,0);
 }

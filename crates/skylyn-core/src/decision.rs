@@ -111,6 +111,9 @@ pub struct Facts {
     pub power_short:bool,pub power_plants:u32,pub refineries:u32,pub active_miners:u32,
     pub mining_capacity:Option<u32>,pub refinery_capacity:Option<u32>,
     pub mining_stalled:bool,pub income_strained:bool,pub refinery_pressure:bool,
+    /// Positive spare-capacity witness for optional worker purchases;
+    /// physical stock/unknown diagnosis alone cannot authorize growth.
+    pub miner_growth_ready:bool,
     pub observed_opponents:u32,
     pub infantry_factory:bool,pub vehicle_factory:bool,
     pub home_raiders:u32,pub air_threats:u32,pub economy_stable:bool,
@@ -161,7 +164,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                 goals.push(bay);
                 if f.refineries>0 {
                     let extra=f.economy_stable&&!f.emergency&&!f.recovery&&!f.mining_stalled
-                        &&f.mining_capacity.is_some_and(|n|n>f.active_miners);
+                        &&f.miner_growth_ready&&!f.refinery_pressure&&f.mining_capacity.is_some_and(|n|n>f.active_miners);
                     let desired=f.active_miners.max(1).saturating_add(u32::from(extra&&f.active_miners>0));
                     let mut work=foundation(C::Harvester,desired,108);
                     work.max_new=u32::from(f.active_miners==0||extra);
