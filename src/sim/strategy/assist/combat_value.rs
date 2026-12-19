@@ -53,7 +53,7 @@ fn passenger_fire(rules:&RuleSet,obs:&Observation<'_>,actor:u64,
 /// Each visible enemy is charged at most one alternative weapon. A projected
 /// position is not native fire admission, so uncertain threatening special
 /// effects make a new irreversible exposure inadmissible.
-fn exposure(rules:&RuleSet,obs:&Observation<'_>,victim:&ObjectType,
+pub(super) fn exposure(rules:&RuleSet,obs:&Observation<'_>,victim:&ObjectType,
     at:(u16,u16),visible:&[EnemyEntity])->Fire {
     let mut sum=Fire::default();
     for e in visible {

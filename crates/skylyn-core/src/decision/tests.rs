@@ -440,3 +440,10 @@ fn ap042_parallel_exact_substitutes_have_independent_revisions(){
     assert!(c.allows_product(2,new_a,3,1100));assert!(c.allows_product(2,new_b,4,550));
     assert!(!c.allows_product(2,new_a,4,550));assert!(!c.allows_product(2,new_b,3,1100));
 }
+
+#[test]
+fn ap043_contextual_force_demand_is_not_rounded_to_fixed_batch(){
+    let f=Facts{offensive_target:Some(8),offensive_size:3,existing_line:3,..base()};
+    let needs=choose(f,&[]);
+    assert!(needs.iter().any(|n|n.goal==Goal::Attack(8)&&n.threshold==3));
+}

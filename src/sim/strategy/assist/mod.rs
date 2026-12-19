@@ -375,6 +375,7 @@ mod tasking;
 mod field_service;
 mod asset_intel;
 mod action_tools;
+mod regional_advantage;
 mod supply;
 pub(super) mod tactics;
 pub(super) mod tasks;
@@ -1218,8 +1219,8 @@ impl AssistBrain {
     /// Consume the ledger's terminal feedback in its existing coordination
     /// owner. A refusal is not a dangerous route and does not order retreat.
     fn finish_specialist_job(&mut self,now:u64,end:tasks::JobEnd){
-        if let Some((goal,demand))=self.tasking.outcome(now,end){
-            let reported=self.director.l1.report_task_blocked(now,goal,demand);
+        if let Some((goal,lease))=self.tasking.outcome(now,end){
+            let reported=procurement::review_task(self,now,goal,lease);
             log::info!("auto play: ap034_native_review tick={now} actor={} goal={goal:?} reason={:?} l1={reported}",end.actor,end.reason);
         }
         use tasks::{EndReason,JobKind};
@@ -2110,7 +2111,7 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-042 parent=AP-041 contract=5",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-043 parent=AP-042 contract=5",obs.tick());
             log::info!("auto play: skylyn_commitment_policy tick={} enabled={}",obs.tick(),commitment_enabled());
             log::info!("auto play: skylyn_tempo_policy tick={} enabled={}",obs.tick(),tempo_enabled());
             log::info!("auto play: skylyn_combat_value_policy tick={} enabled={}",obs.tick(),combat_value_enabled());

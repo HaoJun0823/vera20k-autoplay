@@ -1,0 +1,155 @@
+//! AP043 native L0 adapter. Current observed contacts and authored pairwise
+//! weapons only. Conditional firing posts are not native paths/admission.
+use crate::{rules::{object_type::ObjectCategory,ruleset::RuleSet},
+    sim::control::observation::{EnemyEntity,Engage,Observation}};
+use vera20k_skylyn_core::{combat_value::Fire,knowledge::region::{self,Actor,Entry,Policy,Quote}};
+use super::{AssistBrain,advance::cell_distance,census::Unit,orders,safety,tactics};
+type Cell=(u16,u16);
+pub(super) const LIMIT:usize=24;
+const POLICY:Policy=Policy{horizon:270,useful_permille:250,loss_permille:450,uptime_permille:650};
+
+fn fire(estimate:crate::rules::combat_capability::FireEstimate)->Fire{
+    Fire{volley:estimate.volley_milli,per90:estimate.output90_milli,unknown:estimate.uncertain}
+}
+
+/// Precompute current rule geometry once per exchange. Regional bounds
+/// scale with the observed front, not the number of opponents on the map.
+struct Threat{
+    contact:EnemyEntity,margin:i32,broad:i32,control:Option<i32>,occupied:Option<i32>,special:bool,
+}
+pub(super) struct Field{threats:Vec<Threat>,incomplete:bool}
+impl Field{
+    pub(super) fn read(rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity])->Self{
+        let mut out=Self{threats:Vec::new(),incomplete:visible.len()>4096};
+        let mut seen=std::collections::BTreeSet::new();
+        for &e in visible.iter().take(4096){
+            if !seen.insert(e.entity_id)||!obs.visible_enemy_contains(e.entity_id)||!obs.is_hostile(e.entity_id){continue;}
+            let Some(ty)=obs.object_type(rules,e.type_id)else{out.incomplete=true;continue;};
+            let occupied=obs.observed_occupied_reach(rules,e.entity_id);
+            if ty.category==ObjectCategory::Building&&!obs.visible_enemy_building_operational(rules,e.entity_id)
+                &&occupied.is_none(){continue;}
+            let (reach,control)=obs.observed_weapon_ranges(rules,e.entity_id);
+            let special=ty.open_topped||ty.bunker||ty.can_occupy_fire||ty.spawns.is_some()
+                ||ty.c4||ty.explodes||ty.naval;
+            let broad=reach.max(control.unwrap_or(0)).max(occupied.unwrap_or(0)).max(if special{12}else{0});
+            if broad==0{continue;}
+            let margin=if ty.category==ObjectCategory::Building{1}else{3};
+            out.threats.push(Threat{contact:e,margin,broad,control,occupied,special});
+        }
+        out
+    }
+    fn pressure(&self,rules:&RuleSet,obs:&Observation<'_>,actor:u64,at:Cell)->Option<Fire>{
+        if !obs.is_cell_visible(at.0,at.1)||!obs.owns_object(actor){return None;}
+        let mut total=Fire{unknown:self.incomplete,..Fire::default()};
+        let mut local=0;
+        for t in &self.threats{
+            let e=t.contact;let d=cell_distance(at,e.cell);
+            if d>t.broad.saturating_add(t.margin){continue;}
+            local+=1;
+            if local>128{total.unknown=true;break;}
+            if t.occupied.is_some_and(|r|d<=r.saturating_add(1)){total.unknown=true;}
+            let model=obs.fire_estimate(rules,e.entity_id,actor);
+            let mut one=Fire::default();
+            if model.output90_milli>0&&d<=model.range_cells.saturating_add(t.margin){
+                one=fire(model);
+            }else if model.output90_milli>0&&d<=model.direct_reach_cells.saturating_add(t.margin){
+                one.unknown=true;
+            }
+            if model.uncertain&&(d<=model.special_reach_cells.saturating_add(t.margin)
+                ||t.special&&d<=t.broad.saturating_add(t.margin)){one.unknown=true;}
+            if t.control.is_some_and(|r|d<=r.saturating_add(t.margin))&&!tactics::psychic_immune(rules,obs,actor){
+                one.unknown=true;
+            }
+            total=total.plus(one);
+        }
+        Some(total)
+    }
+}
+
+pub(super) fn usable(brain:&AssistBrain,obs:&Observation<'_>,u:&Unit)->bool{
+    u.controllable()&&!obs.owned_by_hand(u.entity_id)&&u.health_permille>=550&&!u.in_service()
+        &&!brain.census.factory_handoffs.contains_key(&u.entity_id)&&!obs.out_of_ammo(u.entity_id)
+}
+
+pub(super) fn quote(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,target:EnemyEntity,
+    units:&[Unit],field:&Field,allowed:impl Fn(&Unit)->bool)->Quote{
+    let mut roster:Vec<_>=units.iter().filter(|u|usable(brain,obs,u)).collect();
+    roster.sort_by_key(|u|(cell_distance(u.cell,target.cell),u.entity_id));
+    let mut rows=Vec::new();
+    for u in roster.into_iter().take(LIMIT){
+        let id=u.entity_id;
+        let current=field.pressure(rules,obs,id,u.cell);
+        let health=obs.health(id).unwrap_or(0).max(0) as u64*1000;
+        let cost=obs.object_type(rules,u.type_id).map_or(0,|t|obs.cost_of(rules,t).max(0) as u64);
+        let ready=obs.engage(rules,id,target.entity_id)==Engage::Ready;
+        let can=obs.can_contribute_attack(rules,id,target.entity_id);
+        let model=if can{obs.fire_estimate(rules,id,target.entity_id)}else{Default::default()};
+        let selected=if can{obs.selected_direct_fire(rules,id,target.entity_id)}else{None};
+        let outgoing=if let Some(f)=selected{Fire{volley:f.volley_milli,per90:f.output90_milli,unknown:false}}
+            else if model.uncertain{Fire{unknown:true,..Fire::default()}}else{fire(model)};
+        let reach=selected.map_or_else(||tactics::actual_threat_reach(rules,obs,id,target.entity_id),|f|f.range_cells()).max(1);
+        let post=if ready{u.cell}else{safety::approach_post(u.cell,target.cell,reach)};
+        let distance=cell_distance(u.cell,post).max(0) as u32;
+        let entry=if allowed(u)&&can&&(ready||obs.is_ground_walkable(post.0,post.1)&&orders::reachable(rules,obs,id,post)){
+            (if ready{current}else{field.pressure(rules,obs,id,post)}).map(|pressure|
+                Entry{pressure,approach:if ready{0}else{u64::from(distance).saturating_mul(8).clamp(15,60)},distance})
+        }else{None};
+        rows.push(Actor{id,health,replacement:cost,ready,outgoing,entry,current});
+    }
+    let hp=obs.health(target.entity_id).unwrap_or(0).max(0) as u64*1000;
+    let recovery=brain.tasking.observed_recovery(target.entity_id,obs.tick());
+    region::assess(&rows,hp,recovery,POLICY)
+}
+
+/// A short, visible approach step around a known blocked or unquoted route.
+/// No full native Attack and no blind direct Move through fog.
+pub(super) fn staging_post(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,target:EnemyEntity,
+    visible:&[EnemyEntity],excluded:Option<Cell>)->Option<Cell>{
+    let from=u.cell;let base=cell_distance(from,target.cell);
+    if base<=2||obs.is_deployed(u.entity_id)||!obs.has_zone_grid(){return None;}
+    let ty=obs.object_type(rules,u.type_id)?;
+    let target_ty=obs.object_type(rules,target.type_id)?;
+    let connected=if target_ty.category==ObjectCategory::Building{
+        orders::building_perimeter_reachable(rules,obs,ty.movement_zone,from,target.entity_id)
+    }else{obs.can_reach(ty.movement_zone,from,target.cell)};
+    if !connected{return None;}
+    let offsets=[(0,0),(2,0),(-2,0),(0,2),(0,-2),(3,3),(-3,3),(-3,-3),(3,-3)];
+    [4i32,7,10].into_iter().flat_map(|d|{
+        let center=safety::approach_post(from,target.cell,base.saturating_sub(d).max(1));
+        offsets.into_iter().filter_map(move |(dx,dy)|Some((
+            u16::try_from(i32::from(center.0)+dx).ok()?,u16::try_from(i32::from(center.1)+dy).ok()?)))
+    }).filter(|&at|Some(at)!=excluded&&at!=from&&cell_distance(at,target.cell)<base
+        &&obs.is_cell_visible(at.0,at.1)&&obs.is_ground_walkable(at.0,at.1)
+        &&orders::reachable(rules,obs,u.entity_id,at)&&safety::safe_attack_leg(rules,obs,u,at,visible))
+        .min_by_key(|&at|(cell_distance(at,target.cell),cell_distance(from,at),at))
+}
+
+/// Conditional number of one compatible product for a useful exchange.
+/// Used only by L1 to size a demand, not to authorize a type or attack.
+pub(super) fn prospective_count(rules:&RuleSet,obs:&Observation<'_>,ty:&crate::rules::object_type::ObjectType,
+    from:Cell,target:EnemyEntity,fire:Fire,field:&Field,recovery:Option<u64>)
+    ->Option<(u32,u64)>{
+    use crate::rules::combat_capability::WeaponMatch;
+    if field.incomplete||fire.unknown||fire.per90==0{return None;}
+    let victim=obs.object_type(rules,target.type_id)?;
+    let air=victim.category==ObjectCategory::Aircraft||victim.balloon_hover
+        ||victim.jumpjet&&!obs.is_deployed(target.entity_id);
+    let reach=(0..ty.weapon_record_count()).filter_map(|slot|rules.weapon(ty.weapon_at(slot)?))
+        .filter_map(|w|match obs.cached_weapon_match(rules,w,victim,air){
+            WeaponMatch::Direct(f) if f.output90_milli==fire.per90&&f.volley_milli==fire.volley=>Some(f.range_cells()),
+            _=>None}).min()?.max(1);
+    let center=safety::approach_post(from,target.cell,reach);
+    let offsets=[(0,0),(1,0),(-1,0),(0,1),(0,-1),(2,2),(-2,2),(2,-2),(-2,-2)];
+    let hp=obs.health(target.entity_id)?.max(0) as u64*1000;
+    offsets.into_iter().filter_map(|(dx,dy)|{
+        let post=(u16::try_from(i32::from(center.0)+dx).ok()?,u16::try_from(i32::from(center.1)+dy).ok()?);
+        if !obs.is_cell_visible(post.0,post.1)||!obs.is_ground_walkable(post.0,post.1)
+            ||cell_distance(post,target.cell)>reach{return None;}
+        let contacts:Vec<_>=field.threats.iter().filter(|t|
+            cell_distance(t.contact.cell,post)<=t.broad.saturating_add(t.margin))
+            .map(|t|t.contact).take(129).collect();
+        if contacts.len()>128{return None;}
+        let pressure=super::combat_value::exposure(rules,obs,ty,post,&contacts);
+        region::required_count(hp,ty.strength.max(0) as u64*1000,fire,pressure,recovery,POLICY,16)
+    }).min()
+}

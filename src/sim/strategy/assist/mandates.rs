@@ -35,6 +35,7 @@ pub(super) struct State {
     producers:BTreeMap<(DecisionRef,Provider),u64>,
     maintenance:Option<MaintenanceGrant>,
     task_blocked:BTreeMap<Goal,u64>,
+    task_review_dirty:bool,
     selected_purchases:BTreeSet<(Goal,Provider)>,
     plans:BTreeMap<Goal,portfolio_adapter::Plan>,
     tail_hold:u64,
@@ -66,7 +67,10 @@ impl State {
         if !matches!(goal,Goal::Capture(_)|Goal::Contest(_)|Goal::SurveyAsset(_)|Goal::Attack(_)
             |Goal::Breach(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::BridgeRepair(_)|Goal::Garrison(_)){return false;}
         if self.task_blocked.len()>=32&&!self.task_blocked.contains_key(&goal){return false;}
-        self.task_blocked.entry(goal).or_insert(now.saturating_add(360));
+        if !self.task_blocked.contains_key(&goal){
+            self.task_blocked.insert(goal,now.saturating_add(360));
+            self.task_review_dirty=true;
+        }
         true
     }
     pub(super) fn request_review(&mut self,goal:Goal,request:decision::Review)->bool{
@@ -467,9 +471,9 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }else{false};
     let asset_satisfied=brain.director.l1.council.records().any(|r|match r.need.goal{
         Goal::Capture(id)|Goal::Contest(id)|Goal::SurveyAsset(id)=>obs.owns_object(id),_=>false});
-    if !new_asset&&!asset_satisfied&&!line_released&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
+    if !new_asset&&!asset_satisfied&&!line_released&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
         .is_some_and(|at|now>=at&&now-at<REVIEW_TICKS){return;}
-    brain.director.l1.last=Some(now);brain.director.l1.signal=Some(stamp);
+    brain.director.l1.last=Some(now);brain.director.l1.signal=Some(stamp);brain.director.l1.task_review_dirty=false;
     let complete:Vec<_>=brain.director.l1.council.records().filter_map(|r|{
         let id=match r.need.goal{Goal::Capture(id)|Goal::Contest(id)|Goal::SurveyAsset(id)=>id,_=>return None};
         obs.owns_object(id).then_some(r.need.goal)
@@ -493,72 +497,102 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             raid=Some((d,e.entity_id));
         }
     }
-    // Existing committed target has priority over a nearest-target heuristic.
-    let committed=brain.director.l1.council.records().find_map(|r|match r.need.goal{
-        Goal::Attack(id) if r.decision.is_some()=>Some(id),_=>None}).filter(|&id|
-        obs.current_contact(rules,id).is_some_and(|c|!c.own&&obs.is_hostile(id))
-        &&visible.iter().find(|e|e.entity_id==id).is_some_and(|e|
-            !super::orders::active_capture_prize(brain,rules,obs,*e)));
+    // Keep an actual committed front until L3 reports a strategic exception.
+    // A bare past selection or a currently occupied prize is not commitment.
+    let region_field=super::regional_advantage::Field::read(rules,obs,visible);
+    let blocked_attack=|id|brain.director.l1.task_blocked.get(&Goal::Attack(id)).is_some_and(|&until|now<until);
+    let committed=brain.director.l1.council.records().find_map(|r|{
+        let Goal::Attack(id)=r.need.goal else{return None;};
+        if blocked_attack(id)||obs.owns_object(id)||visible.iter().find(|e|e.entity_id==id)
+            .is_some_and(|e|super::orders::active_capture_prize(brain,rules,obs,*e)){return None;}
+        let d=brain.director.l1.council.demand(now,r.need.goal)?;
+        brain.procurement.has_commitment(d,r.need.key,obs).then_some((id,r.need.threshold as usize))
+    });
     let local_offensive=if scope.forces&&!emergency&&!recovery{
-        // Economic pressure can be worthwhile before the old campaign
-        // declares an all-out push. Compare actual compatible actors and
-        // observed local opposition; a single tank is never this witness.
         let mut candidates:Vec<_>=visible.iter().copied().filter(|e|
-            !obs.visible_enemy_invulnerable(e.entity_id)
+            !blocked_attack(e.entity_id)&&!obs.visible_enemy_invulnerable(e.entity_id)
             &&!super::orders::active_capture_prize(brain,rules,obs,*e)
             &&obs.object_type(rules,e.type_id).is_some_and(|t|
                 t.category==ObjectCategory::Building&&(t.resource_destination||t.factory_type().is_some())
                 ||signals.field_without_builder&&super::orders::is_combat_unit(rules,t))).collect();
-        candidates.sort_by_key(|e|(base.map_or(i32::MAX,|at|cell_distance(at,e.cell)),e.entity_id));
-        candidates.into_iter().take(6).filter_map(|e|{
-            let fighters:Vec<_>=brain.census.units.iter().take(192).filter(|u|u.controllable()&&u.health_permille>=650
-                &&!u.in_service()&&!brain.census.factory_handoffs.contains_key(&u.entity_id)
+        candidates.sort_by_key(|e|(committed.is_none_or(|(id,_)|id!=e.entity_id),
+            base.map_or(i32::MAX,|at|cell_distance(at,e.cell)),e.entity_id));
+        let mut evaluated=Vec::new();
+        let mut best=None;
+        for e in candidates.into_iter().take(6){
+            let mut fighters:Vec<_>=brain.census.units.iter().take(192).filter(|u|
+                super::regional_advantage::usable(brain,obs,u)&&u.health_permille>=650
                 &&brain.tracked.tasks.get(u.entity_id).is_none()
-                &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat))
-                &&super::advance::ordinary::route_ok(brain,rules,obs,u,e)).take(16).collect();
-            let points=fighters.iter().fold(0i32,|n,u|n.saturating_add(u.points));
-            let opposition=brain.census.enemy_points(rules,obs,e.cell,14);
-            let count=fighters.len();
-            let advantage=points.saturating_sub(opposition.saturating_mul(3)/2);
-            let value=obs.object_type(rules,e.type_id).map_or(0,|ty|obs.cost_of(rules,ty).max(0));
-            (count>0&&advantage>0&&(count>=2||opposition==0)).then_some(
-                (advantage.saturating_add(value/4).saturating_add(if committed==Some(e.entity_id){advantage/8+1}else{0}),Reverse(base.map_or(i32::MAX,|at|cell_distance(at,e.cell))),Reverse(e.entity_id),count))
-        }).max().map(|(_,_,Reverse(id),n)|(id,n))
+                &&brain.tasking.goal(u.entity_id).is_none_or(|g|g==Goal::Attack(e.entity_id)||g==Goal::Muster||g==Goal::Reserve)
+                &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat)))
+                .copied().collect();
+            fighters.sort_by_key(|u|(cell_distance(u.cell,e.cell),u.entity_id));fighters.truncate(16);
+            let q=super::regional_advantage::quote(brain,rules,obs,e,&fighters,&region_field,|u|
+                super::advance::ordinary::route_ok(brain,rules,obs,u,e));
+            let value=obs.object_type(rules,e.type_id).map_or(0,|ty|obs.cost_of(rules,ty).max(0) as u64);
+            let strategic=obs.object_type(rules,e.type_id).map_or(0,|ty|
+                if ty.resource_destination{value/2}else if ty.factory_type().is_some(){value/4}else{0});
+            let score=vera20k_skylyn_core::knowledge::region::opportunity(&q,value,strategic);
+            evaluated.push(serde_json::json!({"target":e.entity_id,"verdict":format!("{:?}",q.verdict),
+                "eligible":q.admitted,"rate":q.modeled_rate,"repair":q.repair_rate,
+                "ticks":q.useful_ticks,"risk_value":q.value_at_risk,"score":score}));
+            if let Some(score)=score{
+                // Candidate set contains only physically existing stock;
+                // L1 can still choose to build a different force below.
+                let score=score.saturating_add(if committed.is_some_and(|(id,_)|id==e.entity_id){score/8+1}else{0});
+                // Return the actual qualified count; do not round up to a
+                // scripted four-unit increment.
+                let option=(score,Reverse(e.entity_id),q.admitted);
+                if best.is_none_or(|old|option>old){best=Some(option);}
+            }
+        }
+        let best=best.map(|(_,Reverse(id),n)|(id,n));
+        log::info!("auto play: ap043_offensive_review {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"options":evaluated,"selected":committed.or(best),"committed":committed}));
+        // Once a front has actual stock/paid work, maintain the obligation
+        // until L3 reports a bounded failure or an urgent L1 policy changes.
+        committed.or(best)
     }else{None};
-    // A seen economic target can justify acquiring a force, even if no
-    // current cohort is strong enough. Size is quoted from observed regional
-    // opposition and actual rule-compatible prospective products. L3 still
-    // independently requires assembly and a viable regional exchange.
+    // Quote a hypothetical useful exchange against the observed target,
+    // rather than divide nominal opposing hit-points by nominal unit value.
+    // This is not ready stock; normal research and native production gates
+    // still apply to every actual acquisition.
     let preparation=if local_offensive.is_none()&&scope.forces&&scope.production&&!emergency&&!recovery
         &&!signals.field_without_builder&&(signals.alternate_income||signals.refineries>0&&signals.harvesters>0){
-        let mut choices:Vec<_>=visible.iter().filter(|e|
-            !obs.visible_enemy_invulnerable(e.entity_id)&&obs.is_hostile(e.entity_id)
-            &&!super::orders::active_capture_prize(brain,rules,obs,**e)
+        let mut choices:Vec<_>=visible.iter().copied().filter(|e|
+            !blocked_attack(e.entity_id)&&!obs.visible_enemy_invulnerable(e.entity_id)&&obs.is_hostile(e.entity_id)
+            &&!super::orders::active_capture_prize(brain,rules,obs,*e)
             &&obs.object_type(rules,e.type_id).is_some_and(|t|t.category==ObjectCategory::Building
                 &&(t.resource_destination||t.factory_type().is_some()))).collect();
-        choices.sort_by_key(|e|(brain.census.enemy_points(rules,obs,e.cell,14),
-            base.map_or(i32::MAX,|at|cell_distance(at,e.cell)),e.entity_id));
-        let mut query=Query::new(obs,rules,QueryBudget::new(128));
-        choices.into_iter().take(3).find_map(|e|{
-            let mut types:Vec<_>=catalog.iter().filter(|r|fits(rules,r.ty,r.traits,C::LineCombat)).collect();
-            types.sort_by_key(|r|(r.price,r.key));
-            let mut strength:Vec<_>=types.into_iter().take(10).filter_map(|r|{
-                let fire=query.prospective_fire_for(r.key,e.entity_id).value?;
-                (!fire.unknown&&fire.per90>0).then_some(super::census::fight_points(r.ty,1000).max(1))
-            }).collect();
-            strength.sort_unstable();
-            let typical=*strength.get(strength.len()/2)?;
-            let opposition=brain.census.enemy_points(rules,obs,e.cell,14).max(0);
-            let wanted=(opposition.saturating_mul(3)/2).saturating_add(typical)
-                /typical+1;
-            (wanted<=16).then_some((e.entity_id,wanted.max(2) as usize))
-        })
+        choices.sort_by_key(|e|(base.map_or(i32::MAX,|at|cell_distance(at,e.cell)),e.entity_id));
+        let mut query=Query::new(obs,rules,QueryBudget::new(256));
+        let mut best=None;
+        if let Some(from)=base{
+            for e in choices.into_iter().take(4){
+                let mut types:Vec<_>=catalog.iter().filter(|r|fits(rules,r.ty,r.traits,C::LineCombat)).collect();
+                types.sort_by_key(|r|(r.price,r.key));
+                let value=obs.object_type(rules,e.type_id).map_or(0,|ty|obs.cost_of(rules,ty).max(100) as u64);
+                for r in types.into_iter().take(10){
+                    let Some(fire)=query.prospective_fire_for(r.key,e.entity_id).value else{continue;};
+                    let Some((n,ticks))=super::regional_advantage::prospective_count(rules,obs,r.ty,from,e,fire,&region_field,
+                        brain.tasking.observed_recovery(e.entity_id,now))else{continue;};
+                    let n=n.max(2);
+                    let cost=r.price.saturating_mul(u64::from(n));
+                    let distance=cell_distance(from,e.cell).max(0) as u64;
+                    let score=value.saturating_mul(1024)/(cost/4+ticks+distance*8).max(1);
+                    let option=(score,Reverse(e.entity_id),n as usize);
+                    if best.is_none_or(|old|option>old){best=Some(option);}
+                }
+            }
+        }
+        best.map(|(_,Reverse(id),n)|(id,n))
     }else{None};
     let offensive=local_offensive.or(preparation).map(|(id,_)|id);
     let economy_stable=signals.yards>0&&(signals.alternate_income||(signals.refineries>0&&signals.harvesters>0))
         &&!brain.director.recovering_income()&&!emergency;
     let breach=if scope.forces&&economy_stable {
-        brain.tasking.stalemate(now).filter(|&id|obs.intelligence_contact(rules,id))
+        brain.tasking.stalemate(now).filter(|&id|obs.intelligence_contact(rules,id)
+            &&brain.director.l1.task_blocked.get(&Goal::Breach(id)).is_none_or(|&until|now>=until))
             .or_else(||super::advance::ordinary::strategic_stalemate(&brain.ordinary,rules,obs))
             .or_else(||brain.campaign.preparation().map(|p|p.target).filter(|&id|obs.intelligence_contact(rules,id)))
             .or_else(||super::siege_counter::local_obstruction(brain,rules,obs).map(|(e,_)|e.entity_id))
@@ -668,7 +702,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let mut support_steps=Vec::new();
     let funds=u64::try_from(free.max(0)).unwrap_or(0);
     for need in goals{
-        let p=if let Goal::Intercept(id)=need.goal{
+        let mut p=if let Goal::Intercept(id)=need.goal{
             Proposal{need,stock_hint:count(super::advantage::raid_stock_for(brain,rules,obs,id)),products:Vec::new()}
         }else if matches!(need.goal,Goal::Raid(_)){
             // Parasite is a specialist capability with no direct-fire DPS.
@@ -695,6 +729,21 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 products(rules,obs,need,facts.opening,&catalog,primary.map(|t|t.1),air.map(|t|t.1),defender)}
                 else{Vec::new()}}
         };
+        // If additional stock is requested for an Attack, each product must
+        // independently support the contextual intended cohort size. A cheap
+        // weak gun cannot inherit the count estimated for a different weapon.
+        if let Goal::Attack(id)=need.goal{
+            if p.stock_hint<need.threshold&&scope.production&&need.max_new>0{
+                let mut query=Query::new(obs,rules,QueryBudget::new(128));
+                p.products.retain(|product|{
+                    let Some((from,e))=base.zip(visible.iter().find(|e|e.entity_id==id).copied())else{return false;};
+                    let Some(ty)=super::supply::exact_type(rules,obs,product.key)else{return false;};
+                    let Some(fire)=query.prospective_fire_for(product.key,id).value else{return false;};
+                    super::regional_advantage::prospective_count(rules,obs,ty,from,e,fire,&region_field,
+                        brain.tasking.observed_recovery(id,now)).is_some_and(|(n,_)|n<=need.threshold)
+                });
+            }
+        }
         if scope.production {
             if let Some(tech)=support(rules,obs,&p,funds){support_steps.push(tech);}
         }

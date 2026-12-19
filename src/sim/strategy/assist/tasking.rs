@@ -5,7 +5,9 @@ use std::collections::{BTreeMap,BTreeSet};
 use crate::{rules::ruleset::RuleSet,sim::{control::{Goal,brain::{Outbox,ProposalOwner},
     observation::{EnemyEntity,Engage,Observation}},intern::InternedId}};
 use vera20k_skylyn_core::{assignment::{Action,Book,Change,Cohort,Local,Method,Phase,PressureWatch,Receipt,Request,Spec},
-    autonomy::{Risk,Step},contracts::{DemandRef,EndReason,TaskId},decision::{Capability,Goal as Strategic}};
+    autonomy::{Risk,Step},contracts::{DemandRef,EndReason,TaskId},decision::{Capability,Goal as Strategic},
+    execution::{ApproachWatch,FrontEvidence,FrontMethod,FrontPolicy,FrontWatch,Motion,Progress},
+    knowledge::region::{HealthTrend,Verdict}};
 use super::{AssistBrain,advance::cell_distance,census::{Slot,Unit},orders,safety,
     tasks::{JobEnd,JobKind},tracked::TrackedKind};
 type Cell=(u16,u16);
@@ -30,6 +32,13 @@ pub(super) struct State{
     moves:BTreeMap<u64,vera20k_skylyn_core::execution::Motion>,
     recovery:BTreeMap<u64,vera20k_skylyn_core::execution::Recovery>,
     excluded_post:BTreeMap<u64,Cell>,
+    fronts:BTreeMap<DemandRef,FrontWatch>,
+    front_moves:BTreeMap<u64,Motion>,
+    front_excluded:BTreeMap<u64,Cell>,
+    trends:BTreeMap<u64,HealthTrend>,
+    front_veto:BTreeMap<(u64,u64),(TaskId,u64)>,
+    approaches:BTreeMap<u64,ApproachWatch>,
+    approach_retry:BTreeMap<(u64,u64),(TaskId,u64)>,
 }
 impl State{
     pub(super) fn matches(&self,actor:u64,goal:Strategic)->bool{
@@ -42,6 +51,9 @@ impl State{
         self.book.get(actor).map(|d|d.spec.goal)
     }
     pub(super) fn owns(&self,actor:u64)->bool{self.book.get(actor).is_some()}
+    pub(super) fn observed_recovery(&self,target:u64,now:u64)->Option<u64>{
+        self.trends.get(&target).and_then(|t|t.recovery90(now))
+    }
     pub(super) fn stalemate(&self,now:u64)->Option<u64>{
         self.stalemate.filter(|&(_,until)|now<until).map(|(target,_)|target)
     }
@@ -73,6 +85,7 @@ impl State{
         if let Some(c)=self.book.retire(actor,reason){self.trace_change(now,c);}
         self.planned.remove(&actor);self.pending.remove(&actor);self.returning.remove(&actor);
         self.moves.remove(&actor);self.recovery.remove(&actor);self.excluded_post.remove(&actor);
+        self.front_moves.remove(&actor);self.front_excluded.remove(&actor);self.approaches.remove(&actor);
     }
     pub(super) fn scope_changed(&mut self,now:u64){
         for c in self.book.sync(now,[],false){self.trace_change(now,c);}
@@ -80,6 +93,7 @@ impl State{
         self.pressure.clear();self.fire_samples.clear();self.stalemate=None;self.ineffective.clear();
         self.returning.clear();self.notified.clear();self.coordinated=false;
         self.moves.clear();self.recovery.clear();self.excluded_post.clear();
+        self.fronts.clear();self.front_moves.clear();self.front_excluded.clear();self.trends.clear();self.front_veto.clear();self.approaches.clear();self.approach_retry.clear();
     }
     pub(super) fn receipts(&mut self,now:u64,rows:&[(u64,Goal)],kind:Receipt){
         for &(actor,goal) in rows{
@@ -93,7 +107,7 @@ impl State{
             }
         }
     }
-    pub(super) fn outcome(&mut self,now:u64,end:JobEnd)->Option<(Strategic,DemandRef)>{
+    pub(super) fn outcome(&mut self,now:u64,end:JobEnd)->Option<(Strategic,vera20k_skylyn_core::demand::StockLease)>{
         let id=end.job.duty?;
         if let Some(d)=self.book.get(end.actor).filter(|d|d.id==id){
             let continuation=d.continuation(now,end.reason,true,Some(d.spec.lease.demand));
@@ -115,7 +129,7 @@ impl State{
                 end.actor,id.0,end.job.id.0,end.reason);
             if matches!(end.reason,EndReason::NoProgress|EndReason::RefusalsExhausted|EndReason::SafetyBlocked){
                 if let Some(d)=self.book.get(end.actor).filter(|d|d.phase==Phase::AwaitReview){
-                    if self.notified.insert(id){return Some((d.spec.goal,d.spec.lease.demand));}
+                    if self.notified.insert(id){return Some((d.spec.goal,d.spec.lease));}
                 }
             }
         }
@@ -170,6 +184,7 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
             if !inherited.released().is_empty(){
                 log::info!("auto play: ap034_cohort_transfer tick={now} from={old:?} to={next:?} members={}",inherited.released().len());
                 state.groups.insert(next,inherited);
+                if let Some(watch)=state.fronts.get(&old).copied(){state.fronts.insert(next,watch);}
             }
         }
     }
@@ -180,6 +195,7 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
                 let actor=spec.lease.actor;
                 state.pending.remove(&actor);state.notified.remove(&id);
                 state.moves.remove(&actor);state.recovery.remove(&actor);state.excluded_post.remove(&actor);
+                state.front_moves.remove(&actor);state.front_excluded.remove(&actor);state.approaches.remove(&actor);
                 brain.tracked.tasks.clear_duty_context(actor);
                 if continuation.contains_key(&actor){
                     // Only the new exact duty may admit a new request. The
@@ -222,6 +238,11 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
     }
     let current:BTreeSet<_>=state.book.iter().map(|d|d.spec.lease.demand).collect();
     state.groups.retain(|d,_|current.contains(d));
+    state.fronts.retain(|d,_|current.contains(d));
+    state.trends.retain(|&target,t|obs.visible_enemy_contains(target)&&now.saturating_sub(t.last)<=45);
+    let book=&state.book;
+    state.front_veto.retain(|&(actor,_),(task,until)|now<*until&&book.get(actor).is_some_and(|d|d.id==*task));
+    state.approach_retry.retain(|&(actor,_),(task,until)|now<*until&&book.get(actor).is_some_and(|d|d.id==*task));
     state.fire_samples.retain(|(d,actor,target),_|current.contains(d)&&obs.owns_object(*actor)
         &&obs.attack_target(*actor)==Some(*target)&&obs.visible_enemy_contains(*target));
     let observed:BTreeSet<_>=state.fire_samples.keys().map(|(d,_,target)|(*d,*target)).collect();
@@ -320,7 +341,7 @@ fn blocked(brain:&mut AssistBrain,now:u64,actor:u64,reason:EndReason){
     let Some((id,spec))=brain.tasking.book.get(actor).map(|d|(d.id,d.spec))else{return;};
     if !brain.tasking.notified.insert(id){return;}
     brain.tasking.book.outcome(now,actor,id,reason);
-    let reported=brain.director.l1.report_task_blocked(now,spec.goal,spec.lease.demand);
+    let reported=super::procurement::review_task(brain,now,spec.goal,spec.lease);
     log::info!("auto play: ap033_task_review tick={now} actor={actor} task={} goal={:?} reason={reason:?} l1={reported}",id.0,spec.goal);
 }
 /// Recover a temporary method failure without rewriting the economic
@@ -590,6 +611,7 @@ fn pressure(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,spec:Spec
     let now=obs.tick();
     let Some(hp)=obs.health(target.entity_id)else{return false;};
     if hp<=0{return false;}
+    sample_trend(brain,now,target.entity_id,hp);
     let mut cycles=0u32;let mut ready=0;
     for u in units{
         let id=u.entity_id;
@@ -626,7 +648,132 @@ fn pressure(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,spec:Spec
     false
 }
 
-fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,spec:Spec,units:&[Unit],visible:&[EnemyEntity]){
+fn sample_trend(brain:&mut AssistBrain,now:u64,target:u64,hp:i32){
+    if hp<=0{return;}
+    let hp=hp as u64*1000;
+    if brain.tasking.trends.len()>=128&&!brain.tasking.trends.contains_key(&target){return;}
+    brain.tasking.trends.entry(target).or_insert_with(||HealthTrend::new(now,hp)).observe(now,hp);
+}
+
+/// Progress belongs to the exact duty's real position, not to a repeated
+/// native Move. A stalled post is excluded from the next local attempt.
+fn front_progress(brain:&mut AssistBrain,obs:&Observation<'_>,units:&[Unit])->bool{
+    let now=obs.tick();let mut progressed=false;
+    for u in units{
+        let id=u.entity_id;
+        let Some(mut motion)=brain.tasking.front_moves.remove(&id)else{continue;};
+        if !brain.tasking.book.get(id).is_some_and(|d|d.id==motion.task){continue;}
+        let paused=u.in_service()||brain.tracked.held(now,id);
+        match motion.observe(now,u.cell,paused){
+            Progress::Reached=>{progressed=true;brain.tasking.front_excluded.remove(&id);},
+            Progress::Moving=>{progressed=true;brain.tasking.front_moves.insert(id,motion);},
+            Progress::Waiting=>{brain.tasking.front_moves.insert(id,motion);},
+            Progress::Stalled=>{
+                brain.tasking.front_excluded.insert(id,motion.waypoint);
+                brain.tracked.void(id,TrackedKind::Move);
+                log::info!("auto play: ap043_stage_stall tick={now} actor={id} task={} waypoint={:?}",motion.task.0,motion.waypoint);
+            }
+        }
+    }
+    progressed
+}
+
+/// An already matching native remote attack has to close distance. Do not
+/// continually issue the same unproductive approach because its quote is good.
+fn observe_approaches(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,units:&[Unit],target:EnemyEntity)->bool{
+    let now=obs.tick();let mut progressed=false;
+    for u in units{
+        let id=u.entity_id;
+        let Some(task)=brain.tasking.book.get(id).map(|d|d.id)else{continue;};
+        if obs.attack_target(id)!=Some(target.entity_id)||local_fire(rules,obs,id,target.entity_id){
+            brain.tasking.approaches.remove(&id);continue;
+        }
+        let d=cell_distance(u.cell,target.cell).max(0) as u32;
+        let watch=brain.tasking.approaches.entry(id).or_insert_with(||ApproachWatch::new(task,target.entity_id,now,u.cell,d));
+        if watch.task!=task||watch.target!=target.entity_id{
+            *watch=ApproachWatch::new(task,target.entity_id,now,u.cell,d);
+        }
+        match watch.observe(now,u.cell,d,false,u.in_service()||brain.tracked.held(now,id)){
+            Progress::Moving=>{progressed=true;}
+            Progress::Stalled=>{
+                brain.tasking.approaches.remove(&id);
+                brain.tasking.approach_retry.insert((id,target.entity_id),(task,now.saturating_add(120)));
+                log::info!("auto play: ap043_approach_stall tick={now} actor={id} target={} task={} distance={d}",target.entity_id,task.0);
+            }
+            _=>{},
+        }
+    }
+    progressed
+}
+
+fn cancel_front_attack(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,u:&Unit){
+    let id=u.entity_id;
+    if obs.attack_target(id).is_none()&&obs.destination(id).is_none(){return;}
+    brain.tracked.forget_primary(id);
+    let _=propose(brain,rules,obs,out,id,TrackedKind::Guard,None,None,Goal::Stop,
+        step(Action::Stop,Local::Shelter,Method::Safety));
+}
+
+/// Maintain the original duty while changing only its execution method.
+fn hold_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,u:&Unit,
+    anchor:Cell,visible:&[EnemyEntity],excluded:Option<u64>,danger:bool){
+    if danger||!safety::safe_attack_leg(rules,obs,u,u.cell,visible){
+        shelter(brain,rules,obs,out,u,visible,true);return;
+    }
+    if let Some(e)=best_local_fire(brain,rules,obs,u,visible.iter().copied()
+        .filter(|e|Some(e.entity_id)!=excluded),None,false){
+        if obs.attack_target(u.entity_id)!=Some(e.entity_id){
+            let _=propose(brain,rules,obs,out,u.entity_id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
+                Goal::Attack{target:e.entity_id},step(Action::Attack,Local::LocalFire,Method::Local));
+        }
+        return;
+    }
+    // A standing remote or ineffectual local order otherwise survives a
+    // decision to hold. Move back if possible, or explicitly cancel it.
+    if cell_distance(u.cell,anchor)>5{
+        if let Some(at)=safe_post(brain,rules,obs,u,anchor,visible){
+            if obs.destination(u.entity_id)==Some(at){return;}
+            if propose(brain,rules,obs,out,u.entity_id,TrackedKind::Move,None,Some(at),
+                Goal::Move{cell:at},step(Action::Move,Local::Rally,Method::Local)){return;}
+        }
+    }
+    cancel_front_attack(brain,rules,obs,out,u);
+}
+
+fn stage_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,u:&Unit,
+    local:Local,target:EnemyEntity,anchor:Cell,visible:&[EnemyEntity])->bool{
+    use vera20k_skylyn_core::knowledge::time::TickRange;
+    let id=u.entity_id;let now=obs.tick();
+    let Some(task)=brain.tasking.book.get(id).map(|d|d.id)else{return false;};
+    let prior=brain.tasking.front_moves.get(&id).copied().filter(|m|m.task==task);
+    let post=prior.map(|m|m.waypoint).filter(|&at|safety::safe_attack_leg(rules,obs,u,at,visible)
+        &&cell_distance(at,anchor)<=12).or_else(||
+        safe_post(brain,rules,obs,u,anchor,visible).filter(|&at|
+            Some(at)!=brain.tasking.front_excluded.get(&id).copied()
+                &&cell_distance(at,target.cell)<cell_distance(u.cell,target.cell)
+                &&cell_distance(at,anchor)<=5));
+    let Some(post)=post else{brain.tasking.front_moves.remove(&id);return false;};
+    if obs.destination(id)==Some(post)&&prior.is_some_and(|m|m.waypoint==post){return true;}
+    if post==u.cell{return true;}
+    if propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(post),
+        Goal::Move{cell:post},step(Action::Move,local,Method::Local)){
+        // Resubmission of the same post keeps the original motion clock.
+        if prior.is_none_or(|m|m.waypoint!=post){
+            let d=cell_distance(u.cell,post).max(1) as u64;
+            if let Some(time)=TickRange::new(d*4,d*24){
+                brain.tasking.front_moves.insert(id,Motion::new(task,now,u.cell,post,time));
+            }
+        }
+        log::info!("auto play: ap043_stage_step tick={now} actor={id} task={} target={} waypoint={post:?}",task.0,target.entity_id);
+        return true;
+    }
+    false
+}
+
+const FRONT_POLICY:FrontPolicy=FrontPolicy{confirmation:30,idle_limit:180,recovery_limit:600,lost_limit:120};
+
+fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,spec:Spec,units:&[Unit],visible:&[EnemyEntity],
+    region_field:&super::regional_advantage::Field){
     let now=obs.tick();let Some(local)=spec.objective()else{return;};
     // Choose a reachable common assembly region, not a global home tile
     // on another island. A released front supplies the reinforcement anchor.
@@ -634,17 +781,23 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
     let front=previous.filter(|c|!c.released().is_empty());
     let usable=|u:&Unit|u.health_permille>=550&&!u.in_service()
         &&!brain.census.factory_handoffs.contains_key(&u.entity_id);
-    let candidates=units.iter().filter(|u|usable(u))
-        .filter(|u|front.is_none_or(|c|c.released().contains(&u.entity_id)))
-        .map(|u|u.cell).chain((front.is_none()).then(||home(brain)).flatten());
-    let anchor=candidates.take(24).filter(|&at|obs.is_ground_walkable(at.0,at.1))
+    let candidates=home(brain).into_iter().chain(units.iter().filter(|u|usable(u))
+        .filter(|u|front.is_none_or(|c|c.released().contains(&u.entity_id))).map(|u|u.cell));
+    let anchor=candidates.take(16).filter(|&at|obs.is_ground_walkable(at.0,at.1))
         .max_by_key(|&at|{
             let reachable=units.iter().filter(|u|usable(u)
                 &&orders::reachable(rules,obs,u.entity_id,at)).count();
+            // Prefer destinations that have actual safe approaches, rather
+            // than rallying the reinforcements into the enemy's gun position.
+            let safe=units.iter().filter(|u|usable(u)).take(8).filter(|u|
+                orders::reachable(rules,obs,u.entity_id,at)&&safety::safe_attack_leg(rules,obs,u,at,visible)).count();
             let near=units.iter().filter(|u|usable(u)&&cell_distance(u.cell,at)<=8).count();
-            (reachable,near,std::cmp::Reverse(at))
+            (safe,reachable,near,std::cmp::Reverse(at))
         });
-    let Some(anchor)=anchor else{return;};
+    let Some(anchor)=anchor else{
+        for u in units{shelter(brain,rules,obs,out,u,visible,true);}
+        return;
+    };
     let members:BTreeSet<_>=units.iter().map(|u|u.entity_id).collect();
     let assembled:BTreeSet<_>=units.iter().filter(|u|cell_distance(u.cell,anchor)<=8
         &&!brain.census.factory_handoffs.contains_key(&u.entity_id)
@@ -668,6 +821,9 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
     };
     if matches!(local,Local::Assault(_))&&target.is_some_and(|e|pressure(brain,rules,obs,spec,e,units)){
         for u in units{
+            if let (Some(e),Some(task))=(target,brain.tasking.book.get(u.entity_id).map(|d|d.id)){
+                brain.tasking.front_veto.insert((u.entity_id,e.entity_id),(task,now.saturating_add(300)));
+            }
             blocked(brain,now,u.entity_id,EndReason::NoProgress);
             shelter(brain,rules,obs,out,u,visible,true);
         }
@@ -675,20 +831,108 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
     }
     // A real home threat may be answered immediately. Otherwise no long
     // attack until the authorized cohort is physically gathered.
-    let remote:BTreeSet<_>=target.map(|e|units.iter().filter(|u|
-        released.contains(&u.entity_id)&&u.health_permille>=550&&!u.in_service()&&!brain.census.factory_handoffs.contains_key(&u.entity_id)
-        &&attack_ok(brain,rules,obs,u,e)&&!local_fire(rules,obs,u.entity_id,e.entity_id))
-        .map(|u|u.entity_id).collect()).unwrap_or_default();
-    // Compare the released, healthy cohort with actually observed local
-    // opposition before launching a remote front; isolated in-range safe
-    // fire is still permitted, and siege has its separate screen requirement.
-    let remote_advantage=target.is_none_or(|e|{
-        let points=units.iter().filter(|u|released.contains(&u.entity_id)&&u.health_permille>=550&&!u.in_service()
-                &&!brain.census.factory_handoffs.contains_key(&u.entity_id))
-            .filter(|u|attack_ok(brain,rules,obs,u,e)).fold(0i32,|n,u|n.saturating_add(u.points));
-        let opposition=brain.census.enemy_points(rules,obs,e.cell,14);
-        opposition==0||points>opposition.saturating_mul(3)/2||matches!(spec.goal,Strategic::Breach(_))
+    let advancing_progress=target.is_some_and(|e|observe_approaches(brain,rules,obs,units,e));
+    let route_qualified:BTreeSet<_>=target.map(|e|units.iter().filter(|u|
+        released.contains(&u.entity_id)&&super::regional_advantage::usable(brain,obs,u)
+        &&attack_ok(brain,rules,obs,u,e)&&brain.tasking.approach_retry.get(&(u.entity_id,e.entity_id))
+            .is_none_or(|&(_,until)|now>=until)&&brain.tasking.ineffective.get(&(u.entity_id,e.entity_id))
+            .is_none_or(|&until|now>=until)).map(|u|u.entity_id).collect()).unwrap_or_default();
+    let remote:BTreeSet<_>=target.map(|e|route_qualified.iter().copied().filter(|&id|
+        !local_fire(rules,obs,id,e.entity_id)).collect()).unwrap_or_default();
+    let real_progress=front_progress(brain,obs,units)||advancing_progress;
+    if let Some(e)=target{
+        if let Some(hp)=obs.health(e.entity_id){sample_trend(brain,now,e.entity_id,hp);}
+    }
+    let quote=target.filter(|_|!released.is_empty()).map(|e|{
+        let cohort:Vec<_>=units.iter().copied().filter(|u|released.contains(&u.entity_id)).collect();
+        super::regional_advantage::quote(brain,rules,obs,e,&cohort,region_field,|u|route_qualified.contains(&u.entity_id))
     });
+    let coherent=quote.as_ref().is_some_and(|q|spec.threshold==1||units.iter().any(|u|
+        q.eligible(u.entity_id)&&units.iter().any(|v|v.entity_id!=u.entity_id
+            &&q.eligible(v.entity_id)&&cell_distance(u.cell,v.cell)<=10)));
+    let evidence=quote.as_ref().map(|q|match q.verdict{
+        Verdict::Favorable if coherent=>FrontEvidence::Viable,
+        Verdict::Favorable=>FrontEvidence::Uncertain,
+        Verdict::Overexposed=>FrontEvidence::Risky,
+        Verdict::NoNetEffect=>FrontEvidence::NoEffect,
+        Verdict::TooSlow=>FrontEvidence::Uncertain,
+        Verdict::Uncertain|Verdict::NoRoute=>FrontEvidence::Uncertain,
+    }).or_else(||if target.is_none()&&(match local{
+        Local::Assault(_)=>true,
+        Local::Contest(prize)=>obs.observed_object_cell(prize).is_none(),
+        _=>false,
+    }){
+        Some(FrontEvidence::TargetLost)
+    }else{None});
+    let stage_anchor=if evidence==Some(FrontEvidence::Uncertain)&&quote.as_ref().is_some_and(|q|
+        matches!(q.verdict,Verdict::Uncertain|Verdict::NoRoute)){
+        target.and_then(|e|{
+            let mut leaders:Vec<_>=units.iter().filter(|u|released.contains(&u.entity_id)
+                &&super::regional_advantage::usable(brain,obs,u)
+                &&obs.can_contribute_attack(rules,u.entity_id,e.entity_id)).collect();
+            leaders.sort_by_key(|u|(cell_distance(u.cell,e.cell),u.entity_id));
+            leaders.into_iter().take(4).find_map(|u|{
+                brain.tasking.front_moves.get(&u.entity_id).map(|m|m.waypoint)
+                    .filter(|&at|safety::safe_attack_leg(rules,obs,u,at,visible))
+                    .or_else(||super::regional_advantage::staging_post(rules,obs,u,e,visible,
+                        brain.tasking.front_excluded.get(&u.entity_id).copied()))
+            })
+        })
+    }else{None};
+    let front_method=if let Some(evidence)=evidence{
+        let watch_target=target.map_or_else(||match local{Local::Assault(id)|Local::Contest(id)=>id,_=>0},|e|e.entity_id);
+        let watch=brain.tasking.fronts.entry(spec.lease.demand).or_insert_with(||FrontWatch::new(watch_target,now));
+        if watch.target!=watch_target{*watch=FrontWatch::new(watch_target,now);}
+        let target_progress=target.and_then(|e|obs.health(e.entity_id)).filter(|&hp|hp>0)
+            .is_some_and(|hp|watch.observe_hp(hp as u64*1000))
+            &&target.is_some_and(|e|units.iter().any(|u|obs.attack_target(u.entity_id)==Some(e.entity_id)
+                &&local_fire(rules,obs,u.entity_id,e.entity_id)));
+        let method=watch.observe(now,evidence,stage_anchor.is_some(),real_progress||target_progress,FRONT_POLICY);
+        if now%60==0||method==FrontMethod::Review{
+            log::info!("auto play: ap043_front {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"decision":spec.lease.demand.decision.id.0,
+                "revision":spec.lease.demand.decision.revision,"target":watch_target,"goal":format!("{:?}",spec.goal),
+                "evidence":format!("{evidence:?}"),"method":format!("{method:?}"),"released":released.len(),
+                "eligible":quote.as_ref().map(|q|q.admitted),"rate":quote.as_ref().map(|q|q.modeled_rate),
+                "recovery90":quote.as_ref().and_then(|q|q.repair_rate),"useful_ticks":quote.as_ref().and_then(|q|q.useful_ticks),
+                "exposed_value":quote.as_ref().map(|q|q.value_at_risk),"progress":real_progress,"target_progress":target_progress,
+                "stage":stage_anchor
+            }));
+        }
+        if method==FrontMethod::Review{
+            if evidence==FrontEvidence::NoEffect{
+                if let Some(e)=target{brain.tasking.stalemate=Some((e.entity_id,now.saturating_add(1800)));}
+            }
+            let reason=if evidence==FrontEvidence::TargetLost{EndReason::Unconfirmed}
+                else if evidence==FrontEvidence::Risky{EndReason::SafetyBlocked}else{EndReason::NoProgress};
+            for u in units{
+                if let (Some(e),Some(task))=(target,brain.tasking.book.get(u.entity_id).map(|d|d.id)){
+                    brain.tasking.front_veto.insert((u.entity_id,e.entity_id),(task,now.saturating_add(180)));
+                }
+                blocked(brain,now,u.entity_id,reason);
+                shelter(brain,rules,obs,out,u,visible,true);
+                brain.tasking.front_moves.remove(&u.entity_id);
+            }
+            return;
+        }
+        method
+    }else{FrontMethod::Hold};
+    if let Some(e)=target{
+        for u in units{
+            if let Some(task)=brain.tasking.book.get(u.entity_id).map(|d|d.id){
+                let no_effect=evidence==Some(FrontEvidence::NoEffect);
+                let danger=quote.as_ref().is_some_and(|q|q.danger(u.entity_id));
+                if no_effect||danger{
+                    brain.tasking.front_veto.insert((u.entity_id,e.entity_id),(task,now.saturating_add(30)));
+                }else{brain.tasking.front_veto.remove(&(u.entity_id,e.entity_id));}
+            }
+        }
+    }
+    let remote_advantage=front_method==FrontMethod::Advance;
+    // Only members individually qualified in the current quote may be
+    // included in a remote batch. No unconditional Breach bypass.
+    let remote:BTreeSet<_>=remote.into_iter().filter(|id|
+        quote.as_ref().is_some_and(|q|q.eligible(*id))).collect();
     let mut batch=BTreeSet::new();
     for u in units{
         let id=u.entity_id;
@@ -725,6 +969,28 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
             }else{rally(brain,rules,obs,out,u,anchor,visible);}
             continue;
         }
+        if matches!(local,Local::Assault(_)|Local::Contest(_))&&evidence.is_some(){
+            let danger=quote.as_ref().is_some_and(|q|q.danger(id));
+            let ready=target.is_some_and(|e|local_fire(rules,obs,id,e.entity_id));
+            let eligible=quote.as_ref().is_some_and(|q|q.eligible(id));
+            let no_effect=evidence==Some(FrontEvidence::NoEffect);
+            if danger||no_effect||!eligible||!remote_advantage&&!ready{
+                if !danger&&!no_effect&&front_method==FrontMethod::Stage&&released.contains(&id){
+                    if let (Some(e),Some(post))=(target,stage_anchor){
+                        let peer=units.iter().any(|v|v.entity_id!=id&&released.contains(&v.entity_id)
+                            &&cell_distance(u.cell,v.cell)<=10);
+                        if (peer||spec.threshold==1)&&stage_front(brain,rules,obs,out,u,local,e,post,visible){continue;}
+                    }
+                }
+                brain.tasking.front_moves.remove(&id);
+                let excluded=if no_effect||!eligible||danger{target.map(|e|e.entity_id)}else{None};
+                hold_front(brain,rules,obs,out,u,anchor,visible,excluded,danger);
+                continue;
+            }
+            // Switch back to native attack only after a positive region
+            // quote; its first move is no longer a staging method.
+            brain.tasking.front_moves.remove(&id);
+        }
         if let Some(e)=target{
             if brain.tasking.ineffective.get(&(id,e.entity_id)).is_some_and(|&until|now<until){
                 if let Some(contact)=best_local_fire(brain,rules,obs,u,visible.iter().copied().filter(|v|v.entity_id!=e.entity_id),None,false){
@@ -760,11 +1026,20 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
                 // count as actual members, not speculative queue commands.
                 let peer=units.iter().any(|v|v.entity_id!=id&&released.contains(&v.entity_id)
                     &&cell_distance(v.cell,u.cell)<=10&&(remote.contains(&v.entity_id)
-                        ||local_fire(rules,obs,v.entity_id,e.entity_id)));
+                        ||quote.as_ref().is_some_and(|q|q.eligible(v.entity_id))
+                            &&local_fire(rules,obs,v.entity_id,e.entity_id)));
                 if ready||remote_advantage&&(remote.len()>=2&&peer||spec.threshold==1){
                     if obs.attack_target(id)==Some(e.entity_id){if !ready{batch.insert(id);}continue;}
                     if propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
-                        Goal::Attack{target:e.entity_id},step(Action::Attack,local,Method::Native))&&!ready{batch.insert(id);}
+                        Goal::Attack{target:e.entity_id},step(Action::Attack,local,Method::Native))&&!ready{
+                        batch.insert(id);
+                        log::info!("auto play: ap043_advance_step {}",serde_json::json!({
+                            "tick":now,"house":obs.house().index(),"actor":id,"target":e.entity_id,
+                            "decision":spec.lease.demand.decision.id.0,"revision":spec.lease.demand.decision.revision,
+                            "method":format!("{front_method:?}"),"verdict":quote.as_ref().map(|q|format!("{:?}",q.verdict)),
+                            "eligible":quote.as_ref().is_some_and(|q|q.eligible(id)),"peer":peer,"threshold":spec.threshold,
+                            "goal":format!("{:?}",spec.goal)}));
+                    }
                 }else if !remote_advantage{
                     if let Some(contact)=best_local_fire(brain,rules,obs,u,visible.iter().copied(),Some(e.entity_id),false){
                         if obs.attack_target(id)!=Some(contact.entity_id){
@@ -803,12 +1078,7 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
                 }
             }
         }
-        // No route for any released actor is actionable blocked evidence,
-        // not authority to sacrifice a succession of replacements.
-        if !released.is_empty()&&remote.is_empty()&&!units.iter().any(|u|local_fire(rules,obs,u.entity_id,e.entity_id))
-            &&units.iter().all(|u|!attack_ok(brain,rules,obs,u,e)){
-            if let Some(id)=released.iter().next(){blocked(brain,now,*id,EndReason::SafetyBlocked);}
-        }
+
     }
 }
 
@@ -954,10 +1224,11 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,vis
             _=>{}, // native miner, scout, yard and safe reserve execution
         }
     }
+    let region_field=super::regional_advantage::Field::read(rules,obs,visible);
     for (_, (spec,units)) in groups{
         if let Strategic::Garrison(target)=spec.goal{garrison(brain,rules,obs,out,spec,&units,target,visible);}
         else if let Strategic::ScreenBreach(target)=spec.goal{screen_breach(brain,rules,obs,out,target,&units,visible);}
-        else{group(brain,rules,obs,out,spec,&units,visible);}
+        else{group(brain,rules,obs,out,spec,&units,visible,&region_field);}
     }
     let returning:Vec<_>=brain.tasking.returning.keys().copied().take(LIMIT).collect();
     for id in returning{
@@ -1053,6 +1324,8 @@ pub(super) fn filter(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         let actor=o.actor;
         if obs.owned_by_hand(actor)||!obs.owns_object(actor){return false;}
         if let Goal::Attack{target}=o.goal{
+            if state.front_veto.get(&(actor,target)).is_some_and(|&(task,until)|
+                now<until&&state.book.get(actor).is_some_and(|d|d.id==task)){return false;}
             if state.ineffective.get(&(actor,target)).is_some_and(|until|now<*until)
                 &&!obs.can_hurt(rules,target,actor){return false;}
         }

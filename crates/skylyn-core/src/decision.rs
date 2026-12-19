@@ -264,7 +264,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                 goals.push(need(Goal::Breach(target),C::Siege,Area::Target(target),
                     Purpose::ImmediateTask,3,2,95,Some(2700),true));
             }else if let Some(target)=f.offensive_target {
-                let n=if f.offensive_size<=2{f.offensive_size.max(1)}else{f.offensive_size.clamp(3,16).div_ceil(4)*4};
+                let n=f.offensive_size.clamp(1,16);
                 goals.push(need(Goal::Attack(target),C::LineCombat,Area::Target(target),
                     Purpose::ImmediateTask,n,3,90,Some(2700),true));
             }else if f.existing_line>0 {

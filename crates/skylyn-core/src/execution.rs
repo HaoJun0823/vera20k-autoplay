@@ -47,3 +47,145 @@ mod tests{
         r.retry();r.retry();assert!(r.exhausted(130));
     }
 }
+
+/// AP043: a front's method remains subordinate to the same exact mandate.
+/// Positive observations, not clock passage or a submitted Move, renew it.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum FrontEvidence{Viable,Uncertain,Risky,NoEffect,TargetLost}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum FrontMethod{Advance,Stage,Hold,Review}
+#[derive(Debug,Clone,Copy)]
+pub struct FrontPolicy{
+    pub confirmation:Tick,
+    pub idle_limit:Tick,
+    pub recovery_limit:Tick,
+    pub lost_limit:Tick,
+}
+#[derive(Debug,Clone,Copy)]
+pub struct FrontWatch{
+    pub target:u64,
+    since:Option<Tick>,
+    progress:Tick,
+    positive:Option<Tick>,
+    last:Tick,
+    lost_since:Option<Tick>,
+    best_hp:Option<u64>,
+}
+impl FrontWatch{
+    pub fn new(target:u64,now:Tick)->Self{
+        Self{target,since:None,progress:now,positive:None,last:now,lost_since:None,best_hp:None}
+    }
+    /// Net improvement against the previous low-water mark, not gross
+    /// damage followed by the same amount of recovery.
+    pub fn observe_hp(&mut self,hp:u64)->bool{
+        let Some(best)=self.best_hp else{self.best_hp=Some(hp);return false;};
+        if best.saturating_sub(hp)>=(best/20).max(1000){
+            self.best_hp=Some(hp);true
+        }else{false}
+    }
+    pub fn observe(&mut self,now:Tick,evidence:FrontEvidence,stage_available:bool,real_progress:bool,
+        policy:FrontPolicy)->FrontMethod{
+        if now<self.last{*self=Self::new(self.target,now);}
+        self.last=now;
+        if evidence==FrontEvidence::Viable{
+            if self.since.is_none(){return FrontMethod::Advance;}
+            let first=*self.positive.get_or_insert(now);
+            if now.saturating_sub(first)>=policy.confirmation{
+                self.since=None;self.positive=None;self.lost_since=None;
+                self.progress=now;return FrontMethod::Advance;
+            }
+            // A positive sample awaiting confirmation is evidence, but not a
+            // fresh command or a reset of the original blocked deadline.
+            return FrontMethod::Hold;
+        }
+        self.positive=None;
+        if self.since.is_none(){self.since=Some(now);self.progress=now;}
+        let start=self.since.unwrap_or(now);
+        if real_progress&&evidence==FrontEvidence::Uncertain{self.progress=now;}
+        if evidence==FrontEvidence::TargetLost{
+            let lost=*self.lost_since.get_or_insert(now);
+            if now.saturating_sub(lost)>=policy.lost_limit{return FrontMethod::Review;}
+        }else{self.lost_since=None;}
+        if now.saturating_sub(start)>=policy.recovery_limit||now.saturating_sub(self.progress)>=policy.idle_limit{
+            return FrontMethod::Review;
+        }
+        if evidence==FrontEvidence::Uncertain&&stage_available{FrontMethod::Stage}else{FrontMethod::Hold}
+    }
+}
+#[cfg(test)]
+mod front_tests{
+    use super::*;
+    fn policy()->FrontPolicy{FrontPolicy{confirmation:30,idle_limit:180,recovery_limit:600,lost_limit:120}}
+    #[test]
+    fn recovered_advantage_needs_separated_samples(){
+        let mut w=FrontWatch::new(2,0);let p=policy();
+        assert_eq!(w.observe(0,FrontEvidence::Viable,true,false,p),FrontMethod::Advance);
+        assert_eq!(w.observe(15,FrontEvidence::Risky,true,false,p),FrontMethod::Hold);
+        assert_eq!(w.observe(30,FrontEvidence::Viable,true,false,p),FrontMethod::Hold);
+        assert_eq!(w.observe(45,FrontEvidence::Viable,true,false,p),FrontMethod::Hold);
+        assert_eq!(w.observe(60,FrontEvidence::Viable,true,false,p),FrontMethod::Advance);
+    }
+    #[test]
+    fn staging_commands_cannot_permanently_defer_review(){
+        let mut w=FrontWatch::new(2,0);let p=policy();
+        assert_eq!(w.observe(0,FrontEvidence::Uncertain,true,false,p),FrontMethod::Stage);
+        assert_eq!(w.observe(170,FrontEvidence::Uncertain,true,false,p),FrontMethod::Stage);
+        assert_eq!(w.observe(180,FrontEvidence::Uncertain,true,false,p),FrontMethod::Review);
+    }
+    #[test]
+    fn actual_motion_renews_idle_window_but_not_whole_recovery(){
+        let mut w=FrontWatch::new(2,0);let p=policy();
+        for t in [0,150,300,450]{assert_eq!(w.observe(t,FrontEvidence::Uncertain,true,true,p),FrontMethod::Stage);}
+        assert_eq!(w.observe(600,FrontEvidence::Uncertain,true,true,p),FrontMethod::Review);
+    }
+    #[test]
+    fn recovered_hp_is_not_new_progress(){
+        let mut w=FrontWatch::new(2,0);
+        assert!(!w.observe_hp(100_000));
+        assert!(w.observe_hp(90_000));
+        assert!(!w.observe_hp(100_000));
+        assert!(!w.observe_hp(90_000));
+        assert!(w.observe_hp(80_000));
+    }
+    #[test]
+    fn lost_visibility_is_not_a_kill(){
+        let mut w=FrontWatch::new(2,0);let p=policy();
+        assert_eq!(w.observe(0,FrontEvidence::TargetLost,false,false,p),FrontMethod::Hold);
+        assert_eq!(w.observe(120,FrontEvidence::TargetLost,false,false,p),FrontMethod::Review);
+    }
+}
+
+/// Watch an admitted native approach by observed closing distance. A moving
+/// enemy, fresh queued order or movement sideways does not reset the clock.
+#[derive(Debug,Clone,Copy)]
+pub struct ApproachWatch{
+    pub task:TaskId,
+    pub target:u64,
+    last:Tick,best:u32,position:Cell,grace:Tick,
+}
+impl ApproachWatch{
+    pub fn new(task:TaskId,target:u64,now:Tick,position:Cell,distance:u32)->Self{
+        Self{task,target,last:now,best:distance,position,
+            grace:u64::from(distance).saturating_mul(24).saturating_add(30).clamp(90,300)}
+    }
+    pub fn observe(&mut self,now:Tick,position:Cell,distance:u32,ready:bool,paused:bool)->Progress{
+        if ready{return Progress::Reached;}
+        let moved=position!=self.position;
+        self.position=position;
+        if moved&&distance<self.best{self.best=distance;self.last=now;return Progress::Moving;}
+        if paused{return Progress::Waiting;}
+        if now.saturating_sub(self.last)>=self.grace{Progress::Stalled}else{Progress::Waiting}
+    }
+}
+#[cfg(test)]
+mod approach_tests{
+    use super::*;
+    #[test]
+    fn native_attack_click_and_enemy_movement_do_not_prove_closing(){
+        let mut a=ApproachWatch::new(TaskId(1),9,0,(1,1),3);
+        assert_eq!(a.observe(30,(1,1),2,false,false),Progress::Waiting);
+        assert_eq!(a.observe(102,(1,1),2,false,false),Progress::Stalled);
+        assert_eq!(a.observe(103,(2,1),1,false,false),Progress::Moving);
+        assert_eq!(a.observe(105,(2,1),1,true,false),Progress::Reached);
+    }
+}

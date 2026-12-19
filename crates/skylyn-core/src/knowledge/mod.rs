@@ -9,6 +9,7 @@ pub mod time;
 pub mod portfolio;
 pub mod navigation;
 pub mod actions;
+pub mod region;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {

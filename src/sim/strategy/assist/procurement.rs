@@ -596,6 +596,16 @@ fn maintenance(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Obser
         obs.tick(),g.epoch,g.max_cost,budget.free);
 }
 
+/// L2 checks exact current stock authority before an exceptional task
+/// outcome reaches L1. No new price, product, quantity or strategic goal.
+pub(super) fn review_task(brain:&mut AssistBrain,now:u64,goal:Goal,lease:demand::StockLease)->bool{
+    let current=brain.procurement.stock_lease(lease.actor)==Some(lease);
+    let forwarded=current&&brain.director.l1.report_task_blocked(now,goal,lease.demand);
+    log::info!("auto play: ap043_task_review tick={now} actor={} lease={} goal={goal:?} current={current} forwarded={forwarded}",
+        lease.actor,lease.id);
+    forwarded
+}
+
 pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     visible:&[EnemyEntity],mut budget:Budget,out:&mut Outbox)->Budget{
     let mut state=std::mem::take(&mut brain.procurement);
