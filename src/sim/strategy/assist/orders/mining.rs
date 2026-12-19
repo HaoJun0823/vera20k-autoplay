@@ -10,15 +10,9 @@ type Cell = (u16,u16);
 #[derive(Debug, Default)]
 pub(in crate::sim::strategy::assist) struct Director {
     native_watch: BTreeMap<u64,vera20k_skylyn_core::tempo::MinerWatch>,
-    journeys: BTreeMap<u64,(Cell,Cell,u64)>,
+    pending:BTreeMap<u64,(u64,Goal)>,
     fields: BTreeMap<u64,Cell>,
-    idle_since: BTreeMap<u64,(Cell,u64)>,
-    rejected: BTreeMap<u64,(Cell,u64)>,
     standby: BTreeMap<u64,Cell>,
-    samples: BTreeMap<u64,MineSample>,
-    // At most one bounded shared navigation detour per expedition.
-    detours: BTreeMap<u64,(Cell,u64)>,
-    recovered: BTreeSet<u64>,
     // Local economy hazard observations survive loss of sight; these
     // coordinates never authorize attacks on an unseen actor.
     raid_districts:BTreeMap<Cell,u64>,
@@ -49,7 +43,19 @@ impl Director {
     /// Read-only current route demand for L0; no second owner of expeditions.
     pub(in crate::sim::strategy::assist) fn route_demands(&self)
         ->impl Iterator<Item=(u64,Cell)>+'_ {
-        self.journeys.iter().map(|(&actor,&(field,_,_))|(actor,field))
+        self.fields.iter().map(|(&actor,&field)|(actor,field))
+    }
+
+    pub(in crate::sim::strategy::assist) fn settle(&mut self,now:u64,rows:&[(u64,Goal)],attempted:bool){
+        for &(actor,goal) in rows{
+            if self.pending.get(&actor)!=Some(&(now,goal)){continue;}
+            self.pending.remove(&actor);
+            if attempted{if let Some(w)=self.native_watch.get_mut(&actor){w.attempted(now);}}
+        }
+    }
+    pub(in crate::sim::strategy::assist) fn release_actor(&mut self,id:u64){
+        self.native_watch.remove(&id);self.pending.remove(&id);
+        self.fields.remove(&id);self.standby.remove(&id);
     }
 
     pub(in crate::sim::strategy::assist) fn note_raid(&mut self,now:u64,at:Cell) {
@@ -103,11 +109,7 @@ impl Director {
             })
     }
 
-    fn clear_journey(&mut self,id:u64) {
-        self.journeys.remove(&id);
-        self.detours.remove(&id);
-        self.recovered.remove(&id);
-    }
+
 }
 
 /// Reuse the existing ore-survey owner. Only currently visible coverage
@@ -205,9 +207,7 @@ pub(in crate::sim::strategy::assist) fn stand_miner_down(brain:&mut AssistBrain,
     out:&mut Outbox,id:u64,cell:(u16,u16),zone:MovementZone,
     guns:&[super::super::safety::Envelope]) {
     let now=obs.tick();
-    brain.mining.clear_journey(id);
     brain.mining.fields.remove(&id);
-    brain.mining.idle_since.remove(&id);
     let post=miner_standby_post(brain,rules,obs,id,cell,zone,guns);
     let goal=if let Some(post)=post {
         let first=brain.mining.standby.insert(id,post).is_none();
@@ -225,10 +225,8 @@ pub(in crate::sim::strategy::assist) fn stand_miner_down(brain:&mut AssistBrain,
         && brain.census.units.iter().any(|u|u.entity_id==id
             && matches!(u.mission.known(),Some(MissionType::Guard|MissionType::Sleep)))
     {return;}
-    if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
-        TrackedKind::Move,None,match goal {Goal::Move{cell}=>Some(cell),_=>None},goal) {
-        brain.mining.samples.remove(&id);
-    }
+    let _=issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+        TrackedKind::Move,None,match goal {Goal::Move{cell}=>Some(cell),_=>None},goal);
 }
 
 /// Identify the native ordinary ore-truck capability, not the match mode.
@@ -305,15 +303,7 @@ pub(in crate::sim::strategy::assist) fn harvester_safety(
             if ore_truck(rules,obs,unit) {
                 // The evacuation replaces the expedition. The old district
                 // must not be resumed as soon as the tactical intent expires.
-                if let Some(field)=brain.mining.journeys.remove(&id).map(|(at,_,_)|at)
-                    .or_else(||brain.mining.fields.get(&id).copied())
-                {
-                    brain.mining.rejected.insert(id,(field,now.saturating_add(900)));
-                }
-                brain.mining.clear_journey(id);
                 brain.mining.fields.remove(&id);
-                brain.mining.idle_since.remove(&id);
-                brain.mining.samples.remove(&id);
                 brain.mining.standby.insert(id,post);
                 log::info!("auto play: stable_u1_miner_escape tick={now} actor={id} post={post:?}");
             }
@@ -326,73 +316,7 @@ pub(in crate::sim::strategy::assist) fn harvester_safety(
 /// Ore selection is local-service first, not global district
 /// balancing. Stock is last-observed, and all candidates use actual ore cells
 /// rather than the one representative of an entire 8x8 bucket.
-fn ore_rank(from:(u16,u16),field:(u16,u16),haul:i32,workers:usize)
-    ->(bool,i32,(u16,u16)) {
-    (haul>24,haul.saturating_mul(2).saturating_add(cell_distance(from,field))
-        .saturating_add((workers.min(8) as i32)*6),field)
-}
-
-fn approach_progress(now:u64,from:(u16,u16),best:(u16,u16),target:(u16,u16),
-    previous:u64)->((u16,u16),u64) {
-    if cell_distance(from,target)<cell_distance(best,target) {(from,now)}
-    else {(best,previous)}
-}
-
-#[cfg(all(test,tests_sim_p_s))]
-mod stable_u1_mining_tests {
-    use super::*;
-    #[test]
-    fn local_ore_beats_a_remote_uncovered_field() {
-        assert!(ore_rank((20,20),(22,21),5,3)
-            <ore_rank((20,20),(70,70),55,0));
-    }
-    #[test]
-    fn native_destination_change_is_not_payment_or_approach() {
-        let mut sample=MineSample::new(100,(40,40),(20,20),0);
-        sample.observe(200,(41,40),(20,20),0);
-        assert_eq!(sample.last,100);
-        sample.observe(300,(41,40),(20,20),1);
-        assert_eq!(sample.last,300);
-        sample.observe(400,(41,40),(21,21),1);
-        assert_eq!(sample.last,400);
-    }
-    #[test]
-    fn oscillation_does_not_restart_mining_trip_clock() {
-        let target=(40,40);
-        let (best,last)=approach_progress(100,(20,20),(21,21),target,50);
-        assert_eq!((best,last),((21,21),50));
-        assert_eq!(approach_progress(200,(22,22),best,target,last),((22,22),200));
-    }
-}
-
-#[derive(Debug,Clone,Copy)]
-pub(super) struct MineSample {
-    field:(u16,u16),
-    best:i32,
-    cargo:u32,
-    last:u64,
-}
-
-impl MineSample {
-    fn new(now:u64,field:(u16,u16),from:(u16,u16),cargo:u32)->Self {
-        Self{field,best:cell_distance(from,field),cargo,last:now}
-    }
-
-    fn observe(&mut self,now:u64,field:(u16,u16),from:(u16,u16),cargo:u32) {
-        let distance=cell_distance(from,field);
-        // Changed NavCom by itself is not progress. Loading/unloading and
-        // new approach to the same target are actual observed changes.
-        if cargo!=self.cargo || field==self.field && distance<self.best {
-            self.last=now;
-        }
-        self.cargo=cargo;
-        if field!=self.field {self.field=field;self.best=distance;}
-        else {self.best=self.best.min(distance);}
-    }
-}
-
-/// Native Harvest owns scanning, extraction, return and docking. Only a
-/// bounded recovery request or a real local evacuation may interrupt it.
+/// Native-first worker recovery, based on actual movement/cargo evidence.
 fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox){
     use vera20k_skylyn_core::tempo::MinerWatch;
     let now=obs.tick();
@@ -400,7 +324,9 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         .filter(|u|ore_truck(rules,obs,u)&&u.controllable()).collect();
     let live:BTreeSet<_>=units.iter().map(|u|u.entity_id).collect();
     brain.mining.native_watch.retain(|id,_|live.contains(id));
+    brain.mining.pending.retain(|id,(at,_)|live.contains(id)&&*at>=now);
     brain.mining.fields.retain(|id,_|live.contains(id));
+    brain.mining.standby.retain(|id,_|live.contains(id));
     if brain.census.refinery_cells.is_empty(){return;}
     let visible:Vec<_>=obs.visible_enemy_entities().collect();
     for u in units {
@@ -418,9 +344,12 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         if native {
             let field=obs.destination(id).unwrap_or(u.cell);
             if phase<=1&&brain.ore_known.contains_key(&field){brain.mining.fields.insert(id,field);}
+            else if phase>1{brain.mining.fields.remove(&id);}
             brain.mining.standby.remove(&id);
-        }
+        }else{brain.mining.fields.remove(&id);}
         if !due || u.in_service() || obs.is_deployed(id) || out.ordered_this_frame(id)
+            || brain.census.factory_handoffs.contains_key(&id)
+            || brain.mining.pending.contains_key(&id)
             || matches!(u.mission.known(),Some(MissionType::Enter|MissionType::Unload))
             || brain.miner_avoid_until.get(&id).is_some_and(|&until|now<until)
             || brain.avoid_retreat_until.get(&id).is_some_and(|&until|now<until)
@@ -453,9 +382,7 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         brain.tracked.void(id,TrackedKind::Harvest);
         if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
             TrackedKind::Harvest,None,Some(at),Goal::Harvest{cell:at}){
-            if let Some(watch)=brain.mining.native_watch.get_mut(&id){watch.attempted(now);}
-            brain.mining.clear_journey(id);
-            if brain.ore_known.contains_key(&at){brain.mining.fields.insert(id,at);}
+            brain.mining.pending.insert(id,(now,Goal::Harvest{cell:at}));
             log::info!("auto play: ap028_miner_resume tick={now} actor={id} phase={phase} cargo={cargo} native={native} cell={at:?}");
         }
     }
@@ -465,336 +392,6 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
     obs:&Observation<'_>,out:&mut Outbox) {
     if obs.tick()%15==0 {native_harvesters(brain,rules,obs,out);}
 }
-
-#[allow(dead_code)]
-fn legacy_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox){
-    let now=obs.tick();
-    if now%15!=0{return;}
-    brain.mining.rejected.retain(|_,(_,until)|now<*until);
-    let units:Vec<_>=brain.census.units.iter().copied()
-        .filter(|u|ore_truck(rules,obs,u) && u.controllable()).collect();
-    if now%300==0 {
-        let live:BTreeSet<_>=units.iter().map(|u|u.entity_id).collect();
-        brain.mining.journeys.retain(|id,_|live.contains(id));
-        brain.mining.fields.retain(|id,_|live.contains(id));
-        brain.mining.idle_since.retain(|id,_|live.contains(id));
-        brain.mining.standby.retain(|id,_|live.contains(id));
-        brain.mining.samples.retain(|id,_|live.contains(id));
-        brain.mining.detours.retain(|id,_|live.contains(id));
-        brain.mining.recovered.retain(|id|live.contains(id));
-        brain.mining.rejected.retain(|id,_|live.contains(id));
-    }
-    if units.is_empty() || brain.census.refinery_cells.is_empty(){return;}
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
-    let fields=brain.ore_scan.as_ref().map(|s|s.fields.clone()).unwrap_or_default();
-    let bays=brain.census.refinery_cells.clone();
-    for u in units {
-        let id=u.entity_id;
-        if u.in_service() || u.mission.known()==Some(MissionType::Unload)
-            || obs.is_deployed(id) || out.ordered_this_frame(id)
-            || brain.miner_avoid_until.get(&id).is_some_and(|until|now<*until)
-            || brain.avoid_retreat_until.get(&id).is_some_and(|until|now<*until)
-        {continue;}
-        if !super::super::mission::owner_ready(brain,obs,id,u.cell) {continue;}
-        let Some(ty)=obs.object_type(rules,u.type_id) else{continue;};
-        let Some(cargo)=obs.miner_cargo_bales(id) else{continue;};
-        let zone=ty.movement_zone;
-        let from=u.cell;
-        let guns=super::super::safety::envelopes(rules,obs,id,&visible,true);
-        let dest=obs.destination(id);
-        let harvesting=u.mission.known()==Some(MissionType::Harvest);
-        let returning=obs.own_destination_object(id).is_some_and(|bay|
-            obs.owns_object(bay) && obs.entity_type(rules,bay).is_some_and(|t|t.resource_destination));
-        // Native docking, chrono return, loading and unloading do not get
-        // replaced with a district assignment. A real threat may still use
-        // the existing emergency escape and final safety reviews.
-        if returning {
-            brain.mining.clear_journey(id);
-            brain.mining.standby.remove(&id);
-            brain.mining.idle_since.remove(&id);
-            if let Some(post)=dest {
-                let sample=brain.mining.samples.entry(id)
-                    .or_insert_with(||MineSample::new(now,post,from,cargo));
-                sample.observe(now,post,from,cargo);
-                if now.saturating_sub(sample.last)>=900 && now%600==0 {
-                    log::info!("auto play: stable_u1_miner_dock_wait tick={now} actor={id} cargo={cargo} post={post:?}");
-                }
-            }
-            continue;
-        }
-
-        // Read current ore only in current sight. Otherwise use the same
-        // legal remembered/static map ore as the existing Survey.
-        let safe=|brain:&AssistBrain,at:(u16,u16)|{
-            let known=if obs.is_cell_visible(at.0,at.1) {
-                super::super::ore::at(rules,obs,at)
-            } else {brain.ore_known.contains_key(&at)};
-            known && obs.is_ground_walkable(at.0,at.1)
-                && mining_leg_safe(brain,obs,zone,from,at,&guns)
-        };
-        let haul=|at:(u16,u16)|bays.iter().map(|bay|
-            cell_distance(*bay,at)).min().unwrap_or(i32::MAX/4);
-        let ap024=super::super::advantage_enabled();
-        // A mining order needs an actual return leg as well as an approach.
-        // Only test known own native refinery perimeter cells. Chrono miners
-        // keep their own return FSM; a missing zone map is not proof of failure.
-        let return_bays:Vec<_>=if ap024&&!ty.teleporter&&obs.has_zone_grid(){
-            obs.own_entities().filter(|site|obs.object_type(rules,site.type_id)
-                .is_some_and(|t|t.resource_destination))
-                .map(|site|(site.cell,obs.building_perimeter_rows(rules,site.entity_id)
-                    .as_slice().to_vec())).filter(|(_,cells)|!cells.is_empty()).collect()
-        }else{Vec::new()};
-        let return_safe=|brain:&AssistBrain,at:Cell|{
-            return_bays.is_empty()||return_bays.iter().any(|(_,cells)|cells.iter().any(|&post|
-                mining_leg_safe(brain,obs,zone,at,post,&guns)))
-        };
-        let bay_loads:BTreeMap<Cell,usize>=if ap024 {
-            let mut counts=BTreeMap::new();
-            for (&other,&field) in &brain.mining.fields {
-                if other==id{continue;}
-                if let Some(bay)=bays.iter().min_by_key(|bay|(cell_distance(**bay,field),**bay)){
-                    *counts.entry(*bay).or_insert(0)+=1;
-                }
-            }
-            counts
-        }else{BTreeMap::new()};
-        let rank=|brain:&AssistBrain,at:Cell,workers:usize|{
-            if !ap024{return ore_rank(from,at,haul(at),workers);}
-            let bay_load=bays.iter().min_by_key(|bay|(cell_distance(**bay,at),**bay))
-                .and_then(|bay|bay_loads.get(bay)).copied().unwrap_or(0);
-            let stage=brain.ore_known.get(&at).copied().unwrap_or(0);
-            (false,vera20k_skylyn_core::advantage::mining_rank(
-                cell_distance(from,at),haul(at),workers,stage,bay_load),at)
-        };
-
-        // An active native Harvest is not a free truck. Accept it if
-        // its actual destination is safe, or if it is collecting at its
-        // current cell. An empty parked native scanner is allowed a finite
-        // search interval; a partial load is not a reason to redirect it.
-        let native_field=dest.unwrap_or(from);
-        let rejected=brain.mining.rejected.get(&id).is_some_and(|(bad,end)|
-            now<*end && cell_distance(*bad,native_field)<=8);
-        let native_work=harvesting && (cargo>0 || !rejected)
-            && !brain.mining.raid_at(native_field) && (
-            dest.is_some_and(|at|safe(brain,at) && haul(at)<=64)
-            || dest.is_none() && safe(brain,from));
-        if native_work {
-            let field=dest.unwrap_or(from);
-            let sample=brain.mining.samples.entry(id)
-                .or_insert_with(||MineSample::new(now,field,from,cargo));
-            sample.observe(now,field,from,cargo);
-            let stalled=now.saturating_sub(sample.last)>=if ap024&&cargo==0 {600}else{900};
-            if stalled && cargo==0 {
-                // No actual cargo or approach progress. Only now interrupt
-                // the native empty scanner. Keep the failure local and finite.
-                brain.mining.rejected.insert(id,(field,now.saturating_add(900)));
-                brain.mining.samples.remove(&id);
-                brain.mining.clear_journey(id);
-                brain.mining.fields.remove(&id);
-                brain.tracked.cancel_for_safety(id);
-                if admits(rules,obs,id,&Goal::Stop) {
-                    let _=out.want(id,0,Goal::Stop);
-                }
-                brain.miner_avoid_until.insert(id,now.saturating_add(45));
-                log::info!("auto play: stable_u1_miner_native_stall tick={now} actor={id} field={field:?}");
-                continue;
-            }
-            if stalled && cargo>0 {
-                brain.tracked.void(id,TrackedKind::Harvest);
-                if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
-                    TrackedKind::Harvest,None,None,Goal::Harvest{cell:field}) {
-                    brain.mining.samples.insert(id,
-                        MineSample::new(now,field,from,cargo));
-                    log::info!("auto play: stable_u1_miner_loaded_retry tick={now} actor={id} cargo={cargo}");
-                }
-                continue;
-            }
-            brain.mining.clear_journey(id);
-            brain.mining.standby.remove(&id);
-            brain.mining.idle_since.remove(&id);
-            brain.mining.fields.insert(id,field);
-            continue;
-        }
-        brain.mining.samples.remove(&id);
-
-        // A live expedition has first refusal; proximity to a different
-        // patch or a transient local stock fluctuation does not replace it.
-        if let Some((target,best,last))=brain.mining.journeys.get(&id).copied() {
-            // A deliberate detour belongs to this trip, not to a second
-            // mining destination. Resume the field only after arrival or
-            // a bounded timeout of the detour itself.
-            if let Some((post,until))=brain.mining.detours.get(&id).copied() {
-                let walking=dest==Some(post) && cell_distance(from,post)>2
-                    && mining_leg_safe(brain,obs,zone,from,post,&guns);
-                if walking && now<until {continue;}
-                brain.mining.detours.remove(&id);
-                if brain.tracked.primary_goal(id)==Some(Goal::Move{cell:post}) {
-                    brain.tracked.forget_primary(id);
-                    brain.tracked.void(id,TrackedKind::Move);
-                }
-                if cell_distance(from,post)<=2 && safe(brain,target) {
-                    // A detour completes; the actual ore objective stays.
-                    brain.mining.journeys.insert(id,(target,from,now));
-                    let _=issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
-                        TrackedKind::Move,None,Some(target),Goal::Move{cell:target});
-                    continue;
-                }
-                // An interrupted or timed-out detour is not progress.
-            }
-            if safe(brain,target) && haul(target)<=64 && return_safe(brain,target) {
-                if cell_distance(from,target)<=3 {
-                    if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
-                        TrackedKind::Harvest,None,None,Goal::Harvest{cell:target}) {
-                        brain.mining.clear_journey(id);
-                        brain.mining.fields.insert(id,target);
-                        brain.mining.idle_since.remove(&id);
-                        log::info!("auto play: stable_u1_miner_arrival tick={now} actor={id} field={target:?}");
-                    }
-                    continue;
-                }
-                let (best,last)=approach_progress(now,from,best,target,last);
-                if now.saturating_sub(last)<600 {
-                    brain.mining.journeys.insert(id,(target,best,last));
-                    if dest!=Some(target) {
-                        // A settled temporary step or a vanished NavCom
-                        // returns to the same owned ore destination.
-                        let _=issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
-                            TrackedKind::Move,None,Some(target),Goal::Move{cell:target});
-                    }
-                    continue;
-                }
-                if cargo==0 && !brain.mining.recovered.contains(&id) {
-                    brain.mining.recovered.insert(id);
-                    if let Some(post)=super::super::navigation::recovery_post(
-                        rules,obs,id,zone,from,target)
-                        .filter(|post|mining_leg_safe(brain,obs,zone,from,*post,&guns))
-                    {
-                        if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
-                            TrackedKind::Move,None,Some(post),Goal::Move{cell:post}) {
-                            brain.mining.detours.insert(id,(post,now.saturating_add(360)));
-                            log::info!("auto play: stable_u1_miner_detour tick={now} actor={id} field={target:?} post={post:?}");
-                            continue;
-                        }
-                    }
-                }
-            }
-            // Reject the failed patch, not just one representative cell.
-            // A real detour may briefly move away, hence the longer interval.
-            brain.mining.clear_journey(id);
-            brain.mining.fields.remove(&id);
-            brain.mining.rejected.insert(id,(target,now.saturating_add(900)));
-            log::info!("auto play: stable_u1_miner_abandon tick={now} actor={id} field={target:?}");
-            if brain.tracked.primary_goal(id)==Some(Goal::Move{cell:target}) {
-                brain.tracked.forget_primary(id);
-                brain.tracked.void(id,TrackedKind::Move);
-            }
-            if dest==Some(target) && admits(rules,obs,id,&Goal::Stop) {
-                let _=out.want(id,0,Goal::Stop);
-                continue;
-            }
-        }
-        let current_safe=dest.map_or_else(||!brain.mining.raid_at(from),
-            |at|mining_leg_safe(brain,obs,zone,from,at,&guns));
-        if harvesting && cargo>0 && current_safe {
-            let entry=brain.mining.idle_since.entry(id).or_insert((from,now));
-            if now.saturating_sub(entry.1)<900 {continue;}
-            // No live dock pointer and no observed collecting destination
-            // for a full interval: allow native Harvest to resume. The
-            // cargo stays in the native FSM; never send a loaded expedition.
-        }
-        if harvesting && current_safe && !rejected {
-            let entry=brain.mining.idle_since.entry(id).or_insert((from,now));
-            if now.saturating_sub(entry.1)<450 {continue;}
-        }
-        // A standby Move is a real journey too. Let it reach the safe post
-        // before reopening the mine search; don't Stop/Harvest/Move every
-        // fifteen frames just because the shortlist changed.
-        if let Some(post)=brain.mining.standby.get(&id).copied() {
-            if dest==Some(post) && cell_distance(from,post)>2 && current_safe {
-                let entry=brain.mining.idle_since.entry(id).or_insert((from,now));
-                *entry=approach_progress(now,from,entry.0,post,entry.1);
-                if now.saturating_sub(entry.1)<600 {continue;}
-            }
-            // The safe standby post is a *lease*, not an expendable task.
-            // Deleting it before the ore search made every unsuccessful
-            // survey create a new Stop/Move and a fresh 180-frame lockout.
-            // Keep the lease until an actual new Harvest/Move is accepted.
-            if cell_distance(from,post)<=2 || dest!=Some(post) {
-                if brain.tracked.primary_goal(id)==Some(Goal::Move{cell:post}) {
-                    brain.tracked.forget_primary(id);
-                    brain.tracked.void(id,TrackedKind::Move);
-                }
-                brain.mining.idle_since.remove(&id);
-            }
-        }
-        // Prefer local ore; distribute only new/idle workers, never
-        // forcibly move a productive native miner to an uncovered district.
-        let mut candidates:Vec<_>=fields.iter().copied().filter(|at|
-            haul(*at)<=64 && (haul(*at)<=36 || obs.is_cell_revealed(at.0,at.1))
-            && cell_distance(from,*at)<=super::super::ore::REMOTE_WORK_CELLS
-            && !brain.mining.rejected.get(&id).is_some_and(|(bad,end)|
-                now<*end && cell_distance(*bad,*at)<=8))
-            .map(|at|{
-                let workers=brain.mining.fields.iter().filter(|(other,field)|
-                    **other!=id && cell_distance(**field,at)<=4).count();
-                (rank(brain,at,workers),at)
-            })
-            .collect();
-        candidates.sort_by_key(|(rank,_)|*rank);
-        // Risk/connectivity is checked lazily in the ranked list, not for
-        // every remote cell on every productive miner's frame.
-        let mut candidate=candidates.into_iter().find(|(_,at)|safe(brain,*at)&&return_safe(brain,*at))
-            .map(|(_,at)|at);
-        // A snapshot's list may omit a currently workable ore tile even
-        // while our legally observed memory still contains it. Sample that
-        // memory only after the shortlist fails, and only every 180 ticks
-        // per actor (never omniscient overlays or a repeated full-map scan).
-        if candidate.is_none() && (now / 15) % 12 == id % 12 {
-            candidate=brain.ore_known.keys().copied().filter(|at|
-                haul(*at)<=64
-                    && cell_distance(from,*at)<=super::super::ore::REMOTE_WORK_CELLS
-                    && !brain.mining.rejected.get(&id).is_some_and(|(bad,end)|
-                        now<*end && cell_distance(*bad,*at)<=8)
-                    && safe(brain,*at)&&return_safe(brain,*at))
-                .min_by_key(|at|(rank(brain,*at,0),*at));
-            if let Some(field)=candidate {
-                log::info!("auto play: u28_miner_ore_memory_recovery tick={now} actor={id} field={field:?}");
-            }
-        }
-        if let Some(field)=candidate {
-            // Loaded miners resume native Harvest (including its full-load
-            // return test); never give them a new long-haul Move.
-            let native_scan=(rules.general.tiberium_long_scan/256).max(1);
-            let near=cargo>0 || cell_distance(from,field)<=(native_scan/2).clamp(3,12);
-            let (kind,cell,goal)=if near {
-                (TrackedKind::Harvest,None,Goal::Harvest{cell:field})
-            } else {(TrackedKind::Move,Some(field),Goal::Move{cell:field})};
-            if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,kind,None,cell,goal) {
-                let was_standby=brain.mining.standby.remove(&id).is_some();
-                if was_standby {
-                    log::info!("auto play: u28_miner_standby_resume tick={now} actor={id} field={field:?}");
-                }
-                brain.mining.idle_since.remove(&id);
-                brain.mining.fields.insert(id,field);
-                if !near {brain.mining.journeys.insert(id,(field,from,now));}
-                log::info!("auto play: stable_u1_miner_dispatch tick={now} actor={id} field={field:?} haul={} cargo={cargo}",haul(field));
-            }
-        } else if !current_safe || (harvesting && brain.mining.raid_at(native_field))
-            || !harvesting && dest.is_none() {
-            // If already parked in a safe lease, do not re-issue Stop or
-            // renew the avoidance cooldown on every empty ore scan. A new
-            // ore observation can still resume this miner on the next pass.
-            let parked=brain.mining.standby.get(&id).is_some_and(|post|
-                cell_distance(from,*post)<=2 && current_safe);
-            if !parked {
-                stand_miner_down(brain,rules,obs,out,id,from,zone,&guns);
-                brain.miner_avoid_until.insert(id,now.saturating_add(180));
-            }
-        }
-    }
-}
-
-
 
 #[cfg(all(test,tests_sim_p_s))]
 mod field_feedback_tests {

@@ -360,11 +360,20 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
         for &actor in &row.usable{
             if missing==0{break;}
             if let Some(old)=state.ledger.book().stock_lease(actor){
-                let standby=rows.iter().any(|r|r.demand==old.demand&&r.goal()==Goal::EngineerStandby);
-                let intercept=matches!(row.goal(),Goal::Intercept(_))&&rows.iter().any(|r|
-                    r.demand==old.demand&&r.goal()==Goal::Survey);
-                if !(standby&&matches!(row.goal(),Goal::Capture(_)|Goal::BridgeRepair(_))||intercept){continue;}
+                if old.demand==row.demand{continue;}
+                let Some(donor)=rows.iter().find(|r|r.demand==old.demand)else{continue;};
+                if !vera20k_skylyn_core::decision::recall_allowed(donor.record.need,row.record.need)
+                    ||!brain.census.unit(actor).is_some_and(|u|u.controllable()&&!u.in_service()
+                        &&!brain.census.factory_handoffs.contains_key(&actor)
+                        &&brain.tracked.tasks.get(actor).is_none()
+                        &&obs.attack_target(actor).is_none()
+                        &&!obs.owned_by_hand(actor)){continue;}
+                // Release only after the receiving row's independently
+                // qualified stock predicate succeeded. No purchase authority
+                // or transfer of an executing native specialist is implied.
                 state.ledger.release_stock(now,old,StockRelease::Reassigned);
+                log::debug!("auto play: ap034_stock_recall tick={now} actor={actor} from={:?} to={:?}",
+                    donor.goal(),row.goal());
             }
             if state.ledger.reserve_stock(now,council.mandates(),row.demand,actor,row.key(),true).is_ok(){
                 missing-=1;

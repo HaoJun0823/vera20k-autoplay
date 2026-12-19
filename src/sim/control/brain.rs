@@ -88,6 +88,8 @@ pub struct Outbox {
     /// may already stand on the native Attack; the others need admission.
     /// No new command/permission is created by this metadata.
     pub(crate) attack_cohorts:BTreeMap<u64,BTreeSet<u64>>,
+    /// Exact voluntary garrison entrants; the board preflights all or none.
+    pub(crate) garrison_cohorts:BTreeMap<u64,BTreeSet<u64>>,
 }
 
 /// A fully evaluated alternative from an existing tactical decision pass.
@@ -102,7 +104,7 @@ pub(crate) struct BackupAttack {
 /// Restricted provenance for the two cooperative L3 clients of native L2
 /// receipts. Never sent to the engine, persisted or exposed as a new issuer.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub(crate) enum ProposalOwner { Joint, Fallback }
+pub(crate) enum ProposalOwner { Joint, Fallback, Duty(u64) }
 
 /// The rank of an order nobody ranked: the march's own. A source that does
 /// not name a kind is asking for the ordinary fleet order, never for a dodge.
@@ -118,6 +120,12 @@ impl Outbox {
         // forecast. Keep the membership even if no current proposal uses
         // it yet; Board acts only on a matching final request.
         self.attack_cohorts.entry(target).or_default().extend(members);
+    }
+
+    /// Explicit garrison cohort. A single reinforcement is legal only when
+    /// the Board confirms sufficient actual own occupants.
+    pub(crate) fn require_garrison_cohort(&mut self,target:u64,members:BTreeSet<u64>){
+        if !members.is_empty(){self.garrison_cohorts.entry(target).or_default().extend(members);}
     }
 
     /// Ask for one object order.

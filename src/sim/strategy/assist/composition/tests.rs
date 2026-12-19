@@ -49,7 +49,7 @@ fn ap020_r5e_recovery_holds_stock_but_releases_proven_restriction(){
         });
         assert!(brain.director.recovering_income());
         let mut out=Outbox::default();
-        let remaining=fill_lines(&mut brain,&rules,&obs,&budget,&mut out);
+        let remaining=legacy_fill_lines_fixture(&mut brain,&rules,&obs,&budget,&mut out);
         (remaining,out)
     };
     let (remaining,normal)=run(&sim,true);
@@ -126,7 +126,7 @@ fn the_last_miner_is_queued_before_any_new_soldier() {
     });
     let budget = Budget { free: 3_000, committed: 0, income: None };
     let mut out = Outbox::default();
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
     let first = out.intents.iter().find_map(|intent| match intent {
         Intent::QueueProduction { type_id } => Some(sim.interner().resolve(*type_id)),
         _ => None,
@@ -153,7 +153,7 @@ fn a_buildable_replacement_mcv_gets_the_last_three_thousand_credits() {
     let obs = Observation::new(&sim, owner);
     let budget = Budget { free: 3_000, committed: 0, income: None };
     let mut out = Outbox::default();
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
     let type_id = sim.interner.get("AMCV").expect("Allied MCV");
     assert_eq!(out.intents, vec![Intent::QueueProduction { type_id }]);
 }
@@ -182,7 +182,7 @@ fn the_last_miner_saves_money_instead_of_spending_on_infantry() {
     });
     let budget = Budget { free: 250, committed: 0, income: None };
     let mut out = Outbox::default();
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
     assert!(out.intents.iter().all(|intent| !matches!(intent, Intent::QueueProduction { .. })),
         "when the last miner cannot be bought, retain the wallet instead: {:?}", out.intents);
 }
@@ -217,7 +217,7 @@ fn a_barracks_below_the_infantry_share_makes_soldiers() {
         free: obs.credits(),
         income: None,
     };
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
 
     let queued: Vec<&str> = out
         .intents
@@ -264,7 +264,7 @@ fn a_house_with_no_factory_queues_nothing() {
         free: obs.credits(),
         income: None,
     };
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
 
     assert!(
         out.intents.is_empty(),
@@ -312,7 +312,7 @@ fn a_rich_house_with_an_idle_war_factory_starts_a_vehicle() {
         free: obs.credits(),
         income: None,
     };
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
 
     let queued: Vec<&str> = out
         .intents
@@ -379,7 +379,7 @@ fn the_vehicle_line_does_not_buy_one_type_forever() {
         free: obs.credits(),
         income: None,
     };
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
 
     let queued: Vec<&str> = out
         .intents
@@ -432,7 +432,7 @@ fn an_aircraft_line_makes_an_aircraft_once_the_hangar_stands() {
         free: obs.credits(),
         income: None,
     };
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
 
     let aircraft: Vec<&str> = out
         .intents
@@ -498,7 +498,7 @@ fn an_army_past_its_infantry_share_buys_the_vehicle_instead() {
         free: obs.credits(),
         income: None,
     };
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
 
     let queued: Vec<&str> = out
         .intents
@@ -576,7 +576,7 @@ fn a_barracks_holds_while_the_wallet_is_below_the_war_factory() {
         budget.free < floor,
         "the war factory cannot buy: {budget:?} against {floor}"
     );
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
 
     let queued: Vec<&str> = out
         .intents
@@ -631,7 +631,7 @@ fn a_barracks_opens_with_the_dog() {
         income: None,
     };
     let mut out = Outbox::default();
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
 
     let made: Vec<&str> = out
         .intents
@@ -750,7 +750,7 @@ fn a_wallet_holding_one_tank_starts_the_war_factory() {
         income: None,
     };
     assert_eq!(budget.free, 800, "one line tank's price, not a heavy one's");
-    fill_lines(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &budget, &mut out);
 
     let queued: Vec<&str> = out
         .intents
@@ -966,7 +966,7 @@ fn a_rich_wallet_holds_excess_infantry_until_armour_catches_up() {
         income: None,
     };
     let mut out = Outbox::default();
-    fill_lines(&mut brain, &rules, &obs, &ordinary, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &ordinary, &mut out);
     let ordinary_queued = queued(&sim, &out);
     assert!(
         ordinary_queued.iter().all(
@@ -988,7 +988,7 @@ fn a_rich_wallet_holds_excess_infantry_until_armour_catches_up() {
         free: floor.saturating_mul(RICH_VEHICLES),
         income: None,
     };
-    fill_lines(&mut brain, &rules, &obs, &rich, &mut out);
+    legacy_fill_lines_fixture(&mut brain, &rules, &obs, &rich, &mut out);
     let rich_queued = queued(&sim, &out);
     assert!(
         rich_queued.iter().all(

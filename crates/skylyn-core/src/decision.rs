@@ -9,7 +9,7 @@ use crate::{ActorId,Tick,contracts::{DecisionRef,DemandRef},
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Capability {
     YardMaker,PowerPlant,Refinery,Harvester,InfantryFactory,VehicleFactory,
-    Screen,AntiAir,Scout,Engineer,LineCombat,Siege,Raider,Naval,Technology,
+    Screen,AntiAir,Scout,Engineer,LineCombat,Siege,Raider,Naval,Technology,Occupier,Escort,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Area { Home,Delivery,Target(ActorId),Field,Support{target:ActorId,step:u64},Infrastructure{capability:Capability,step:u64} }
@@ -23,7 +23,7 @@ pub enum Goal {
     Capture(ActorId),Contest(ActorId),SurveyAsset(ActorId),Intercept(ActorId),Raid(ActorId),Breach(ActorId),Attack(ActorId),
     Muster,Rebuild,Expansion,Technology{target:ActorId,step:u64},
     Infrastructure{capability:Capability,step:u64},
-    EngineerStandby,BridgeRepair(ActorId),
+    EngineerStandby,BridgeRepair(ActorId),MobileStandby,Garrison(ActorId),ScreenBreach(ActorId),
 }
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
 pub struct Scope { pub production:bool,pub forces:bool,pub abilities:bool }
@@ -106,6 +106,7 @@ pub struct Facts {
     pub home_raiders:u32,pub air_threats:u32,pub economy_stable:bool,
     pub survey_needed:bool,pub expand:bool,pub rebuild_force:bool,
     pub existing_engineers:u32,pub existing_scouts:u32,pub bridge_target:Option<ActorId>,
+    pub existing_line:u32,pub garrison:Option<(ActorId,u32)>,
     pub preferred_asset:Option<ActorId>,
     pub offensive_target:Option<ActorId>,pub offensive_size:u32,
     pub breach_target:Option<ActorId>,pub raid_target:Option<ActorId>,pub intercept_target:Option<ActorId>,
@@ -183,12 +184,14 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
             goals.push(need(Goal::Intercept(target),C::Raider,Area::Target(target),
                 Purpose::Defense,1,0,113,Some(450),true));
         }
-        if f.survey_needed||f.existing_scouts>0 {
+        let opening_scout=f.opening&&f.infantry_factory&&(f.refineries>0||f.alternate_income);
+        if f.survey_needed||f.existing_scouts>0||opening_scout {
             // Existing dogs continue to explore even when the first box or
             // initial intelligence goal is gone. Only buy for a real gap.
             let scouts=f.existing_scouts.clamp(1,4);
             goals.push(need(Goal::Survey,C::Scout,Area::Field,Purpose::ImmediateTask,
-                scouts,u32::from(f.survey_needed),81,Some(1200),true));
+                scouts,u32::from(f.survey_needed||opening_scout&&f.existing_scouts==0),
+                if opening_scout{108}else{81},Some(1200),true));
         }
         // At most one new capture project; the stock reservation must be
         // qualified by L2 for THIS target, never a universal engineer quota.
@@ -243,6 +246,10 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
         }
         if f.economy_stable&&!f.recovery&&!f.field_only {
             if let Some(target)=f.breach_target {
+                // Siege capability is not protection. A separate, higher
+                // priority mobile screen is required before siege release.
+                goals.push(need(Goal::ScreenBreach(target),C::Escort,Area::Field,
+                    Purpose::Defense,3,2,97,Some(2700),true));
                 goals.push(need(Goal::Breach(target),C::Siege,Area::Target(target),
                     Purpose::ImmediateTask,3,2,95,Some(2700),true));
             }else if let Some(target)=f.offensive_target {
@@ -252,7 +259,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
             }else if f.scope.production&&(f.infantry_factory||f.vehicle_factory) {
                 // A concrete group-readiness objective, distinct from a
                 // strategic reserve. L2 must deliver a coherent force.
-                let n=f.offensive_size.clamp(4,16).div_ceil(4)*4;
+                let n=if f.opening{4}else{f.offensive_size.clamp(4,16).div_ceil(4)*4};
                 goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
                     Purpose::ImmediateTask,n,3,87,None,true));
             }
@@ -277,6 +284,20 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
         // safe staging/availability duty, never permission to build more.
         goals.push(need(Goal::EngineerStandby,C::Engineer,Area::Home,
             Purpose::Recovery,f.existing_engineers.min(8),0,40,None,true));
+    }
+    if f.scope.forces {
+        // Explicit L1 stock-only mobile staging/recall authority; a surplus
+        // fighter is not an excuse to produce another one.
+        if f.existing_line>0 {
+            goals.push(need(Goal::MobileStandby,C::LineCombat,Area::Field,
+                Purpose::Recovery,f.existing_line.min(32),0,30,None,true));
+        }
+        if !f.emergency&&!f.recovery {
+            if let Some((site,count))=f.garrison.filter(|(_,n)|*n>0){
+                goals.push(need(Goal::Garrison(site),C::Occupier,Area::Target(site),
+                    Purpose::ImmediateTask,count.min(4),0,75,Some(900),true));
+            }
+        }
     }
     // A distinct strategic reserve is a positive L1 decision, not L2's
     // habit of filling an idle factory. It can support a production-only
@@ -309,6 +330,22 @@ pub fn infrastructure_step(parent:Need,step:u64)->Option<Need>{
     Some(need(Goal::Infrastructure{capability,step},Capability::Technology,
         Area::Infrastructure{capability,step},Purpose::Economy,1,1,
         parent.priority.saturating_add(1),None,false))
+}
+
+/// Recall flexible standing stock, not a second strategic decision. The
+/// native host independently proves actor compatibility and interruptibility.
+/// An active exact assault, raid, capture or garrison cannot be stolen.
+pub fn recall_allowed(from:Need,to:Need)->bool{
+    if from.priority>=to.priority||from.goal==to.goal{return false;}
+    match from.goal{
+        Goal::EngineerStandby=>matches!(to.goal,Goal::Capture(_)|Goal::BridgeRepair(_)),
+        Goal::Survey=>matches!(to.goal,Goal::Intercept(_)|Goal::SurveyAsset(_)),
+        Goal::MobileStandby|Goal::Reserve=>matches!(to.goal,Goal::Defense|Goal::AirDefense|
+            Goal::Attack(_)|Goal::Breach(_)|Goal::Contest(_)|Goal::Muster|Goal::Rebuild|
+            Goal::Garrison(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::ScreenBreach(_)),
+        Goal::Muster|Goal::Rebuild=>matches!(to.goal,Goal::Defense|Goal::AirDefense|Goal::Contest(_)|Goal::ScreenBreach(_)),
+        _=>false,
+    }
 }
 
 /// Exact authorized substitute and its per-product price ceiling.

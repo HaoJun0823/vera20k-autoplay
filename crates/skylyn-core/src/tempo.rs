@@ -23,11 +23,11 @@ pub struct MinerWatch {
     previous: (u16,u16),
     cargo: u32,
     progress: u64,
-    retry: u64,
+    retry: Option<u64>,
 }
 impl MinerWatch {
     pub fn new(now: u64, cell: (u16,u16), cargo: u32, _phase: u8) -> Self {
-        Self {cell,previous:cell,cargo,progress:now,retry:now}
+        Self {cell,previous:cell,cargo,progress:now,retry:None}
     }
     pub fn observe(&mut self, now: u64, cell: (u16,u16), cargo: u32, _phase:u8) {
         // A mere destination or mission change is not an income receipt.
@@ -46,10 +46,10 @@ impl MinerWatch {
         self.cargo=cargo;
     }
     pub fn due(&self, now:u64, active:bool)->bool {
-        now.saturating_sub(self.retry)>=450
-            && now.saturating_sub(self.progress)>=if active {MINER_RETRY_TICKS}else{450}
+        self.retry.is_none_or(|at|now.saturating_sub(at)>=450)
+            && now.saturating_sub(self.progress)>=if active {MINER_RETRY_TICKS}else{150}
     }
-    pub fn attempted(&mut self,now:u64){self.retry=now;}
+    pub fn attempted(&mut self,now:u64){self.retry=Some(now);}
 }
 
 /// Pure utility requires actual unmet service demand; a liquid or
@@ -110,4 +110,19 @@ mod tests {
         assert!(regional_risk(400_000,140_000,150_000,false,30_000,5));
         assert!(!regional_risk(400_000,40_000,50_000,false,120_000,5));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ap034_idle_miner_is_checked_before_native_active_miner(){
+    let mut watch=MinerWatch::new(100,(2,3),0,0);
+    assert!(!watch.due(249,false));
+    assert!(watch.due(250,false));
+    assert!(!watch.due(250,true));
+    watch.attempted(250);
+    assert!(!watch.due(699,false));
+    assert!(watch.due(700,false));
+    assert!(watch.due(1000,true));
+    watch.observe(1001,(4,3),0,0);
+    assert!(!watch.due(1001,false));
 }

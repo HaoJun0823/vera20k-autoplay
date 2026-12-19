@@ -483,6 +483,7 @@ impl TaskLedger {
         let matched=match spec.goal{
             Strategic::Capture(site)=>kind==JobKind::Engineer&&target==Some(site),
             Strategic::BridgeRepair(site)=>kind==JobKind::Bridge&&target==Some(site),
+            Strategic::Garrison(site)=>kind==JobKind::Garrison&&target==Some(site),
             Strategic::EngineerStandby=>kind==JobKind::Disarm,
             Strategic::Survey|Strategic::SurveyAsset(_)=>kind==JobKind::Crate,
             Strategic::Raid(site)|Strategic::Intercept(site)=>kind==JobKind::EconomicRaid&&target==Some(site),

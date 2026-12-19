@@ -179,7 +179,8 @@ fn engineering_procurement_allowed(raided:bool,recovery:bool,
     !raided && !recovery && !(low_power && power_recoverable)
 }
 
-pub(super) fn fill_lines(
+#[cfg(all(test,tests_sim_p_s))]
+fn legacy_fill_lines_fixture(
     brain: &mut AssistBrain,
     rules: &RuleSet,
     obs: &Observation<'_>,
@@ -3691,7 +3692,7 @@ fn ground_hull(rules: &RuleSet, ty: &ObjectType) -> bool {
         && super::doctrine::duty(rules,ty) == super::doctrine::Duty::Line
 }
 
-fn weapon_output(rules: &RuleSet, weapon: &crate::rules::weapon_type::WeaponType,
+pub(super) fn weapon_output(rules: &RuleSet, weapon: &crate::rules::weapon_type::WeaponType,
     air: bool, armours: &[&str]) -> i32 {
     use crate::rules::combat_capability::{WeaponMatch, weapon_match_armor};
     armours.iter().filter_map(|name| {

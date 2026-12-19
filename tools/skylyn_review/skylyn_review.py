@@ -75,11 +75,11 @@ def assess(text, plan, exit_code, wall_limit=False, launch_error=None):
         ("AUTOPLAY_SKYLYN_AP025", r"auto play: skylyn_opportunity_policy tick=\d+ enabled=(true|false)\b"),
         ("AUTOPLAY_BARRACKS_FIRST", r"auto play: ap020_revision [^\n]*\bbarracks_first=(true|false)\b"),
     ]:
-        if key == "AUTOPLAY_SKYLYN_AP028" and plan["candidate"] != "AP-028":
+        if key == "AUTOPLAY_SKYLYN_AP028" and int(plan["candidate"].split("-")[1]) < 28:
             continue
-        if key == "AUTOPLAY_SKYLYN_AP027" and plan["candidate"] not in ("AP-027", "AP-028"):
+        if key == "AUTOPLAY_SKYLYN_AP027" and int(plan["candidate"].split("-")[1]) < 27:
             continue
-        if key == "AUTOPLAY_SKYLYN_AP026" and plan["candidate"] not in ("AP-026", "AP-027", "AP-028"):
+        if key == "AUTOPLAY_SKYLYN_AP026" and int(plan["candidate"].split("-")[1]) < 26:
             continue
         if key == "AUTOPLAY_SKYLYN_AP025" and plan["candidate"] == "AP-024":
             continue
@@ -171,15 +171,15 @@ def main(argv=None):
     binary, ra2 = a.binary.resolve(), a.ra2_dir.resolve()
     env = {**os.environ, "RUST_LOG": "info", "AUTOPLAY_SKYLYN_AP023": "1",
            "AUTOPLAY_SKYLYN_AP025": a.ap025, "AUTOPLAY_SKYLYN_AP024": a.ap024, "AUTOPLAY_BARRACKS_FIRST": a.barracks_first}
-    if a.candidate == "AP-028":
+    if int(a.candidate.split("-")[1]) >= 28:
         env["AUTOPLAY_SKYLYN_AP028"] = a.ap028
     else:
         env.pop("AUTOPLAY_SKYLYN_AP028", None)
-    if a.candidate in ("AP-027", "AP-028"):
+    if int(a.candidate.split("-")[1]) >= 27:
         env["AUTOPLAY_SKYLYN_AP027"] = a.ap027
     else:
         env.pop("AUTOPLAY_SKYLYN_AP027", None)
-    if a.candidate in ("AP-026", "AP-027", "AP-028"):
+    if int(a.candidate.split("-")[1]) >= 26:
         env["AUTOPLAY_SKYLYN_AP026"] = a.ap026
     else:
         env.pop("AUTOPLAY_SKYLYN_AP026", None)

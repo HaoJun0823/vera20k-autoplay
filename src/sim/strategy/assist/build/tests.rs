@@ -783,7 +783,7 @@ fn a_structure_waiting_for_a_cell_is_not_bought_again() {
     let obs = Observation::new(&sim, owner);
     let budget = plan::budget(&rules, &obs, &brain.census, None);
     let mut out = Outbox::default();
-    spend(&mut brain, &rules, &obs, &budget, &mut out);
+    legacy_spend_fixture(&mut brain, &rules, &obs, &budget, &mut out);
 
     assert!(
         !out.intents

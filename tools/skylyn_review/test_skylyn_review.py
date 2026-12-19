@@ -79,6 +79,17 @@ class TestReview(unittest.TestCase):
         off=dict(plan,environment=dict(plan["environment"],AUTOPLAY_SKYLYN_AP028="0"))
         self.assertTrue(assess(log+flag.replace("true","false"),off,0)["eligible_for_review"])
         self.assertFalse(assess(log+flag,off,0)["eligible_for_review"])
+    def test_ap034_requires_full_legacy_policy_trace(self):
+        plan=dict(PLAN,candidate="AP-034",environment=dict(PLAN["environment"],
+            AUTOPLAY_SKYLYN_AP026="1",AUTOPLAY_SKYLYN_AP027="1",AUTOPLAY_SKYLYN_AP028="1"))
+        log=LOG.replace("candidate=AP-025 parent=AP-024 contract=1",
+                        "candidate=AP-034 parent=AP-033 contract=5")
+        log+="auto play: skylyn_commitment_policy tick=600 enabled=true\n"
+        log+="auto play: skylyn_combat_value_policy tick=600 enabled=true\n"
+        self.assertFalse(assess(log,plan,0)["eligible_for_review"])
+        self.assertTrue(assess(log+"auto play: skylyn_tempo_policy tick=600 enabled=true\n",
+                               plan,0)["eligible_for_review"])
+
     def test_other_policy(self):
         self.assertFalse(assess(LOG.replace("barracks_first=false","barracks_first=true"),PLAN,0)["eligible_for_review"])
 

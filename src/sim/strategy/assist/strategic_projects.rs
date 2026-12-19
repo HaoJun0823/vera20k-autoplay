@@ -288,6 +288,7 @@ fn release_optional_banks(brain:&mut AssistBrain,now:u64) {
 /// Called once at the existing build/production budget boundary. A survey is
 /// bounded by deterministic ticks and never grants authority. Revalidate
 /// scope, current target, prices and native legality before applying a quote.
+#[cfg(all(test,tests_sim_p_s))]
 pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                   budget:&Budget,out:&mut Outbox)->bool {
     let now=obs.tick();

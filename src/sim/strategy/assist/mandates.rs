@@ -50,7 +50,7 @@ impl State {
     pub(super) fn report_task_blocked(&mut self,now:u64,goal:Goal,demand:DemandRef)->bool{
         if self.council.demand(now,goal)!=Some(demand){return false;}
         if !matches!(goal,Goal::Capture(_)|Goal::Contest(_)|Goal::SurveyAsset(_)|Goal::Attack(_)
-            |Goal::Breach(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::BridgeRepair(_)){return false;}
+            |Goal::Breach(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::BridgeRepair(_)|Goal::Garrison(_)){return false;}
         if self.task_blocked.len()>=32&&!self.task_blocked.contains_key(&goal){return false;}
         self.task_blocked.entry(goal).or_insert(now.saturating_add(360));
         true
@@ -94,7 +94,10 @@ pub(super) fn fits(rules:&RuleSet,ty:&ObjectType,tr:Traits,c:C)->bool{
         C::VehicleFactory=>ty.category==ObjectCategory::Building&&ty.factory_type()==Some(FactoryType::UnitType)&&!ty.naval,
         C::Scout=>tr.scout&&!tr.suicide&&!tr.spawned&&!tr.irreplaceable,
         C::Engineer=>tr.engineer,
+        C::Occupier=>tr.occupier&&basic_combat(ty,tr)&&super::orders::occupier_range(rules,ty)>0,
         C::AntiAir=>basic_combat(ty,tr)&&positive_air(rules,ty),
+        C::Escort=>basic_combat(ty,tr)&&positive_ground(rules,ty)
+            &&super::siege_counter::ground_reach(rules,ty)<7,
         C::Screen|C::LineCombat|C::Raider=>basic_combat(ty,tr)&&positive_ground(rules,ty),
         C::Siege=>basic_combat(ty,tr)&&super::siege_counter::ground_reach(rules,ty)>=7,
         C::Naval=>tr.combat&&ty.naval&&!tr.spawned&&!tr.suicide,
@@ -110,7 +113,8 @@ fn stock_hint(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,need:Need)-
         let Some(ty)=obs.object_type(rules,u.type_id)else{return false;};
         if !fits(rules,ty,u.traits,need.key.capability){return false;}
         if u.slot==Slot::Building{return true;}
-        if !u.controllable()||u.health_permille<400{return false;}
+        if !u.controllable()||u.health_permille<400||obs.owned_by_hand(u.entity_id){return false;}
+        if brain.tasking.matches(u.entity_id,need.goal){return true;}
         if let Goal::Capture(target)=need.goal {
             if brain.tracked.pending_captures(obs.tick(),target).any(|id|id==u.entity_id){return true;}
         }
@@ -182,7 +186,7 @@ fn products(rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,
     for row in rows.into_iter().take(MAX_PRODUCTS){
         let cost=row.price.max(1);
         let mut quality=100_000/cost;
-        if matches!(need.key.capability,C::LineCombat|C::Screen|C::Siege|C::Raider|C::AntiAir){
+        if matches!(need.key.capability,C::LineCombat|C::Screen|C::Escort|C::Siege|C::Raider|C::AntiAir){
             // With no target, prefer inexpensive ordinary useful ground
             // weapon/strength during opening, not a high-tech anti-tank name.
             quality=quality.saturating_add(if opening {0}else{
@@ -197,6 +201,15 @@ fn products(rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,
         }
         if need.key.capability==C::Scout||need.key.capability==C::Raider {
             quality=quality.saturating_add(u64::try_from(row.ty.speed.max(0)).unwrap_or(0));
+        }
+        if opening&&target.is_none()&&row.ty.category==ObjectCategory::Infantry
+            &&matches!(need.key.capability,C::LineCombat|C::Screen){
+            let soft=(0..row.ty.weapon_record_count()).filter_map(|slot|rules.weapon(row.ty.weapon_at(slot)?))
+                .map(|w|super::composition::weapon_output(rules,w,false,&["none","flak","plate"])).max().unwrap_or(0);
+            if soft<=0{continue;}
+            quality=u64::try_from(vera20k_skylyn_core::tempo::infantry_value(
+                i32::try_from(row.price).unwrap_or(i32::MAX),obs.base_build_ticks(rules,row.ty),
+                soft,row.ty.strength)).unwrap_or(0);
         }
         let quote=query.prerequisites_for(row.key);
         let Some(q)=quote.value else{
@@ -249,7 +262,6 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         let has_entry=|from|obs.has_zone_grid()&&perimeter.iter().any(|&post|
             obs.is_cell_visible(post.0,post.1)&&obs.can_reach(MovementZone::Infantry,from,post));
         let entry=starts.iter().copied().any(|from|has_entry(from));
-        let existing=brain.tracked.pending_captures(obs.tick(),e.entity_id).next().is_some();
         // Site pressure is a fact, not a universal veto on the strategic goal.
         // If contested, L1 asks for control/escort before new engineers.
         let risk_complete=visible.len()<=MAX_RISK_CONTACTS;
@@ -258,7 +270,8 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             &&obs.object_type(rules,v.type_id).is_some_and(|t|super::orders::is_combat_unit(rules,t)));
         let route_risk=risk_complete&&engineer.is_some_and(|r|starts.iter().any(|&from|
             has_entry(from)&&super::site_risk::engineer_route_risk(rules,obs,r.ty,visible,from,e.cell)<=2));
-        let available=brain.asset_ops.purchase_ready(e.entity_id)||existing;
+        // AP034 authority comes from present L0 route and danger evidence,
+        // not the old independent coalition phase. L1 owns blocked cooldown.
         let mut own_net=None;let mut denial=None;
         if let (Some(cost),Some(q))=(engineer_cost,query.capture_income(e.entity_id).value){
             let rival=visible.iter().take(MAX_RISK_CONTACTS).any(|v|cell_distance(v.cell,e.cell)<=12
@@ -281,8 +294,8 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             }
         }
         result.push(Asset{target:e.entity_id,kind,own_net,denial,distance,
-            entry_candidate:entry&&available,risk_known_acceptable:safe&&route_risk,
-            contestable:pressure&&!safe&&available});
+            entry_candidate:entry,risk_known_acceptable:safe&&route_risk,
+            contestable:pressure&&!safe});
     }
     result
 }
@@ -419,8 +432,29 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         obs.current_contact(rules,id).is_some_and(|c|!c.own&&obs.is_hostile(id))
         &&visible.iter().find(|e|e.entity_id==id).is_some_and(|e|
             !super::orders::active_capture_prize(brain,rules,obs,*e)));
+    let local_offensive=if scope.forces&&!emergency&&!recovery{
+        // Economic pressure can be worthwhile before the old campaign
+        // declares an all-out push. Compare actual compatible actors and
+        // observed local opposition; a single tank is never this witness.
+        let mut candidates:Vec<_>=visible.iter().copied().filter(|e|
+            !obs.visible_enemy_invulnerable(e.entity_id)
+            &&!super::orders::active_capture_prize(brain,rules,obs,*e)
+            &&obs.object_type(rules,e.type_id).is_some_and(|t|t.category==ObjectCategory::Building
+                &&(t.resource_destination||t.factory_type().is_some()))).collect();
+        candidates.sort_by_key(|e|(base.map_or(i32::MAX,|at|cell_distance(at,e.cell)),e.entity_id));
+        candidates.into_iter().take(6).find_map(|e|{
+            let fighters:Vec<_>=brain.census.units.iter().take(192).filter(|u|u.controllable()&&u.health_permille>=650
+                &&!u.in_service()&&!brain.census.factory_handoffs.contains_key(&u.entity_id)
+                &&brain.tracked.tasks.get(u.entity_id).is_none()
+                &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat))
+                &&super::advance::ordinary::route_ok(brain,rules,obs,u,e)).take(16).collect();
+            let points=fighters.iter().fold(0i32,|n,u|n.saturating_add(u.points));
+            let opposition=brain.census.enemy_points(rules,obs,e.cell,14);
+            (fighters.len()>=4&&points>opposition.saturating_mul(3)/2).then_some(e.entity_id)
+        })
+    }else{None};
     let offensive=if scope.forces&&(objective==Objective::PressAttack||signals.field_without_builder)
-        {committed.or(target.map(|t|t.1))}else{None};
+        {committed.or(local_offensive).or(target.map(|t|t.1))}else{local_offensive};
     let economy_stable=signals.yards>0&&(signals.alternate_income||(signals.refineries>0&&signals.harvesters>0))
         &&!brain.director.recovering_income()&&!emergency;
     let breach=if scope.forces&&economy_stable {
@@ -460,8 +494,12 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 .max_by_key(|&(score,id)|(score,Reverse(id))).map(|(_,id)|id))
             .filter(|&id|!blocked(Goal::BridgeRepair(id)))
     }else{None};
-    let facts=Facts{scope,field_only:signals.field_without_builder,opening:brain.director.establishing_income()
-        ||(!brain.opening_enemy_developed&&now<1800),emergency,recovery,
+    let existing_line=count(brain.census.units.iter().filter(|u|u.controllable()
+        &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat))).count());
+    let garrison=if scope.forces&&!emergency&&!recovery{
+        super::field_service::opportunity(brain,rules,obs,visible).filter(|(id,_)|!blocked(Goal::Garrison(*id)))
+    }else{None};
+    let facts=Facts{scope,field_only:signals.field_without_builder,opening:vera20k_skylyn_core::tempo::opening(now,brain.opening_enemy_developed),emergency,recovery,
         alternate_income:signals.alternate_income,yard:signals.yards>0,yard_maker:signals.yard_makers>0,
         power_short:(power_plants==0&&signals.yards>0)||super::plan::power_short(rules,obs,&brain.census),power_plants,refineries:count(signals.refineries),
         active_miners:count(signals.harvesters),mining_capacity:brain.census.ore_targets.map(|t|count(t.harvesters)),
@@ -472,8 +510,10 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         home_raiders:count(harmful),air_threats:air_count,economy_stable,
         survey_needed:scope.forces&&(visible.is_empty()||brain.asset_ops.recon_request(obs).is_some()),
         expand:objective==Objective::ExpandOre,rebuild_force:brain.director.rebuilding_force(),
-        offensive_target:offensive.filter(|&id|!blocked(Goal::Attack(id))),offensive_size:count(brain.campaign.wanted()),
-        existing_engineers,existing_scouts,bridge_target,preferred_asset,
+        offensive_target:offensive.filter(|&id|!blocked(Goal::Attack(id))),
+        offensive_size:if local_offensive.is_some()&&objective!=Objective::PressAttack{4}
+            else{count(brain.campaign.wanted())},
+        existing_engineers,existing_scouts,bridge_target,existing_line,garrison,preferred_asset,
         intercept_target:intercept_target.filter(|&id|!blocked(Goal::Intercept(id))),
         breach_target:breach.filter(|&id|!blocked(Goal::Breach(id))),
         raid_target:raid_target.filter(|&id|!blocked(Goal::Raid(id))&&(raid_stock>0||raid_product.is_some()))};
@@ -508,7 +548,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                     &&!obs.visible_enemy_invulnerable(e.entity_id))
                     .min_by_key(|e|(cell_distance(e.cell,site.cell),e.entity_id)).map(|e|e.entity_id))
             }else{None};
-            Proposal{need,stock_hint:stock_hint(brain,rules,obs,need),products:if scope.production{
+            Proposal{need,stock_hint:stock_hint(brain,rules,obs,need),products:if scope.production&&need.max_new>0{
                 products(rules,obs,need,facts.opening,&catalog,primary.map(|t|t.1),air.map(|t|t.1),defender)}
                 else{Vec::new()}}
         };

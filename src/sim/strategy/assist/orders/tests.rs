@@ -448,7 +448,7 @@ fn a_rifleman_garrisons_with_the_capture_click() {
     let mut brain = AssistBrain::new(0xA17);
     brain.rebuild_census(&rules, &obs);
     let mut out = Outbox::default();
-    garrison(&mut brain, &rules, &obs, &mut out);
+    legacy_garrison_fixture(&mut brain, &rules, &obs, &mut out);
 
     assert_eq!(
         out.orders
@@ -692,7 +692,7 @@ fn riflemen_garrison_a_bunker_of_their_own() {
     let mut brain = AssistBrain::new(0xA17);
     let mut out = Outbox::default();
     brain.rebuild_census(&rules, &obs);
-    garrison(&mut brain, &rules, &obs, &mut out);
+    legacy_garrison_fixture(&mut brain, &rules, &obs, &mut out);
 
     assert!(
         out.orders.iter().any(|order| order.actor == gi
@@ -727,7 +727,7 @@ fn a_garrison_is_capped_so_the_army_keeps_its_riflemen() {
     let mut brain = AssistBrain::new(0xA17);
     let mut out = Outbox::default();
     brain.rebuild_census(&rules, &obs);
-    garrison(&mut brain, &rules, &obs, &mut out);
+    legacy_garrison_fixture(&mut brain, &rules, &obs, &mut out);
 
     let sent: Vec<u64> = out
         .orders
@@ -775,7 +775,7 @@ fn riflemen_already_inside_count_against_the_garrison_cap() {
     let mut brain = AssistBrain::new(0xA17);
     let mut out = Outbox::default();
     brain.rebuild_census(&rules, &obs);
-    garrison(&mut brain, &rules, &obs, &mut out);
+    legacy_garrison_fixture(&mut brain, &rules, &obs, &mut out);
 
     assert!(
         !out.orders.iter().any(|order| order.actor == outside),

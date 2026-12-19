@@ -372,6 +372,7 @@ mod strategic_board;
 mod mandates;
 mod procurement;
 mod tasking;
+mod field_service;
 mod supply;
 pub(super) mod tactics;
 pub(super) mod tasks;
@@ -462,6 +463,7 @@ pub struct AssistBrain {
     pub(super) regional_production:regional_production::Director,
     procurement:procurement::State,
     tasking:tasking::State,
+    work_scope:Option<(bool,bool,bool)>,
     /// The army's teams: what each unit is for, and what it is held to. The
     /// layer between "push there" and "walk here" — rebuilt from the ledger on
     /// its own term, so a dead unit simply is not in the next count.
@@ -920,6 +922,7 @@ impl AssistBrain {
             regional_production:regional_production::Director::default(),
             procurement:procurement::State::default(),
             tasking:tasking::State::default(),
+            work_scope:None,
             squads: squads::Squads::new(),
             director: strategy::Director::default(),
             mobilization: mobilization::Mobilization::default(),
@@ -1211,7 +1214,10 @@ impl AssistBrain {
     /// Consume the ledger's terminal feedback in its existing coordination
     /// owner. A refusal is not a dangerous route and does not order retreat.
     fn finish_specialist_job(&mut self,now:u64,end:tasks::JobEnd){
-        self.tasking.outcome(now,end);
+        if let Some((goal,demand))=self.tasking.outcome(now,end){
+            let reported=self.director.l1.report_task_blocked(now,goal,demand);
+            log::info!("auto play: ap034_native_review tick={now} actor={} goal={goal:?} reason={:?} l1={reported}",end.actor,end.reason);
+        }
         use tasks::{EndReason,JobKind};
         if let Some(house) = self.task_trace_house {
             task_receipt::ended(house, now, end);
@@ -1262,13 +1268,13 @@ impl AssistBrain {
 
     fn release_actor_to_player(&mut self, actor: u64) {
         self.procurement.release_actor(self.last_tick,actor);
+        self.mining.release_actor(actor);
         self.tasking.release(self.last_tick,actor,tasks::EndReason::ScopeReleased);
         self.tracked.tasks.clear_duty_context(actor);
         self.recon.retire_duty(actor,&mut self.tracked,self.last_tick);
         self.garrison_managed.retain(|id,(building,_,_)|*id!=actor&&*building!=actor);
         self.continuity.release(actor);
         self.operations.release_actor(actor);
-        self.advantage.release_actor(actor);
         self.expansion_deploy_attempt.remove(&actor);
         self.specialist_shuttles.retain(|carrier, task|
             *carrier != actor && !task.has_passenger(actor));
@@ -1295,6 +1301,7 @@ impl AssistBrain {
         advanced::settle_guard_proposal(self,actor,goal,false);
         let now=self.last_tick;
         self.recon.reject_new_step(now,actor,goal);
+        self.mining.settle(now,&[(actor,goal)],false);
         orders::settle_ferry_handoff(self,now,actor,goal,false);
         match goal{
             Goal::Deploy=>{
@@ -1362,6 +1369,9 @@ impl Brain for AssistBrain {
     fn think(&mut self, rules: &RuleSet, obs: &Observation<'_>, out: &mut Outbox) {
         let mut performance=perf::Clock::start(obs.decision_profile_enabled());
         self.last_tick = obs.tick();
+        if self.work_scope.is_none(){
+            self.work_scope=Some((obs.production_enabled(),obs.forces_enabled(),obs.abilities_enabled()));
+        }
         self.tracked.tasks.set_history_tick(obs.tick());
         self.task_trace_house = if task_receipt_enabled() { Some(obs.house()) } else { None };
         self.fallback_receipts.begin_frame(obs.tick());
@@ -1802,7 +1812,7 @@ impl Brain for AssistBrain {
             super_ops::dispatch_strikes(self,rules,obs,out);
             orders::disarm_bombs(self,rules,obs,out);
             // AP033: actual blocked route -> L1 stock-only BridgeRepair duty.
-            orders::specialist_transports(self, rules, obs, out);
+            orders::retire_unapproved_shuttles(self,rules,obs,out);
             // Boarding and engineer repairs reserve only a spare specialist.
             // Run them before generic capture selection, which otherwise
             // sends every engineer to the first visible neutral building.
@@ -1810,12 +1820,13 @@ impl Brain for AssistBrain {
             // claim their long trip before generic combat/transport steps.
             recycle::run(self, rules, obs, out);
             advanced::free_repair_ifv_seat(self, rules, obs, out);
-            advanced::combat_carriers(self, rules, obs, out);
+            // AP034: new voluntary boarding needs an explicit L1 service objective.
+            // Existing loaded combat carriers and repair service still run below.
             orders::supervise_specialists(self, rules, obs, out);
             orders::resume_specialist_jobs(self, rules, obs, out);
             // A single spare defender may establish an observation/security
             // post before the engineer's actual Capture is considered safe.
-            asset_ops::Director::muster(self, rules, obs, out);
+            // AP034: exact L1 Contest and ScreenBreach own field support.
             orders::captures(self, rules, obs, out);
             orders::repair_garrisons(self,rules,obs,out);
         }
@@ -1841,12 +1852,11 @@ impl Brain for AssistBrain {
             advanced::reinforce_core(self,rules,obs,out);
             // Safe local cover is a legitimate defence during a raid.
             // Active shooters and a minimal mobile screen are protected.
-            orders::garrison(self, rules, obs, out);
+            orders::review_garrison_release(self,rules,obs,out);
             fortifications::run(self,rules,obs,out);
             // Strategic loans (capture, garrison, transport) are settled
             // before ordinary orders and shared tactical passes.
             readiness::refresh(self,rules,obs);
-            advance::ordinary::observe(self,rules,obs);
         }
         performance.stamp(3);
         if obs.forces_enabled() {
@@ -1904,13 +1914,9 @@ impl Brain for AssistBrain {
             // One small front + fire-support detachment may protect a
             // currently observed strategic prize. Ordinary advance excludes
             // its members until release, even when no new order is needed.
-            joint_ops::Director::run(self, rules, obs, out);
-            // Joint loans can change eligibility. Both ordinary issuers
-            // read the same partition; the explicit joint reservation is
-            // consulted by ordinary::observe.
-            advance::ordinary::observe(self,rules,obs);
-            let _=advance::advance(self,rules,obs,out);
-            let _=advance::ordinary::run(self,rules,obs,out);
+            // AP034 all voluntary ordinary ground fronts originate in
+            // L1/L2 duties. Do not run the parallel legacy campaign issuers.
+            // Native local tactical contacts, safety and cleanup remain.
             advance::campaign_cleanup(self,rules,obs,out);
             recon::Director::dispatch(self,rules,obs,out);
             tasking::idle_scouts(self,rules,obs,&sightings,out);
@@ -2099,7 +2105,7 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-028 parent=AP-027 contract=4",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-034 parent=AP-033 contract=5",obs.tick());
             log::info!("auto play: skylyn_commitment_policy tick={} enabled={}",obs.tick(),commitment_enabled());
             log::info!("auto play: skylyn_tempo_policy tick={} enabled={}",obs.tick(),tempo_enabled());
             log::info!("auto play: skylyn_combat_value_policy tick={} enabled={}",obs.tick(),combat_value_enabled());
@@ -2131,6 +2137,36 @@ impl Brain for AssistBrain {
             advance::ordinary::report_distance(self,obs.tick());
         }
         procurement::filter_output(self,obs,out);
+        // Read-only research checkpoint. Native mission state is not proof
+        // of actual income and final Outbox counts are not order receipts.
+        if obs.tick()%300==0 {
+            use crate::sim::mission::MissionType;
+            let mut income_assets:Vec<_>=obs.own_entities().filter(|e|obs.object_type(rules,e.type_id)
+                .is_some_and(|ty|ty.produce_cash_amount>0||ty.produce_cash_startup>0))
+                .map(|e|e.entity_id).collect();
+            income_assets.sort_unstable();
+            let miners:Vec<_>=self.census.units.iter().filter(|u|u.traits.harvester
+                &&obs.owns_object(u.entity_id)).collect();
+            let native_working=miners.iter().filter(|u|matches!(u.mission.known(),
+                Some(MissionType::Harvest|MissionType::Unload|MissionType::Enter))).count();
+            let idle_miners=miners.iter().filter(|u|matches!(u.mission.known(),
+                Some(MissionType::Guard|MissionType::Sleep))
+                &&obs.destination(u.entity_id).is_none()&&obs.attack_target(u.entity_id).is_none()).count();
+            let line=self.census.units.iter().filter(|u|obs.owns_object(u.entity_id)
+                &&obs.object_type(rules,u.type_id).is_some_and(|ty|
+                    mandates::fits(rules,ty,u.traits,vera20k_skylyn_core::decision::Capability::LineCombat))).count();
+            log::info!("auto play: ap034_snapshot {}",serde_json::json!({
+                "tick":obs.tick(),"house":obs.house().index(),
+                "cash":obs.credits(),"earned":obs.earned(),"spent":obs.spent_credits(),
+                "income_asset_ids":income_assets,"miners":miners.len(),
+                "native_working":native_working,"idle_miners":idle_miners,"line_fighters":line,
+                "production":obs.production_enabled(),"forces":obs.forces_enabled(),"abilities":obs.abilities_enabled(),
+                "l1_goals":self.director.l1.council().records().count(),
+                "stock_leases":self.procurement.stock_leases().count(),
+                "duties":self.tasking.count(),"output_orders":out.orders.len(),"output_intents":out.intents.len()
+            }));
+        }
+
         // L2 receipt accounting happens in callbacks, below.
         if let Some(nanos)=performance.finish(){
             self.performance.record(obs,nanos,self.census.units.len(),self.census.enemies.len(),
@@ -2291,21 +2327,31 @@ impl Brain for AssistBrain {
         log::info!("auto play: u28_retreat_release tick={tick} actor={actor} reason={} retry_at={until}", reason.describe());
     }
 
-    fn work_scope_changed(&mut self, production: bool, forces: bool, _abilities: bool) {
+    fn work_scope_changed(&mut self, production: bool, forces: bool, abilities: bool) {
+        let old=self.work_scope.replace((production,forces,abilities));
+        log::info!("auto play: ap034_work_scope tick={} previous={old:?} production={production} forces={forces} abilities={abilities}",self.last_tick);
+        // Ability-only switches do not revoke the economy or army.
+        if old.is_some_and(|(p,f,_)|p==production&&f==forces){return;}
         self.procurement.scope_changed(self.last_tick);
-        self.tasking.scope_changed(self.last_tick);
-        let old:Vec<_>=self.tracked.tasks.entries().filter(|(_,job)|job.duty.is_some()).collect();
-        for (actor,job) in old{
-            self.tracked.tasks.clear_duty_context(actor);
-            if job.kind==tasks::JobKind::Yard&&self.tracked.tasks.yard_result_pending(self.last_tick,actor,Some(job.last_requested)){continue;}
-            self.tracked.tasks.release_with_reason(actor,tasks::EndReason::ScopeReleased);
-            self.tracked.retire_ended_job(actor,job);
+        if !forces{
+            let scouts=self.tasking.survey_actors();
+            for actor in scouts{self.recon.retire_duty(actor,&mut self.tracked,self.last_tick);}
+            self.crate_claims.clear();self.crate_returns.clear();
+            self.tasking.scope_changed(self.last_tick);
+            let old:Vec<_>=self.tracked.tasks.entries().filter(|(_,job)|job.duty.is_some()).collect();
+            for (actor,job) in old{
+                self.tracked.tasks.clear_duty_context(actor);
+                if job.kind==tasks::JobKind::Yard&&self.tracked.tasks.yard_result_pending(self.last_tick,actor,Some(job.last_requested)){continue;}
+                self.tracked.tasks.release_with_reason(actor,tasks::EndReason::ScopeReleased);
+                self.tracked.retire_ended_job(actor,job);
+            }
+            self.tracked.tasks.set_duty_context(self.last_tick,BTreeMap::new());
+            self.continuity.clear();
         }
-        self.tracked.tasks.set_duty_context(self.last_tick,BTreeMap::new());
-        if !forces{self.continuity.clear();}
+        // On a production-only switch while forces stay enabled, retain
+        // physical L3 observations until next exact L1/L2 reconciliation.
         self.operations.scope_changed(self.last_tick,production,forces);
         if advantage_enabled() && !forces {
-            self.advantage.release_forces();
             let raids:Vec<_>=self.tracked.tasks.entries().filter(|(_,job)|job.kind==tasks::JobKind::EconomicRaid)
                 .collect();
             for (actor,job) in raids {
@@ -2337,6 +2383,7 @@ impl Brain for AssistBrain {
     }
 
     fn orders_suppressed(&mut self, suppressed: &[(u64, Goal)]) {
+        self.mining.settle(self.last_tick,suppressed,false);
         self.tasking.receipts(self.last_tick,suppressed,vera20k_skylyn_core::assignment::Receipt::Suppressed);
         self.fallback_receipts.observe(self.last_tick,suppressed,fallback::ReceiptKind::Suppressed);
         self.joint_ops.observe_receipts(self.last_tick,suppressed,false);
@@ -2354,6 +2401,8 @@ impl Brain for AssistBrain {
     }
 
     fn orders_admitted(&mut self,queued:&[(u64,Goal)],standing:&[(u64,Goal)]){
+        self.mining.settle(self.last_tick,queued,true);
+        self.mining.settle(self.last_tick,standing,true);
         self.tasking.receipts(self.last_tick,queued,vera20k_skylyn_core::assignment::Receipt::Queued);
         self.tasking.receipts(self.last_tick,standing,vera20k_skylyn_core::assignment::Receipt::Standing);
         self.fallback_receipts.observe(self.last_tick,queued,fallback::ReceiptKind::Queued);
@@ -2435,6 +2484,7 @@ impl Brain for AssistBrain {
     }
 
     fn orders_deferred(&mut self,deferred:&[(u64,Goal)]){
+        self.mining.settle(self.last_tick,deferred,false);
         self.tasking.receipts(self.last_tick,deferred,vera20k_skylyn_core::assignment::Receipt::Deferred);
         self.fallback_receipts.observe(self.last_tick,deferred,fallback::ReceiptKind::Deferred);
         self.joint_ops.observe_receipts(self.last_tick,deferred,false);
@@ -2456,6 +2506,7 @@ impl Brain for AssistBrain {
     }
 
     fn orders_refused(&mut self, refused: &[(u64, Goal)]) {
+        self.mining.settle(self.last_tick,refused,true);
         self.tasking.receipts(self.last_tick,refused,vera20k_skylyn_core::assignment::Receipt::Refused);
         self.fallback_receipts.observe(self.last_tick,refused,fallback::ReceiptKind::Refused);
         self.joint_ops.observe_receipts(self.last_tick,refused,false);

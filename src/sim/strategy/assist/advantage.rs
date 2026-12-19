@@ -3,11 +3,11 @@
 //! funnel remain the sole owners of commitments and commands.
 use std::collections::{BTreeMap,BTreeSet};
 use crate::rules::{object_type::{ObjectCategory,ObjectType},ruleset::RuleSet};
-use crate::sim::{control::{Goal,brain::Outbox,observation::Observation},intern::InternedId,
+use crate::sim::{control::observation::Observation,intern::InternedId,
     mission::MissionType,production::CanBuild};
 use vera20k_skylyn_core::advantage::{self as policy,CargoChange,WalletFlow,WalletSample};
 use super::{AssistBrain,advance::cell_distance,census::{self,Unit},tasks::{JobKind,EndReason},
-    tracked::TrackedKind,pilots::Pilot};
+    pilots::Pilot};
 
 #[derive(Debug,Default)]
 pub(super) struct Advantage {
@@ -23,23 +23,10 @@ pub(super) struct Advantage {
     collected:u64,
     unloading:u64,
     unexplained:u64,
-    next_raid:u64,
-    // One deferred cancellation, never a second actor lease. Only a still
-    // matching native target may be stopped after an unconfirmed task end.
-    ended_raid:Option<(u64,u64)>,
 }
 
 impl Advantage {
-    pub(super) fn release_actor(&mut self,actor:u64) {
-        if self.ended_raid.is_some_and(|(id,_)|id==actor){self.ended_raid=None;}
-    }
-    pub(super) fn release_forces(&mut self) { self.ended_raid=None; }
-
     pub(super) fn raid_ended(&mut self,now:u64,actor:u64,target:Option<u64>,reason:EndReason) {
-        self.next_raid=now.saturating_add(180);
-        if !matches!(reason,EndReason::EffectObserved|EndReason::ScopeReleased|EndReason::ActorUnavailable) {
-            self.ended_raid=target.map(|id|(actor,id));
-        }
         log::info!("auto play: skylyn_advantage_raid_end tick={now} actor={actor} target={target:?} reason={reason:?}");
     }
 }
@@ -218,114 +205,7 @@ fn pressure_gate(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
         home_distance(cell),home_distance(u.cell))
 }
 
-fn cancel_native_attack(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
-    out:&mut Outbox,actor:u64,target:u64) {
-    if brain.census.unit(actor).is_some_and(|u|u.controllable()&&!u.in_service())
-        &&brain.tracked.tasks.get(actor).is_none()&&!out.ordered_this_frame(actor)
-        &&obs.attack_target(actor)==Some(target)
-        &&super::orders::admits(rules,obs,actor,&Goal::Stop) {
-        let _=out.want(actor,0,Goal::Stop);
-    }
-}
-
-pub(super) fn raids(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox) {
-    let now=obs.tick();
-    if let Some((actor,target))=brain.advantage.ended_raid.take(){
-        cancel_native_attack(brain,rules,obs,out,actor,target);
-    }
-    let active=brain.tracked.tasks.entries().find(|(_,job)|job.kind==JobKind::EconomicRaid);
-    if let Some((actor,job))=active {
-        if now%15!=0&&core_safe(brain){return;}
-        let Some(target)=job.target else{return;};
-        let safe=brain.census.unit(actor).is_some_and(|u|u.controllable()&&!u.in_service()
-                &&u.health_permille>=600&&obs.visible_enemy_contains(target)&&obs.entity_type(rules,actor).zip(obs.entity_type(rules,target))
-                .zip(obs.observed_object_cell(target)).is_some_and(|((ty,enemy),cell)|
-                    pressure_gate(brain,rules,obs,u,ty,enemy,cell)
-                    &&eligible_target(rules,obs,u,ty,target,enemy,cell)));
-        if !safe {
-            brain.tracked.cancel_for_safety(actor);
-            brain.advantage.raid_ended(now,actor,Some(target),EndReason::SafetyBlocked);
-            brain.advantage.ended_raid=None;
-            cancel_native_attack(brain,rules,obs,out,actor,target);
-            return;
-        }
-        if now.saturating_sub(job.last_requested)>=90 && obs.attack_target(actor)!=Some(target)
-            &&!out.ordered_this_frame(actor) && !brain.tracked.held(now,actor) {
-            let goal=Goal::Attack{target};
-            if super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,
-                actor,TrackedKind::Attack,Some(target),job.cell,goal) {
-                let from=brain.census.unit(actor).unwrap().cell;
-                brain.tracked.tasks.claim_requested(now,actor,JobKind::EconomicRaid,
-                    Some(target),job.cell,from,goal);
-            }
-        }
-        return;
-    }
-    if now<brain.advantage.next_raid||now%30!=0 {return;}
-    if !super::opportunity_enabled()
-        && !policy::raid_allowed(core_safe(brain),chain(brain),screen(brain,rules,obs,0),false){return;}
-    if super::opportunity_enabled() && (brain.director.core_at_risk()
-        ||!(chain(brain)||brain.director.before_first_income())){return;}
-    let mut choices=Vec::new();
-    for u in brain.census.units.iter().filter(|u|u.controllable()&&!u.in_service()
-        &&u.health_permille>=750&&brain.tracked.tasks.get(u.entity_id).is_none()
-        &&!brain.tracked.held(now,u.entity_id)&&!out.ordered_this_frame(u.entity_id)
-        &&obs.attack_target(u.entity_id).is_none()
-        &&!super::advance::ordinary::member(brain,u.entity_id)
-        &&!super::advance::siege_member(brain,now,u.entity_id)
-        &&!brain.census.detached.contains(&u.entity_id)
-        &&(!super::opportunity_enabled()||(!brain.census.exclusive.contains(&u.entity_id)
-            &&!brain.joint_ops.reserves(u.entity_id)))) {
-        let Some(ty)=obs.entity_type(rules,u.entity_id) else{continue;};
-        let special=specialist(rules,ty,u);
-        let local_ground=super::opportunity_enabled()&&brain.census.main_available(u)
-            &&!brain.census.exclusive.contains(&u.entity_id)&&!brain.joint_ops.reserves(u.entity_id)
-            &&census::ground_combatant(rules,obs,u)&&!u.traits.suicide
-            &&!u.traits.captures&&!brain.census.mobile_aa.contains(&u.entity_id);
-        if !special&&!local_ground {continue;}
-        if !super::opportunity_enabled()&&screen(brain,rules,obs,u.entity_id)<2{continue;}
-        let mut targets:Vec<_>=obs.visible_enemy_entities().filter(|e|
-            cell_distance(u.cell,e.cell)<=24).collect();
-        targets.sort_by_key(|e|(cell_distance(u.cell,e.cell),e.entity_id));
-        for e in targets.into_iter().filter(|e|obs.object_type(rules,e.type_id).is_some_and(|t|
-            t.resource_gatherer||t.category==ObjectCategory::Infantry)).take(12) {
-            let Some(enemy)=obs.object_type(rules,e.type_id)else{continue;};
-            if obs.destination(u.entity_id).is_some()&&cell_distance(u.cell,e.cell)>8 {continue;}
-            // Ordinary ground fighters intercept a nearby specialist or take
-            // an immediate compatible miner shot. Never start a remote chase.
-            if !special && !(enemy.engineer&&enemy.category==ObjectCategory::Infantry
-                ||enemy.resource_gatherer&&enemy.category==ObjectCategory::Vehicle){continue;}
-            if pressure_gate(brain,rules,obs,u,ty,enemy,e.cell)
-                &&eligible_target(rules,obs,u,ty,e.entity_id,enemy,e.cell) {
-                let priority=if super::opportunity_enabled()&&enemy.engineer{0}
-                    else if enemy.resource_gatherer{if super::opportunity_enabled(){1}else{0}}
-                    else if enemy.engineer{1}else{2};
-                choices.push((priority,cell_distance(u.cell,e.cell),u.entity_id,e.entity_id,e.cell,u.cell));
-            }
-        }
-    }
-    choices.sort_unstable();
-    for (_,_,actor,target,cell,from) in choices {
-        if !super::mission::owner_ready(brain,obs,actor,from){continue;}
-        let goal=Goal::Attack{target};
-        if super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,
-            actor,TrackedKind::Attack,Some(target),Some(cell),goal) {
-            brain.tracked.tasks.claim_requested(now,actor,JobKind::EconomicRaid,Some(target),Some(cell),from,goal);
-            brain.advantage.next_raid=now.saturating_add(180);
-            log::info!("auto play: skylyn_advantage_raid_proposed tick={now} actor={actor} target={target} cell={cell:?}");
-            if super::opportunity_enabled(){
-                let kind=obs.entity_type(rules,actor).zip(obs.entity_type(rules,target))
-                    .map(|(ty,enemy)|pressure_kind(rules,ty,enemy));
-                let task=brain.tracked.tasks.get(actor).map(|j|j.id.0);
-                log::info!("auto play: skylyn_pressure_proposed tick={now} task={task:?} actor={actor} target={target} kind={kind:?} from={from:?} cell={cell:?}");
-            }
-            break;
-        }
-    }
-}
-
-/// A visible, blocked objective is evidence of demand, not evidence that
-/// the damaged bridge will connect it. Native repair admission stays unchanged.
+/// Current observed damaged route, not speculative engineer dispatch.
 pub(super) fn bridge_score(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     hut:(u16,u16))->Option<i32> {
     if !core_safe(brain)||!obs.has_zone_grid(){return None;}

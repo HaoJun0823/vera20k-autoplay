@@ -94,7 +94,7 @@ fn actual_formation_and_replacements_are_batched(){
     assert_eq!(c.update(2,&members,&BTreeSet::from([1,2])),BTreeSet::from([1,2]));
     assert_eq!(c.update(2,&members,&BTreeSet::from([1,2,3])),BTreeSet::from([1,2]));
     assert_eq!(c.update(2,&members,&members),members);
-    assert_eq!(c.update(2,&BTreeSet::from([4]),&BTreeSet::from([4])),BTreeSet::from([4]));
+    assert!(c.update(2,&BTreeSet::from([4]),&BTreeSet::from([4])).is_empty());
 }
 #[test]
 fn repair_stalemate_requires_weapon_evidence_and_net_health(){
@@ -103,4 +103,18 @@ fn repair_stalemate_requires_weapon_evidence_and_net_health(){
     assert!(w.observe(451,100,3));
     assert!(!w.observe(901,70,3));
     assert!(w.observe(1351,70,3));
+}
+
+
+#[test]
+fn ap034_cohort_revisions_keep_only_matching_actual_members(){
+    let mut old=Cohort::default();
+    let actual=BTreeSet::from([1,2,3]);
+    assert_eq!(old.update(3,&actual,&actual),actual);
+    let mut revised=Cohort::default();
+    revised.inherit(&old,&BTreeSet::from([1,2,4]),2);
+    assert_eq!(revised.released(),&BTreeSet::from([1,2]));
+    let mut changed=Cohort::default();
+    changed.inherit(&old,&BTreeSet::from([1,4,5]),3);
+    assert!(changed.released().is_empty());
 }

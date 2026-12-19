@@ -590,8 +590,9 @@ pub(super) fn preflight_site(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observat
 
 /// One frame's base spending: take what is finished out of the yard and start
 /// the next structure. The production lines are
-/// [`super::composition::fill_lines`]' job.
-pub(super) fn spend(
+/// Historical comparative fixture only. AP032 procurement owns live spending.
+#[cfg(all(test,tests_sim_p_s))]
+fn legacy_spend_fixture(
     brain: &mut AssistBrain,
     rules: &RuleSet,
     obs: &Observation<'_>,

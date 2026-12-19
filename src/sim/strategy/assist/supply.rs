@@ -26,6 +26,10 @@ pub(super) fn route_from(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     need:Need,from:Cell)->bool{
     if ty.category==ObjectCategory::Building{return true;}
     let zone=ty.movement_zone;
+    if let Goal::Garrison(target)=need.goal{
+        return obs.observed_object_cell(target).is_some_and(|at|obs.is_cell_visible(at.0,at.1))
+            &&obs.has_zone_grid()&&super::orders::building_perimeter_reachable(rules,obs,zone,from,target);
+    }
     if let Goal::BridgeRepair(target)=need.goal{
         return obs.visible_bridge_needs_repair(rules,target)==Some(true)&&obs.has_zone_grid()
             &&super::orders::building_perimeter_reachable(rules,obs,zone,from,target);
@@ -69,6 +73,7 @@ fn matching_task(brain:&AssistBrain,need:Need,u:&Unit)->Option<bool>{
     brain.tracked.tasks.get(u.entity_id).map(|job|match need.goal{
         Goal::Capture(id)=>job.kind==JobKind::Engineer&&job.target==Some(id),
         Goal::BridgeRepair(id)=>job.kind==JobKind::Bridge&&job.target==Some(id),
+        Goal::Garrison(id)=>job.kind==JobKind::Garrison&&job.target==Some(id),
         Goal::EngineerStandby=>job.kind==JobKind::Disarm,
         Goal::Raid(id)|Goal::Intercept(id)=>job.kind==JobKind::EconomicRaid&&job.target==Some(id),
         Goal::Foundation(C::YardMaker)=>job.kind==JobKind::Yard,
@@ -91,6 +96,10 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     if let Area::Support{step,..}|Area::Infrastructure{step,..}=need.key.area{
         return u.slot==Slot::Building&&provider_step(Provider{category:ty.category,type_id:u.type_id})==step;
     }
+    if let Goal::Garrison(id)=need.goal{
+        return obs.forces_enabled()&&obs.observed_object_cell(id).is_some_and(|at|
+            super::field_service::can_stage(brain,rules,obs,u,id,at,visible));
+    }
     if let Goal::Raid(id)|Goal::Intercept(id)=need.goal{
         return obs.forces_enabled()&&super::advantage::raid_actor_eligible(brain,rules,obs,u,id);
     }
@@ -105,12 +114,16 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     let task=matching_task(brain,need,u);
     if task==Some(false)||brain.joint_ops.reserves(u.entity_id){return false;}
     let assigned=brain.tasking.matches(u.entity_id,need.goal);
+    let recallable=brain.tasking.goal(u.entity_id).and_then(|goal|
+        brain.director.l1.council().records().find(|r|r.need.goal==goal))
+        .is_some_and(|donor|vera20k_skylyn_core::decision::recall_allowed(donor.need,need)
+            &&!u.in_service()&&obs.attack_target(u.entity_id).is_none()&&task.is_none());
     let native_mining=need.goal==Goal::Foundation(C::Harvester)
         &&matches!(u.mission.known(),Some(crate::sim::mission::MissionType::Harvest
             |crate::sim::mission::MissionType::Unload));
     let survey=matches!(need.goal,Goal::Survey|Goal::SurveyAsset(_))
         &&u.traits.scout&&brain.recon.sweeping(u.entity_id);
-    if task!=Some(true)&&!assigned&&!native_mining&&!survey
+    if task!=Some(true)&&!assigned&&!recallable&&!native_mining&&!survey
         &&(u.in_service()||brain.census.exclusive.contains(&u.entity_id)){return false;}
     if survey&&task==Some(false){return false;}
     if let Some(current)=obs.attack_target(u.entity_id){

@@ -811,7 +811,7 @@ impl ControlBoard {
         // large batch, not once per actor. The same goals and age predicate
         // are used; actual native admission remains live and uncached.
         let extended_order_index = super::observation::order_index_enabled();
-        let large_cohort = extended_order_index && out.attack_cohorts.values()
+        let large_cohort = extended_order_index && out.attack_cohorts.values().chain(out.garrison_cohorts.values())
             .any(|members| members.len() > ORDER_INDEX_MIN_QUERIES);
         let recent_index=if (out.orders.len() > ORDER_INDEX_MIN_QUERIES || large_cohort)
             && self.recent_orders.len() > ORDER_INDEX_MIN_HISTORY {
@@ -820,32 +820,37 @@ impl ControlBoard {
         // The cohort never mutates recent_orders during preflight. The same
         // frozen history is valid for all its members until this loop ends.
         let cohort_history = if extended_order_index { recent_index.as_ref() } else { None };
-        let mut cohort_by_actor=BTreeMap::<u64,u64>::new();
+        let mut cohort_by_actor=BTreeMap::<u64,(bool,u64)>::new();
         let mut conflicting=BTreeSet::new();
-        for (&target,members) in &out.attack_cohorts{
-            for &actor in members{
-                if let Some(other)=cohort_by_actor.insert(actor,target)
-                    &&other!=target{
-                    conflicting.insert(other);conflicting.insert(target);
+        for (capture,cohorts) in [(false,&out.attack_cohorts),(true,&out.garrison_cohorts)]{
+            for (&target,members) in cohorts{
+                let key=(capture,target);
+                for &actor in members{
+                    if let Some(other)=cohort_by_actor.insert(actor,key)&&other!=key{
+                        conflicting.insert(other);conflicting.insert(key);
+                    }
                 }
             }
         }
-        let final_goals:BTreeMap<_,_>=if out.attack_cohorts.is_empty(){
+        let final_goals:BTreeMap<_,_>=if out.attack_cohorts.is_empty()&&out.garrison_cohorts.is_empty(){
             BTreeMap::new()
         }else{
             out.orders.iter().map(|o|(o.actor,o.goal)).collect()
         };
         let mut handled_cohorts=BTreeSet::new();
         for order in &out.orders {
-            if let Goal::Attack{target}=order.goal
-                &&out.attack_cohorts.get(&target).is_some_and(|m|m.contains(&order.actor))
-            {
-                if handled_cohorts.insert(target){
-                    let members=&out.attack_cohorts[&target];
-                    let result=if conflicting.contains(&target){
+            let cohort=match order.goal{
+                Goal::Attack{target}=>out.attack_cohorts.get(&target).map(|m|(false,target,m)),
+                Goal::Capture{target}=>out.garrison_cohorts.get(&target).map(|m|(true,target,m)),
+                _=>None,
+            };
+            if let Some((capture,target,members))=cohort.filter(|(_,_,m)|m.contains(&order.actor)){
+                let key=(capture,target);
+                if handled_cohorts.insert(key){
+                    let result=if conflicting.contains(&key){
                         Err((None,OrderAdmission::Deferred))
                     }else{
-                        self.admit_attack_cohort(sim,rules,&owner_name,target,members,
+                        self.admit_cohort(sim,rules,&owner_name,order.goal,target,members,
                             &final_goals,tick,&mut issued,cohort_history,extended_order_index)
                     };
                     // All explicit requests receive exactly one receipt.
@@ -855,7 +860,7 @@ impl ControlBoard {
                         log::debug!("auto play: ap006_cohort_wait tick={tick} target={target} members={} blocker={actor:?} reason={reason:?}",members.len());
                     }
                     for &actor in members{
-                        let goal=Goal::Attack{target};
+                        let goal=order.goal;
                         if final_goals.get(&actor)!=Some(&goal){continue;}
                         let receipt=match &result{
                             Ok(receipts)=>receipts.get(&actor).copied().unwrap_or(OrderAdmission::Deferred),
@@ -1154,16 +1159,27 @@ impl ControlBoard {
         );
     }
 
-    /// Preflight every necessary contributor before admitting any new
-    /// attack. Already standing attacks need no budget or new click.
-    /// This port only accepts Attack goals: no arbitrary raw/UI batch can
-    /// inherit the cooperative exception, and queue acceptance is not fire.
-    fn admit_attack_cohort(&mut self,sim:&mut Simulation,rules:&RuleSet,
-        owner_name:&str,target:u64,members:&BTreeSet<u64>,
+    /// Preflight exact attack or voluntary garrison contributors before
+    /// committing any new commands. No raw/UI batch inherits this exception.
+    /// Admission is not firing, nor is it installed occupancy.
+    fn admit_cohort(&mut self,sim:&mut Simulation,rules:&RuleSet,
+        owner_name:&str,goal:Goal,target:u64,members:&BTreeSet<u64>,
         goals:&BTreeMap<u64,Goal>,tick:u64,issued:&mut Vec<Command>,
         recent_index:Option<&BTreeMap<u64,Goal>>, extended_order_index:bool)
         ->Result<BTreeMap<u64,OrderAdmission>,(Option<u64>,OrderAdmission)>{
-        let goal=Goal::Attack{target};
+        let capture=matches!(goal,Goal::Capture{target:id} if id==target);
+        if !capture&&goal!=(Goal::Attack{target}){
+            return Err((None,OrderAdmission::Deferred));
+        }
+        if capture {
+            let obs=Observation::new(sim,self.owner);
+            let installed=obs.own_occupants(target).len();
+            let legal=obs.occupiable_buildings(rules).any(|b|b.building_id==target
+                &&obs.is_cell_visible(b.cell.0,b.cell.1)&&(b.room as usize)>=members.len());
+            if !legal||installed.saturating_add(members.len())<3{
+                return Err((None,OrderAdmission::Deferred));
+            }
+        }
         let mut receipts=BTreeMap::new();
         let mut commands=Vec::new();
         // issued changes only after successful atomic commit below. A new
@@ -1193,17 +1209,22 @@ impl ControlBoard {
                 let obs=Observation::new(sim,self.owner)
                     .with_control_scope(&self.player_groups,self.domains.grouped_only)
                     .with_manual_scope(self.player_authority.active());
-                if obs.owned_by_hand(actor)||!obs.visible_enemy_contains(target)
-                    ||!obs.is_hostile(target)||obs.visible_enemy_invulnerable(target)
-                    ||!obs.can_engage(rules,actor,target)
-                    ||!obs.can_contribute_attack(rules,actor,target){
-                    return Err((Some(actor),OrderAdmission::Deferred));
-                }
+                if obs.owned_by_hand(actor){return Err((Some(actor),OrderAdmission::Deferred));}
+                let legal=if capture{
+                    obs.can_garrison(rules,actor,target)
+                }else{
+                    obs.visible_enemy_contains(target)&&obs.is_hostile(target)
+                        &&!obs.visible_enemy_invulnerable(target)&&obs.can_engage(rules,actor,target)
+                        &&obs.can_contribute_attack(rules,actor,target)
+                };
+                if !legal{return Err((Some(actor),OrderAdmission::Deferred));}
             }
-            if order_stands(sim,rules,self.owner,actor,&goal)==Some("on that target"){
-                receipts.insert(actor,OrderAdmission::Standing);
-                continue;
-            }
+            let stands=if capture{
+                let obs=Observation::new(sim,self.owner);
+                sim.entities().mission(actor).and_then(|m|m.effective().known())==Some(crate::sim::mission::MissionType::Capture)
+                    &&obs.own_destination_object(actor).or_else(||obs.attack_target(actor))==Some(target)
+            }else{order_stands(sim,rules,self.owner,actor,&goal)==Some("on that target")};
+            if stands{receipts.insert(actor,OrderAdmission::Standing);continue;}
             if goals.get(&actor)!=Some(&goal)
                 ||order_history_lookup(&self.recent_orders,tick,recent_index,actor,&goal){
                 return Err((Some(actor),OrderAdmission::Deferred));
@@ -1679,6 +1700,37 @@ mod tests {
         board.budget=Budget::new(2);
         let admitted=board.step(&mut sim,&rules);
         assert_eq!(admitted.iter().filter(|cmd|matches!(cmd,Command::Attack{..})).count(),2);
+    }
+
+    #[test]
+    fn ap034_garrison_group_is_not_split_by_native_budget(){
+        use crate::sim::arena_fixture::{clear_ground_ini,rival_arena_known};
+        struct Trio{actors:[u64;3],target:u64}
+        impl Brain for Trio{
+            fn name(&self)->&'static str{"ap034-garrison-test"}
+            fn think(&mut self,_:&RuleSet,_:&Observation<'_>,out:&mut Outbox){
+                for actor in self.actors{
+                    out.order(actor,Goal::Capture{target:self.target});
+                }
+                out.resolve();
+                out.require_garrison_cohort(self.target,self.actors.into_iter().collect());
+            }
+        }
+        let rules=RuleSet::from_ini(&clear_ground_ini(
+            "[InfantryTypes]\n0=GI\n[BuildingTypes]\n0=SHACK\n[GI]\nStrength=100\nSpeed=4\nOccupier=yes\nLocomotor={4A582744-9839-11D1-B709-00A024DDAFD1}\n[SHACK]\nStrength=500\nFoundation=2x2\nCanBeOccupied=yes\nMaxNumberOccupants=5\n"
+        )).expect("garrison rules");
+        let mut sim=rival_arena_known(&rules,0xA034);
+        sim.intern_rule_type_ids(&rules);sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        let a=sim.spawn_object("GI","Americans",10,12,64,&rules).unwrap();
+        let b=sim.spawn_object("GI","Americans",10,13,64,&rules).unwrap();
+        let c=sim.spawn_object("GI","Americans",11,11,64,&rules).unwrap();
+        let target=sim.spawn_object("SHACK","Americans",12,12,64,&rules).unwrap();
+        let mut board=ControlBoard::new(Box::new(Trio{actors:[a,b,c],target}),owner,2);
+        assert!(!board.step(&mut sim,&rules).iter().any(|cmd|matches!(cmd,Command::CaptureBuilding{..})));
+        board.budget=Budget::new(3);
+        assert_eq!(board.step(&mut sim,&rules).iter().filter(|cmd|
+            matches!(cmd,Command::CaptureBuilding{..})).count(),3);
     }
 
     #[test]

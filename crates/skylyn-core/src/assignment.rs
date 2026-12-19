@@ -11,7 +11,7 @@ use crate::{ActorId,Tick,contracts::{DemandRef,EndReason,TaskId,TaskIds},
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Local {
     Capture(ActorId),Survey,Mining,Rally,Assault(ActorId),Contest(ActorId),
-    Raid(ActorId),Defense,Deploy,Standby,Shelter,LocalFire,Disarm,
+    Raid(ActorId),Defense,Deploy,Standby,Shelter,LocalFire,Disarm,Garrison(ActorId),Screen(ActorId),
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Action { Move,Attack,Capture,Harvest,Guard,Deploy,Stop }
@@ -25,6 +25,8 @@ impl Spec {
     pub fn objective(self)->Option<Local>{
         Some(match self.goal{
             Goal::Capture(id)|Goal::BridgeRepair(id)=>Local::Capture(id),
+            Goal::Garrison(id)=>Local::Garrison(id),
+            Goal::ScreenBreach(id)=>Local::Screen(id),
             Goal::Survey|Goal::SurveyAsset(_)=>Local::Survey,
             Goal::Foundation(Capability::Harvester)=>Local::Mining,
             Goal::Foundation(Capability::YardMaker)|Goal::Expansion=>Local::Deploy,
@@ -33,7 +35,7 @@ impl Spec {
             Goal::Raid(id)|Goal::Intercept(id)=>Local::Raid(id),
             Goal::Defense|Goal::AirDefense=>Local::Defense,
             Goal::Muster|Goal::Rebuild=>Local::Rally,
-            Goal::Reserve|Goal::EngineerStandby=>Local::Standby,
+            Goal::Reserve|Goal::EngineerStandby|Goal::MobileStandby=>Local::Standby,
             _=>return None,
         })
     }
@@ -45,18 +47,18 @@ fn contract(spec:Spec,id:TaskId,objective:Local)->TaskContract<Action,Method,Loc
     let mut actions=vec![A::Move,A::Guard,A::Stop];
     let mut goals=vec![objective,L::Shelter];
     match objective{
-        L::Capture(_)=>actions.push(A::Capture),
+        L::Capture(_)|L::Garrison(_)=>actions.push(A::Capture),
         L::Survey=>{actions.push(A::Attack);goals.push(L::LocalFire);}
         L::Mining=>actions.push(A::Harvest),
         L::Deploy=>actions.push(A::Deploy),
-        L::Assault(_)|L::Contest(_)|L::Raid(_)|L::Defense|L::Rally=>{
+        L::Assault(_)|L::Contest(_)|L::Raid(_)|L::Defense|L::Rally|L::Screen(_)=>{
             actions.push(A::Attack);goals.push(L::LocalFire);
             goals.push(L::Rally);
         }
         L::Standby if spec.goal==Goal::EngineerStandby=>{
             actions.push(A::Attack);goals.push(L::Disarm);
         }
-        L::Standby if spec.goal==Goal::Reserve=>{
+        L::Standby if matches!(spec.goal,Goal::Reserve|Goal::MobileStandby)=>{
             actions.push(A::Attack);goals.push(L::LocalFire);
         }
         _=>{},
@@ -96,14 +98,14 @@ impl Duty {
         // Independent checks cannot allow capture-with-Shelter or attack-
         // with-Mining merely because a different dimension was delegated.
         let shape=match step.local_goal{
-            Local::Capture(_)=>matches!(step.action,Action::Capture|Action::Move),
+            Local::Capture(_)|Local::Garrison(_)=>matches!(step.action,Action::Capture|Action::Move),
             Local::Mining=>matches!(step.action,Action::Harvest|Action::Move|Action::Guard|Action::Stop),
             Local::Deploy=>matches!(step.action,Action::Deploy|Action::Move),
             Local::LocalFire=>step.action==Action::Attack,
             Local::Disarm=>step.action==Action::Attack&&step.method==Method::Safety,
             Local::Shelter=>matches!(step.action,Action::Move|Action::Guard|Action::Stop),
             Local::Rally|Local::Standby=>matches!(step.action,Action::Move|Action::Guard|Action::Stop),
-            Local::Survey|Local::Assault(_)|Local::Contest(_)|Local::Raid(_)|Local::Defense=>
+            Local::Survey|Local::Assault(_)|Local::Contest(_)|Local::Raid(_)|Local::Defense|Local::Screen(_)=>
                 matches!(step.action,Action::Move|Action::Attack|Action::Guard|Action::Stop),
         };
         if !shape{return false;}
@@ -222,9 +224,17 @@ impl Book {
 #[derive(Debug,Default)]
 pub struct Cohort{released:BTreeSet<ActorId>}
 impl Cohort{
+    pub fn released(&self)->&BTreeSet<ActorId>{&self.released}
+    /// Carry only the observed participation of actors whose exact objective
+    /// survives a revision. Old task/lease/request identities never carry.
+    pub fn inherit(&mut self,old:&Self,members:&BTreeSet<ActorId>,threshold:u32){
+        let retained:BTreeSet<_>=old.released.intersection(members).copied().collect();
+        if retained.len()>=threshold as usize && threshold>0{self.released=retained;}
+    }
     pub fn update(&mut self,threshold:u32,members:&BTreeSet<ActorId>,assembled:&BTreeSet<ActorId>)->BTreeSet<ActorId>{
         self.released.retain(|id|members.contains(id));
         if threshold==0{return self.released.clone();}
+        if threshold>1&&self.released.len()==1{self.released.clear();}
         let ready:BTreeSet<_>=assembled.intersection(members).copied().collect();
         let missing:BTreeSet<_>=ready.difference(&self.released).copied().collect();
         if self.released.is_empty(){

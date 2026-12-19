@@ -34,3 +34,5 @@ mod tests;
 
 #[cfg(test)]
 mod contract_tests;
+
+pub mod integration;
