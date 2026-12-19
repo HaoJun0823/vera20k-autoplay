@@ -29,6 +29,7 @@ pub(super) struct State {
     // L1's exact alternate-primary decision, not a native queue command.
     producers:BTreeMap<(DecisionRef,Provider),u64>,
     maintenance:Option<MaintenanceGrant>,
+    task_blocked:BTreeMap<Goal,u64>,
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -45,6 +46,14 @@ impl State {
     }
     pub(super) fn maintenance(&self,now:u64)->Option<MaintenanceGrant>{
         self.maintenance.filter(|g|now<g.until)
+    }
+    pub(super) fn report_task_blocked(&mut self,now:u64,goal:Goal,demand:DemandRef)->bool{
+        if self.council.demand(now,goal)!=Some(demand){return false;}
+        if !matches!(goal,Goal::Capture(_)|Goal::Contest(_)|Goal::SurveyAsset(_)|Goal::Attack(_)
+            |Goal::Breach(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::BridgeRepair(_)){return false;}
+        if self.task_blocked.len()>=32&&!self.task_blocked.contains_key(&goal){return false;}
+        self.task_blocked.entry(goal).or_insert(now.saturating_add(360));
+        true
     }
     pub(super) fn request_review(&mut self,goal:Goal,request:decision::Review)->bool{
         if !self.council.review_identity(goal,request.expected)
@@ -415,7 +424,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let economy_stable=signals.yards>0&&(signals.alternate_income||(signals.refineries>0&&signals.harvesters>0))
         &&!brain.director.recovering_income()&&!emergency;
     let breach=if scope.forces&&economy_stable {
-        super::advance::ordinary::strategic_stalemate(&brain.ordinary,rules,obs)
+        brain.tasking.stalemate(now).filter(|&id|obs.intelligence_contact(rules,id))
+            .or_else(||super::advance::ordinary::strategic_stalemate(&brain.ordinary,rules,obs))
             .or_else(||brain.campaign.preparation().map(|p|p.target).filter(|&id|obs.intelligence_contact(rules,id)))
             .or_else(||super::siege_counter::local_obstruction(brain,rules,obs).map(|(e,_)|e.entity_id))
     }else{None};
@@ -434,6 +444,22 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         .filter(|&id|super::advantage::raid_stock_for(brain,rules,obs,id)>0)}else{None};
     let preferred_asset=brain.director.l1.council.records().find_map(|r|match r.need.goal{
         Goal::Capture(id)|Goal::Contest(id)|Goal::SurveyAsset(id) if r.decision.is_some()=>Some(id),_=>None});
+    brain.director.l1.task_blocked.retain(|_,until|now<*until);
+    let blocked=|goal|brain.director.l1.task_blocked.contains_key(&goal);
+    let existing_engineers=count(brain.census.units.iter().filter(|u|u.traits.engineer&&u.controllable()
+        &&obs.observed_object_cell(u.entity_id).is_some()).count());
+    let existing_scouts=count(brain.census.units.iter().filter(|u|u.traits.scout&&u.controllable()
+        &&obs.observed_object_cell(u.entity_id).is_some()).count());
+    // Repair only a seen damaged hut linked to an actual blocked combat
+    // or assigned mining route. Preserve a legal live repair appointment.
+    let bridge_target=if scope.forces&&!emergency&&existing_engineers>0{
+        brain.tracked.tasks.entries().find_map(|(_,job)|(job.kind==super::tasks::JobKind::Bridge)
+            .then_some(job.target).flatten().filter(|&id|obs.visible_bridge_needs_repair(rules,id)==Some(true)))
+            .or_else(||obs.visible_damaged_bridges(rules).take(32).filter_map(|site|
+                super::advantage::bridge_score(brain,rules,obs,site.cell).map(|score|(score,site.building_id)))
+                .max_by_key(|&(score,id)|(score,Reverse(id))).map(|(_,id)|id))
+            .filter(|&id|!blocked(Goal::BridgeRepair(id)))
+    }else{None};
     let facts=Facts{scope,field_only:signals.field_without_builder,opening:brain.director.establishing_income()
         ||(!brain.opening_enemy_developed&&now<1800),emergency,recovery,
         alternate_income:signals.alternate_income,yard:signals.yards>0,yard_maker:signals.yard_makers>0,
@@ -446,9 +472,14 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         home_raiders:count(harmful),air_threats:air_count,economy_stable,
         survey_needed:scope.forces&&(visible.is_empty()||brain.asset_ops.recon_request(obs).is_some()),
         expand:objective==Objective::ExpandOre,rebuild_force:brain.director.rebuilding_force(),
-        offensive_target:offensive,offensive_size:count(brain.campaign.wanted()),
-        preferred_asset,intercept_target,breach_target:breach,raid_target:raid_target.filter(|_|raid_stock>0||raid_product.is_some())};
-    let assets=if scope.forces&&!emergency{assets(brain,rules,obs,visible,&catalog,recovery)}else{Vec::new()};
+        offensive_target:offensive.filter(|&id|!blocked(Goal::Attack(id))),offensive_size:count(brain.campaign.wanted()),
+        existing_engineers,existing_scouts,bridge_target,preferred_asset,
+        intercept_target:intercept_target.filter(|&id|!blocked(Goal::Intercept(id))),
+        breach_target:breach.filter(|&id|!blocked(Goal::Breach(id))),
+        raid_target:raid_target.filter(|&id|!blocked(Goal::Raid(id))&&(raid_stock>0||raid_product.is_some()))};
+    let mut assets=if scope.forces&&!emergency{assets(brain,rules,obs,visible,&catalog,recovery)}else{Vec::new()};
+    assets.retain(|a|!blocked(Goal::Capture(a.target))&&!blocked(Goal::Contest(a.target))
+        &&!blocked(Goal::SurveyAsset(a.target)));
     let goals=decision::choose(facts,&assets);
     let mut proposals=Vec::new();
     let mut support_steps=Vec::new();

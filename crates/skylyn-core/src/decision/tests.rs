@@ -284,3 +284,27 @@ fn ap032_critical_foundation_support_is_exact_and_production_scoped() {
     assert!(c.allows_product(0,d,9,500));
     assert!(!c.allows_product(0,d,7,500));
 }
+
+#[test]
+fn ap033_surplus_engineers_get_specific_stock_only_income_tasks(){
+    let f=Facts{existing_engineers:3,..base()};
+    let plans=choose(f,&[oil(1,1000,true,true),oil(2,800,true,true),oil(3,700,true,true),oil(4,900,true,false)]);
+    assert!(plans.iter().any(|n|n.goal==Goal::Capture(1)&&n.max_new==1));
+    for id in [2,3]{assert!(plans.iter().any(|n|n.goal==Goal::Capture(id)&&n.max_new==0));}
+    assert!(!plans.iter().any(|n|n.goal==Goal::Capture(4)));
+    assert!(plans.iter().any(|n|n.goal==Goal::EngineerStandby&&n.max_new==0));
+}
+#[test]
+fn ap033_bridge_uses_existing_engineers_after_income(){
+    let plans=choose(Facts{existing_engineers:1,bridge_target:Some(7),..base()},&[oil(1,1000,true,true)]);
+    let capture=plans.iter().find(|n|n.goal==Goal::Capture(1)).unwrap();
+    let bridge=plans.iter().find(|n|n.goal==Goal::BridgeRepair(7)).unwrap();
+    assert_eq!(bridge.max_new,0);
+    assert!(capture.priority>bridge.priority);
+    assert!(!choose(Facts{bridge_target:Some(7),..base()},&[]).iter().any(|n|n.goal==Goal::BridgeRepair(7)));
+}
+#[test]
+fn ap033_existing_scout_can_continue_without_new_production(){
+    let plans=choose(Facts{existing_scouts:1,..base()},&[]);
+    assert!(plans.iter().any(|n|n.goal==Goal::Survey&&n.max_new==0));
+}

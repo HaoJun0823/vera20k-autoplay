@@ -53,6 +53,8 @@ impl State{
     /// AP033 consumes this immutable allocation view; lease is never a
     /// permission to send an autonomous native order by itself.
     pub(super) fn stock_owner(&self,actor:u64)->Option<DemandRef>{self.ledger.book().stock_owner(actor)}
+    pub(super) fn stock_lease(&self,actor:u64)->Option<demand::StockLease>{self.ledger.book().stock_lease(actor)}
+    pub(super) fn stock_leases(&self)->impl Iterator<Item=demand::StockLease>+'_ {self.ledger.book().stock_leases()}
     pub(super) fn release_actor(&mut self,now:u64,actor:u64){
         if let Some(lease)=self.ledger.book().stock_lease(actor){
             self.ledger.release_stock(now,lease,StockRelease::ScopeReleased);
@@ -322,6 +324,17 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
     let leases:Vec<_>=state.ledger.book().stock_leases().collect();
     for lease in leases{
         if !rows.iter().any(|r|r.demand==lease.demand&&r.usable.contains(&lease.actor)){
+            // A live exact duty on a temporarily unsafe/low-health physical
+            // actor is held recovery supply, not available stock. L3 must
+            // report its outcome before L2 buys a replacement.
+            if brain.tasking.matches_lease(lease)&&obs.owns_object(lease.actor)
+                &&!obs.owned_by_hand(lease.actor)&&obs.observed_object_cell(lease.actor).is_some()
+                &&obs.health(lease.actor).is_some_and(|h|h>0){
+                if let Some(row)=rows.iter_mut().find(|r|r.demand==lease.demand){
+                    row.external=row.external.saturating_add(1);
+                    continue;
+                }
+            }
             // Truncated census is not proof a lease vanished. Directly
             // verify its existing actor before releasing it.
             if !complete&&rows.iter().any(|r|r.demand==lease.demand&&brain.census.unit(lease.actor)
@@ -336,17 +349,23 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
         // assigned unless their exact demand no longer needs the surplus.
         if progress.surplus()>0{
             let surplus=progress.surplus() as usize;
-            let excess:Vec<_>=state.ledger.book().stock_leases().filter(|l|l.demand==row.demand)
-                .collect();
+            let excess:Vec<_>=state.ledger.book().stock_leases().filter(|l|l.demand==row.demand
+                &&row.usable.contains(&l.actor)).collect();
             for lease in excess.into_iter().rev().take(surplus){
                 state.ledger.release_stock(now,lease,StockRelease::Reassigned);
             }
             progress=state.ledger.book().progress(now,council.mandates(),row.demand,&row.usable).unwrap_or(progress);
         }
-        let mut missing=progress.actual_gap();
+        let mut missing=progress.actual_gap().saturating_sub(row.external);
         for &actor in &row.usable{
             if missing==0{break;}
-            if state.ledger.book().stock_owner(actor).is_some(){continue;}
+            if let Some(old)=state.ledger.book().stock_lease(actor){
+                let standby=rows.iter().any(|r|r.demand==old.demand&&r.goal()==Goal::EngineerStandby);
+                let intercept=matches!(row.goal(),Goal::Intercept(_))&&rows.iter().any(|r|
+                    r.demand==old.demand&&r.goal()==Goal::Survey);
+                if !(standby&&matches!(row.goal(),Goal::Capture(_)|Goal::BridgeRepair(_))||intercept){continue;}
+                state.ledger.release_stock(now,old,StockRelease::Reassigned);
+            }
             if state.ledger.reserve_stock(now,council.mandates(),row.demand,actor,row.key(),true).is_ok(){
                 missing-=1;
             }

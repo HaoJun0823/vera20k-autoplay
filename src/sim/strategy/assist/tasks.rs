@@ -71,6 +71,8 @@ impl JobEnd {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Job {
     pub id: TaskId,
+    pub origin: Origin,
+    pub duty: Option<TaskId>,
     pub kind: JobKind,
     pub target: Option<u64>,
     pub cell: Option<(u16, u16)>,
@@ -208,7 +210,7 @@ pub(super) struct JobDetail {
 
 fn record(actor: u64, job: Job) -> TaskRecord<JobDetail> {
     TaskRecord {
-        id: job.id, actor, origin: Origin::LegacyUnattributed,
+        id: job.id, actor, origin: job.origin,
         assigned_at: job.assigned_at,
         detail: JobDetail { kind: job.kind, target: job.target, cell: job.cell },
     }
@@ -217,6 +219,7 @@ fn record(actor: u64, job: Job) -> TaskRecord<JobDetail> {
 #[derive(Debug)]
 pub(super) struct TaskLedger {
     jobs: BTreeMap<u64, Job>,
+    duty_context:BTreeMap<u64,(vera20k_skylyn_core::assignment::Spec,TaskId)>,
     task_ids: TaskIds,
     history: History<TaskEvent<JobDetail>>,
     history_tick: u64,
@@ -239,7 +242,7 @@ impl TaskLedger {
 
     fn with_target_index(mode:Option<bool>)->Self {
         Self {
-            jobs:BTreeMap::new(),task_ids:TaskIds::default(),proposed:BTreeMap::new(),
+            jobs:BTreeMap::new(),duty_context:BTreeMap::new(),task_ids:TaskIds::default(),proposed:BTreeMap::new(),
             history:History::new(2048),history_tick:0,
             yard_witnesses:BTreeMap::new(),
             target_index_mode:mode,
@@ -471,19 +474,58 @@ impl TaskLedger {
         lost
     }
 
+    /// Native subtask lineage is inherited only from a matching exact
+    /// L2 duty. No opportunistic legacy job can manufacture a mandate ID.
+    fn context(&self,actor:u64,kind:JobKind,target:Option<u64>)
+        ->(Origin,Option<TaskId>){
+        use vera20k_skylyn_core::decision::{Capability,Goal as Strategic};
+        let Some(&(spec,id))=self.duty_context.get(&actor)else{return (Origin::LegacyUnattributed,None);};
+        let matched=match spec.goal{
+            Strategic::Capture(site)=>kind==JobKind::Engineer&&target==Some(site),
+            Strategic::BridgeRepair(site)=>kind==JobKind::Bridge&&target==Some(site),
+            Strategic::EngineerStandby=>kind==JobKind::Disarm,
+            Strategic::Survey|Strategic::SurveyAsset(_)=>kind==JobKind::Crate,
+            Strategic::Raid(site)|Strategic::Intercept(site)=>kind==JobKind::EconomicRaid&&target==Some(site),
+            Strategic::Expansion|Strategic::Foundation(Capability::YardMaker)=>kind==JobKind::Yard,
+            _=>false,
+        };
+        if matched{(Origin::Demand(spec.lease.demand),Some(id))}
+        else{(Origin::LegacyUnattributed,None)}
+    }
+    pub(super) fn set_duty_context(&mut self,now:u64,context:BTreeMap<u64,(vera20k_skylyn_core::assignment::Spec,TaskId)>){
+        self.set_history_tick(now);
+        self.duty_context=context;
+        // A previously observed matching native task can be adopted, but
+        // a new TaskId records that organizational change. Preserve an
+        // admitted native deploy witness until its exact result settles.
+        let adopt:Vec<_>=self.jobs.iter().filter_map(|(&actor,&job)|{
+            let (origin,duty)=self.context(actor,job.kind,job.target);
+            (duty.is_some()&&job.duty!=duty&&!self.proposed.contains_key(&actor)
+                &&!self.yard_witnesses.contains_key(&actor)).then_some((actor,job,origin,duty))
+        }).collect();
+        for (actor,old,origin,duty) in adopt{
+            let Some(id)=self.task_ids.allocate()else{break;};
+            let next=Job{id,origin,duty,..old};
+            self.insert_job(actor,next);
+            self.record_commitment(actor,Some(old),Some(next),EndReason::Transferred);
+        }
+    }
+    pub(super) fn clear_duty_context(&mut self,actor:u64){self.duty_context.remove(&actor);}
     /// Claim a durable job based on observation or on its owner's explicit
     /// planning. Proposal-dependent callers use claim_requested instead.
     pub fn claim(&mut self, now: u64, actor: u64, kind: JobKind,
         target: Option<u64>, cell: Option<(u16, u16)>, from: (u16, u16)) {
         self.set_history_tick(now);
-        if self.jobs.get(&actor).is_some_and(|job| job.same(kind, target, cell)) {
+        let (origin,duty)=self.context(actor,kind,target);
+        if self.jobs.get(&actor).is_some_and(|job| job.same(kind, target, cell)
+            &&job.origin==origin&&job.duty==duty) {
             if let Some(job) = self.jobs.get_mut(&actor) { job.last_requested = now; }
             return;
         }
         let Some(id) = self.task_ids.allocate() else { return; };
         let previous = self.get(actor);
         let next = Job {
-            id, kind, target, cell, phase: Phase::Traveling,
+            id, origin, duty, kind, target, cell, phase: Phase::Traveling,
             assigned_at: now, last_progress: now, last_cell: from,
             last_requested: now, refusals: 0, expected_building: None,
             crate_until:if kind==JobKind::Crate {
@@ -874,6 +916,27 @@ impl TaskLedger {
 #[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
+    #[test]
+    fn ap033_native_claim_uses_exact_duty_and_adoption_is_new_identity(){
+        use vera20k_skylyn_core::{assignment::Spec,contracts::{DecisionId,DecisionRef,DemandRef},
+            demand::StockLease,decision::Goal as Strategic};
+        let mut l=TaskLedger::with_target_index(Some(true));
+        l.claim(1,7,JobKind::Engineer,Some(80),Some((10,10)),(2,2));
+        let old=l.get(7).unwrap();
+        let d=DemandRef{decision:DecisionRef{id:DecisionId(12),revision:1},slot:0};
+        let spec=Spec{lease:StockLease{id:3,actor:7,demand:d},goal:Strategic::Capture(80),deadline:None,threshold:1};
+        l.set_duty_context(2,BTreeMap::from([(7,(spec,TaskId(99)))]));
+        let job=l.get(7).unwrap();
+        assert_ne!(job.id,old.id);
+        assert_eq!(job.origin,Origin::Demand(d));
+        assert_eq!(job.duty,Some(TaskId(99)));
+        let wrong=Goal::Capture{target:81};
+        l.claim_requested(3,7,JobKind::Engineer,Some(81),Some((11,11)),(2,2),wrong);
+        assert_eq!(l.get(7).unwrap().origin,Origin::LegacyUnattributed);
+        assert!(l.settle_request(3,7,wrong,false));
+        assert_eq!(l.get(7).unwrap().duty,Some(TaskId(99)));
+    }
+
     #[test]
     fn ap029_history_follows_committed_assignments_not_provisional_requests() {
         let mut ledger=TaskLedger::with_target_index(Some(true));

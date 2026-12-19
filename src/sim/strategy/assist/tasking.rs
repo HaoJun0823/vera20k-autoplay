@@ -1,0 +1,687 @@
+//! AP033 live adapter: L2 lease -> L3 duty -> native step. TaskLedger is the
+//! specialist execution journal; the portable Book owns the obligation, not
+//! pathfinding, native missions, purchase approval or the player's controls.
+use std::collections::{BTreeMap,BTreeSet};
+use crate::{rules::ruleset::RuleSet,sim::{control::{Goal,brain::Outbox,
+    observation::{EnemyEntity,Engage,Observation}},intern::InternedId}};
+use vera20k_skylyn_core::{assignment::{Action,Book,Change,Cohort,Local,Method,Phase,PressureWatch,Receipt,Request,Spec},
+    autonomy::{Risk,Step},contracts::{DemandRef,EndReason,TaskId},decision::{Capability,Goal as Strategic}};
+use super::{AssistBrain,advance::cell_distance,census::{Slot,Unit},orders,safety,
+    tasks::{JobEnd,JobKind},tracked::TrackedKind};
+type Cell=(u16,u16);
+type WorkStep=Step<Action,Method,Local>;
+const PERIOD:u64=15;
+const LIMIT:usize=128;
+
+#[derive(Debug,Default)]
+pub(super) struct State{
+    book:Book,house:Option<InternedId>,
+    planned:BTreeMap<u64,(u64,Goal,WorkStep)>,
+    pending:BTreeMap<u64,(Goal,Request)>,
+    groups:BTreeMap<DemandRef,Cohort>,
+    pressure:BTreeMap<(DemandRef,u64),PressureWatch>,
+    fire_samples:BTreeMap<(DemandRef,u64,u64),(Option<i32>,Option<i32>)>,
+    stalemate:Option<(u64,u64)>,
+    // A consumed or revoked objective may leave a living specialist.
+    // Scope release is excluded: do not return a human-owned actor.
+    returning:BTreeMap<u64,u64>,
+    notified:BTreeSet<TaskId>,coordinated:bool,
+}
+impl State{
+    pub(super) fn matches(&self,actor:u64,goal:Strategic)->bool{
+        self.book.get(actor).is_some_and(|d|d.spec.goal==goal)
+    }
+    pub(super) fn matches_lease(&self,lease:vera20k_skylyn_core::demand::StockLease)->bool{
+        self.book.get(lease.actor).is_some_and(|d|d.spec.lease==lease)
+    }
+    pub(super) fn goal(&self,actor:u64)->Option<Strategic>{
+        self.book.get(actor).map(|d|d.spec.goal)
+    }
+    pub(super) fn owns(&self,actor:u64)->bool{self.book.get(actor).is_some()}
+    pub(super) fn stalemate(&self,now:u64)->Option<u64>{
+        self.stalemate.filter(|&(_,until)|now<until).map(|(target,_)|target)
+    }
+    pub(super) fn coordinated(&self)->bool{self.coordinated}
+    pub(super) fn survey(&self,actor:u64)->bool{
+        self.goal(actor)==Some(Strategic::Survey)
+    }
+    fn trace_change(&self,now:u64,c:Change){
+        let (spec,id,event,reason)=match c{
+            Change::Assigned{spec,id}=>(spec,id,"assigned",None),
+            Change::Retired{spec,id,reason}=>(spec,id,"retired",Some(format!("{reason:?}"))),
+        };
+        log::info!("auto play: ap033_duty {}",serde_json::json!({
+            "tick":now,"house":self.house.map(|x|x.index()),"event":event,
+            "actor":spec.lease.actor,"lease":spec.lease.id,"task":id.0,
+            "decision":[spec.lease.demand.decision.id.0,u64::from(spec.lease.demand.decision.revision),u64::from(spec.lease.demand.slot)],
+            "goal":format!("{:?}",spec.goal),"reason":reason}));
+    }
+    pub(super) fn release(&mut self,now:u64,actor:u64,reason:EndReason){
+        if let Some(c)=self.book.retire(actor,reason){self.trace_change(now,c);}
+        self.planned.remove(&actor);self.pending.remove(&actor);self.returning.remove(&actor);
+    }
+    pub(super) fn scope_changed(&mut self,now:u64){
+        for c in self.book.sync(now,[],false){self.trace_change(now,c);}
+        self.planned.clear();self.pending.clear();self.groups.clear();
+        self.pressure.clear();self.fire_samples.clear();self.stalemate=None;
+        self.returning.clear();self.notified.clear();self.coordinated=false;
+    }
+    pub(super) fn receipts(&mut self,now:u64,rows:&[(u64,Goal)],kind:Receipt){
+        for &(actor,goal) in rows{
+            let Some(&(expected,request))=self.pending.get(&actor)else{continue;};
+            if goal!=expected||request.tick!=now{continue;}
+            self.pending.remove(&actor);
+            if self.book.receipt(now,request,kind){
+                log::info!("auto play: ap033_step {}",serde_json::json!({
+                    "tick":now,"house":self.house.map(|x|x.index()),"actor":actor,"task":request.task.0,
+                    "lease":request.lease,"serial":request.serial,"event":"receipt","result":format!("{kind:?}")}));
+            }
+        }
+    }
+    pub(super) fn outcome(&mut self,now:u64,end:JobEnd){
+        let Some(id)=end.job.duty else{return;};
+        if let Some(d)=self.book.get(end.actor).filter(|d|d.id==id){
+            let continuation=d.continuation(now,end.reason,true,Some(d.spec.lease.demand));
+            log::debug!("auto play: ap033_continuation tick={now} actor={} task={} next={continuation:?}",end.actor,id.0);
+        }
+        if self.book.outcome(now,end.actor,id,end.reason){
+            log::info!("auto play: ap033_subtask_end tick={now} actor={} task={} native_job={} reason={:?}",
+                end.actor,id.0,end.job.id.0,end.reason);
+        }
+    }
+}
+
+fn spec_for(brain:&AssistBrain,obs:&Observation<'_>)->Vec<Spec>{
+    let council=brain.director.l1.council();let now=obs.tick();
+    let by_demand:BTreeMap<_,_>=council.records().filter_map(|r|
+        council.demand(now,r.need.goal).map(|d|(d,r))).collect();
+    brain.procurement.stock_leases().filter_map(|lease|{
+        let r=by_demand.get(&lease.demand)?;
+        let spec=Spec{lease,goal:r.need.goal,deadline:r.deadline,threshold:r.need.threshold};
+        let objective=spec.objective()?;
+        if !obs.forces_enabled()&&!(obs.production_enabled()&&objective==Local::Deploy){return None;}
+        let u=brain.census.unit(lease.actor)?;
+        (u.slot!=Slot::Building&&u.controllable()&&obs.owns_object(lease.actor)
+            &&!obs.owned_by_hand(lease.actor)&&obs.observed_object_cell(lease.actor).is_some()).then_some(spec)
+    }).collect()
+}
+
+/// Called after L2 allocation, before individual passes. Stale native task
+/// context is removed without reviving an obsolete decision or resetting a
+/// paid/held unit. A matching native specialist subtask can be adopted.
+pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
+    let now=obs.tick();let desired=spec_for(brain,obs);
+    let mut state=std::mem::take(&mut brain.tasking);
+    if state.house.is_some_and(|h|h!=obs.house()){state=State::default();}
+    state.house=Some(obs.house());state.planned.clear();
+    state.coordinated=obs.forces_enabled()&&brain.director.l1.council().records().any(|r|
+        matches!(r.need.goal,Strategic::Muster|Strategic::Attack(_)|Strategic::Breach(_)|Strategic::Contest(_)));
+    state.pending.retain(|_,(_,r)|r.tick>=now);state.book.expire_requests(now);
+    let changes=state.book.sync(now,desired,obs.forces_enabled()||obs.production_enabled());
+    for c in changes{
+        state.trace_change(now,c);
+        match c{
+            Change::Retired{spec,id,reason}=>{
+                let actor=spec.lease.actor;
+                state.pending.remove(&actor);state.notified.remove(&id);
+                brain.tracked.tasks.clear_duty_context(actor);
+                if matches!(spec.objective(),Some(Local::Survey)){
+                    brain.recon.retire_duty(actor,&mut brain.tracked,now);
+                    brain.crate_claims.remove(&actor);
+                    brain.crate_returns.remove(&actor);
+                }
+                if let Some(job)=brain.tracked.tasks.get(actor).filter(|j|j.duty==Some(id)){
+                    // Never falsely report the capture as ours merely because
+                    // it is now owned. Native conversion has its own witness.
+                    if job.kind!=JobKind::Yard||!brain.tracked.tasks.yard_result_pending(now,actor,Some(job.last_requested)){
+                        brain.tracked.tasks.release_with_reason(actor,reason);
+                        brain.tracked.retire_ended_job(actor,job);
+                        if job.kind==JobKind::Engineer {
+                            if let Some(site)=job.target{brain.asset_ops.aborted(now,actor,site);}
+                            brain.specialist_waypoints.remove(&actor);
+                        }
+                    }
+                }
+                if obs.forces_enabled()&&obs.owns_object(actor)&&!obs.owned_by_hand(actor)
+                    &&matches!(spec.objective(),Some(Local::Capture(_)|Local::Raid(_)|Local::Assault(_)|Local::Contest(_))){
+                    state.returning.insert(actor,now.saturating_add(360));
+                }
+            }
+            Change::Assigned{spec,id:_}=>{
+                let actor=spec.lease.actor;
+                state.returning.remove(&actor);
+                // Old strategic fronts must not also pursue a different target.
+                if matches!(spec.objective(),Some(Local::Assault(_)|Local::Contest(_)|Local::Rally|Local::Defense|Local::Raid(_))){
+                    super::advance::ordinary::forget_actor(brain,actor);
+                }
+            }
+        }
+    }
+    let current:BTreeSet<_>=state.book.iter().map(|d|d.spec.lease.demand).collect();
+    state.groups.retain(|d,_|current.contains(d));
+    state.pressure.retain(|(d,_),_|current.contains(d));
+    state.fire_samples.retain(|(d,actor,_),_|current.contains(d)&&obs.owns_object(*actor));
+    state.returning.retain(|&id,until|now<*until&&obs.owns_object(id)&&!obs.owned_by_hand(id));
+    let stale:Vec<_>=brain.tracked.tasks.entries().filter(|(actor,job)|
+        job.kind==JobKind::Engineer&&job.target.is_some_and(|id|!obs.owns_object(id))
+            &&!state.matches(*actor,Strategic::Capture(job.target.unwrap()))
+            &&!obs.owned_by_hand(*actor)).collect();
+    for (actor,job) in stale{
+        brain.tracked.tasks.release_with_reason(actor,EndReason::Superseded);
+        brain.tracked.retire_ended_job(actor,job);
+        if let Some(site)=job.target{brain.asset_ops.aborted(now,actor,site);}
+        if obs.forces_enabled(){state.returning.insert(actor,now.saturating_add(360));}
+    }
+    let context=state.book.iter().map(|d|(d.spec.lease.actor,(d.spec,d.id))).collect();
+    brain.tracked.tasks.set_duty_context(now,context);
+    brain.tasking=state;
+}
+fn step(action:Action,local_goal:Local,method:Method)->WorkStep{
+    Step{action,local_goal,method,extra_cost:0,risk:Risk::Low}
+}
+fn propose(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
+    actor:u64,kind:TrackedKind,target:Option<u64>,cell:Option<Cell>,goal:Goal,work:WorkStep)->bool{
+    let now=obs.tick();
+    let allowed=brain.tasking.book.get(actor).zip(brain.procurement.stock_lease(actor))
+        .is_some_and(|(d,l)|d.allows(now,l,obs.forces_enabled()||obs.production_enabled(),work)
+            &&(now>=d.retry_at||work.method==Method::Safety));
+    if !allowed{return false;}
+    let asked=orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,actor,kind,target,cell,goal);
+    if asked||(work.method==Method::Safety&&goal==Goal::Stop
+        &&orders::admits(rules,obs,actor,&goal)&&out.want(actor,0,goal)){
+        brain.tasking.planned.insert(actor,(now,goal,work));true
+    }else{false}
+}
+fn home(brain:&AssistBrain)->Option<Cell>{brain.census.rally.or(brain.census.base_cell)}
+fn local_fire(rules:&RuleSet,obs:&Observation<'_>,actor:u64,target:u64)->bool{
+    obs.visible_enemy_contains(target)&&obs.is_hostile(target)&&obs.can_contribute_attack(rules,actor,target)
+        &&obs.engage(rules,actor,target)==Engage::Ready
+}
+fn safe_post(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,anchor:Cell,
+    visible:&[EnemyEntity])->Option<Cell>{
+    // Spread actual rally positions; no shared magic cell and no direct
+    // click inside a building footprint. Stable identity breaks ties.
+    let offsets=[(0,0),(2,0),(0,2),(-2,0),(0,-2),(3,3),(-3,3),(3,-3),(-3,-3)];
+    let first=u.entity_id as usize%offsets.len();
+    (0..offsets.len()).filter_map(|n|{
+        let (dx,dy)=offsets[(n+first)%offsets.len()];
+        let x=u16::try_from(i32::from(anchor.0)+dx).ok()?;
+        let y=u16::try_from(i32::from(anchor.1)+dy).ok()?;
+        let at=(x,y);
+        (obs.is_ground_walkable(x,y)&&orders::reachable(rules,obs,u.entity_id,at)
+            &&safety::safe_attack_leg(rules,obs,u,at,visible)).then_some(at)
+    }).next().or_else(||home(brain).filter(|&at|orders::reachable(rules,obs,u.entity_id,at)
+        &&safety::safe_attack_leg(rules,obs,u,at,visible)))
+}
+fn shelter(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,u:&Unit,
+    visible:&[EnemyEntity],bound:bool){
+    let id=u.entity_id;
+    if !u.controllable()||obs.owned_by_hand(id)||out.ordered_this_frame(id)
+        ||brain.census.factory_handoffs.contains_key(&id)||obs.inside_transport(id).is_some(){return;}
+    let rear=home(brain).unwrap_or(u.cell);
+    let exposed=!safety::safe_attack_leg(rules,obs,u,u.cell,visible);
+    let post=if exposed{safety::local_reset_post(rules,obs,u,visible,rear)}
+        else if cell_distance(u.cell,rear)>8{safe_post(brain,rules,obs,u,rear,visible)}else{None};
+    let goal=post.filter(|&p|cell_distance(u.cell,p)>1).map_or_else(||{
+        if u.in_service()||obs.attack_target(id).is_some()||obs.destination(id).is_some(){
+            Some(Goal::Stop)
+        }else{None}
+    },|cell|Some(Goal::Move{cell}));
+    let Some(goal)=goal else{return;};
+    if matches!(goal,Goal::Move{cell} if obs.destination(id)==Some(cell)){return;}
+    // An old capture/attack/retreat primary must not silently resume after
+    // returning to base. A tactical escape is still reviewed by native safety.
+    if matches!(goal,Goal::Stop|Goal::Move{..}){brain.tracked.forget_primary(id);}
+    let (kind,cell,action)=match goal{
+        Goal::Move{cell}=>(if exposed{TrackedKind::Avoid}else{TrackedKind::Move},Some(cell),Action::Move),
+        _=>(TrackedKind::Guard,None,Action::Stop),
+    };
+    if bound{
+        let _=propose(brain,rules,obs,out,id,kind,None,cell,goal,step(action,Local::Shelter,Method::Safety));
+    }else{
+        // Only standard recovery of an actual retired/unallocated actor, not
+        // a substitute economic objective or new expenditure.
+        let _=orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,kind,None,cell,goal);
+    }
+}
+fn blocked(brain:&mut AssistBrain,now:u64,actor:u64,reason:EndReason){
+    let Some((id,spec))=brain.tasking.book.get(actor).map(|d|(d.id,d.spec))else{return;};
+    if !brain.tasking.notified.insert(id){return;}
+    brain.tasking.book.outcome(now,actor,id,reason);
+    let reported=brain.director.l1.report_task_blocked(now,spec.goal,spec.lease.demand);
+    log::info!("auto play: ap033_task_review tick={now} actor={actor} task={} goal={:?} reason={reason:?} l1={reported}",id.0,spec.goal);
+}
+fn capture(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,u:&Unit,target:u64,visible:&[EnemyEntity]){
+    let id=u.entity_id;let now=obs.tick();
+    let bridge=brain.tasking.matches(id,Strategic::BridgeRepair(target));
+    let job_kind=if bridge{JobKind::Bridge}else{JobKind::Engineer};
+    if let Some(old)=safety::native_capture_target(obs,u).filter(|&old|old!=target){
+        brain.tracked.retire_primary(id,Goal::Capture{target:old});
+        if let Some(job)=brain.tracked.tasks.get(id).filter(|j|matches!(j.kind,JobKind::Engineer|JobKind::Bridge)&&j.target==Some(old)){
+            brain.tracked.tasks.release_with_reason(id,EndReason::Superseded);
+            brain.tracked.retire_ended_job(id,job);
+        }
+        let _=propose(brain,rules,obs,out,id,TrackedKind::Guard,None,None,Goal::Stop,
+            step(Action::Stop,Local::Shelter,Method::Safety));
+        return;
+    }
+    if (!bridge&&obs.owns_object(target))||(bridge&&obs.visible_bridge_needs_repair(rules,target)==Some(false)){
+        // Site satisfied, with unknown actor attribution. No more captures.
+        if let Some(d)=brain.tasking.book.get(id){
+            let task=d.id;brain.tasking.book.outcome(now,id,task,EndReason::TargetChanged);
+        }
+        shelter(brain,rules,obs,out,u,visible,true);return;
+    }
+    let site=if bridge{
+        obs.visible_damaged_bridges(rules).find(|e|e.building_id==target).map(|e|e.cell)
+    }else{
+        obs.engineering_sites(rules).find(|(e,repair)|!*repair&&e.entity_id==target).map(|(e,_)|e.cell)
+    };
+    let Some(site)=site else{
+        blocked(brain,now,id,EndReason::Unconfirmed);shelter(brain,rules,obs,out,u,visible,true);return;
+    };
+    // Re-evaluate current individual exposure, legal entry and actual
+    // perimeter route. No blanket permanent dangerous-district veto.
+    let safe=obs.can_take_building(rules,id,target)
+        &&(bridge||super::site_risk::capture_site_safe(&brain.census,rules,obs,target,visible))
+        &&safety::specialist_approach_safe(rules,obs,id,target)
+        &&safety::capture_leg_safe(rules,obs,id,u.cell,site,visible);
+    if !safe||brain.safety.specialist_returning(id){
+        blocked(brain,now,id,EndReason::SafetyBlocked);
+        if let Some(job)=brain.tracked.tasks.get(id).filter(|j|j.kind==job_kind){
+            brain.tracked.tasks.release_with_reason(id,EndReason::SafetyBlocked);
+            brain.tracked.retire_ended_job(id,job);
+            if !bridge{brain.asset_ops.aborted(now,id,target);}
+        }
+        shelter(brain,rules,obs,out,u,visible,true);return;
+    }
+    if safety::native_capture_target(obs,u)==Some(target){
+        if brain.tracked.tasks.get(id).is_none(){
+            brain.tracked.tasks.claim(now,id,job_kind,Some(target),Some(site),u.cell);
+        }
+        return;
+    }
+    if out.ordered_this_frame(id)||u.in_service()||brain.tracked.held(now,id)
+        ||brain.tracked.tasks.reserved(job_kind,target,id){return;}
+    let goal=Goal::Capture{target};
+    if propose(brain,rules,obs,out,id,TrackedKind::Capture,Some(target),Some(site),goal,
+        step(Action::Capture,Local::Capture(target),Method::Native)){
+        brain.tracked.tasks.claim_requested(now,id,job_kind,Some(target),Some(site),u.cell,goal);
+        if !bridge{
+            brain.capturable_last.insert(target,site);
+            brain.asset_ops.submitted(now,id,target);
+        }
+    }
+}
+fn raid(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,u:&Unit,target:u64,visible:&[EnemyEntity]){
+    let id=u.entity_id;let now=obs.tick();
+    if !super::advantage::raid_actor_eligible(brain,rules,obs,u,target){
+        blocked(brain,now,id,EndReason::SafetyBlocked);
+        if let Some(job)=brain.tracked.tasks.get(id).filter(|j|j.kind==JobKind::EconomicRaid){
+            brain.tracked.tasks.release_with_reason(id,EndReason::SafetyBlocked);
+            brain.tracked.retire_ended_job(id,job);
+        }
+        shelter(brain,rules,obs,out,u,visible,true);return;
+    }
+    if obs.attack_target(id)==Some(target)||out.ordered_this_frame(id){return;}
+    let cell=obs.observed_object_cell(target);
+    let goal=Goal::Attack{target};
+    if propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(target),cell,goal,
+        step(Action::Attack,Local::Raid(target),Method::Native)){
+        brain.tracked.tasks.claim_requested(now,id,JobKind::EconomicRaid,Some(target),cell,u.cell,goal);
+    }
+}
+fn rally(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,u:&Unit,anchor:Cell,visible:&[EnemyEntity]){
+    if out.ordered_this_frame(u.entity_id){return;}
+    if cell_distance(u.cell,anchor)<=5{
+        if let Some(target)=obs.attack_target(u.entity_id).filter(|&t|!local_fire(rules,obs,u.entity_id,t)){
+            brain.tracked.retire_primary(u.entity_id,Goal::Attack{target});
+            let _=propose(brain,rules,obs,out,u.entity_id,TrackedKind::Guard,None,None,Goal::Stop,
+                step(Action::Stop,Local::Rally,Method::Native));
+        }
+        return;
+    }
+    let Some(at)=safe_post(brain,rules,obs,u,anchor,visible)else{return;};
+    if obs.destination(u.entity_id)==Some(at){return;}
+    let _=propose(brain,rules,obs,out,u.entity_id,TrackedKind::Move,None,Some(at),
+        Goal::Move{cell:at},step(Action::Move,Local::Rally,Method::Native));
+}
+fn attack_ok(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool{
+    obs.is_hostile(e.entity_id)&&!orders::active_capture_prize(brain,rules,obs,e)
+        &&!obs.visible_enemy_invulnerable(e.entity_id)
+        &&super::advance::ordinary::route_ok(brain,rules,obs,u,e)
+}
+fn pressure(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,spec:Spec,
+    target:EnemyEntity,units:&[Unit])->bool{
+    let now=obs.tick();
+    let Some(hp)=obs.health(target.entity_id)else{return false;};
+    if hp<=0{return false;}
+    let mut cycles=0u32;let mut ready=0;
+    for u in units{
+        let id=u.entity_id;
+        let matching=obs.attack_target(id)==Some(target.entity_id)
+            &&local_fire(rules,obs,id,target.entity_id);
+        let key=(spec.lease.demand,id,target.entity_id);
+        let sample=(obs.own_rearm_start(id),obs.own_ammo(id));
+        let old=brain.tasking.fire_samples.insert(key,sample);
+        if matching{
+            ready+=1;
+            if old.is_some_and(|(rearm,ammo)|
+                sample.0.zip(rearm).is_some_and(|(a,b)|a>b)
+                    ||sample.1.zip(ammo).is_some_and(|(a,b)|a>=0&&b>=0&&a<b)){
+                cycles=cycles.saturating_add(1);
+            }
+        }
+    }
+    let key=(spec.lease.demand,target.entity_id);
+    if ready==0{
+        brain.tasking.pressure.remove(&key);
+        return false;
+    }
+    let watch=brain.tasking.pressure.entry(key).or_insert_with(||PressureWatch::new(now,hp));
+    if watch.observe(now,hp,cycles){
+        brain.tasking.stalemate=Some((target.entity_id,now.saturating_add(1800)));
+        log::info!("auto play: ap033_ineffective_group tick={now} target={} goal={:?} hp={hp} firing={ready}",target.entity_id,spec.goal);
+        return true;
+    }
+    false
+}
+
+fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,spec:Spec,units:&[Unit],visible:&[EnemyEntity]){
+    let now=obs.tick();let Some(local)=spec.objective()else{return;};
+    // Base-less forces rally at the densest observed subset. The bounded
+    // roster does not pretend isolated arrivals are assembled.
+    let anchor=home(brain).or_else(||units.iter().max_by_key(|u|
+        (units.iter().filter(|v|cell_distance(u.cell,v.cell)<=8).count(),std::cmp::Reverse(u.entity_id)))
+        .map(|u|u.cell));
+    let Some(anchor)=anchor else{return;};
+    let members:BTreeSet<_>=units.iter().map(|u|u.entity_id).collect();
+    let assembled:BTreeSet<_>=units.iter().filter(|u|cell_distance(u.cell,anchor)<=8
+        &&!brain.census.factory_handoffs.contains_key(&u.entity_id)
+        &&!u.in_service()&&u.health_permille>=550).map(|u|u.entity_id).collect();
+    let released=if local==Local::Defense{members.clone()}else{
+        brain.tasking.groups.entry(spec.lease.demand).or_default().update(spec.threshold,&members,&assembled)
+    };
+    if now%150==0 {
+        log::info!("auto play: ap033_cohort tick={now} decision={}:{} goal={:?} threshold={} members={} assembled={} released={}",
+            spec.lease.demand.decision.id.0,spec.lease.demand.decision.revision,spec.goal,spec.threshold,
+            members.len(),assembled.len(),released.len());
+    }
+    let target=match local{
+        Local::Assault(id)=>visible.iter().find(|e|e.entity_id==id).copied(),
+        Local::Contest(prize)=>obs.observed_object_cell(prize).and_then(|at|
+            visible.iter().copied().filter(|e|e.entity_id!=prize&&cell_distance(e.cell,at)<=12
+                &&!orders::active_capture_prize(brain,rules,obs,*e)
+                &&units.iter().any(|u|attack_ok(brain,rules,obs,u,*e)))
+                .min_by_key(|e|(cell_distance(e.cell,at),e.entity_id))),
+        _=>None,
+    };
+    if matches!(local,Local::Assault(_))&&target.is_some_and(|e|pressure(brain,rules,obs,spec,e,units)){
+        for u in units{
+            blocked(brain,now,u.entity_id,EndReason::NoProgress);
+            shelter(brain,rules,obs,out,u,visible,true);
+        }
+        return;
+    }
+    // A real home threat may be answered immediately. Otherwise no long
+    // attack until the authorized cohort is physically gathered.
+    let remote:BTreeSet<_>=target.map(|e|units.iter().filter(|u|
+        released.contains(&u.entity_id)&&!u.in_service()&&!brain.census.factory_handoffs.contains_key(&u.entity_id)
+        &&attack_ok(brain,rules,obs,u,e)&&!local_fire(rules,obs,u.entity_id,e.entity_id))
+        .map(|u|u.entity_id).collect()).unwrap_or_default();
+    let mut batch=BTreeSet::new();
+    for u in units{
+        let id=u.entity_id;
+        if brain.tasking.book.get(id).is_some_and(|d|d.phase==Phase::AwaitReview){
+            shelter(brain,rules,obs,out,u,visible,true);continue;
+        }
+        if out.ordered_this_frame(id)||u.in_service()||brain.census.factory_handoffs.contains_key(&id){continue;}
+        if local==Local::Defense{
+            if let Some(e)=visible.iter().copied().filter(|e|brain.census.home_cells.iter().any(|&at|cell_distance(at,e.cell)<=18)
+                &&attack_ok(brain,rules,obs,u,*e)).min_by_key(|e|(!local_fire(rules,obs,id,e.entity_id),cell_distance(u.cell,e.cell),e.entity_id)){
+                if obs.attack_target(id)!=Some(e.entity_id){
+                    let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
+                        Goal::Attack{target:e.entity_id},step(Action::Attack,Local::Defense,Method::Native));
+                }
+            }else{rally(brain,rules,obs,out,u,anchor,visible);}
+            continue;
+        }
+        if !released.contains(&id)||local==Local::Rally{
+            rally(brain,rules,obs,out,u,anchor,visible);continue;
+        }
+        if let Some(e)=target{
+            if attack_ok(brain,rules,obs,u,e){
+                let ready=local_fire(rules,obs,id,e.entity_id);
+                // Remote releases go in batches. Already standing attacks
+                // count as actual members, not speculative queue commands.
+                let peer=units.iter().any(|v|v.entity_id!=id&&released.contains(&v.entity_id)
+                    &&cell_distance(v.cell,u.cell)<=10&&(remote.contains(&v.entity_id)
+                        ||local_fire(rules,obs,v.entity_id,e.entity_id)));
+                if ready||remote.len()>=2&&peer||spec.threshold==1{
+                    if obs.attack_target(id)==Some(e.entity_id){if !ready{batch.insert(id);}continue;}
+                    if propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
+                        Goal::Attack{target:e.entity_id},step(Action::Attack,local,Method::Native))&&!ready{batch.insert(id);}
+                }
+            }
+        }else if let Local::Contest(prize)=local{
+            if let Some(at)=obs.observed_object_cell(prize).and_then(|at|safe_post(brain,rules,obs,u,at,visible)){
+                if cell_distance(u.cell,at)>3&&obs.destination(id)!=Some(at){
+                    let _=propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(at),Goal::Move{cell:at},
+                        step(Action::Move,local,Method::Native));
+                }
+            }
+        }
+    }
+    if let Some(e)=target{
+        if batch.len()>=2{out.require_attack_cohort(e.entity_id,batch);}
+        else if spec.threshold>1{
+            if let Some(&id)=batch.iter().next(){
+                let supported=units.iter().any(|v|v.entity_id!=id&&released.contains(&v.entity_id)
+                    &&obs.attack_target(v.entity_id)==Some(e.entity_id)&&local_fire(rules,obs,v.entity_id,e.entity_id)
+                    &&brain.census.unit(id).is_some_and(|u|cell_distance(u.cell,v.cell)<=10));
+                if !supported&&obs.attack_target(id)!=Some(e.entity_id){
+                    // Erase authorization, not the pre-resolve order vector.
+                    brain.tasking.planned.remove(&id);
+                }
+            }
+        }
+        // No route for any released actor is actionable blocked evidence,
+        // not authority to sacrifice a succession of replacements.
+        if !released.is_empty()&&remote.is_empty()&&!units.iter().any(|u|local_fire(rules,obs,u.entity_id,e.entity_id))
+            &&units.iter().all(|u|!attack_ok(brain,rules,obs,u,e)){
+            if let Some(id)=released.iter().next(){blocked(brain,now,*id,EndReason::SafetyBlocked);}
+        }
+    }
+}
+
+pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity],out:&mut Outbox){
+    let now=obs.tick();
+    if !obs.forces_enabled()||now%PERIOD!=0{return;}
+    // Subtask refusals/no-progress are fed back to L1 before any repeat.
+    let duties:Vec<_>=brain.tasking.book.iter().take(LIMIT).map(|d|(d.spec,d.phase)).collect();
+    let mut groups:BTreeMap<DemandRef,(Spec,Vec<Unit>)>=BTreeMap::new();
+    for (spec,phase) in duties{
+        let id=spec.lease.actor;
+        let Some(u)=brain.census.unit(id).copied()else{continue;};
+        if !u.controllable()||obs.owned_by_hand(id)||brain.census.factory_handoffs.contains_key(&id){continue;}
+        if phase==Phase::AwaitReview{
+            blocked(brain,now,id,EndReason::SafetyBlocked);
+            shelter(brain,rules,obs,out,&u,visible,true);continue;
+        }
+        match spec.objective(){
+            Some(Local::Capture(target))=>capture(brain,rules,obs,out,&u,target,visible),
+            Some(Local::Raid(target))=>raid(brain,rules,obs,out,&u,target,visible),
+            Some(Local::Survey) if matches!(spec.goal,Strategic::SurveyAsset(_))=>{
+                if let Strategic::SurveyAsset(target)=spec.goal{
+                    if let Some(at)=obs.observed_object_cell(target).and_then(|at|safe_post(brain,rules,obs,&u,at,visible)){
+                        if cell_distance(u.cell,at)>3&&obs.destination(id)!=Some(at){
+                            let _=propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(at),Goal::Move{cell:at},
+                                step(Action::Move,Local::Survey,Method::Native));
+                        }
+                    }else{blocked(brain,now,id,EndReason::SafetyBlocked);}
+                }
+            }
+            Some(Local::Standby) if u.traits.engineer=>{
+                if !brain.tracked.tasks.active(id,JobKind::Disarm)
+                    &&!obs.own_visible_bomb_carriers().any(|target|obs.can_disarm_own_bomb(rules,id,target)){
+                    shelter(brain,rules,obs,out,&u,visible,true);
+                }
+            }
+            Some(Local::Assault(_)|Local::Contest(_)|Local::Rally|Local::Defense)=>{
+                groups.entry(spec.lease.demand).or_insert_with(||(spec,Vec::new())).1.push(u);
+            }
+            _=>{}, // native miner, scout, yard and safe reserve execution
+        }
+    }
+    for (_, (spec,units)) in groups{group(brain,rules,obs,out,spec,&units,visible);}
+    let returning:Vec<_>=brain.tasking.returning.keys().copied().take(LIMIT).collect();
+    for id in returning{
+        if brain.tasking.owns(id){continue;}
+        let Some(u)=brain.census.unit(id).copied()else{continue;};
+        shelf_return(brain,rules,obs,out,&u,visible);
+    }
+    // Extra engineers without a lease never take a speculative neutral site.
+    // Recover them to safe availability while waiting for L1/L2.
+    let unallocated:Vec<_>=brain.census.units.iter().copied().filter(|u|u.traits.engineer&&u.controllable()
+        &&!brain.tasking.owns(u.entity_id)&&brain.tracked.tasks.get(u.entity_id).is_none()
+        &&!brain.specialist_shuttles.values().any(|t|t.has_passenger(u.entity_id))).take(LIMIT).collect();
+    for u in unallocated{shelter(brain,rules,obs,out,&u,visible,false);}
+}
+fn shelf_return(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,u:&Unit,visible:&[EnemyEntity]){
+    if home(brain).is_some_and(|at|cell_distance(at,u.cell)<=8)
+        &&obs.attack_target(u.entity_id).is_none()&&!u.in_service(){
+        brain.tasking.returning.remove(&u.entity_id);return;
+    }
+    shelter(brain,rules,obs,out,u,visible,false);
+}
+
+/// An exhausted exploration/collection subtask is not an instruction to idle
+/// away from home. Let active recon and native movement finish first.
+pub(super) fn idle_scouts(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity],out:&mut Outbox){
+    let now=obs.tick();
+    if !obs.forces_enabled()||now%30!=0{return;}
+    let ids:Vec<_>=brain.tasking.book.iter().filter(|d|d.spec.goal==Strategic::Survey)
+        .map(|d|d.spec.lease.actor).take(LIMIT).collect();
+    for id in ids{
+        if brain.recon.sweeping(id)||brain.crate_claims.contains_key(&id)
+            ||obs.destination(id).is_some()||obs.attack_target(id).is_some()||out.ordered_this_frame(id){continue;}
+        if let Some(u)=brain.census.unit(id).copied(){shelter(brain,rules,obs,out,&u,visible,true);}
+    }
+}
+
+/// Final native step qualification. Only deliberately delegated scout/miner
+/// actions, own native yard operation, and immediate L4 safety/fire overrides
+/// can enter from other passes. A random strategic Move is not a fallback.
+fn delegated(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,actor:u64,goal:Goal,
+    objective:Local,visible:&[EnemyEntity])->Option<WorkStep>{
+    let now=obs.tick();
+    let kind=brain.tracked.recorded_kind_for(now,actor,goal);
+    let u=brain.census.unit(actor)?;
+    let safety_move=matches!(kind,Some(TrackedKind::Dodge|TrackedKind::Kite|TrackedKind::Avoid))
+        ||brain.safety.specialist_returning(actor)
+        ||brain.miner_avoid_until.get(&actor).is_some_and(|&t|now<t);
+    if safety_move {
+        match goal{
+            Goal::Move{cell} if cell_distance(u.cell,cell)<=12
+                ||safety::withdrawal_leg_safe(rules,obs,u,cell,visible)=>
+                return Some(step(Action::Move,Local::Shelter,Method::Safety)),
+            Goal::Stop|Goal::Scatter=>return Some(step(Action::Stop,Local::Shelter,Method::Safety)),
+            _=>{},
+        }
+    }
+    if let Goal::Attack{target}=goal{
+        if objective==Local::Standby&&u.traits.engineer&&obs.can_disarm_own_bomb(rules,actor,target)
+            &&brain.tracked.tasks.get(actor).is_some_and(|j|j.kind==JobKind::Disarm&&j.target==Some(target)){
+            return Some(step(Action::Attack,Local::Disarm,Method::Safety));
+        }
+        if local_fire(rules,obs,actor,target)&&!obs.visible_enemy_invulnerable(target)
+            &&visible.iter().find(|e|e.entity_id==target).is_some_and(|e|!orders::active_capture_prize(brain,rules,obs,*e)){
+            return Some(step(Action::Attack,Local::LocalFire,Method::Local));
+        }
+    }
+    match (objective,goal){
+        (Local::Survey,Goal::Move{cell}) if brain.recon.sweeping(actor)
+            ||brain.crate_claims.get(&actor).is_some_and(|(at,until)|*at==cell&&now<*until)=>
+            Some(step(Action::Move,Local::Survey,Method::Native)),
+        (Local::Survey,Goal::Attack{target}) if brain.recon.sweeping(actor)
+            &&obs.visible_enemy_contains(target)&&obs.entity_type(rules,target)
+                .is_some_and(|t|t.category==crate::rules::object_type::ObjectCategory::Infantry)
+            &&obs.can_hurt(rules,actor,target)&&cell_distance(u.cell,obs.observed_object_cell(target)?)<=10=>
+            Some(step(Action::Attack,Local::Survey,Method::Local)),
+        (Local::Survey,Goal::Guard|Goal::Stop)=>Some(step(Action::Stop,Local::Survey,Method::Native)),
+        (Local::Mining,Goal::Harvest{..})=>Some(step(Action::Harvest,Local::Mining,Method::Native)),
+        (Local::Mining,Goal::Move{cell}) if safety::withdrawal_leg_safe(rules,obs,u,cell,visible)=>
+            Some(step(Action::Move,Local::Shelter,Method::Safety)),
+        (Local::Deploy,Goal::Deploy)=>Some(step(Action::Deploy,Local::Deploy,Method::Native)),
+        (Local::Deploy,Goal::Move{..}) if brain.tracked.tasks.get(actor).is_some_and(|j|j.kind==JobKind::Yard)=>
+            Some(step(Action::Move,Local::Deploy,Method::Native)),
+        _=>None,
+    }
+}
+
+pub(super) fn filter(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity],out:&mut Outbox){
+    let now=obs.tick();let mut state=std::mem::take(&mut brain.tasking);
+    out.review_retain_orders(|o|{
+        let actor=o.actor;
+        if let Some(d)=state.book.get(actor){
+            let spec=d.spec;let task=d.id;
+            let Some(lease)=brain.procurement.stock_lease(actor)else{return false;};
+            let work=state.planned.get(&actor).filter(|&&(at,goal,_)|at==now&&goal==o.goal).map(|&(_,_,s)|s)
+                .or_else(||delegated(brain,rules,obs,actor,o.goal,d.contract.objective,visible));
+            let scoped=(obs.forces_enabled()||obs.production_enabled()&&d.contract.objective==Local::Deploy)
+                &&!obs.owned_by_hand(actor)&&obs.owns_object(actor)
+                &&brain.director.l1.council().mandates().requirement(now,lease.demand).is_some();
+            if let Some(work)=work{
+                if let Some(request)=state.book.propose(now,actor,lease,scoped,work){
+                    state.pending.insert(actor,(o.goal,request));
+                    log::info!("auto play: ap033_step {}",serde_json::json!({
+                        "tick":now,"house":obs.house().index(),"actor":actor,"task":task.0,
+                        "lease":lease.id,"serial":request.serial,"event":"proposed",
+                        "action":format!("{:?}",work.action),"local":format!("{:?}",work.local_goal),
+                        "native":format!("{:?}",o.goal)}));
+                    return true;
+                }
+            }
+            log::debug!("auto play: ap033_order_blocked tick={now} actor={actor} goal={:?} mandate={:?}",o.goal,spec.goal);
+            return false;
+        }
+        // Lease without a mobile duty (e.g. scope off) is not authorization.
+        // No unleased engineer may start a neutral/hostile economic capture.
+        if let Goal::Capture{target}=o.goal{
+            if brain.census.unit(actor).is_some_and(|u|u.traits.engineer)
+                &&!obs.owns_object(target) {
+                return false;
+            }
+        }
+        // While L1 owns a coordinated front, legacy idle attack orders
+        // must not dispatch an unallocated ground fighter on its own.
+        if state.coordinated&&brain.tracked.tasks.get(actor).is_none()
+            &&brain.census.unit(actor).is_some_and(|u|super::census::ground_combatant(rules,obs,u)){
+            match o.goal{
+                Goal::Attack{target} if !local_fire(rules,obs,actor,target)=>{
+                    let home_threat=obs.observed_object_cell(target).is_some_and(|at|
+                        brain.census.home_cells.iter().any(|&h|cell_distance(h,at)<=18)
+                        &&brain.census.unit(actor).is_some_and(|u|cell_distance(u.cell,at)<=20));
+                    if !home_threat{return false;}
+                }
+                Goal::AttackMove{cell} if !brain.census.home_cells.iter().any(|&h|cell_distance(h,cell)<=18)=>return false,
+                _=>{}
+            }
+        }
+        true
+    });
+    // Leased actors cannot be commandeered as a passenger/controller's new
+    // independent managed task. Local retreat/kite remain genuine L4.
+    out.attachments.retain(|a|!state.owns(a.actor)
+        ||matches!(a.kind,crate::sim::control::MicroKind::Kite|crate::sim::control::MicroKind::Retreat));
+    use crate::sim::command::Command;
+    out.commands.retain(|cmd|match *cmd{
+        Command::DeployMcv{entity_id} if state.owns(entity_id)=>false,
+        // Native stop/retract are preserved only for safety/physical handoff,
+        // not an alternative strategic assignment.
+        Command::Stop{entity_id} if state.owns(entity_id)=>
+            brain.census.factory_handoffs.contains_key(&entity_id),
+        _=>true,
+    });
+    brain.tasking=state;
+}

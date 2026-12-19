@@ -265,6 +265,30 @@ impl Director {
         }
     }
 
+    /// Provisional recon/harassment records never survive a rejected
+    /// same-frame native step. An existing mission is not a failed new job.
+    pub(super) fn reject_new_step(&mut self,now:u64,actor:u64,goal:Goal){
+        if self.missions.get(&actor).is_some_and(|m|m.began==now&&goal==(Goal::Move{cell:m.destination})){
+            self.missions.remove(&actor);
+        }
+        if self.raids.get(&actor).is_some_and(|&(target,until)|
+            until==now.saturating_add(240)&&goal==(Goal::Attack{target})){
+            self.raids.remove(&actor);
+        }
+    }
+    pub(super) fn reconcile_proposals(&mut self,now:u64,out:&Outbox){
+        let mut lost:Vec<_>=self.missions.iter().filter_map(|(&id,m)|
+            (m.began==now&&!out.orders.iter().any(|o|o.actor==id&&o.goal==(Goal::Move{cell:m.destination})))
+                .then_some((id,Goal::Move{cell:m.destination}))).collect();
+        lost.extend(self.raids.iter().filter_map(|(&id,&(target,until))|
+            (until==now.saturating_add(240)&&!out.orders.iter().any(|o|o.actor==id&&o.goal==(Goal::Attack{target})))
+                .then_some((id,Goal::Attack{target}))));
+        for (id,goal) in lost{self.reject_new_step(now,id,goal);}
+    }
+    pub(super) fn retire_duty(&mut self,id:u64,tracked:&mut Tracker,now:u64){
+        self.release(id,tracked,false,now);
+        self.retired.remove(&id);
+    }
     fn sample_sectors(&mut self,obs:&Observation<'_>) {
         let now=obs.tick();
         if self.sector_sample.is_some_and(|at|now.saturating_sub(at)<120){return;}
@@ -502,7 +526,7 @@ impl Director {
         let now=obs.tick();
         brain.recon.raid_retry.retain(|_,end|now<*end);
         let dogs:Vec<_>=brain.census.units.iter().copied().filter(|u|
-            u.traits.scout&&u.controllable()&&!u.in_service()
+            u.traits.scout&&brain.tasking.survey(u.entity_id)&&u.controllable()&&!u.in_service()
             &&!obs.is_deployed(u.entity_id)).collect();
         let live:BTreeSet<_>=dogs.iter().map(|u|u.entity_id).collect();
         let revoked:Vec<_>=brain.recon.raids.keys().filter(|id|!live.contains(id)).copied().collect();
@@ -577,6 +601,8 @@ impl Director {
             brain.recon.missions.contains_key(&u.entity_id)).map(|u|(u.entity_id,*u)).collect();
         for (id,m) in active {
             let Some(u)=units.get(&id).copied() else{continue;};
+            if (u.traits.scout&&!brain.tasking.survey(id))
+                ||(brain.tasking.owns(id)&&!brain.tasking.survey(id)){continue;}
             if out.ordered_this_frame(id) || obs.destination(id)==Some(m.destination)
                 || fighting(id)
                 || !super::mission::owner_ready(brain,obs,id,u.cell)
@@ -597,7 +623,8 @@ impl Director {
                 let id=u.entity_id;
                 let scout=u.traits.scout;
                 let wanted=super::advance::ordinary::reobserve_target(brain,obs,id);
-                brain.census.available(u) && u.health_permille>=700 && !u.traits.irreplaceable
+                (!scout||brain.tasking.survey(id))&&(!brain.tasking.owns(id)||brain.tasking.survey(id))
+                    &&brain.census.available(u) && u.health_permille>=700 && !u.traits.irreplaceable
                     && !u.traits.harvester && !u.traits.yard_maker && !u.traits.carries
                     && !obs.own_elite(id) && !brain.recon.sweeping(id)
                     && !super::siege_counter::fixed_wing_actor(rules,obs,id)

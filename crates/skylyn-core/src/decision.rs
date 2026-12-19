@@ -23,6 +23,7 @@ pub enum Goal {
     Capture(ActorId),Contest(ActorId),SurveyAsset(ActorId),Intercept(ActorId),Raid(ActorId),Breach(ActorId),Attack(ActorId),
     Muster,Rebuild,Expansion,Technology{target:ActorId,step:u64},
     Infrastructure{capability:Capability,step:u64},
+    EngineerStandby,BridgeRepair(ActorId),
 }
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
 pub struct Scope { pub production:bool,pub forces:bool,pub abilities:bool }
@@ -104,6 +105,7 @@ pub struct Facts {
     pub infantry_factory:bool,pub vehicle_factory:bool,
     pub home_raiders:u32,pub air_threats:u32,pub economy_stable:bool,
     pub survey_needed:bool,pub expand:bool,pub rebuild_force:bool,
+    pub existing_engineers:u32,pub existing_scouts:u32,pub bridge_target:Option<ActorId>,
     pub preferred_asset:Option<ActorId>,
     pub offensive_target:Option<ActorId>,pub offensive_size:u32,
     pub breach_target:Option<ActorId>,pub raid_target:Option<ActorId>,pub intercept_target:Option<ActorId>,
@@ -181,8 +183,12 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
             goals.push(need(Goal::Intercept(target),C::Raider,Area::Target(target),
                 Purpose::Defense,1,0,113,Some(450),true));
         }
-        if f.survey_needed {
-            goals.push(need(Goal::Survey,C::Scout,Area::Field,Purpose::ImmediateTask,1,1,81,Some(1200),true));
+        if f.survey_needed||f.existing_scouts>0 {
+            // Existing dogs continue to explore even when the first box or
+            // initial intelligence goal is gone. Only buy for a real gap.
+            let scouts=f.existing_scouts.clamp(1,4);
+            goals.push(need(Goal::Survey,C::Scout,Area::Field,Purpose::ImmediateTask,
+                scouts,u32::from(f.survey_needed),81,Some(1200),true));
         }
         // At most one new capture project; the stock reservation must be
         // qualified by L2 for THIS target, never a universal engineer quota.
@@ -209,6 +215,20 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                 goals.push(need(Goal::SurveyAsset(asset.target),C::Scout,Area::Target(asset.target),
                     Purpose::AssetControl,1,1,96,Some(1200),true));
             }
+        }
+        // A surplus engineer may receive another exact *stock-only* capture
+        // directive. L3 cannot pick a hospital or repair depot on its own.
+        // Select positive-value safe targets through the same L1 ordering.
+        let used=u32::from(selected.is_some_and(|a|a.entry_candidate&&a.risk_known_acceptable));
+        let extra=f.existing_engineers.saturating_sub(used).min(3);
+        let mut alternatives:Vec<_>=assets.iter().copied()
+            .filter(|a|selected.is_none_or(|first|first.target!=a.target)
+                &&a.entry_candidate&&a.risk_known_acceptable)
+            .filter_map(|a|a.rank(f.recovery).map(|rank|(rank,a))).collect();
+        alternatives.sort_by_key(|(rank,_)|std::cmp::Reverse(*rank));
+        for (_,a) in alternatives.into_iter().take(extra as usize){
+            goals.push(need(Goal::Capture(a.target),C::Engineer,Area::Target(a.target),
+                Purpose::AssetControl,1,0,109,Some(1800),true));
         }
         if f.rebuild_force&&f.economy_stable {
             let n=f.offensive_size.clamp(4,12);
@@ -245,6 +265,18 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                     Purpose::Economy,1,1,85,Some(3600),true));
             }
         }
+    }
+    if f.scope.forces&&f.existing_engineers>0 {
+        if !f.emergency {
+            if let Some(id)=f.bridge_target{
+                goals.push(need(Goal::BridgeRepair(id),C::Engineer,Area::Target(id),
+                    Purpose::ImmediateTask,1,0,79,Some(1800),true));
+            }
+        }
+        // Lower priority than every exact capture. This is a stock-only
+        // safe staging/availability duty, never permission to build more.
+        goals.push(need(Goal::EngineerStandby,C::Engineer,Area::Home,
+            Purpose::Recovery,f.existing_engineers.min(8),0,40,None,true));
     }
     // A distinct strategic reserve is a positive L1 decision, not L2's
     // habit of filling an idle factory. It can support a production-only

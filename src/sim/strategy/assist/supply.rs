@@ -26,6 +26,10 @@ pub(super) fn route_from(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     need:Need,from:Cell)->bool{
     if ty.category==ObjectCategory::Building{return true;}
     let zone=ty.movement_zone;
+    if let Goal::BridgeRepair(target)=need.goal{
+        return obs.visible_bridge_needs_repair(rules,target)==Some(true)&&obs.has_zone_grid()
+            &&super::orders::building_perimeter_reachable(rules,obs,zone,from,target);
+    }
     if let Area::Target(target)=need.key.area{
         let Some(contact)=obs.current_contact(rules,target)else{return false;};
         if contact.own{return false;}
@@ -64,11 +68,14 @@ fn target_combat_compatible(rules:&RuleSet,obs:&Observation<'_>,need:Need,u:&Uni
 fn matching_task(brain:&AssistBrain,need:Need,u:&Unit)->Option<bool>{
     brain.tracked.tasks.get(u.entity_id).map(|job|match need.goal{
         Goal::Capture(id)=>job.kind==JobKind::Engineer&&job.target==Some(id),
+        Goal::BridgeRepair(id)=>job.kind==JobKind::Bridge&&job.target==Some(id),
+        Goal::EngineerStandby=>job.kind==JobKind::Disarm,
         Goal::Raid(id)|Goal::Intercept(id)=>job.kind==JobKind::EconomicRaid&&job.target==Some(id),
         Goal::Foundation(C::YardMaker)=>job.kind==JobKind::Yard,
         // A dedicated expansion maker is allowed to finish its existing
         // work, but not to be bought again as an unrelated attacker.
         Goal::Expansion=>job.kind==JobKind::Yard,
+        Goal::Survey|Goal::SurveyAsset(_)=>job.kind==JobKind::Crate,
         _=>false,
     })
 }
@@ -97,7 +104,15 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
         ||brain.census.factory_handoffs.contains_key(&u.entity_id){return false;}
     let task=matching_task(brain,need,u);
     if task==Some(false)||brain.joint_ops.reserves(u.entity_id){return false;}
-    if task!=Some(true)&&(u.in_service()||brain.census.exclusive.contains(&u.entity_id)){return false;}
+    let assigned=brain.tasking.matches(u.entity_id,need.goal);
+    let native_mining=need.goal==Goal::Foundation(C::Harvester)
+        &&matches!(u.mission.known(),Some(crate::sim::mission::MissionType::Harvest
+            |crate::sim::mission::MissionType::Unload));
+    let survey=matches!(need.goal,Goal::Survey|Goal::SurveyAsset(_))
+        &&u.traits.scout&&brain.recon.sweeping(u.entity_id);
+    if task!=Some(true)&&!assigned&&!native_mining&&!survey
+        &&(u.in_service()||brain.census.exclusive.contains(&u.entity_id)){return false;}
+    if survey&&task==Some(false){return false;}
     if let Some(current)=obs.attack_target(u.entity_id){
         if matches!(need.key.capability,C::LineCombat|C::Siege|C::Screen|C::AntiAir)
             &&!matches!(need.goal,Goal::Defense|Goal::AirDefense|Goal::Muster|Goal::Rebuild)
@@ -105,7 +120,12 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     }
     if matches!(need.goal,Goal::Defense|Goal::AirDefense)
         &&!brain.census.home_cells.iter().any(|&at|cell_distance(at,u.cell)<=18){return false;}
-    if !route_from(brain,rules,obs,ty,need,u.cell)||!target_combat_compatible(rules,obs,need,u){return false;}
+    if !(native_mining||survey||route_from(brain,rules,obs,ty,need,u.cell))
+        ||!target_combat_compatible(rules,obs,need,u){return false;}
+    if let Goal::BridgeRepair(id)=need.goal{
+        if !obs.can_take_building(rules,u.entity_id,id)
+            ||!super::safety::specialist_approach_safe(rules,obs,u.entity_id,id){return false;}
+    }
     if let Goal::Capture(id)=need.goal{
         // Existing endangered engineers are an L3 recovery problem, not
         // a pretext to send more. Independent purchase qualification also

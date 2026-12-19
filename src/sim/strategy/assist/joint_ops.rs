@@ -314,6 +314,7 @@ impl Director {
         members: &BTreeSet<u64>,
     ) -> bool {
         members.contains(&unit.entity_id)
+            && !brain.tasking.owns(unit.entity_id)
             && matches!(unit.slot, Slot::Infantry | Slot::Vehicle)
             && brain.census.available(unit) && unit.traits.armed
             && !unit.traits.aircraft && !unit.traits.suicide
@@ -334,7 +335,7 @@ impl Director {
     fn create(brain: &AssistBrain, rules: &RuleSet,
         obs: &Observation<'_>, retry: &mut BTreeMap<u64,u64>,
     ) -> Option<Operation> {
-        if brain.director.under_attack_now() || brain.director.recovering_under_fire()
+        if brain.tasking.coordinated() || brain.director.under_attack_now() || brain.director.recovering_under_fire()
             || brain.mobilization.active()
             || brain.siege_charge.is_some()
             || brain.blackout.is_some()

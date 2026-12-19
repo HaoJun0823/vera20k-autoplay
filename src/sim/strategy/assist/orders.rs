@@ -378,7 +378,9 @@ pub(super) fn captures(
         let Some(ty) = obs.object_type(rules, unit.type_id) else {
             continue;
         };
-        if !walks_into_buildings(rules, ty) {
+        if !walks_into_buildings(rules, ty) || ty.engineer {
+            // AP033: the exact L1 capture duty owns engineer dispatch.
+            // Preserve old spy and other special infiltration logic only.
             continue;
         }
         if ty.engineer
@@ -1647,6 +1649,7 @@ pub(super) fn bridges(brain:&mut AssistBrain,rules:&RuleSet,
     if huts.is_empty(){return;}
     let mut candidates:Vec<_>=brain.census.units.iter().copied().filter(|u|
         u.traits.engineer&&u.controllable()&&!u.in_service()
+        &&!brain.tasking.owns(u.entity_id)
         &&!out.ordered_this_frame(u.entity_id)&&!brain.tracked.held(tick,u.entity_id)
         &&brain.tracked.tasks.get(u.entity_id).is_none()
         &&!brain.safety.reserved(rules,obs,u)
@@ -4146,6 +4149,11 @@ pub(super) fn crates(
         brain.tracked.tasks.release(id);
         brain.tracked.void(id, TrackedKind::Move);
         brain.tracked.forget_primary(id);
+        if brain.tasking.survey(id){
+            brain.crate_returns.remove(&id);
+            log::info!("auto play: ap033_scout_continue tick={tick} actor={id} reason=crate_ended");
+            continue;
+        }
         // Returning alone to a home 100 cells away may be more dangerous
         // than the original box errand. Regroup with a *nearby friendly
         // formation* first; fall back to the base when nobody is close.
@@ -4210,6 +4218,8 @@ pub(super) fn crates(
         .iter()
         .filter(|unit| {
             (unit.traits.scout || unit.traits.combat)
+                && (if unit.traits.scout {brain.tasking.survey(unit.entity_id)}
+                   else {!brain.tasking.owns(unit.entity_id)})
                 && !unit.traits.yard_maker && !unit.traits.irreplaceable
                 && unit.health_permille>=600
                 && !brain.census.factory_handoffs.contains_key(&unit.entity_id)

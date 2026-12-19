@@ -575,6 +575,7 @@ fn in_role(brain:&AssistBrain,role:squads::Role,actor:u64)->bool {
 }
 
 fn owner_eligible(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit)->bool {
+    if brain.tasking.owns(u.entity_id)||brain.tasking.coordinated(){return false;}
     let id=u.entity_id;
     obs.forces_enabled() && u.traits.combat && u.controllable() && !u.in_service()
         && u.points>0 && !u.traits.yard_maker && !u.traits.harvester && !u.traits.irreplaceable
@@ -788,7 +789,7 @@ fn route_possible(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit
         && tactics::lethal_approach(rules,obs,id,u.cell,e.cell).is_none()
 }
 
-fn route_ok(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool {
+pub(in crate::sim::strategy::assist) fn route_ok(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool {
     route_possible(brain,rules,obs,u,e)
         && (!super::super::tempo_enabled()||!super::super::combat_value::risky_attack(brain,rules,obs,u,e.entity_id))
         && (!tactics::unfavourable_direct_trade(rules,obs,u.entity_id,e.entity_id)
