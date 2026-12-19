@@ -57,6 +57,7 @@ fn sole(rows:&[u64])->Option<u64>{if let [id]=rows{Some(*id)}else{None}}
 pub(super) struct Board {
     core_at:Option<u64>,
     core:BTreeMap<u64,u64>, // visible attacker -> sole production/income asset
+    risk: vera20k_skylyn_core::CoreRisk,
     field_at:Option<u64>,
     layout:Option<Layout>,
     regions:Vec<Region>,
@@ -64,7 +65,11 @@ pub(super) struct Board {
     shore:Option<EnemyEntity>,
 }
 impl Board {
-    pub(super) fn core_at_risk(&self)->bool{!self.core.is_empty()}
+    pub(super) fn core_at_risk(&self)->bool{
+        !self.core.is_empty() || (super::strategic_projects_enabled() && self.risk.active())
+    }
+    pub(super) fn threatened_assets(&self)->impl Iterator<Item=u64>+'_ {self.risk.assets()}
+    pub(super) fn clear_risk(&mut self){self.risk.clear();self.core.clear();self.core_at=None;}
     pub(super) fn core_contacts(&self)->&BTreeMap<u64,u64>{&self.core}
     pub(super) fn core_targeted(&self,id:u64)->bool{self.core.values().any(|target|*target==id)}
     fn region(&self,cell:Cell)->Option<Region>{
@@ -170,6 +175,12 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         brain.board=Board::default();return;
     }
     brain.board.refresh_core(rules,obs,&brain.census,sightings);
+    if super::strategic_projects_enabled() {
+        // Only current validated contacts are usable tactical targets. The
+        // strategic episode survives brief retargeting/fog, not ownership loss.
+        brain.board.risk.observe(obs.tick(), brain.board.core.values().copied(),
+            |id| obs.owns_object(id) && obs.observed_object_cell(id).is_some(),120);
+    }
     let now=obs.tick();
     if brain.board.field_at.is_some_and(|at|now>=at&&now-at<BOARD_TICKS){return;}
     brain.board.field_at=Some(now);brain.board.shore=None;

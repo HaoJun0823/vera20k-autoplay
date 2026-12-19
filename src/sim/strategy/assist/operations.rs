@@ -1,6 +1,7 @@
 //! Persistent strategic commitments. This book owns evidence and scheduling,
 //! not money, native production lines, actor commands or a second allocator.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+pub(super) use vera20k_skylyn_core::DeliveryProgress;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::{command::Command, command_feedback::{Admission, AttemptId, Execution, ExecutionStatus},
     control::observation::Observation, intern::InternedId, production::ProductionCategory};
@@ -21,28 +22,6 @@ struct Goal {
 }
 
 #[derive(Debug)]
-pub(super) struct DeliveryProgress {
-    requested: usize,
-    held: BTreeSet<u64>,
-    delivered: BTreeSet<u64>,
-}
-impl DeliveryProgress {
-    pub(super) fn new(requested: usize) -> Self {
-        Self { requested, held: BTreeSet::new(), delivered: BTreeSet::new() }
-    }
-    pub(super) fn remaining(&self) -> usize { self.requested.saturating_sub(self.delivered.len()) }
-    pub(super) fn delivered(&self) -> usize { self.delivered.len() }
-    pub(super) fn observe_holder(&mut self, actor: u64) -> bool {
-        if self.held.len() >= self.remaining() || self.delivered.contains(&actor) { return false; }
-        self.held.insert(actor)
-    }
-    pub(super) fn lose_holder(&mut self, actor: u64) { self.held.remove(&actor); }
-    pub(super) fn observe_delivery(&mut self, actor: u64) -> bool {
-        self.held.remove(&actor) && self.delivered.insert(actor)
-    }
-}
-
-#[derive(Debug)]
 struct Pending {
     at: u64,
     type_id: InternedId,
@@ -56,6 +35,8 @@ struct Batch {
     progress: DeliveryProgress,
     pending: Option<Pending>,
     review_after: u64,
+    last_confirmed: u64,
+    paused: bool,
 }
 
 #[derive(Debug, Default)]
@@ -63,6 +44,7 @@ pub(super) struct Director {
     next_id: u64,
     recovery: [Option<Goal>; 3],
     cross: Option<Batch>,
+    protect: BTreeMap<u64,Goal>,
     support_after: u64,
     backup: Option<Pending>,
     recovery_review_after: u64,
@@ -98,6 +80,9 @@ impl Director {
 
     pub(super) fn scope_changed(&mut self, now: u64, production: bool, forces: bool) {
         if !production || !forces { self.sync_cross(None, now); self.backup=None; }
+        if !forces {
+            for (_,goal) in std::mem::take(&mut self.protect) {close(goal,now,"withdrawn");}
+        }
         if !production && !forces {
             for goal in &mut self.recovery {
                 if let Some(goal) = goal.take() { close(goal, now, "withdrawn"); }
@@ -116,19 +101,63 @@ impl Director {
                 self.cross = Some(Batch {
                     goal: open(&mut self.next_id, Purpose::CrossRegion, Some(target), now, RecoveryPath::Purchase),
                     progress: DeliveryProgress::new(2), pending: None, review_after: now,
+                    last_confirmed: now, paused: false,
                 });
+            }
+        }
+    }
+    /// Temporary lack of a fresh route sample pauses procurement; it does
+    /// not erase paid product attribution. A changed target waits for the
+    /// outstanding product to settle, with the normal finite holder lease.
+    pub(super) fn reconcile_cross(&mut self, target: Option<u64>, now: u64) {
+        if let Some(batch) = &mut self.cross {
+            if target.is_some() && target == batch.goal.target {
+                if batch.progress.remaining()==0 && now>=batch.review_after {
+                    self.sync_cross(target,now);
+                    return;
+                }
+                batch.last_confirmed = now;
+                batch.paused = false;
+                return;
+            }
+            batch.paused = true;
+            if batch.pending.is_some() || (target.is_none()
+                && now.saturating_sub(batch.last_confirmed) < 900) { return; }
+        }
+        self.sync_cross(target, now);
+    }
+    pub(super) fn cross_ready(&self, target:u64, now:u64)->bool {
+        self.cross.as_ref().is_some_and(|b| !b.paused && b.goal.target==Some(target)
+            && b.pending.is_none() && b.progress.remaining()>0 && now>=b.review_after)
+    }
+    pub(super) fn cross_status(&self)->Option<(u64,Option<u64>,usize,bool)> {
+        self.cross.as_ref().map(|b|(b.goal.id,b.goal.target,b.progress.remaining(),b.paused))
+    }
+    fn protect_assets(&mut self, assets:BTreeSet<u64>, now:u64, authorized:bool,
+                      mut owned:impl FnMut(u64)->bool) {
+        let removed:Vec<_>=self.protect.keys().filter(|id|!assets.contains(*id)).copied().collect();
+        for id in removed {
+            if let Some(goal)=self.protect.remove(&id) {
+                let reason=if !authorized {"withdrawn"} else if !owned(id) {"asset_lost"} else {"quiet"};
+                close(goal,now,reason);
+            }
+        }
+        for id in assets {
+            if !self.protect.contains_key(&id) {
+                let goal=open(&mut self.next_id,Purpose::ProtectCore,Some(id),now,RecoveryPath::Defend);
+                self.protect.insert(id,goal);
             }
         }
     }
     pub(super) fn cross_due(&mut self, now: u64) -> bool {
         let Some(batch) = &mut self.cross else { return false; };
-        if batch.pending.is_some() || batch.progress.remaining() == 0 || now < batch.review_after { return false; }
+        if batch.paused || batch.pending.is_some() || batch.progress.remaining() == 0 || now < batch.review_after { return false; }
         batch.review_after = now.saturating_add(120);
         true
     }
     pub(super) fn propose(&mut self, now: u64, category: ProductionCategory, type_id: InternedId) {
         if let Some(batch) = &mut self.cross {
-            if batch.pending.is_none() && batch.progress.remaining() > 0 {
+            if !batch.paused && batch.pending.is_none() && batch.progress.remaining() > 0 {
                 batch.pending = Some(Pending { at: now, type_id, category, attempt: None, product: None });
             }
         }
@@ -145,12 +174,12 @@ impl Director {
     }
     pub(super) fn admitted(&mut self, receipt: &Admission) {
         if let Some(p)=&mut self.backup {
-            if p.at==receipt.attempt.issued_at && matches!(receipt.command,
+            if p.at==receipt.attempt.issued_at && p.attempt.is_none() && matches!(receipt.command,
                 Command::QueueProduction{type_id} if type_id==p.type_id) {p.attempt=Some(receipt.attempt.id);}
         }
         let Some(batch) = &mut self.cross else { return; };
         let Some(p) = &mut batch.pending else { return; };
-        if p.at == receipt.attempt.issued_at && matches!(receipt.command,
+        if p.at == receipt.attempt.issued_at && p.attempt.is_none() && matches!(receipt.command,
             Command::QueueProduction { type_id } if type_id == p.type_id) {
             p.attempt = Some(receipt.attempt.id);
         }
@@ -240,12 +269,33 @@ pub(super) fn observe(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observatio
         if brain.census.yards > 0 { RecoveryPath::Rebuild } else { RecoveryPath::CaptureOrObserve });
     brain.operations.recovery_goal(0,Purpose::RestoreConstruction,yard_path,now,allowed);
     brain.operations.recovery_goal(1,Purpose::RestoreIncome,income_path,now,allowed);
-    brain.operations.recovery_goal(2,Purpose::ProtectCore,brain.board.core_at_risk().then_some(RecoveryPath::Defend),now,obs.forces_enabled());
+    if super::strategic_projects_enabled() {
+        let assets=if obs.forces_enabled() {brain.board.threatened_assets().collect()}else{BTreeSet::new()};
+        brain.operations.protect_assets(assets,now,obs.forces_enabled(),|id|obs.owns_object(id));
+    }else{
+        brain.operations.recovery_goal(2,Purpose::ProtectCore,brain.board.core_at_risk().then_some(RecoveryPath::Defend),now,obs.forces_enabled());
+    }
     if !obs.production_enabled() || !obs.forces_enabled() || brain.board.core_at_risk()
         || brain.director.under_attack_now() || brain.director.recovering_income() {
-        brain.operations.sync_cross(None,now);
+        if super::strategic_projects_enabled() && obs.production_enabled() && obs.forces_enabled() {
+            brain.operations.reconcile_cross(None,now);
+        }else{brain.operations.sync_cross(None,now);}
     }
     brain.operations.observe_batch(&brain.census,obs);
+    if super::strategic_projects_enabled() && now%120==0 {
+        if let Some(batch)=brain.operations.cross.as_ref() {
+            if let Some(target)=batch.goal.target.filter(|id|obs.visible_enemy_contains(*id)&&obs.is_hostile(*id)) {
+                let assigned=batch.progress.delivered_actors().filter(|id|obs.owns_object(*id)
+                    && !obs.owned_by_hand(*id)&&obs.attack_target(*id)==Some(target)).count();
+                let ready=batch.progress.delivered_actors().filter(|id|obs.owns_object(*id)
+                    && !obs.owned_by_hand(*id)&&obs.attack_target(*id)==Some(target)
+                    &&obs.engage(rules,*id,target)==crate::sim::control::observation::Engage::Ready).count();
+                if assigned>0 {
+                    log::info!("auto play: skylyn_operation_engagement tick={now} id={} target={target} assigned={assigned} ready={ready} target_hp={:?}",batch.goal.id,obs.health(target));
+                }
+            }
+        }
+    }
     if brain.operations.backup.as_ref().is_some_and(|p| {
         if let Some(id)=p.product { !obs.owns_object(id) || obs.owned_by_hand(id) }
         else {now.saturating_sub(p.at)>=450}
@@ -282,5 +332,28 @@ fn ap022_cross_operation_target_change_retires_old_attempt() {
     assert_ne!(d.cross.as_ref().unwrap().goal.id,first);
     assert!(d.cross_due(130));
     d.scope_changed(131,false,true);
+    assert!(d.cross.is_none());
+}
+
+#[cfg(all(test, tests_sim_p_s))]
+#[test]
+fn ap023_cross_pause_keeps_exact_inflight_product_and_requires_fresh_target() {
+    use crate::sim::command_feedback::{Attempt,AttemptId};
+    let mut d=Director::default();
+    d.reconcile_cross(Some(7),10);
+    assert!(d.cross_ready(7,10));
+    let first=d.cross.as_ref().unwrap().goal.id;
+    let ty=InternedId::from_index(1);
+    d.propose(10,ProductionCategory::Aircraft,ty);
+    let attempt=Attempt{id:AttemptId(11),owner:InternedId::from_index(2),issued_at:10,authority:1};
+    d.admitted(&Admission{attempt,command:Command::QueueProduction{type_id:ty}});
+    d.reconcile_cross(None,11);
+    assert!(!d.cross_ready(7,11));
+    d.reconcile_cross(Some(8),12);
+    assert_eq!(d.cross.as_ref().unwrap().goal.id,first);
+    d.executed(&Execution{attempt,tick:13,command:Command::QueueProduction{type_id:ty},
+        status:ExecutionStatus::Applied,product:Some(22)});
+    assert_eq!(d.cross.as_ref().unwrap().pending.as_ref().unwrap().product,Some(22));
+    d.scope_changed(14,false,true);
     assert!(d.cross.is_none());
 }

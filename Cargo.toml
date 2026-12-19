@@ -66,6 +66,7 @@ members = [
     "src/app/shell_capture_layer",
     "src/asset_tools",
     "crates/gui",
+    "crates/skylyn-core",
     "crates/wasm-ext/abi",
     "crates/wasm-ext",
     "services/relay-protocol",

@@ -281,7 +281,7 @@ impl SiteJob {
 
 /// Native admission belongs in candidate selection, not just in the final
 /// queue gate. A temporarily blocked type must not hide the rest of its list.
-fn available_structure(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+pub(super) fn available_structure(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     ty:&ObjectType,id:InternedId)->bool {
     ty.category==ObjectCategory::Building
         && obs.can_build(rules,ty,true)==CanBuild::Yes
@@ -575,6 +575,16 @@ pub(super) fn spend(
             queue_defense_in_parallel(brain,rules,obs,budget,out);return;
         }
     }
+    // The native projects adapter is the single discretionary capital
+    // coordinator. Essential opening/recovery and a real local counter have
+    // first refusal. A chosen lease either uses the ordinary build/queue path
+    // or sets this frame's existing yard_reserve, never a second wallet.
+    if super::strategic_projects_enabled()
+        && super::strategic_projects::run(brain,rules,obs,budget,out) {
+        // queue_defense_in_parallel already applies the yard bank once;
+        // urgent defense may bypass it, but not a real queue commitment.
+        queue_defense_in_parallel(brain,rules,obs,budget,out);return;
+    }
     // Any house may hold a finite treasury with a small fielded army.
     // A poor trailing income sample must not make a fully paid first lab
     // impossible. The shared wallet protects the next basic miner and tank.
@@ -626,7 +636,7 @@ pub(super) fn spend(
     }
     // A legal, justified economic investment can displace optional research
     // rather than waiting until a superweapon reservation has expired.
-    if continuity_support(brain,rules,obs,budget,out) {
+    if !super::strategic_projects_enabled() && continuity_support(brain,rules,obs,budget,out) {
         queue_defense_in_parallel(brain,rules,obs,budget,out);
         return;
     }
@@ -1696,7 +1706,7 @@ fn income_investment(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
 }
 
 /// Start the one structure the base needs most, while the yard is free.
-fn build_next<'r>(
+pub(super) fn build_next<'r>(
     brain: &mut AssistBrain,
     rules: &'r RuleSet,
     obs: &Observation<'_>,

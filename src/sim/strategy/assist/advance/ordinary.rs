@@ -366,6 +366,8 @@ pub(in crate::sim::strategy::assist) struct Director {
     deliveries:BTreeMap<u64,(u64,u64)>,
     distance_audit:FrontDistanceAudit,
     last_front_retry_sample:Option<u64>,
+    reserve_loans:BTreeSet<u64>,
+    loan_review:vera20k_skylyn_core::ReviewClock,
 }
 
 pub(in crate::sim::strategy::assist) fn report_distance(brain:&AssistBrain,tick:u64) {
@@ -424,6 +426,7 @@ fn clear_gathering(brain:&mut AssistBrain,actor:u64)->bool {
 }
 
 pub(in crate::sim::strategy::assist) fn forget_actor(brain:&mut AssistBrain,actor:u64) {
+    brain.ordinary.reserve_loans.remove(&actor);
     release_ordinary_lease(brain,actor);
     let had=brain.ordinary.roster.remove(&actor)
         | brain.ordinary.jobs.remove(&actor).is_some()
@@ -652,6 +655,7 @@ pub(in crate::sim::strategy::assist) fn observe(
         brain.ordinary.retry.retain(|(id,_),until|roster.contains(id) && now<*until);
     }
     if brain.ordinary.roster.is_empty() {
+        brain.ordinary.reserve_loans.clear();
         brain.ordinary.focus=None;
         brain.ordinary.groups.clear();
         brain.ordinary.fronts.clear();
@@ -735,7 +739,7 @@ fn remote_depth_allowed(core_at_risk:bool,already_targeting:bool,ready:bool)->bo
 fn attacking(brain:&AssistBrain,id:u64)->bool {
     // Ordinary eligibility already excludes Scout/Harass and specialist
     // loans. A new mobile combatant need not wait for a squad rebuild.
-    !in_role(brain,squads::Role::Defend,id)
+    !in_role(brain,squads::Role::Defend,id) || brain.ordinary.reserve_loans.contains(&id)
 }
 
 /// A remote conventional cohort may keep local work instead of being
@@ -1256,6 +1260,58 @@ fn return_or_hold(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         id,TrackedKind::Guard,None,None,Goal::Guard)
 }
 
+/// Project spare defenders into the existing ordinary owner, not a
+/// parallel combat controller. A real raid/specialist/manual takeover wins
+/// immediately; existing native fire is never cancelled by a role change.
+fn update_reserve_loans(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,units:&[Unit]) {
+    if !super::super::strategic_projects_enabled(){return;}
+    let now=obs.tick();
+    let safe=offensive_allowed(brain)&&!brain.board.core_at_risk()&&obs.forces_enabled()
+        &&brain.census.available_fighters()>=10;
+    if !safe {
+        if !brain.ordinary.reserve_loans.is_empty(){
+            brain.ordinary.reserve_loans.clear();
+            brain.ordinary.last_plan=None;
+        }
+        brain.ordinary.loan_review.invalidate();
+        return;
+    }
+    let old=brain.ordinary.reserve_loans.clone();
+    brain.ordinary.reserve_loans.retain(|id|units.iter().any(|u|u.entity_id==*id));
+    if !brain.ordinary.loan_review.due(now,120) {
+        if old!=brain.ordinary.reserve_loans {brain.ordinary.last_plan=None;}
+        return;
+    }
+    let home=brain.census.base_cell;
+    let important=brain.census.yards>0||brain.census.refineries>0
+        ||brain.census.harvesters>0||brain.census.yard_makers>0;
+    let need=home.map_or(0,|at|squads::required_front_points(&brain.census,rules,obs,at));
+    let floor=if important {4}else{1};
+    let facts:Vec<_>=units.iter().filter(|u|in_role(brain,squads::Role::Defend,u.entity_id))
+        .map(|u|{
+            let id=u.entity_id;
+            let prior=old.contains(&id);
+            let idle=obs.attack_target(id).is_none()&&obs.destination(id).is_none()
+                &&obs.own_destination_object(id).is_none();
+            vera20k_skylyn_core::DefenderFact{
+                actor:id,points:u.points,
+                local:home.is_none_or(|at|cell_distance(at,u.cell)<=18),
+                loanable:u.health_permille>=600&&!obs.is_deployed(id)
+                    && (idle || prior&&brain.ordinary.fronts.contains_key(&id)),
+                previous_loan:prior,
+            }
+        }).collect();
+    // Never substitute a global fighting count for a local screen.
+    // This is eligibility only: native route, formations and attack/trade
+    // checks still decide which (if any) of the loans actually get a front.
+    let next=vera20k_skylyn_core::reserve_loans(&facts,floor,need,4);
+    if old!=next {
+        log::info!("auto play: skylyn_reserve_loans tick={now} count={} home_floor={floor} required={need} actors={next:?}",next.len());
+        brain.ordinary.last_plan=None;
+    }
+    brain.ordinary.reserve_loans=next;
+}
+
 /// All normal combat requests for the partition end here. The decision rate
 /// is staggered per actor, and the native mission advances between reviews.
 /// Emergency and specialist orders already in this frame are never stolen.
@@ -1266,7 +1322,8 @@ pub(in crate::sim::strategy::assist) fn run(
     let now=obs.tick();
     let mut units:Vec<_>=brain.census.units.iter().copied()
         .filter(|u|member(brain,u.entity_id) && eligible(brain,rules,obs,u)).collect();
-    if units.is_empty(){return false;}
+    if units.is_empty(){brain.ordinary.reserve_loans.clear();return false;}
+    update_reserve_loans(brain,rules,obs,&units);
     let visible:Vec<_>=obs.visible_enemy_entities().collect();
     let by_id:BTreeMap<_,_>=visible.iter().map(|e|(e.entity_id,*e)).collect();
     let old_focus=brain.ordinary.focus;

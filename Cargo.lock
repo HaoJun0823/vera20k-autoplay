@@ -4745,6 +4745,7 @@ dependencies = [
  "vera20k-sim-tracks",
  "vera20k-sim-world",
  "vera20k-skirmish-launch",
+ "vera20k-skylyn-core",
  "vera20k-util",
  "vera20k-wasm-ext-abi",
  "wasm_sync",
@@ -4873,6 +4874,10 @@ dependencies = [
  "vera20k-sim-base",
  "vera20k-util",
 ]
+
+[[package]]
+name = "vera20k-skylyn-core"
+version = "0.1.0"
 
 [[package]]
 name = "vera20k-ui"

@@ -22,6 +22,13 @@ class CandidateCheckTests(unittest.TestCase):
         self.assertIn("vera20k-app-presentation", gate.CLIENT_FOCUSED)
         self.assertIn("vera20k", gate.CLIENT_FOCUSED)
 
+    def test_ap023_portable_gate_cannot_omit_contract_tests(self):
+        with self.assertRaises(ValueError):
+            gate.portable_tests({"candidate": "AP-023", "required_portable_tests": []})
+        self.assertEqual(gate.portable_tests({"candidate": "AP-023",
+            "required_portable_tests": sorted(gate.REQUIRED_PORTABLE)}), set(gate.REQUIRED_PORTABLE))
+        self.assertIn("vera20k-skylyn-core", gate.PORTABLE)
+
     def test_client_gate_requires_list_and_successful_result(self):
         name = "m::autoplay_v4_a"
         for listed, result, success in (("", "", False),

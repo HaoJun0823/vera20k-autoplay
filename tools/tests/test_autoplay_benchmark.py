@@ -72,6 +72,40 @@ class ClassificationTests(unittest.TestCase):
         self.assertIsNone(mixed["skylyn_candidate"])
         self.assertEqual(mixed["skylyn_candidate_observed"], "AP-022,AP-023")
 
+    def test_ap023_policy_and_real_project_proposals(self):
+        stamp = "auto play: skylyn_revision tick=0 candidate=AP-023 parent=AP-022 contract=1\n"
+        policy = "auto play: skylyn_policy tick=0 strategic_projects=true\n"
+        attempt = "auto play: skylyn_project_attempt tick=5 kind=CrossUnit proposed=true price=900\n"
+        row = b.skylyn_diagnostics(stamp + policy + attempt + attempt.replace("=true", "=false"))
+        self.assertIs(row["skylyn_policy_observed"], True)
+        self.assertEqual(row["skylyn_project_proposals"], 1)
+        self.assertEqual(row["skylyn_project_receipts"], 0)
+        self.assertIsNone(b.skylyn_diagnostics(stamp)["skylyn_project_proposals"])
+        self.assertIsNone(b.skylyn_diagnostics(stamp + policy + policy.replace("true", "false"))["skylyn_policy_observed"])
+
+    def test_ap023_ab_identity_requires_same_binary_and_explicit_receipts(self):
+        before = dict(config={}, retail_inputs={}, jobs=1, platform="win32", cpu_count=8,
+                      runner_sha256="runner", ai_profile="original", binary_sha256="binary",
+                      source_head="head", tracked_diff_sha256="diff", required_candidate="AP-023",
+                      performance_env={"AUTOPLAY_SKYLYN_AP023": "0"})
+        after = dict(before, performance_env={"AUTOPLAY_SKYLYN_AP023": "1"})
+        b.validate_pair_identity(before, after, skylyn_ap023_ab=True)
+        for key, val in (("binary_sha256", "other"), ("source_head", "other"),
+                         ("required_candidate", "AP-022"), ("ai_profile", None)):
+            with self.assertRaises(ValueError):
+                b.validate_pair_identity(before, dict(after, **{key: val}), skylyn_ap023_ab=True)
+        with self.assertRaises(ValueError):
+            b.validate_pair_identity(before, after)
+
+    def test_paired_effect_counts_timeout_as_nonwin_and_keeps_denominator(self):
+        def pair(a, z): return ({}, {"outcome": a}, {"outcome": z})
+        effect = b.paired_win_effect([pair("timeout", "won"), pair("lost", "won"),
+                                      pair("won", "lost"), pair("won", "won")])
+        self.assertEqual(effect["n"], 4)
+        self.assertEqual((effect["gained"], effect["lost"], effect["delta_pp"]), (2, 1, 25.0))
+        self.assertEqual(effect["exact_p"], 1.0)
+        self.assertIsNone(b.paired_win_effect([])["exact_p"])
+
     def test_terminal_requires_clean_exit_and_exact_header(self):
         c = case()
         self.assertEqual(b.classify(log(c), c, b.CONFIG, 0, False)['outcome'], 'won')

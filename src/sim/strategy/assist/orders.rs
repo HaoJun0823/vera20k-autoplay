@@ -163,6 +163,7 @@ pub(super) fn observe_capture_receipts(brain:&mut AssistBrain,rules:&RuleSet,obs
             brain.engineers.note_captured();
         }
         brain.capturable_last.remove(&id);
+        brain.projects.recovery_landed(now,id,engineer);
         log::info!("auto play: stable_u11_asset_owned tick={now} asset={id} engineering_claim={engineer}");
     }
     // Remove a disproved site only after its remembered cell is in sight.
@@ -357,6 +358,7 @@ pub(super) fn captures(
         }
     }
     let mut issued = 0;
+    let recovery=super::recovery_planning::RecoveryProfile::read(brain,rules,obs);
     for unit in &brain.census.units {
         if issued >= FORCE_ORDERS_PER_FRAME {
             break;
@@ -611,6 +613,16 @@ pub(super) fn captures(
                 // reached, prefer its eligible prize over unrelated new work.
                 // All visibility, safety, ownership and entrance checks above
                 // still apply, and an existing engineer job keeps precedence.
+                // An available native engineer can restore a missing
+                // prerequisite before pursuing optional capital. Existing
+                // staged/accepted specialist jobs still own their actor.
+                .or_else(|| free.iter().filter(|site|obs.is_cell_visible(site.cell.0,site.cell.1))
+                    .filter_map(|site|{
+                        let ty=obs.object_type(rules,site.type_id)?;
+                        let rank=recovery.rank(rules,ty,site.type_id);
+                        (rank>0).then_some((rank,super::asset_ops::capture_priority(rules,obs,site,
+                            unit.cell,brain.census.refineries<2),std::cmp::Reverse(site.entity_id),*site))
+                    }).max_by_key(|(rank,score,id,_)|(*rank,*score,*id)).map(|(_,_,_,site)|site))
                 .or_else(|| brain.joint_ops.screened_prize().and_then(|prize|
                     free.iter().find(|site|site.entity_id==prize).copied()))
                 .or_else(|| free.iter().filter(|site|
@@ -822,6 +834,10 @@ pub(super) fn captures(
             // Submitted is not ownership; V37 waits for the actual owned
             // entity observation before celebrating or investing in its tech.
             brain.capturable_last.insert(target.entity_id,target.cell);
+            if obs.object_type(rules,target.type_id).is_some_and(|site|recovery.rank(rules,site,target.type_id)>0) {
+                brain.projects.recovery_requested(tick,target.entity_id);
+                log::info!("auto play: skylyn_recovery_capture_order tick={tick} actor={} target={}",unit.entity_id,target.entity_id);
+            }
             // Capture credit is established by the L2 receipt (or by an
             // observed native Capture), not this provisional request.
             brain.asset_ops.submitted(tick, unit.entity_id, target.entity_id);

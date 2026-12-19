@@ -737,6 +737,7 @@ fn mobile_air_operations(brain:&mut AssistBrain,rules:&RuleSet,
     let start=brain.safety.mobile_air_cursor%len;
     planes.rotate_left(start);
     let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let cross=if super::strategic_projects_enabled(){super::composition::cross_region_target(brain,rules,obs)}else{None};
     let mut issued=0usize;
     for unit in planes.into_iter().take(12){
         if issued>=4{break;}
@@ -786,6 +787,9 @@ fn mobile_air_operations(brain:&mut AssistBrain,rules:&RuleSet,
                 .wrapping_add(id as usize)%visible.len();
             nearby.extend(visible.iter().cycle().skip(start).take(visible.len().min(96)).copied());
         }
+        if let Some(e)=cross.and_then(|id|visible.iter().find(|e|e.entity_id==id)).filter(|_|!new_local_only) {
+            nearby.push(*e);
+        }
         nearby.sort_unstable_by_key(|e|e.entity_id);
         nearby.dedup_by_key(|e|e.entity_id);
         let mut targets:Vec<_>=nearby.into_iter().filter(|e|
@@ -799,7 +803,7 @@ fn mobile_air_operations(brain:&mut AssistBrain,rules:&RuleSet,
                 else if dangerous_battery(rules,ty)&&obs.visible_enemy_building_operational(rules,e.entity_id){2}
                 else if ty.factory_type().is_some()||ty.resource_destination||ty.resource_gatherer{3}
                 else{4});
-            (!ready,!incoming,priority,cell_distance(unit.cell,e.cell),e.entity_id)
+            (!ready,!incoming,cross!=Some(e.entity_id),priority,cell_distance(unit.cell,e.cell),e.entity_id)
         });
         let head=targets.len().min(12);
         let tail=targets.len()-head;
@@ -829,6 +833,7 @@ pub(super) fn air_strike(brain: &mut AssistBrain, rules: &RuleSet,
             && !brain.joint_ops.reserves(u.entity_id)
             && !brain.census.factory_handoffs.contains_key(&u.entity_id)).collect();
     if !planes.is_empty() {
+        let cross=if super::strategic_projects_enabled(){super::composition::cross_region_target(brain,rules,obs)}else{None};
         let visible:Vec<_>=obs.visible_enemy_entities().collect();
         let mut committed=std::collections::BTreeMap::<u64,u64>::new();
         for u in brain.census.units.iter().filter(|u|
@@ -883,7 +888,7 @@ pub(super) fn air_strike(brain: &mut AssistBrain, rules: &RuleSet,
                     else if ty.category==ObjectCategory::Vehicle {2}else{3});
                 let hp=obs.health(e.entity_id).unwrap_or(1).max(1) as u64;
                 let enough=committed.get(&e.entity_id).copied().unwrap_or(0)>=hp.saturating_mul(1000);
-                (enough,priority,cell_distance(unit.cell,e.cell),e.entity_id)
+                (enough,cross!=Some(e.entity_id),priority,cell_distance(unit.cell,e.cell),e.entity_id)
             });
             // Review a rotating suffix as well as the first choices. A
             // defended nearby target must not permanently mask a distant

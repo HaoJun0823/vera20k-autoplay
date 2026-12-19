@@ -39,7 +39,7 @@ ARCHITECTURE = ["cargo", "test", "--locked", "-p", "vera20k-arch-guards", "--lib
                 "--features", "test-focus,tests-architecture-guards"]
 REQUIRED_ARCHITECTURE = frozenset(['production_dependency_edges_match_frozen_ledger_inventory', 'production_scenario_mode_reads_stay_behind_admission', 'engine_platform_and_process_reads_have_pinned_files', 'engine_per_client_reads_have_pinned_callers', 'sim_names_no_upper_layer_root_even_in_tests', 'sim_ai_layers_depend_one_way'])
 # Explicit, reviewed inputs only: never serialize the entire process environment.
-POLICY_ENV = ("VERA20K_BRAIN", "AUTOPLAY_UCA", "AUTOPLAY_SBE", "AUTOPLAY_HONEST",
+POLICY_ENV = ("AUTOPLAY_SKYLYN_AP023", "VERA20K_BRAIN", "AUTOPLAY_UCA", "AUTOPLAY_SBE", "AUTOPLAY_HONEST",
               "AUTOPLAY_U13_CACHE", "AUTOPLAY_U13_PROFILE", "AUTOPLAY_P1_SHOT_CACHE",
               "AUTOPLAY_P1_PERIMETER_CACHE", "AUTOPLAY_P1_SPATIAL_RANGE",
               "AUTOPLAY_P1_ROUTE_MEMO", "AUTOPLAY_P1_PRODUCTION_TRACE",
@@ -132,6 +132,31 @@ def architecture_tests(plan: dict) -> set[str]:
     return {"architecture_guards::" + n for n in names}
 
 
+PORTABLE = [sys.executable, "-m", "tools.cargo_run", "--", "test", "--locked",
+            "-p", "vera20k-skylyn-core", "--lib"]
+REQUIRED_PORTABLE = frozenset((
+    "core_risk_preserves_episode_but_revocation_removes_asset",
+    "lease_saves_then_purchases_using_same_quote",
+    "higher_priority_cannot_renew_lease_or_cause_overdraw",
+    "missing_quote_and_no_income_do_not_lock_spending",
+    "delivery_does_not_count_duplicate_or_lost_holder",
+    "reserve_loans_keep_local_strength_and_unique_ownership",
+    "recovery_prefers_direct_yard_then_missing_dependencies",
+    "capital_policy_never_outbids_critical_work",
+))
+
+def portable_tests(plan: dict) -> set[str]:
+    names = plan.get("required_portable_tests", [])
+    if (not isinstance(names, list)
+            or not all(isinstance(n, str) and re.fullmatch(r"[a-z][a-z0-9_]*", n) for n in names)
+            or len(names) != len(set(names))):
+        raise ValueError("invalid portable policy test plan")
+    candidate = re.fullmatch(r"AP-(\d+)", str(plan.get("candidate", "")))
+    if candidate and int(candidate.group(1)) >= 23 and not REQUIRED_PORTABLE <= set(names):
+        raise ValueError("AP-023 and later require pinned portable policy tests")
+    return set(names)
+
+
 def discover_architecture(list_output: str, expected: set[str]) -> set[str]:
     tests = TEST_LIST.findall(list_output)
     bad = {n for n in expected if tests.count(n) != 1}
@@ -212,6 +237,8 @@ def validate(root: Path, out: Path, plan: dict, *, release: bool,
         expected = expected_tests(plan)
         arch_expected = architecture_tests(plan)
         client_expected = client_tests(plan)
+        portable_expected = portable_tests(plan)
+        receipt["portable_policy_verified"] = False
         receipt["policy_environment"] = policy_environment()
         before = source_snapshot(root)
         receipt["source_before"] = before
@@ -224,6 +251,13 @@ def validate(root: Path, out: Path, plan: dict, *, release: bool,
         run_step(root, out, receipt, "cargo-version", ["cargo", "--version"])
         run_step(root, out, receipt, "rustc-version", ["rustc", "--version", "--verbose"])
         run_step(root, out, receipt, "core-check", ["cargo", "check", "--locked", "-p", "vera20k-core", "--lib"])
+        if portable_expected:
+            portable_list = run_step(root, out, receipt, "portable-list", PORTABLE + ["--", "--list"])
+            portable_discovered = discover(portable_list, portable_expected)
+            portable_results = run_step(root, out, receipt, "portable-tests", PORTABLE + ["--", "--test-threads=1"])
+            check_results(portable_results, portable_discovered)
+            receipt["passed_portable_tests"] = sorted(portable_discovered)
+            receipt["portable_policy_verified"] = True
         listed = run_step(root, out, receipt, "focused-list", FOCUSED + ["--", "--list"])
         discovered = discover(listed, expected)
         receipt["discovered_tests"] = sorted(discovered)

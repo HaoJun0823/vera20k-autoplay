@@ -139,6 +139,12 @@ pub(super) fn p3_continuity_enabled() -> bool {
     *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_P3_CONTINUITY").ok().as_deref()))
 }
 
+/// Same AP-023 binary can run the AP-022 policy paths as a control.
+pub(super) fn strategic_projects_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_SKYLYN_AP023").ok().as_deref()))
+}
+
 /// P3-03A production-core budget and counter-priority policy.
 pub(super) fn p3_core_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -318,6 +324,8 @@ mod readiness;
 mod factory_handoff;
 mod regional_production;
 mod operations;
+mod strategic_projects;
+mod recovery_planning;
 mod super_ops;
 mod site_risk;
 mod capture_access;
@@ -692,6 +700,7 @@ pub struct AssistBrain {
     pub(super) naval_demand_at:Option<u64>,
     pub(super) cross_region:composition::CrossRegion,
     pub(super) operations:operations::Director,
+    pub(super) projects: strategic_projects::Projects,
     /// Spy purchases are independent of engineer captures; one infiltration
     /// expedition must not be starved by unsuccessful engineer rushes.
     pub(super) next_spy_purchase: u64,
@@ -960,6 +969,7 @@ impl AssistBrain {
             naval_demand_at:None,
             cross_region:composition::CrossRegion::default(),
             operations:operations::Director::default(),
+            projects: strategic_projects::Projects::default(),
             next_spy_purchase: 0,
             garrison_release_after: BTreeMap::new(),
             next_garrison_purchase_scan:0,
@@ -1395,6 +1405,7 @@ impl Brain for AssistBrain {
         let new_core=signals.core_at_risk&&!self.director.core_at_risk();
         let change=self.director.observe(obs.tick(), signals);
         operations::observe(self,rules,obs);
+        self.projects.observe(obs);
         // Invalidate promises on a new core alarm even if an ordinary raid
         // already put the director in HoldBase. Never cancel paid queues.
         if new_core || change.is_some_and(|(_,to)|matches!(to,
@@ -1680,6 +1691,10 @@ impl Brain for AssistBrain {
                 self.naval_demand=composition::naval_need(self,rules,obs)
                     ||composition::cross_region_target(self,rules,obs).is_some();
                 self.naval_demand_at=Some(obs.tick());
+            }
+            if strategic_projects_enabled() {
+                let target=composition::cross_region_target(self,rules,obs);
+                self.operations.reconcile_cross(target,obs.tick());
             }
             expand::deploy_yard_maker(self, rules, obs, out);
             build::spend(self, rules, obs, &budget, out);
@@ -2011,7 +2026,8 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-022 parent=AP-021 contract=1",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-023 parent=AP-022 contract=1",obs.tick());
+            log::info!("auto play: skylyn_policy tick={} strategic_projects={}",obs.tick(),strategic_projects_enabled());
             log::info!("auto play: ap020_revision tick={} revision=AP-020 parent=AP-019 batch=R5f uca={} sbe={} barracks_first={}",obs.tick(),tactics::uca_enabled(),sbe_enabled(),barracks_first_enabled());
         }
         if obs.tick() % 600 == 0 {
@@ -2171,6 +2187,7 @@ impl Brain for AssistBrain {
         use crate::sim::command::Command;
         for receipt in receipts {
             self.operations.admitted(receipt);
+            self.projects.admitted(receipt);
             let attempt = receipt.attempt;
             match receipt.command {
                 Command::DeployMcv { entity_id } => self.tracked.tasks.bind_yard_attempt(entity_id, attempt),
@@ -2188,6 +2205,7 @@ impl Brain for AssistBrain {
         use crate::sim::command::Command;
         for receipt in receipts {
             self.operations.executed(receipt);
+            self.projects.executed(receipt);
             match receipt.command {
                 Command::QueueProduction { .. } => regional_production::native_execution(self, receipt),
                 Command::PlaceReadyBuilding { type_id, .. } => {
@@ -2214,6 +2232,10 @@ impl Brain for AssistBrain {
 
     fn work_scope_changed(&mut self, production: bool, forces: bool, _abilities: bool) {
         self.operations.scope_changed(self.last_tick,production,forces);
+        if strategic_projects_enabled() && (!production || !forces) {
+            self.projects.revoke(self.last_tick);
+            self.board.clear_risk();
+        }
     }
 
     fn actor_scope_changed(&mut self, grouped_only: bool, groups: &BTreeSet<u64>) {

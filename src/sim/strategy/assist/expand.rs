@@ -1553,7 +1553,7 @@ pub(super) fn affordable_yard_maker<'r>(rules:&'r RuleSet,obs:&Observation<'_>,f
 /// it becomes (`DeploysInto=`), and that is the type whose country list is
 /// the rules' own gate. A house that bought the other side's maker would be
 /// holding a vehicle it cannot deploy.
-fn yard_is_ours(rules: &RuleSet, obs: &Observation<'_>, maker: &ObjectType) -> bool {
+pub(super) fn yard_is_ours(rules: &RuleSet, obs: &Observation<'_>, maker: &ObjectType) -> bool {
     maker
         .deploys_into
         .as_deref()

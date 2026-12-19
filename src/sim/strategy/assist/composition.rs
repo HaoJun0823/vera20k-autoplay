@@ -568,6 +568,11 @@ pub(super) fn fill_lines(
             log::info!("auto play: v61_asset_purchase tick={} target={} cell={:?} window={window}",
                 obs.tick(),site.entity_id,site.cell);
         }
+        if recovery_capture && super::strategic_projects_enabled() {
+            if let Some(site)=capture_target {brain.projects.recovery_requested(obs.tick(),site.entity_id);}
+            log::info!("auto play: skylyn_recovery_capture_proposed tick={} target={:?}",
+                obs.tick(),capture_target.map(|site|site.entity_id));
+        }
         log::info!("auto play: neutral_asset_purchase tick={} free={}",obs.tick(),budget.free);
         log::info!("auto play: stable_u2_engineer_purchase tick={} type={} target={:?} free={}",
             obs.tick(),capture_purchase.map_or("?",|(ty,_)|ty.id.as_str()),
@@ -590,12 +595,12 @@ pub(super) fn fill_lines(
         }
     }
     let cross_target=cross_region_target(brain,rules,obs);
-    brain.operations.sync_cross(cross_target,obs.tick());
+    if !super::strategic_projects_enabled() {brain.operations.sync_cross(cross_target,obs.tick());}
     if cross_target.is_none()&&brain.cross_region.save_until>obs.tick(){
         brain.cross_region.save_until=0;
         brain.cross_region.save_after=brain.cross_region.save_after.max(obs.tick().saturating_add(CROSS_SAVE_REST));
     }
-    if let Some(target)=cross_target {
+    if let Some(target)=cross_target.filter(|_|!super::strategic_projects_enabled()) {
         // Try the existing route-aware owners, not a speculative generic
         // ship or aircraft purchase. Actual native production gates still
         // decide. At most one request per review interval.
@@ -1801,7 +1806,7 @@ fn asset_engineer_choice<'r>(
     if brain.director.under_attack_now() || (!recovery_only && brain.director.recovering_income())
         || !brain.engineers.may_buy(obs.tick()) { return None; }
     let (field,_)=capture_engineer_stock(brain,obs);
-    if field >= (if recovery_only {1} else {4}) {return None;}
+    if field >= (if recovery_only {if super::strategic_projects_enabled(){2}else{1}} else {4}) {return None;}
     // A just-completed product is not an idle engineer, but it is already
     // paid for. Wait for native delivery before buying another one.
     if brain.census.units.iter().any(|u|u.traits.engineer && !u.hand && !u.orderable
@@ -1811,6 +1816,7 @@ fn asset_engineer_choice<'r>(
     let spare_for_ordinary_assets=brain.census.available_fighters()>=4
         && core_armour_floor(brain,rules,obs).is_none();
     let next_vehicle_cost=super::economy::line_vehicle_floor(rules,obs).unwrap_or(900);
+    let recovery=super::recovery_planning::RecoveryProfile::read(brain,rules,obs);
     let mut best=None;
     for (engineer,id) in build::all_class_types(rules,obs,ObjectCategory::Infantry)
         .filter(|(ty,_)|ty.engineer && obs.can_build(rules,ty,true)==CanBuild::Yes
@@ -1823,12 +1829,15 @@ fn asset_engineer_choice<'r>(
             .filter_map(|(site,repair)|(!repair).then_some(site)) {
             let Some(ty)=obs.object_type(rules,site.type_id) else {continue;};
             let target=site.entity_id;
+            let recovery_rank=if recovery_only&&super::strategic_projects_enabled(){
+                recovery.rank(rules,ty,site.type_id)
+            }else{0};
             if recovery_only {
                 let restores_yard=!super::expand::yard_stands(&brain.census)
                     && (ty.construction_yard || ty.build_const_eligible());
                 let restores_income=brain.director.recovering_income()
                     && (ty.refinery || ty.produce_cash_amount>0);
-                if !(restores_yard || restores_income)
+                if !(restores_yard || restores_income || recovery_rank>0)
                     || !obs.is_cell_visible(site.cell.0,site.cell.1) {continue;}
             }
             let repairable=if rules.ares() {
@@ -1840,7 +1849,7 @@ fn asset_engineer_choice<'r>(
                 && spare_for_ordinary_assets
                 && free>=obs.cost_of(rules,engineer).saturating_add(next_vehicle_cost);
             if !ty.capturable || !(super::asset_ops::strategic_capture_value(rules,ty)
-                || ordinary_neutral
+                || recovery_rank>0 || ordinary_neutral
                 || (obs.is_hostile(target) && obs.easy_capture_candidate(rules,target)
                     && obs.cost_of(rules,ty)>=obs.cost_of(rules,engineer)))
                 || !brain.tracked.capture_purchase_due(now,target)
@@ -1870,7 +1879,7 @@ fn asset_engineer_choice<'r>(
             {continue;}
             let risk=super::site_risk::engineer_route_risk(rules,obs,engineer,&visible,from,site.cell);
             let priority=super::asset_ops::capture_priority(rules,obs,&site,from,brain.census.refineries<2);
-            let score=(brain.joint_ops.screened_prize()==Some(target),
+            let score=(recovery_rank,brain.joint_ops.screened_prize()==Some(target),
                 obs.is_hostile(target)&&ty.construction_yard&&ty.undeploys_into.is_some(),
                 obs.is_hostile(target)&&super::asset_ops::strategic_capture_value(rules,ty)
                     &&brain.census.near_controllable_combat(site.cell,24),
@@ -2060,13 +2069,15 @@ fn cross_context(brain:&AssistBrain,obs:&Observation<'_>)->bool {
         &&!brain.director.recovering_income()&&!brain.director.recovering_under_fire()
         &&!brain.director.emergency_spending(obs)&&!brain.mobilization.active()
         &&brain.census.yards>0&&brain.census.refineries>0&&brain.census.harvesters>0
-        &&obs.power_balance()>=0&&brain.push_gate=="no-reachable-target"
+        &&obs.power_balance()>=0
+        &&(brain.push_gate=="no-reachable-target" ||
+            (super::strategic_projects_enabled() && !super::advance::ordinary::has_live_front(brain,obs)))
         &&obs.has_zone_grid()
 }
 
 /// Same revealed-water test as the legacy demand query. No hidden terrain
 /// or unseen enemy building authorizes a purchase.
-fn known_coast(obs:&Observation<'_>,cell:(u16,u16))->bool {
+pub(super) fn known_coast(obs:&Observation<'_>,cell:(u16,u16))->bool {
     [0i32,4,8,12].into_iter().any(|r|
         [(r,0),(-r,0),(0,r),(0,-r),(r,r),(-r,r),(r,-r),(-r,-r)]
             .into_iter().any(|(dx,dy)|{
@@ -2137,7 +2148,8 @@ pub(super) fn observe_cross_region(brain:&mut AssistBrain,rules:&RuleSet,obs:&Ob
             if tail>0{targets[head..].rotate_left((now/CROSS_SAMPLE_TERM) as usize%tail);}
             let mut probes=CROSS_ROUTE_PROBES;
             for e in targets.into_iter().take(4) {
-                if !cross_visible_target(brain,rules,obs,e)||!known_coast(obs,e.cell){continue;}
+                if !cross_visible_target(brain,rules,obs,e)
+                    ||(!super::strategic_projects_enabled()&&!known_coast(obs,e.cell)){continue;}
                 if cross_perimeter_blocked(rules,obs,&ground,e,&mut probes){
                     state.target=Some(e.entity_id);break;
                 }
@@ -2156,7 +2168,7 @@ pub(super) fn observe_cross_region(brain:&mut AssistBrain,rules:&RuleSet,obs:&Ob
         // A default placement witness is only a preflight; actual placement
         // and the construction queue stay with build::spend. No imaginary
         // shipyard, no hardcoded rules name or quoted price.
-        if !has_naval_factory(rules,obs){
+        if !super::strategic_projects_enabled()&&!has_naval_factory(rules,obs){
             state.yard_quote=build::class_types(rules,obs,ObjectCategory::Building)
                 .filter(|(ty,_)|ty.factory_type()==Some(crate::rules::object_type::FactoryType::UnitType)
                     &&(ty.naval||rules.shipyard_types.iter().any(|name|name==&ty.id))
@@ -2195,7 +2207,7 @@ pub(super) fn cross_region_target(brain:&AssistBrain,rules:&RuleSet,obs:&Observa
 /// A currently visible hostile building with confirmed cross-region demand
 /// may justify a small direct-air alternative. Existing air controllers own
 /// refit, target selection and sorties; this does not invent a flight order.
-fn cross_aircraft<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>,
+pub(super) fn cross_aircraft<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>,
     target:u64,free:i32)->Option<(&'r ObjectType,InternedId)> {
     use crate::rules::combat_capability::{WeaponMatch,weapon_match};
     use crate::sim::control::knowledge_query::{Contact,CorridorSurface,Query,QueryBudget};
@@ -4396,7 +4408,7 @@ fn unit_ceiling(credits: i32) -> i32 {
 /// exists only when one does, and an aircraft type whose prerequisites are met
 /// answers `CanBuild` yes without it — the queue refuses the order every frame
 /// it is retried.
-fn has_naval_factory(rules: &RuleSet, obs: &Observation<'_>) -> bool {
+pub(super) fn has_naval_factory(rules: &RuleSet, obs: &Observation<'_>) -> bool {
     obs.own_entities().any(|entity| obs.object_type(rules,entity.type_id)
         .is_some_and(|ty| ty.category == ObjectCategory::Building
             && ty.factory_type() == Some(
