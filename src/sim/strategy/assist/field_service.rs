@@ -1,7 +1,7 @@
 //! AP034 native L0 garrison opportunity. No order, inventory lease or cost
 //! authorization lives here. L1 may choose a single stock-only cover duty.
 use crate::{rules::ruleset::RuleSet,sim::control::observation::{EnemyEntity,Observation}};
-use vera20k_skylyn_core::{decision::Goal, combat_value::Verdict, integration::MIN_GARRISON};
+use vera20k_skylyn_core::{decision::Goal, combat_value::Verdict, integration::garrison_additions};
 use super::{AssistBrain,advance::cell_distance,census::Unit,orders,safety};
 
 pub(super) fn can_stage(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
@@ -39,19 +39,23 @@ pub(super) fn opportunity(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let Some(ty)=obs.entity_type(rules,id)else{continue;};
         if ty.strength<=0||obs.health(id).is_none_or(|hp|i64::from(hp)*1000<i64::from(ty.strength)*700){continue;}
         let installed=obs.own_occupants(id).len();
-        if installed>=MIN_GARRISON{continue;}
-        let need=MIN_GARRISON.saturating_sub(installed);
-        if (b.room as usize)<need||mobile<need.saturating_add(2){continue;}
         let mut ready=brain.census.units.iter().filter(|u|
             (!brain.tasking.owns(u.entity_id)||brain.tasking.matches(u.entity_id,Goal::MobileStandby)
                 ||brain.tasking.matches(u.entity_id,Goal::Garrison(id)))
-            &&can_stage(brain,rules,obs,u,id,b.cell,visible)).map(|u|cell_distance(u.cell,b.cell))
-            .collect::<Vec<_>>();
-        if ready.len()<need{continue;}
-        ready.sort_unstable();
-        let distance=ready.into_iter().take(need).sum::<i32>();
+            &&can_stage(brain,rules,obs,u,id,b.cell,visible)).collect::<Vec<_>>();
+        let contacts=contacts(rules,obs,&ready,b.cell,visible);
+        let need=garrison_additions(installed,b.room as usize,ready.len(),mobile,contacts);
+        if need==0{continue;}
+        ready.sort_by_key(|u|(cell_distance(u.cell,b.cell),u.entity_id));
+        let distance=ready.into_iter().take(need).map(|u|cell_distance(u.cell,b.cell)).sum::<i32>();
         let rank=(std::cmp::Reverse(installed),distance,id);
         if best.as_ref().is_none_or(|(old,_)|rank<*old){best=Some((rank,(id,need as u32)));}
     }
     best.map(|(_,goal)|goal)
+}
+
+pub(super) fn contacts(rules:&RuleSet,obs:&Observation<'_>,units:&[&Unit],at:(u16,u16),
+    visible:&[EnemyEntity])->usize{
+    units.iter().filter_map(|u|obs.object_type(rules,u.type_id))
+        .map(|ty|orders::occupier_contacts(rules,obs,ty,at,visible,0)).max().unwrap_or(0)
 }

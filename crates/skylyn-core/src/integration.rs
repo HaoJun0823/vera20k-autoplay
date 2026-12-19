@@ -10,6 +10,17 @@ pub fn garrison_ready(installed:usize,staged:usize,room:usize,mobile_after:usize
         &&mobile_after>=2
 }
 
+/// Additional seats require multiple useful current targets and enough
+/// spare mobile stock. Never force a fourth entrant just for empty capacity.
+pub fn garrison_additions(installed:usize,room:usize,staged:usize,mobile:usize,contacts:usize)->usize{
+    if contacts==0{return 0;}
+    let available=staged.min(room).min(mobile.saturating_sub(2));
+    let minimum=MIN_GARRISON.saturating_sub(installed);
+    if available<minimum{return 0;}
+    let desired=if contacts>=2&&mobile.saturating_sub(4usize.saturating_sub(installed))>=3{4}else{MIN_GARRISON};
+    desired.saturating_sub(installed).min(available)
+}
+
 /// For optional transport, no generic combat departure based on raw cargo
 /// count. A mission must already have an exact authority and a useful
 /// observed manifest. Rescue/return is not a new offensive departure.
@@ -27,6 +38,14 @@ mod tests{
         assert!(garrison_ready(0,3,6,2));
         assert!(garrison_ready(2,1,3,2));
         assert!(!garrison_ready(1,3,2,8));
+    }
+    #[test]fn ap049_more_seats_require_more_utility(){
+        assert_eq!(garrison_additions(0,6,5,8,1),3);
+        assert_eq!(garrison_additions(0,6,5,8,2),4);
+        assert_eq!(garrison_additions(0,6,5,5,2),3);
+        assert_eq!(garrison_additions(0,6,2,8,2),0);
+        assert_eq!(garrison_additions(3,3,2,6,2),1);
+        assert_eq!(garrison_additions(3,3,2,6,0),0);
     }
     #[test]fn ap034_ferry_requires_exact_authority_and_actual_manifest(){
         assert!(!ferry_departure(false,3,3,false,4));

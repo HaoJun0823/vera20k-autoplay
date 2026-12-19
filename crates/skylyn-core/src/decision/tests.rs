@@ -331,16 +331,12 @@ fn ap034_opening_scout_and_stock_only_garrison_are_explicit(){
 }
 
 #[test]
-fn ap034_siege_protection_is_separate_and_recall_is_bounded(){
+fn ap049_siege_does_not_purchase_a_fixed_screen(){
     let plans=choose(Facts{breach_target:Some(9),existing_line:7,..base()},&[]);
     let siege=*plans.iter().find(|n|n.goal==Goal::Breach(9)).unwrap();
-    let screen=*plans.iter().find(|n|n.goal==Goal::ScreenBreach(9)).unwrap();
-    let standby=*plans.iter().find(|n|n.goal==Goal::MobileStandby).unwrap();
-    assert_eq!(screen.key.capability,Capability::Escort);
-    assert!(screen.priority>siege.priority);
-    assert!(recall_allowed(standby,screen));
-    assert!(!recall_allowed(siege,screen));
-    assert!(!recall_allowed(screen,standby));
+    assert_eq!(siege.threshold,1);
+    assert_eq!(siege.max_new,1);
+    assert!(!plans.iter().any(|n|n.goal==Goal::ScreenBreach(9)));
 }
 
 #[test]

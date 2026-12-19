@@ -193,7 +193,6 @@ pub(super) fn run(
                 &&super::asset_recovery::recovering(brain,*client))
         {recovery_guards.insert(u.entity_id);}
     }
-    let mut kept=0usize;
     let expired: Vec<u64> = brain.escorts.iter()
         .filter_map(|(engineer_id, mission)| {
             let engineer = brain.census.units.iter()
@@ -203,13 +202,11 @@ pub(super) fn run(
             let returning=super::asset_recovery::recovering(brain,*engineer_id)
                 &&brain.retrieve_makers.contains(engineer_id);
             let pool=if returning{&recovery_guards}else{&defenders};
-            let valid=still_assigned(engineer,guard,pool,home_raid,
+            let valid=returning&&still_assigned(engineer,guard,pool,home_raid,
                 active_target(brain,rules,obs,*engineer_id)
                     .is_some_and(|(target,_)|target==mission.target),
                 obs.is_deployed(mission.guard))
-                && (returning||kept<capacity)
                 && obs.own_tank_bunker(mission.guard).is_none();
-            if valid&&!returning{kept+=1;}
             (!valid).then_some(*engineer_id)
         })
         .collect();
@@ -230,18 +227,15 @@ pub(super) fn run(
     }
     if home_raid|| (capacity==0&&brain.retrieve_makers.is_empty()){return;}
 
-    // Reserve only after a Capture survived the previous frame's L2 feedback.
-    // The first frame's outbox is merely an ask: its command may be refused.
+    // AP049: this old adapter only services returning construction vehicles.
+    // Voluntary capture protection is owned by the L1 support mandate.
     let engineers: Vec<(u64, (u16, u16), u64, (u16, u16))> = brain.census.units.iter()
-        .filter(|unit|unit.controllable()&&(unit.traits.engineer
-            ||(unit.traits.yard_maker&&super::asset_recovery::recovering(brain,unit.entity_id)
-                &&brain.retrieve_makers.contains(&unit.entity_id))))
+        .filter(|unit|unit.controllable()&&unit.traits.yard_maker
+            &&super::asset_recovery::recovering(brain,unit.entity_id)
+            &&brain.retrieve_makers.contains(&unit.entity_id))
         .filter(|unit| !out.ordered_this_frame(unit.entity_id))
         .filter_map(|unit| {
             let (target, cell) = active_target(brain, rules, obs, unit.entity_id)?;
-            if unit.traits.engineer&&!brain.tracked.confirmed_capture(tick,unit.entity_id,target){
-                return None;
-            }
             Some((unit.entity_id, unit.cell, target, cell))
         })
         .collect();

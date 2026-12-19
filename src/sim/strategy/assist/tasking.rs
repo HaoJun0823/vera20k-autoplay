@@ -37,6 +37,7 @@ pub(super) struct State{
     fronts:BTreeMap<DemandRef,FrontWatch>,
     assemblies:BTreeMap<u64,AssemblyWatch>,
     front_moves:BTreeMap<u64,Motion>,
+    siege_effect:BTreeMap<u64,(TaskId,vera20k_skylyn_core::knowledge::siege::EffectWatch)>,
     front_excluded:BTreeMap<u64,Cell>,
     trends:BTreeMap<u64,HealthTrend>,
     front_veto:BTreeMap<(u64,u64),(TaskId,u64)>,
@@ -88,7 +89,7 @@ impl State{
         if let Some(c)=self.book.retire(actor,reason){self.trace_change(now,c);}
         self.planned.remove(&actor);self.pending.remove(&actor);self.returning.remove(&actor);self.field_hold.remove(&actor);
         self.moves.remove(&actor);self.recovery.remove(&actor);self.excluded_post.remove(&actor);
-        self.front_moves.remove(&actor);self.front_excluded.remove(&actor);self.approaches.remove(&actor);
+        self.siege_effect.remove(&actor);self.front_moves.remove(&actor);self.front_excluded.remove(&actor);self.approaches.remove(&actor);
     }
     pub(super) fn scope_changed(&mut self,now:u64){
         for c in self.book.sync(now,[],false){self.trace_change(now,c);}
@@ -96,7 +97,7 @@ impl State{
         self.pressure.clear();self.fire_samples.clear();self.stalemate=None;self.ineffective.clear();
         self.returning.clear();self.field_hold.clear();self.notified.clear();self.coordinated=false;
         self.moves.clear();self.recovery.clear();self.excluded_post.clear();
-        self.fronts.clear();self.assemblies.clear();self.front_moves.clear();self.front_excluded.clear();self.trends.clear();self.front_veto.clear();self.approaches.clear();self.approach_retry.clear();
+        self.fronts.clear();self.assemblies.clear();self.siege_effect.clear();self.front_moves.clear();self.front_excluded.clear();self.trends.clear();self.front_veto.clear();self.approaches.clear();self.approach_retry.clear();
     }
     pub(super) fn receipts(&mut self,now:u64,rows:&[(u64,Goal)],kind:Receipt){
         for &(actor,goal) in rows{
@@ -202,7 +203,7 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
                 let actor=spec.lease.actor;
                 state.pending.remove(&actor);state.notified.remove(&id);
                 state.moves.remove(&actor);state.recovery.remove(&actor);state.excluded_post.remove(&actor);
-                state.front_moves.remove(&actor);state.front_excluded.remove(&actor);state.approaches.remove(&actor);
+                state.siege_effect.remove(&actor);state.front_moves.remove(&actor);state.front_excluded.remove(&actor);state.approaches.remove(&actor);
                 brain.tracked.tasks.clear_duty_context(actor);
                 if continuation.contains_key(&actor){
                     // Only the new exact duty may admit a new request. The
@@ -1216,13 +1217,6 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
                         continue;
                     }
                 }
-                if matches!(spec.goal,Strategic::Breach(_))&&!ready{
-                    let support=brain.tasking.book.iter().filter(|d|d.spec.goal==Strategic::ScreenBreach(e.entity_id))
-                        .filter_map(|d|brain.census.unit(d.spec.lease.actor))
-                        .filter(|v|v.controllable()&&v.health_permille>=600&&!v.in_service()
-                            &&cell_distance(u.cell,v.cell)<=9).take(2).count();
-                    if support<2{rally(brain,rules,obs,out,u,anchor,visible);continue;}
-                }
                 // Remote releases go in batches. Already standing attacks
                 // count as actual members, not speculative queue commands.
                 let peer=units.iter().any(|v|v.entity_id!=id&&released.contains(&v.entity_id)
@@ -1316,24 +1310,96 @@ fn observe_local_pressure(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation
     }
 }
 
-/// Screen follows the actual siege group (or safe assembly before arrival).
-/// A screen is not another offensive front; it protects vulnerable shooters.
-fn screen_breach(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
+/// AP049: siege is not a remote group assault. Range geometry only
+/// authorizes a waypoint; an Attack requires current native readiness.
+fn breach_work(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
     target:u64,units:&[Unit],visible:&[EnemyEntity]){
-    let siege:Vec<_>=brain.tasking.book.iter().filter(|d|d.spec.goal==Strategic::Breach(target))
-        .filter_map(|d|brain.census.unit(d.spec.lease.actor).copied()).collect();
-    let anchor=siege.iter().max_by_key(|u|(siege.iter().filter(|v|cell_distance(u.cell,v.cell)<=8).count(),
-        std::cmp::Reverse(u.entity_id))).map(|u|u.cell).or_else(||home(brain));
-    let Some(at)=anchor else{return;};
+    use vera20k_skylyn_core::knowledge::{siege::{self,EffectWatch,Method as SiegeMethod},time::TickRange};
+    let now=obs.tick();
+    let local=Local::Assault(target);
+    let contact=visible.iter().find(|e|e.entity_id==target).copied();
     for u in units{
         let id=u.entity_id;
-        if let Some(e)=best_local_fire(brain,rules,obs,u,visible.iter().copied().filter(|e|e.entity_id!=target
-            &&cell_distance(at,e.cell)<=12),None,true){
-            if obs.attack_target(id)!=Some(e.entity_id){
-                let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
-                    Goal::Attack{target:e.entity_id},step(Action::Attack,Local::Screen(target),Method::Local));
+        if !u.controllable()||u.in_service()||out.ordered_this_frame(id){continue;}
+        let Some(task)=brain.tasking.book.get(id).map(|d|d.id)else{continue;};
+        let safe=super::siege_work::safe_here(rules,obs,u,visible)&&u.health_permille>=550;
+        let compatible=super::siege_work::compatible(rules,obs,u,target);
+        let ready=safe&&super::siege_work::ready(rules,obs,u,target,visible);
+        if let Some(m)=brain.tasking.front_moves.get_mut(&id){
+            match m.observe(now,u.cell,false){
+                Progress::Stalled=>{
+                    let at=m.waypoint;
+                    brain.tasking.front_moves.remove(&id);brain.tasking.front_excluded.insert(id,at);
+                    brain.tasking.recovery.entry(id).or_insert_with(||
+                        vera20k_skylyn_core::execution::Recovery::new(task,now)).retry();
+                }
+                Progress::Reached=>{brain.tasking.front_moves.remove(&id);}
+                _=>{}
             }
-        }else{rally(brain,rules,obs,out,u,at,visible);}
+        }
+        let no_effect=if ready&&obs.attack_target(id)==Some(target){
+            obs.health(target).is_some_and(|hp|{
+                let entry=brain.tasking.siege_effect.entry(id).or_insert_with(||(task,EffectWatch::new(now,hp)));
+                if entry.0!=task{*entry=(task,EffectWatch::new(now,hp));}
+                entry.1.observe(now,hp)
+            })
+        }else{brain.tasking.siege_effect.remove(&id);false};
+        let no_effect=no_effect||brain.tasking.ineffective.get(&(id,target)).is_some_and(|&t|now<t);
+        let post=if safe&&!ready&&!no_effect{
+            super::siege_work::post(rules,obs,u,target,visible,brain.tasking.front_excluded.get(&id).copied())
+        }else{None};
+        let method=siege::method(contact.is_some(),compatible,safe,ready,post.is_some(),no_effect);
+        let exhausted=brain.tasking.recovery.get(&id).is_some_and(|r|r.exhausted(now));
+        if now%60==0||no_effect{
+            log::info!("auto play: ap049_siege_step {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"actor":id,"target":target,
+                "method":format!("{method:?}"),"safe_here":safe,"ready":ready,
+                "compatible":compatible,"post":post,"no_effect":no_effect,"exhausted":exhausted
+            }));
+        }
+        match method{
+            SiegeMethod::Fire=>{
+                brain.tasking.front_moves.remove(&id);brain.tasking.front_excluded.remove(&id);
+                brain.tasking.recovery.remove(&id);
+                if obs.attack_target(id)!=Some(target){
+                    if let Some(e)=contact{
+                        let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(target),Some(e.cell),
+                            Goal::Attack{target},step(Action::Attack,local,Method::Local));
+                    }
+                }
+            }
+            SiegeMethod::Stage if !exhausted=>{
+                let Some(at)=post else{continue;};
+                let prior=brain.tasking.front_moves.get(&id).copied();
+                if obs.destination(id)==Some(at)&&prior.is_some_and(|m|m.task==task&&m.waypoint==at){continue;}
+                if propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(at),Goal::Move{cell:at},
+                    step(Action::Move,local,Method::Local)){
+                    if prior.is_none_or(|m|m.task!=task||m.waypoint!=at){
+                        let d=cell_distance(u.cell,at).max(1) as u64;
+                        if let Some(t)=TickRange::new(d*4,d*24){
+                            brain.tasking.front_moves.insert(id,Motion::new(task,now,u.cell,at,t));
+                        }
+                    }
+                }else{
+                    brain.tasking.recovery.entry(id).or_insert_with(||
+                        vera20k_skylyn_core::execution::Recovery::new(task,now));
+                }
+            }
+            _=>{
+                brain.tasking.front_moves.remove(&id);
+                brain.tasking.recovery.entry(id).or_insert_with(||
+                    vera20k_skylyn_core::execution::Recovery::new(task,now));
+                if no_effect{
+                    brain.tasking.ineffective.insert((id,target),now.saturating_add(900));
+                    blocked(brain,now,id,EndReason::NoProgress);
+                }else if exhausted||contact.is_none()||!compatible{
+                    blocked(brain,now,id,if contact.is_none(){EndReason::Unconfirmed}else{EndReason::SafetyBlocked});
+                }
+                // Never continue the native attack while out of range,
+                // even if L1 has not yet reviewed this exact duty.
+                shelter(brain,rules,obs,out,u,visible,true);
+            }
+        }
     }
 }
 
@@ -1346,8 +1412,8 @@ fn support_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:
     let now=obs.tick();let local=Local::SupportFront(front);
     let Some(a)=host::live_anchor(brain,rules,obs,front)else{
         for u in units{
-            let still_live=brain.director.l1.support_plan(front,now).is_some()
-                &&brain.director.l1.council().demand(now,Strategic::Attack(front)).is_some();
+            let still_live=brain.director.l1.support_plan(front,now).is_some_and(|p|
+                brain.director.l1.council().demand(now,p.parent).is_some());
             let task=brain.tasking.book.get(u.entity_id).map(|d|d.id);
             let expired=task.is_none_or(|task|brain.tasking.recovery.entry(u.entity_id).or_insert_with(||
                 vera20k_skylyn_core::execution::Recovery::new(task,now)).exhausted(now));
@@ -1376,7 +1442,11 @@ fn support_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:
         }
         let chosen=coverage.assigned.iter().find(|c|c.actor==id);
         let ready=chosen.and_then(|c|threats.iter().find(|e|e.quote.target==c.target))
-            .map(|e|e.contact).filter(|&e|host::legal_fire(brain,rules,obs,u,front,e.entity_id,visible)
+            .map(|e|e.contact).or_else(||brain.director.l1.support_plan(front,now)
+                .filter(|p|matches!(p.parent,Strategic::Capture(_))&&u.traits.scout)
+                .and_then(|_|threats.iter().map(|e|e.contact).find(|&e|
+                    host::scout_escort(rules,obs,u,e)&&obs.engage(rules,id,e.entity_id)==Engage::Ready)))
+            .filter(|&e|host::legal_fire(brain,rules,obs,u,front,e.entity_id,visible)
                 &&brain.tasking.ineffective.get(&(id,e.entity_id)).is_none_or(|&until|now>=until));
         if let Some(e)=ready{
             brain.tasking.front_moves.remove(&id);brain.tasking.front_excluded.remove(&id);
@@ -1431,7 +1501,8 @@ fn support_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:
             }
         }else{
             let uncovered=threats.iter().any(|e|coverage.residual.get(&e.quote.target).copied().unwrap_or(0)>0
-                &&host::direct(rules,obs,u,e.contact).is_some());
+                &&brain.director.l1.support_plan(front,now).is_some_and(|p|
+                    host::compatible_guard(rules,obs,u,e.contact,p.parent)));
             if (moving&&!threats.is_empty())||chosen.is_some()||uncovered{
                 brain.tasking.recovery.entry(id).or_insert_with(||vera20k_skylyn_core::execution::Recovery::new(task,now));
             }else{brain.tasking.recovery.remove(&id);}
@@ -1569,21 +1640,23 @@ fn protect_income(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out
 /// installed own occupants are observed, not inferred from commands.
 fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
     spec:Spec,units:&[Unit],target:u64,visible:&[EnemyEntity]){
-    use vera20k_skylyn_core::integration::{garrison_ready,MIN_GARRISON};
+    use vera20k_skylyn_core::integration::{garrison_ready,garrison_additions};
     let now=obs.tick();
     let Some(b)=obs.occupiable_buildings(rules).find(|b|b.building_id==target
         &&obs.is_cell_visible(b.cell.0,b.cell.1))else{return;};
     let installed=obs.own_occupants(target).len();
-    if installed>=MIN_GARRISON{return;}
-    let required=MIN_GARRISON.saturating_sub(installed);
     let mut ready:Vec<_>=units.iter().filter(|u|
         super::field_service::can_stage(brain,rules,obs,u,target,b.cell,visible)
         &&!out.ordered_this_frame(u.entity_id)
         &&!brain.tracked.held(now,u.entity_id)).collect();
     ready.sort_by_key(|u|(cell_distance(u.cell,b.cell),u.entity_id));
+    let mobile_before=brain.census.available_ground_fighters(rules,obs);
+    let contacts=super::field_service::contacts(rules,obs,&ready,b.cell,visible);
+    let required=garrison_additions(installed,b.room as usize,ready.len(),mobile_before,contacts)
+        .min(spec.threshold as usize);
+    if required==0{return;}
     ready.truncate(required);
-    let mobile=brain.census.available_ground_fighters(rules,obs)
-        .saturating_sub(ready.len());
+    let mobile=mobile_before.saturating_sub(ready.len());
     if !garrison_ready(installed,ready.len(),b.room as usize,mobile){
         // A visible shortfall is not permission to send a solitary rifle.
         if units.len()>=spec.threshold as usize && ready.is_empty(){
@@ -1602,6 +1675,10 @@ fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut 
             cohort.insert(id);
         }
     }
+    log::info!("auto play: ap049_garrison {}",serde_json::json!({
+        "tick":now,"house":obs.house().index(),"site":target,"installed":installed,
+        "required":required,"cohort":cohort.len(),"contacts":contacts,"mobile_after":mobile
+    }));
     if cohort.len()==required{
         out.require_garrison_cohort(target,cohort);
     }else{
@@ -1669,9 +1746,25 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,vis
     }
     for (_, (spec,units)) in groups{
         if let Strategic::Garrison(target)=spec.goal{garrison(brain,rules,obs,out,spec,&units,target,visible);}
-        else if let Strategic::ScreenBreach(target)=spec.goal{screen_breach(brain,rules,obs,out,target,&units,visible);}
+        else if let Strategic::Breach(target)=spec.goal{breach_work(brain,rules,obs,out,target,&units,visible);}
+        else if let Strategic::ScreenBreach(_)=spec.goal{
+            for u in &units{shelter(brain,rules,obs,out,u,visible,true);}
+        }
         else if let Strategic::SupportFront(front)=spec.goal{support_front(brain,rules,obs,out,front,&units,visible,&region_field);}
         else{group(brain,rules,obs,out,spec,&units,visible,&region_field);}
+    }
+    // Previously accepted legacy native attacks can keep chasing without
+    // issuing a new order. Correct autonomous launchers even when an
+    // ordinary duty, not a Breach duty, previously owned the attack.
+    let unsafe_launchers:Vec<_>=brain.census.units.iter().filter(|u|
+        u.controllable()&&!obs.owned_by_hand(u.entity_id)&&!out.ordered_this_frame(u.entity_id)
+        &&super::siege_work::missile_launcher(rules,obs,u.entity_id)
+        &&obs.attack_target(u.entity_id).is_some_and(|id|
+            !obs.visible_enemy_contains(id)||obs.engage(rules,u.entity_id,id)!=Engage::Ready
+            ||!super::siege_work::safe_here(rules,obs,u,visible))).copied().take(16).collect();
+    for u in &unsafe_launchers{
+        let bound=brain.tasking.owns(u.entity_id);
+        shelter(brain,rules,obs,out,u,visible,bound);
     }
     let returning:Vec<_>=brain.tasking.returning.keys().copied().take(LIMIT).collect();
     for id in returning{
@@ -1781,7 +1874,14 @@ pub(super) fn filter(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     out.review_retain_orders(|o|{
         let actor=o.actor;
         if obs.owned_by_hand(actor)||!obs.owns_object(actor){return false;}
+        if matches!(o.goal,Goal::AttackMove{..})&&super::siege_work::missile_launcher(rules,obs,actor){return false;}
         if let Goal::Attack{target}=o.goal{
+            if super::siege_work::missile_launcher(rules,obs,actor){
+                let Some(u)=brain.census.unit(actor)else{return false;};
+                if !obs.visible_enemy_contains(target)||!obs.is_hostile(target)
+                    ||!obs.can_hurt(rules,actor,target)||obs.engage(rules,actor,target)!=Engage::Ready
+                    ||!super::siege_work::safe_here(rules,obs,u,visible){return false;}
+            }
             if state.front_veto.get(&(actor,target)).is_some_and(|&(task,until)|
                 now<until&&state.book.get(actor).is_some_and(|d|d.id==task)){return false;}
             if state.ineffective.get(&(actor,target)).is_some_and(|until|now<*until)
@@ -1796,6 +1896,17 @@ pub(super) fn filter(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                 &&!obs.owned_by_hand(actor)&&obs.owns_object(actor)
                 &&brain.director.l1.council().mandates().requirement(now,lease.demand).is_some();
             if let Some(work)=work{
+                if let Strategic::Breach(target)=spec.goal{
+                    let Some(u)=brain.census.unit(actor)else{return false;};
+                    match o.goal{
+                        Goal::Attack{target:id} if id!=target||!super::siege_work::ready(rules,obs,u,target,visible)=>return false,
+                        Goal::Move{cell} if work.method!=Method::Safety=>{
+                            if super::siege_work::post(rules,obs,u,target,visible,state.front_excluded.get(&actor).copied())!=Some(cell){return false;}
+                        }
+                        Goal::AttackMove{..}=>return false,
+                        _=>{}
+                    }
+                }
                 if let Local::SupportFront(front)=d.contract.objective{
                     let Some(u)=brain.census.unit(actor)else{return false;};
                     match o.goal{

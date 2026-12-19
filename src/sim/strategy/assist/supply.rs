@@ -26,9 +26,12 @@ pub(super) fn route_from(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     need:Need,from:Cell)->bool{
     if ty.category==ObjectCategory::Building{return true;}
     let zone=ty.movement_zone;
+    if let Goal::Breach(target)=need.goal{
+        return super::siege_work::product_post(rules,obs,ty,target,from).is_some();
+    }
     if let Goal::SupportFront(front)=need.goal{
         let Some(plan)=brain.director.l1.support_plan(front,obs.tick())else{return false;};
-        let Some(anchor)=super::front_support::anchor(brain,rules,obs,&plan.primary,front)else{return false;};
+        let Some(anchor)=super::front_support::anchor_for(brain,rules,obs,&plan.primary,plan.parent,front)else{return false;};
         return super::front_support::route(obs,ty,from,anchor.cell);
     }
     if let Goal::ProtectIncome(target)=need.goal{
@@ -147,7 +150,7 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
         // name or an old paid production receipt.
         if !visible.iter().any(|&e|plan.threats.contains(&e.entity_id)
             &&obs.visible_enemy_contains(e.entity_id)&&obs.is_hostile(e.entity_id)
-            &&super::front_support::direct(rules,obs,u,e).is_some()){return false;}
+            &&super::front_support::compatible_guard(rules,obs,u,e,plan.parent)){return false;}
     }
     if let Goal::Attack(target)=need.goal{
         if !brain.director.l1.front_stock(target,u.entity_id,Provider{category:ty.category,type_id:u.type_id},
@@ -198,6 +201,13 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
             return ongoing||super::asset_intel::approach(&brain.asset_intel,rules,obs,u,target,visible).is_some();
         }
     }
+    if let Goal::Breach(target)=need.goal{
+        // Hold actual assigned stock through a temporary danger/reposition
+        // episode; do not purchase a replacement for a brief blocked route.
+        return super::siege_work::compatible(rules,obs,u,target)&&(assigned
+            ||super::siege_work::ready(rules,obs,u,target,visible)
+            ||super::siege_work::post(rules,obs,u,target,visible,None).is_some());
+    }
     if !(native_mining||survey||route_from(brain,rules,obs,ty,need,u.cell))
         ||!target_combat_compatible(rules,obs,need,u){return false;}
     if let Goal::BridgeRepair(id)=need.goal{
@@ -244,7 +254,7 @@ pub(super) fn producer_appropriate(brain:&AssistBrain,rules:&RuleSet,obs:&Observ
     if let Goal::SupportFront(front)=need.goal{
         let Some(plan)=brain.director.l1.support_plan(front,obs.tick())else{return false;};
         let Some(target)=plan.purchase_target else{return false;};
-        let Some(anchor)=super::front_support::anchor(brain,rules,obs,&plan.primary,front)else{return false;};
+        let Some(anchor)=super::front_support::anchor_for(brain,rules,obs,&plan.primary,plan.parent,front)else{return false;};
         // Recheck that the quoted threat actually still endangers the
         // protected force and has not been answered. This is a purchase
         // admission witness, not an instruction to chase that contact.

@@ -440,6 +440,15 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
             available.sort_by_key(|&id|(!brain.director.l1.front_preferred(target,id),
                 at.zip(obs.observed_object_cell(id)).map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),id));
         }
+        if let Goal::Breach(target)=row.goal(){
+            available.sort_by_key(|&id|{
+                let Some(u)=brain.census.unit(id)else{return (true,i32::MAX,Reverse(0u16),id);};
+                let ready=super::siege_work::ready(rules,obs,u,target,visible);
+                let distance=if ready{0}else{super::siege_work::post(rules,obs,u,target,visible,None)
+                    .map_or(i32::MAX,|at|super::advance::cell_distance(u.cell,at))};
+                (!ready,distance,Reverse(u.health_permille),id)
+            });
+        }
         if let Goal::SupportFront(front)=row.goal(){
             if let Some(p)=brain.director.l1.support_plan(front,now){
                 available.sort_by_key(|&id|(!p.stock.contains(&id),
@@ -525,7 +534,7 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
             // run() temporarily owns the broker in state; never read the
             // empty AssistBrain procurement slot as if it were actual stock.
             let Some(plan)=brain.director.l1.support_plan(front,now)else{continue;};
-            let Some(parent)=brain.director.l1.council().demand(now,Goal::Attack(front))else{continue;};
+            let Some(parent)=brain.director.l1.council().demand(now,plan.parent)else{continue;};
             let ids=state.ledger.book().stock_leases().filter(|l|l.demand==parent&&plan.primary.contains(&l.actor))
                 .map(|l|l.actor).collect();
             let Some(a)=super::front_support::anchor(brain,rules,obs,&ids,front)else{continue;};

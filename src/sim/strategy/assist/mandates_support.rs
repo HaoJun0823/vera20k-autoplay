@@ -7,7 +7,7 @@ use vera20k_skylyn_core::{demand::Purpose,knowledge::support::{self,MAX_GUARDS}}
 pub(super) fn need(plan:&host::Plan,buy:bool)->Need{
     Need{goal:Goal::SupportFront(plan.front),key:decision::NeedKey{
         capability:C::CombatSupport,area:Area::Target(plan.front)},purpose:Purpose::Defense,
-        threshold:plan.required,max_new:u32::from(buy),priority:89,
+        threshold:plan.required,max_new:u32::from(buy),priority:match plan.parent{Goal::Capture(_)=>100,Goal::Breach(_)=>94,_=>89},
         window:Some(plan.duration),requires_forces:true}
 }
 
@@ -40,7 +40,7 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visi
     if opponents.is_empty(){return None;}
     let threats:Vec<_>=opponents.iter().map(|e|e.quote).collect();
     let old=brain.director.l1.support.as_ref().filter(|p|
-        p.front==front.target&&p.started==front.window.started&&p.live(front.target,now));
+        p.parent==Goal::Attack(front.target)&&p.front==front.target&&p.started==front.window.started&&p.live(front.target,now));
     let same_window=brain.director.l1.support_purchase_window==Some((front.target,front.window.started));
     let demand=brain.director.l1.council.demand(now,Goal::SupportFront(front.target));
     let arrived=old.and_then(|p|p.product).zip(demand).map_or_else(BTreeSet::new,|(prod,d)|
@@ -79,7 +79,7 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visi
                 &&host::direct(rules,obs,u,e.contact).is_some()){continue;}
         stock.insert(id);transit.insert(id);
     }
-    let mut plan=host::Plan{front:front.target,started:front.window.started,until:front.window.until,
+    let mut plan=host::Plan{parent:Goal::Attack(front.target),front:front.target,started:front.window.started,until:front.window.until,
         duration:old.map_or_else(||front.window.remaining(now).max(1),|p|p.duration),
         primary,anchor:a,threats:threats.iter().map(|t|t.target).collect(),required:count(stock.len())+u32::from(pending.is_some()),stock,
         product:pending,
@@ -91,7 +91,7 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visi
         // select it. No prerequisite chain or alternate factory speculation.
         let mut query=Query::new(obs,rules,QueryBudget::new(320));
         let mut types:Vec<_>=catalog.iter().copied().filter(|r|
-            fits(rules,r.ty,r.traits,C::CombatSupport)&&obs.can_build(rules,r.ty,true)==CanBuild::Yes
+            !r.traits.scout&&fits(rules,r.ty,r.traits,C::CombatSupport)&&obs.can_build(rules,r.ty,true)==CanBuild::Yes
             &&r.price>0&&r.price<=free as u64
             &&super::super::procurement::line_available(&brain.procurement,obs,
                 crate::sim::production::category_for_object(r.ty))).collect();
@@ -156,4 +156,76 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visi
         "utility":plan.utility,"purchase_target":plan.purchase_target,"purchase":plan.product.is_some()&&!plan.paid
     }));
     Some(plan)
+}
+
+/// Stock-only support for a live exact engineer or siege duty. This never
+/// buys a second army; no support is published before the parent has stock.
+pub(super) fn specialist(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    visible:&[EnemyEntity],field:&Field,breach:Option<u64>)->Option<host::Plan>{
+    let now=obs.tick();
+    // Positive economic captures first. A nearby idle/observing scout may
+    // be explicitly recalled for a real capture threat, not a crate job.
+    let mut parents:Vec<_>=brain.director.l1.council.records().filter_map(|r|{
+        let (site,priority)=match r.need.goal{
+            Goal::Capture(site) if !obs.owns_object(site)&&obs.observed_object_cell(site).is_some()
+                &&obs.entity_type(rules,site).is_some_and(|t|t.produce_cash_amount>0||t.produce_cash_startup>0
+                    ||super::super::asset_ops::immediate_public(rules,t))=>(site,2),
+            Goal::Breach(site) if breach==Some(site)=>(site,1),
+            _=>return None,
+        };
+        let d=brain.director.l1.council.demand(now,r.need.goal)?;
+        let until=r.deadline.unwrap_or(now.saturating_add(360));
+        let started=until.saturating_sub(r.need.window.unwrap_or(360));
+        (now<until).then_some((Reverse(priority),site,r.need.goal,d,started,until))
+    }).collect();
+    parents.sort_by_key(|p|(p.0,p.1));
+    for (_,site,parent,d,started,until) in parents{
+        if brain.director.l1.task_blocked.get(&Goal::SupportFront(site)).is_some_and(|&t|now<t){continue;}
+        let primary:BTreeSet<_>=brain.procurement.stock_leases().filter(|l|l.demand==d).map(|l|l.actor).collect();
+        let Some(a)=host::anchor_for(brain,rules,obs,&primary,parent,site)else{continue;};
+        let opponents=host::opponents(brain,rules,obs,&a,site,visible);
+        if opponents.is_empty(){continue;}
+        let threats:Vec<_>=opponents.iter().map(|e|e.quote).collect();
+        let mut units:Vec<_>=brain.census.units.iter().filter(|u|
+            cell_distance(u.cell,a.cell)<=18&&(available(brain,rules,obs,u,site,&primary)
+                ||matches!(parent,Goal::Capture(_))&&u.traits.scout
+                    &&cell_distance(u.cell,a.cell)<=host::FOLLOW_RADIUS+2
+                    &&brain.tasking.goal(u.entity_id)==Some(Goal::Survey)
+                    &&regional_advantage::usable(brain,obs,u)&&u.health_permille>=700
+                    &&brain.tracked.tasks.get(u.entity_id).is_none()
+                    &&!brain.joint_ops.reserves(u.entity_id)&&obs.attack_target(u.entity_id).is_none()
+                    &&!primary.contains(&u.entity_id))).collect();
+        units.sort_by_key(|u|(cell_distance(u.cell,a.cell),u.entity_id));units.truncate(32);
+        let mut rows=Vec::new();
+        for u in &units{
+            for &e in &opponents{
+                if let Some((c,_))=host::candidate(brain,rules,obs,u,&a,e,field,visible){rows.push(c);}
+            }
+        }
+        let coverage=support::select(&threats,&rows,&primary,MAX_GUARDS);
+        let mut stock:BTreeSet<_>=coverage.assigned.iter().map(|r|r.actor).collect();
+        // One witnessed native anti-infantry response if ordinary direct
+        // coverage did not answer it. A dog can follow, but no remote Attack
+        // and no guessed rate for limbo/parasite weapons.
+        if matches!(parent,Goal::Capture(_))&&stock.len()<MAX_GUARDS{
+            if let Some(u)=units.into_iter().filter(|u|!stock.contains(&u.entity_id)&&u.traits.scout
+                &&cell_distance(u.cell,a.cell)<=host::FOLLOW_RADIUS+2
+                &&super::super::safety::safe_attack_leg(rules,obs,u,u.cell,visible))
+                .find(|u|opponents.iter().any(|e|coverage.residual.get(&e.quote.target).copied().unwrap_or(0)>0
+                    &&host::scout_escort(rules,obs,u,e.contact))){
+                stock.insert(u.entity_id);
+            }
+        }
+        if stock.is_empty(){continue;}
+        let duration=brain.director.l1.support.as_ref().filter(|p|p.parent==parent&&p.started==started)
+            .map_or(until.saturating_sub(now).max(1),|p|p.duration);
+        log::info!("auto play: ap049_specialist_support {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"parent":format!("{parent:?}"),
+            "front":site,"primary":primary,"protected":a.members,"stock":stock,"threats":threats.iter().map(|t|t.target).collect::<Vec<_>>(),
+            "purchase":false,"until":until}));
+        return Some(host::Plan{parent,front:site,started,until,duration,primary,anchor:a,
+            threats:threats.iter().map(|t|t.target).collect(),required:count(stock.len()),stock,
+            product:None,paid:false,arrival:None,utility:0,purchase_target:None});
+    }
+    None
 }

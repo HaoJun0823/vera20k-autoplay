@@ -81,8 +81,9 @@ impl State {
             .map(|p|(p.window.until,p.preparing()))
     }
     pub(super) fn support_plan(&self,front:u64,now:u64)->Option<&super::front_support::Plan>{
-        self.support.as_ref().filter(|p|p.live(front,now)&&self.front.as_ref()
-            .is_some_and(|f|f.target==front&&f.window.live(now)&&f.window.started==p.started))
+        self.support.as_ref().filter(|p|p.live(front,now)&&if p.parent==Goal::Attack(front){
+            self.front.as_ref().is_some_and(|f|f.target==front&&f.window.live(now)&&f.window.started==p.started)
+        }else{self.council.demand(now,p.parent).is_some()})
     }
     pub(super) fn approved_producer(&self,demand:DemandRef,product:Provider)->Option<u64>{
         self.producers.get(&(demand.decision,product)).copied()
@@ -142,7 +143,9 @@ pub(super) fn fits(rules:&RuleSet,ty:&ObjectType,tr:Traits,c:C)->bool{
         C::Engineer=>tr.engineer,
         C::Occupier=>tr.occupier&&basic_combat(ty,tr)&&super::orders::occupier_range(rules,ty)>0,
         C::AntiAir=>basic_combat(ty,tr)&&positive_air(rules,ty),
-        C::CombatSupport=>basic_combat(ty,tr)&&(positive_ground(rules,ty)||positive_air(rules,ty)),
+        C::CombatSupport=>(basic_combat(ty,tr)&&(positive_ground(rules,ty)||positive_air(rules,ty)))
+            ||(tr.scout&&tr.armed&&!tr.suicide&&!tr.irreplaceable&&!tr.spawned&&!tr.carries
+                &&positive_ground(rules,ty)),
         C::Escort=>basic_combat(ty,tr)&&positive_ground(rules,ty)
             &&super::siege_counter::ground_reach(rules,ty)<7,
         C::Screen|C::LineCombat|C::Raider=>basic_combat(ty,tr)&&positive_ground(rules,ty),
@@ -153,7 +156,7 @@ pub(super) fn fits(rules:&RuleSet,ty:&ObjectType,tr:Traits,c:C)->bool{
 }
 
 fn stock_hint(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,need:Need,visible:&[EnemyEntity])->u32{
-    if matches!(need.goal,Goal::Capture(_)){
+    if matches!(need.goal,Goal::Capture(_)|Goal::Breach(_)){
         return count(brain.census.units.iter().filter(|u|super::supply::stock_qualified(brain,rules,obs,need,u,visible)).count());
     }
     // Coarse hint for authorizing a tranche only. L2 must qualify reachability,
@@ -242,10 +245,24 @@ fn products(rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,
                 (u64::try_from(row.ty.strength.max(0)).unwrap_or(0)*20/cost)
                     .saturating_add(u64::try_from(row.reach.max(0)).unwrap_or(0))});
             if let Some(target)=target {
+                if matches!(need.goal,Goal::Breach(_)){
+                    // Geometric standoff and real rule interaction, not a
+                    // fabricated direct-fire estimate for spawned missiles.
+                    let Some(ring)=super::siege_work::product_ring(rules,obs,row.ty,target)else{continue;};
+                    // Quote all bounded eligible producer exits. L2 still
+                    // asks L1 before switching a primary or buying a unit.
+                    if !obs.eligible_producers(rules,row.ty).into_iter().take(8)
+                        .filter(|&producer|obs.owns_object(producer)&&!obs.owned_by_hand(producer))
+                        .any(|producer|super::orders::building_perimeter(rules,obs,producer).into_iter()
+                            .filter(|&(x,y)|obs.is_cell_visible(x,y)&&obs.is_ground_walkable(x,y)).take(8)
+                            .any(|at|super::siege_work::product_post(rules,obs,row.ty,target,at).is_some())){continue;}
+                    quality=100_000u64.saturating_mul(ring.outer as u64)/cost;
+                }else{
                 let fire=query.prospective_fire_for(row.key,target);
                 let Some(fire)=fire.value else{continue;};
                 if fire.unknown||fire.per90==0{continue;}
                 quality=fire.per90.saturating_mul(100)/cost;
+                }
             }
         }
         if need.key.capability==C::Scout||need.key.capability==C::Raider {
@@ -607,20 +624,24 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         &&!breach_commitment;
     let front=initiative_adapter::review(brain,rules,obs,signals,visible,&catalog,&region_field,
         free,stock_allowed,purchase_allowed);
+    let valid_breach=|id:u64|obs.visible_enemy_contains(id)&&obs.is_hostile(id)
+        &&!obs.visible_enemy_invulnerable(id)&&obs.entity_type(rules,id)
+            .is_some_and(|ty|ty.category==ObjectCategory::Building)
+        &&brain.director.l1.task_blocked.get(&Goal::Breach(id)).is_none_or(|&until|now>=until);
     let breach=if scope.forces&&economy_stable&&front.is_none()&&!recovery {
-        brain.tasking.stalemate(now).filter(|&id|obs.intelligence_contact(rules,id)
-            &&brain.director.l1.task_blocked.get(&Goal::Breach(id)).is_none_or(|&until|now>=until))
-            .or_else(||super::advance::ordinary::strategic_stalemate(&brain.ordinary,rules,obs))
-            .or_else(||brain.campaign.preparation().map(|p|p.target).filter(|&id|obs.intelligence_contact(rules,id)))
-            .or_else(||super::siege_counter::local_obstruction(brain,rules,obs).map(|(e,_)|e.entity_id))
+        brain.tasking.stalemate(now).filter(|&id|valid_breach(id))
+            .or_else(||super::advance::ordinary::strategic_stalemate(&brain.ordinary,rules,obs).filter(|&id|valid_breach(id)))
+            .or_else(||brain.campaign.preparation().map(|p|p.target).filter(|&id|valid_breach(id)))
+            .or_else(||super::siege_counter::local_obstruction(brain,rules,obs).map(|(e,_)|e.entity_id).filter(|&id|valid_breach(id)))
     }else{None};
     brain.director.l1.front=front;
     let offensive=brain.director.l1.front.as_ref().map(|p|p.target);
     let support_plan=if stock_allowed{
         support_adapter::review(brain,rules,obs,visible,&catalog,&region_field,free,purchase_allowed)
+            .or_else(||support_adapter::specialist(brain,rules,obs,visible,&region_field,breach))
     }else{None};
     if let Some(old)=brain.director.l1.support.as_ref().filter(|old|
-        support_plan.as_ref().is_none_or(|p|p.front!=old.front||p.started!=old.started)){
+        support_plan.as_ref().is_none_or(|p|p.parent!=old.parent||p.front!=old.front||p.started!=old.started)){
         log::info!("auto play: ap048_support_release {}",serde_json::json!({
             "tick":now,"house":obs.house().index(),"front":old.front,"started":old.started,
             "stock":old.stock,"paid":old.paid,"reason":if offensive==Some(old.front){"NoCurrentSupportQuote"}else{"PrimaryChanged"}
@@ -704,7 +725,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let garrison=if scope.forces&&!emergency&&!recovery{
         super::field_service::opportunity(brain,rules,obs,visible).filter(|(id,_)|!blocked(Goal::Garrison(*id)))
     }else{None};
-    let facts=Facts{scope,field_only:signals.field_without_builder,opening:!brain.opening_enemy_developed&&harmful==0&&signals.fighters<4,emergency,recovery,
+    let mut facts=Facts{scope,field_only:signals.field_without_builder,opening:!brain.opening_enemy_developed&&harmful==0&&signals.fighters<4,emergency,recovery,
         alternate_income:signals.alternate_income,yard:signals.yards>0,yard_maker:signals.yard_makers>0,
         power_short:obs.power_balance()<0&&!obs.power_blackout_active(),power_plants,refineries:count(signals.refineries),
         active_miners:count(signals.harvesters),mining_capacity:brain.census.ore_targets.map(|t|count(t.harvesters)),
@@ -746,8 +767,36 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             ||a.entry_candidate&&a.risk_known_acceptable||a.remembered||a.contestable
     });
     let mut goals=decision::choose(facts,&assets);
+    let mut siege_products=Vec::new();
+    let mut no_siege_method=false;
+    for need in goals.iter_mut().filter(|n|matches!(n.goal,Goal::Breach(_))){
+        let stock=stock_hint(brain,rules,obs,*need,visible);
+        if stock>0{
+            // Every separately qualified existing gun may work immediately.
+            // Three is a bounded work budget, not a release threshold.
+            need.threshold=stock.min(3);
+            need.max_new=0;
+        }else if need.max_new>0{
+            siege_products=products(rules,obs,*need,facts.opening,&catalog,primary.map(|t|t.1),air.map(|t|t.1));
+        }
+        // No actual stock, safe producer geometry, or existing commitment:
+        // do not monopolize strategic initiative with an impossible siege.
+        no_siege_method=stock==0&&siege_products.is_empty()
+            &&!brain.director.l1.council.demand(now,need.goal).is_some_and(|d|
+                brain.procurement.has_commitment(d,need.key,obs));
+        log::info!("auto play: ap049_siege_review {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"goal":format!("{:?}",need.goal),
+            "stock":stock,"threshold":need.threshold,"max_new":need.max_new,
+            "products":siege_products.len(),"no_method":no_siege_method
+        }));
+    }
+    if no_siege_method{
+        facts.breach_target=None;
+        goals=decision::choose(facts,&assets);
+    }
+
     if let Some(p)=brain.director.l1.support.as_ref().filter(|p|
-        goals.iter().any(|n|n.goal==Goal::Attack(p.front))){
+        goals.iter().any(|n|n.goal==p.parent)){
         goals.push(support_adapter::need(p,p.product.is_some()&&!p.paid));
     }else{brain.director.l1.support=None;}
     let front_review=brain.director.l1.front.as_ref().map(|p|serde_json::json!({
@@ -814,6 +863,9 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             let plan=brain.director.l1.front.as_ref().filter(|p|p.target==id);
             Proposal{need,stock_hint:plan.map_or(0,|p|count(p.stock.len())),
                 products:if need.max_new>0{plan.and_then(|p|p.product).into_iter().collect()}else{Vec::new()}}
+        }else if matches!(need.goal,Goal::Breach(_)){
+            Proposal{need,stock_hint:stock_hint(brain,rules,obs,need,visible),
+                products:std::mem::take(&mut siege_products)}
         }else if let Goal::SupportFront(id)=need.goal{
             let plan=brain.director.l1.support_plan(id,now);
             Proposal{need,stock_hint:plan.map_or(0,|p|count(p.stock.len())),

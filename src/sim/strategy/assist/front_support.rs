@@ -167,6 +167,7 @@ pub(super) fn follow_post(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,a:&Anchor,
 /// new remote objective. The portable selector knows no host types.
 #[derive(Debug,Clone)]
 pub(super) struct Plan{
+    pub parent:vera20k_skylyn_core::decision::Goal,
     pub front:u64,pub started:u64,pub until:u64,pub duration:u64,
     pub primary:BTreeSet<u64>,pub anchor:Anchor,pub threats:BTreeSet<u64>,
     pub stock:BTreeSet<u64>,
@@ -181,15 +182,45 @@ impl Plan{
 }
 
 
+/// An engineering duty is a protected actor, including while its native
+/// Capture mission is in progress. Do not mistake service for absence.
+pub(super) fn anchor_for(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    ids:&BTreeSet<u64>,parent:vera20k_skylyn_core::decision::Goal,site:u64)->Option<Anchor>{
+    use vera20k_skylyn_core::decision::Goal;
+    if parent!=Goal::Capture(site){return anchor(brain,rules,obs,ids,site);}
+    if obs.owns_object(site)||obs.observed_object_cell(site).is_none(){return None;}
+    let u=ids.iter().filter_map(|&id|brain.census.unit(id)).filter(|u|
+        u.traits.engineer&&u.controllable()&&obs.owns_object(u.entity_id)
+        &&!obs.owned_by_hand(u.entity_id)&&u.health_permille>=400
+        &&obs.is_cell_visible(u.cell.0,u.cell.1)&&obs.inside_transport(u.entity_id).is_none())
+        .min_by_key(|u|(cell_distance(u.cell,obs.observed_object_cell(site).unwrap_or(u.cell)),u.entity_id))?;
+    Some(Anchor{cell:u.cell,members:BTreeSet::from([u.entity_id])})
+}
+
+/// An animal's native anti-infantry attack can be legal without a known
+/// direct-fire rate. This is a local ability check, not DPS credit.
+pub(super) fn scout_escort(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool{
+    u.traits.scout&&u.traits.armed&&!u.traits.suicide&&obs.can_hurt(rules,u.entity_id,e.entity_id)
+        &&obs.object_type(rules,e.type_id).is_some_and(|t|t.category==ObjectCategory::Infantry)
+}
+pub(super) fn compatible_guard(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity,
+    parent:vera20k_skylyn_core::decision::Goal)->bool{
+    direct(rules,obs,u,e).is_some()||matches!(parent,vera20k_skylyn_core::decision::Goal::Capture(_))
+        &&scout_escort(rules,obs,u,e)
+}
+
 /// Actual parent lease membership, not the hypothetical L1 roster.
 pub(super) fn live_anchor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,front:u64)->Option<Anchor>{
     use vera20k_skylyn_core::decision::Goal;
     let plan=brain.director.l1.support_plan(front,obs.tick())?;
-    if !obs.forces_enabled()||!obs.visible_enemy_contains(front)||!obs.is_hostile(front){return None;}
-    let parent=brain.director.l1.council().demand(obs.tick(),Goal::Attack(front))?;
+    let target_live=if plan.parent==Goal::Capture(front){
+        !obs.owns_object(front)&&obs.observed_object_cell(front).is_some()
+    }else{obs.visible_enemy_contains(front)&&obs.is_hostile(front)};
+    if !obs.forces_enabled()||!target_live{return None;}
+    let parent=brain.director.l1.council().demand(obs.tick(),plan.parent)?;
     let ids=brain.procurement.stock_leases().filter(|l|l.demand==parent&&plan.primary.contains(&l.actor))
         .map(|l|l.actor).collect();
-    anchor(brain,rules,obs,&ids,front)
+    anchor_for(brain,rules,obs,&ids,plan.parent,front)
 }
 
 /// Final support-fire check independent of the local planned request. All
@@ -198,10 +229,13 @@ pub(super) fn live_anchor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
 pub(super) fn legal_fire(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,front:u64,
     target:u64,visible:&[EnemyEntity])->bool{
     if target==front||!obs.visible_enemy_contains(target)||!obs.is_hostile(target)
-        ||obs.visible_enemy_invulnerable(target)||!obs.can_contribute_attack(rules,u.entity_id,target)
+        ||obs.visible_enemy_invulnerable(target)||!obs.can_hurt(rules,u.entity_id,target)
         ||obs.engage(rules,u.entity_id,target)!=Engage::Ready{return false;}
     let Some(e)=visible.iter().find(|e|e.entity_id==target).copied()else{return false;};
-    if orders::active_capture_prize(brain,rules,obs,e)||direct(rules,obs,u,e).is_none(){return false;}
+    let Some(plan)=brain.director.l1.support_plan(front,obs.tick())else{return false;};
+    if orders::active_capture_prize(brain,rules,obs,e)||!compatible_guard(rules,obs,u,e,plan.parent){return false;}
+    if !obs.can_contribute_attack(rules,u.entity_id,target)&&!matches!(plan.parent,
+        vera20k_skylyn_core::decision::Goal::Capture(_)){return false;}
     let Some(a)=live_anchor(brain,rules,obs,front)else{return false;};
     let hp=obs.health(u.entity_id).unwrap_or(0).max(0) as u64*1000;
     let field=Field::read(rules,obs,visible);
@@ -218,7 +252,7 @@ pub(super) fn legal_fire(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
 pub(super) fn standing_response(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     front:u64,near:&Unit,e:EnemyEntity)->u64{
     use vera20k_skylyn_core::decision::Goal;
-    if brain.director.l1.support_plan(front,obs.tick()).is_none(){return 0;}
+    if brain.director.l1.support_plan(front,obs.tick()).is_none_or(|p|p.parent!=Goal::Attack(front)){return 0;}
     let Some(d)=brain.director.l1.council().demand(obs.tick(),Goal::SupportFront(front))else{return 0;};
     brain.procurement.stock_leases().filter(|l|l.demand==d).filter_map(|l|brain.census.unit(l.actor))
         .filter(|u|regional_advantage::usable(brain,obs,u)&&cell_distance(u.cell,near.cell)<=10

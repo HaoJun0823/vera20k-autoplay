@@ -702,12 +702,10 @@ pub(super) fn standoff_strike(brain: &mut AssistBrain, rules: &RuleSet,
         let preparing=brain.campaign.preparation().is_some_and(|p|
             cell_distance(p.front,battery.cell)<=16);
         if preparing && !super::safety::firing_here(rules,obs,unit,battery.id) {continue;}
-        let search = !brain.director.recovering_under_fire() && !brain.mobilization.active()
-            && !preparing && !super::advance::ordinary::committed_elsewhere(brain,id,battery.cell)
-            && obs.tick()%15 == unit.entity_id%15;
-        // During recovery preserve safe fire, but do not advance the gun.
-        if (brain.director.recovering_under_fire() || brain.mobilization.active())
-            && !super::safety::firing_here(rules,obs,unit,battery.id) { continue; }
+        // AP049: approaching a battery is an exact L1 Breach duty.
+        // Legacy tactical service may only preserve current safe shots.
+        if brain.tasking.owns(id)||!super::safety::firing_here(rules,obs,unit,battery.id){continue;}
+        let search=false;
         if work_battery(&mut brain.tracked,brain.trace,rules,obs,out,
             unit,battery.id,battery.cell,search) { issued += 1; }
     }

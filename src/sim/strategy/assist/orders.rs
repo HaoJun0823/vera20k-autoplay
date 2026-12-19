@@ -1716,7 +1716,7 @@ fn occupier_covers_with_margin(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectTyp
     occupier_contacts(rules,obs,ty,cell,visible,margin)>0
 }
 
-fn occupier_contacts(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType,
+pub(super) fn occupier_contacts(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType,
     cell:(u16,u16),visible:&[EnemyEntity],margin:i32)->usize {
     let Some(w)=ty.occupy_weapon.as_deref().and_then(|name|rules.weapon(name))
         else{return 0;};
@@ -5485,14 +5485,31 @@ pub(super) fn transports(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<
         if u.mission.known()==Some(MissionType::Unload) {continue;}
         let cargo:Vec<_>=obs.own_entities().filter(|p|obs.inside_transport(p.entity_id)==Some(id)).collect();
         if cargo.is_empty() || cargo.iter().any(|p|obs.owned_by_hand(p.entity_id)) {continue;}
-        let post=ferry_posts(obs,u.cell,&[0,2,4,6,8,12]).into_iter().filter(|p|
-            ferry_reachable(obs,ty,mode,u.cell,*p) && ferry_leg(rules,obs,id,&visible,u.cell,*p)
+        // Only a recovery landing: actual manifest, visible ground, and
+        // safe escape from the carrier's current exposure. Evaluate each
+        // passenger's real type at the landing instead of carrier armour.
+        let guns=super::safety::envelopes(rules,obs,id,&visible,true);
+        let passenger_legs:Vec<_>=cargo.iter().filter_map(|p|obs.entity_type(rules,p.entity_id)
+            .map(|t|super::site_risk::ProspectiveLegs::read(rules,obs,t,&visible))).collect();
+        if passenger_legs.len()!=cargo.len(){continue;}
+        let post=ferry_posts(obs,u.cell,&[0,2,4,6,8,12,16]).into_iter().filter(|p|
+            obs.is_cell_visible(p.0,p.1)&&ferry_reachable(obs,ty,mode,u.cell,*p)
+            &&super::safety::safe_leg(&guns,u.cell,*p,true)
+            &&super::safety::safe_leg(&guns,*p,*p,false)
             && !hostile_mining_ground(brain,*p)
+            && passenger_legs.iter().all(|leg|leg.safe(*p,*p))
             && !visible.iter().any(|e|cell_distance(e.cell,*p)<=9
                 && cargo.iter().any(|passenger|obs.can_hurt(rules,e.entity_id,passenger.entity_id))))
-            .min_by_key(|p|(cell_distance(u.cell,*p),*p));
+            .min_by_key(|p|{
+                let near=brain.census.home_cells.iter().map(|&h|cell_distance(h,*p)).min().unwrap_or(32);
+                (near>18,cell_distance(u.cell,*p),near,*p)
+            });
+        log::info!("auto play: ap049_transport_recovery {}",serde_json::json!({
+            "tick":obs.tick(),"house":obs.house().index(),"carrier":id,"cargo":cargo.len(),
+            "post":post,"offensive":false
+        }));
         if let Some(post)=post {
-            if cell_distance(u.cell,post)<=1 && obs.is_ground_walkable(u.cell.0,u.cell.1) {
+            if u.cell==post && obs.is_ground_walkable(u.cell.0,u.cell.1) {
                 let _=issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
                     TrackedKind::Enter,None,Some(post),Goal::Unload);
             }else if obs.destination(id)!=Some(post) {

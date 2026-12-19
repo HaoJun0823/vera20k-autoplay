@@ -300,12 +300,11 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
         if f.economy_stable&&!f.recovery&&!f.field_only {
             if stock_front.is_none(){
                 if let Some(target)=f.breach_target {
-                    // Siege capability is not protection. A separate higher
-                    // priority mobile screen is required before siege release.
-                    goals.push(need(Goal::ScreenBreach(target),C::Escort,Area::Field,
-                        Purpose::Defense,3,2,97,Some(2700),true));
+                    // A bounded initial standoff tranche. Protection is
+                    // independently justified by observed exposure, never a
+                    // fixed screen quota or prerequisite for safe firing.
                     goals.push(need(Goal::Breach(target),C::Siege,Area::Target(target),
-                        Purpose::ImmediateTask,3,2,95,Some(2700),true));
+                        Purpose::ImmediateTask,1,u32::from(f.scope.production),95,Some(2700),true));
                 }else if let Some(target)=f.offensive_target {
                     let n=f.offensive_size.clamp(1,16);
                     goals.push(need(Goal::Attack(target),C::LineCombat,Area::Target(target),
@@ -400,11 +399,11 @@ pub fn recall_allowed(from:Need,to:Need)->bool{
     if from.priority>=to.priority||from.goal==to.goal{return false;}
     match from.goal{
         Goal::EngineerStandby=>matches!(to.goal,Goal::Capture(_)|Goal::BridgeRepair(_)),
-        Goal::Survey=>matches!(to.goal,Goal::Intercept(_)|Goal::SurveyAsset(_)),
+        Goal::Survey=>matches!(to.goal,Goal::Intercept(_)|Goal::SurveyAsset(_)|Goal::SupportFront(_)),
         Goal::MobileStandby|Goal::Reserve=>matches!(to.goal,Goal::Defense|Goal::AirDefense|
             Goal::Attack(_)|Goal::Breach(_)|Goal::Contest(_)|Goal::Muster|Goal::Rebuild|
             Goal::Garrison(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::ScreenBreach(_)|Goal::SupportFront(_)|Goal::ProtectIncome(_)),
-        Goal::Muster|Goal::Rebuild=>matches!(to.goal,Goal::Defense|Goal::AirDefense|Goal::Contest(_)|Goal::ScreenBreach(_)|Goal::SupportFront(_)|Goal::ProtectIncome(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::Attack(_)),
+        Goal::Muster|Goal::Rebuild=>matches!(to.goal,Goal::Defense|Goal::AirDefense|Goal::Contest(_)|Goal::Breach(_)|Goal::ScreenBreach(_)|Goal::SupportFront(_)|Goal::ProtectIncome(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::Attack(_)),
         Goal::ProtectIncome(_)|Goal::SupportFront(_)=>matches!(to.goal,Goal::Defense|Goal::AirDefense),
         _=>false,
     }

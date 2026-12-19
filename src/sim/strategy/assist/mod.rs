@@ -377,6 +377,7 @@ mod asset_intel;
 mod action_tools;
 mod regional_advantage;
 mod front_support;
+mod siege_work;
 mod economic_control;
 mod supply;
 pub(super) mod tactics;
@@ -1834,7 +1835,7 @@ impl Brain for AssistBrain {
             orders::resume_specialist_jobs(self, rules, obs, out);
             // A single spare defender may establish an observation/security
             // post before the engineer's actual Capture is considered safe.
-            // AP034: exact L1 Contest and ScreenBreach own field support.
+            // AP049: exact L1 Contest and parent-bound SupportFront own field support.
             orders::captures(self, rules, obs, out);
             // AP035: do not let legacy cover repair commandeer L1 engineers
             // or stage solitary garrison entries. Existing native safety remains.
@@ -1896,8 +1897,8 @@ impl Brain for AssistBrain {
             recon::Director::raid(self,rules,obs,out);
             micro::run(self, rules, obs, out);
             avoidance::run(self, rules, obs, out);
-            // A capture can borrow one spare defender, without overruling
-            // emergency micro or the player's fifth-key scope.
+            // AP049 capture guards are L1/L2 duties above. This legacy
+            // service remains only for returning construction vehicles.
             escort::run(self, rules, obs, out);
             // A miner in immediate danger may run home, but only through a
             // temporary command that cannot turn into a permanent mining loop.
