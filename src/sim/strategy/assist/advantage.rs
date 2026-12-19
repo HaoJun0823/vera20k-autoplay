@@ -1,7 +1,7 @@
 //! AP-024 native L0 projection and L2/L4 adapter. The portable core scores
 //! evidence; the existing task ledger, production budget and admission
 //! funnel remain the sole owners of commitments and commands.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,BTreeSet};
 use crate::rules::{object_type::{ObjectCategory,ObjectType},ruleset::RuleSet};
 use crate::sim::{control::{Goal,brain::Outbox,observation::Observation},intern::InternedId,
     mission::MissionType,production::CanBuild};
@@ -14,6 +14,12 @@ pub(super) struct Advantage {
     anchor:Option<WalletSample>,
     flow:Option<WalletFlow>,
     cargo:BTreeMap<u64,(u32,bool)>,
+    // Intersection of miner IDs continuously observed through the window;
+    // missing telemetry is neither productive nor a confirmed stall.
+    continuous:BTreeSet<u64>,
+    progressed:BTreeSet<u64>,
+    fleet_stalled:bool,
+    last_sample:Option<u64>,
     collected:u64,
     unloading:u64,
     unexplained:u64,
@@ -43,16 +49,27 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     if now%15!=0 {return;}
     let current=WalletSample{tick:now,cash:obs.credits(),spent:obs.spent_credits()};
     let state=&mut brain.advantage;
+    if super::opportunity_enabled() && state.last_sample.is_some_and(|at|now<=at||now-at>15){
+        state.anchor=None;state.flow=None;state.fleet_stalled=false;
+        state.cargo.clear();state.continuous.clear();state.progressed.clear();
+        state.collected=0;state.unloading=0;state.unexplained=0;
+    }
+    state.last_sample=Some(now);
     let mut next=BTreeMap::new();
     let mut idle=0usize;
+    let mut harvesting=0usize;let mut docking_count=0usize;let mut moving=0usize;
     for u in &brain.census.units {
         if !u.traits.harvester {continue;}
         let Some(cargo)=obs.miner_cargo_bales(u.entity_id) else{continue;};
         let docking=u.mission.known()==Some(MissionType::Unload)
             ||obs.own_destination_object(u.entity_id).is_some_and(|id|
                 obs.owns_object(id)&&obs.entity_type(rules,id).is_some_and(|ty|ty.resource_destination));
+        if docking{docking_count+=1;}
+        else if u.mission.known()==Some(MissionType::Harvest){harvesting+=1;}
+        else if obs.destination(u.entity_id).is_some(){moving+=1;}
         if cargo==0&&!docking&&obs.destination(u.entity_id).is_none(){idle+=1;}
         if let Some(&(before,was_docking))=state.cargo.get(&u.entity_id){
+            if before!=cargo {state.progressed.insert(u.entity_id);state.fleet_stalled=false;}
             match policy::cargo_change(before,cargo,docking||was_docking) {
                 CargoChange::Collected(n)=>state.collected=state.collected.saturating_add(u64::from(n)),
                 CargoChange::UnloadCandidate(n)=>state.unloading=state.unloading.saturating_add(u64::from(n)),
@@ -62,15 +79,33 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         }
         next.insert(u.entity_id,(cargo,docking));
     }
+    if next.len()!=state.cargo.len()||next.keys().any(|id|!state.cargo.contains_key(id)){
+        state.fleet_stalled=false;
+    }
+    state.continuous.retain(|id|next.contains_key(id));
     state.cargo=next;
     match state.anchor {
-        None=>state.anchor=Some(current),
+        None=>{
+            state.anchor=Some(current);
+            state.continuous=state.cargo.keys().copied().collect();
+            state.progressed.clear();
+        }
         Some(before) if now<before.tick||current.spent<before.spent=>{
-            state.anchor=Some(current);state.flow=None;
+            state.anchor=Some(current);state.flow=None;state.fleet_stalled=false;
+            state.continuous=state.cargo.keys().copied().collect();state.progressed.clear();
             state.collected=0;state.unloading=0;state.unexplained=0;
         }
         Some(before) if now.saturating_sub(before.tick)>=600=>{
             state.flow=policy::WalletFlow::between(before,current);
+            let continuous=state.continuous.len();
+            let progressed=state.continuous.intersection(&state.progressed).count();
+            state.fleet_stalled=vera20k_skylyn_core::opportunity::stalled_fleet(
+                continuous,progressed,now.saturating_sub(before.tick));
+            if super::opportunity_enabled(){
+                log::info!("auto play: skylyn_mining_window tick={now} observed={} continuous={continuous} cargo_changed={progressed} harvesting={harvesting} docking={docking_count} moving={moving} empty_no_destination={idle} fleet_stalled={}",
+                    state.cargo.len(),state.fleet_stalled);
+            }
+            state.continuous=state.cargo.keys().copied().collect();state.progressed.clear();
             log::info!("auto play: skylyn_advantage_economy tick={now} cash={} gross={} spending={} elapsed={} miners={} idle={} collected={} unloading_candidate={} unexplained_decrease={}",
                 current.cash,state.flow.map_or(-1,|f|f.gross),state.flow.map_or(-1,|f|f.spending),
                 now.saturating_sub(before.tick),state.cargo.len(),idle,state.collected,state.unloading,state.unexplained);
@@ -81,9 +116,17 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }
 }
 
+/// A fully observed nonproductive fleet should be diagnosed before optional
+/// extra trucks. Missing telemetry and last/second worker are never vetoed.
+pub(super) fn optional_miner_allowed(brain:&AssistBrain)->bool {
+    !super::opportunity_enabled()||!super::advantage_enabled()
+        ||brain.census.harvesters<2||!brain.advantage.fleet_stalled
+}
+
 pub(super) fn income_priority(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>)->bool {
     let floor=super::economy::line_vehicle_floor(rules,obs).unwrap_or(700);
-    brain.advantage.flow.is_some_and(|f|f.strained(floor))
+    optional_miner_allowed(brain)
+        && brain.advantage.flow.is_some_and(|f|f.strained(floor))
         && obs.credits()<floor.saturating_mul(3)
         && brain.census.ore_targets.is_some_and(|t|t.harvesters>brain.census.harvesters)
         && !brain.director.core_at_risk() && !brain.director.under_attack_now()
@@ -117,7 +160,16 @@ fn eligible_target(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,ty:&ObjectType,
     if !obs.visible_enemy_contains(id)||!obs.is_hostile(id)||obs.visible_enemy_invulnerable(id)
         ||cell_distance(u.cell,cell)>24 {return false;}
     let parasite=Pilot::of(rules,ty)==Pilot::Parasite;
-    let compatible=if parasite {
+    let compatible=if super::opportunity_enabled()&&target.engineer
+        &&target.category==ObjectCategory::Infantry&&!parasite {
+        obs.can_hurt(rules,u.entity_id,id)
+    }else if super::opportunity_enabled()&&!parasite&&!u.traits.scout
+        &&target.resource_gatherer&&target.category==ObjectCategory::Vehicle {
+        // A nearby idle conventional fighter may take an immediate safe
+        // shot at a miner, never chase it beyond native ready range.
+        cell_distance(u.cell,cell)<=8&&obs.can_hurt(rules,u.entity_id,id)
+            &&obs.engage(rules,u.entity_id,id)==crate::sim::control::observation::Engage::Ready
+    }else if parasite {
         target.resource_gatherer&&target.category==ObjectCategory::Vehicle
             &&obs.parasite_reach_against(rules,u.entity_id,id)>0
     }else{
@@ -130,6 +182,40 @@ fn eligible_target(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,ty:&ObjectType,
     };
     compatible&&super::micro::raid_target_reachable(rules,obs,u.entity_id,target,cell)
         &&super::micro::safe_mining_raid_leg(rules,obs,u.entity_id,u.cell,cell)
+}
+
+fn pressure_kind(rules:&RuleSet,ty:&ObjectType,target:&ObjectType)->vera20k_skylyn_core::opportunity::PressureKind {
+    use vera20k_skylyn_core::opportunity::PressureKind;
+    if target.engineer&&target.category==ObjectCategory::Infantry&&Pilot::of(rules,ty)!=Pilot::Parasite{
+        PressureKind::LocalIntercept
+    }else{PressureKind::EconomicRaid}
+}
+
+fn pressure_gate(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,ty:&ObjectType,
+    target:&ObjectType,cell:(u16,u16))->bool{
+    if !super::opportunity_enabled(){
+        return core_safe(brain)&&chain(brain)&&screen(brain,rules,obs,u.entity_id)>=2;
+    }
+    use vera20k_skylyn_core::opportunity::{self as policy,PressureKind};
+    let kind=pressure_kind(rules,ty,target);
+    let home_distance=|at|brain.census.home_cells.iter().map(|home|cell_distance(*home,at)).min().unwrap_or(i32::MAX);
+    // An engineer is itself classified as a raider by the director. Allow
+    // the intercept only when that is the entire local threat, not when
+    // armed raiders or hostile buildings require the same defenders.
+    let other_threat=brain.director.under_attack_now() && obs.visible_enemy_entities().any(|e|
+        (home_distance(e.cell)<=24||super::convergence::near_income(&brain.census,e.cell))
+        && obs.object_type(rules,e.type_id).is_some_and(|enemy|
+            (super::convergence::mobile_threat(rules,obs,&e)
+                &&(!enemy.engineer||enemy.weapon_list.iter().any(Option::is_some)))
+            || (enemy.category==ObjectCategory::Building&&enemy.weapon_list.iter().any(Option::is_some)
+                &&obs.visible_enemy_building_operational(rules,e.entity_id))));
+    let local_safe=!brain.director.core_at_risk()&&!other_threat;
+    // A first-income intercept must stay within home response range; a
+    // later local intercept can occur during the income stabilization window.
+    let safe=if kind==PressureKind::LocalIntercept {local_safe}else{core_safe(brain)};
+    policy::pressure_allowed(kind,safe,chain(brain),brain.director.before_first_income(),
+        screen(brain,rules,obs,u.entity_id),cell_distance(u.cell,cell),
+        home_distance(cell),home_distance(u.cell))
 }
 
 fn cancel_native_attack(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
@@ -151,11 +237,11 @@ pub(super) fn raids(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,o
     if let Some((actor,job))=active {
         if now%15!=0&&core_safe(brain){return;}
         let Some(target)=job.target else{return;};
-        let safe=core_safe(brain)&&chain(brain)&&screen(brain,rules,obs,actor)>=2
-            &&brain.census.unit(actor).is_some_and(|u|u.controllable()&&!u.in_service()
+        let safe=brain.census.unit(actor).is_some_and(|u|u.controllable()&&!u.in_service()
                 &&u.health_permille>=600&&obs.visible_enemy_contains(target)&&obs.entity_type(rules,actor).zip(obs.entity_type(rules,target))
                 .zip(obs.observed_object_cell(target)).is_some_and(|((ty,enemy),cell)|
-                    eligible_target(rules,obs,u,ty,target,enemy,cell)));
+                    pressure_gate(brain,rules,obs,u,ty,enemy,cell)
+                    &&eligible_target(rules,obs,u,ty,target,enemy,cell)));
         if !safe {
             brain.tracked.cancel_for_safety(actor);
             brain.advantage.raid_ended(now,actor,Some(target),EndReason::SafetyBlocked);
@@ -175,8 +261,11 @@ pub(super) fn raids(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,o
         }
         return;
     }
-    if now<brain.advantage.next_raid||now%30!=0
-        ||!policy::raid_allowed(core_safe(brain),chain(brain),screen(brain,rules,obs,0),false) {return;}
+    if now<brain.advantage.next_raid||now%30!=0 {return;}
+    if !super::opportunity_enabled()
+        && !policy::raid_allowed(core_safe(brain),chain(brain),screen(brain,rules,obs,0),false){return;}
+    if super::opportunity_enabled() && (brain.director.core_at_risk()
+        ||!(chain(brain)||brain.director.before_first_income())){return;}
     let mut choices=Vec::new();
     for u in brain.census.units.iter().filter(|u|u.controllable()&&!u.in_service()
         &&u.health_permille>=750&&brain.tracked.tasks.get(u.entity_id).is_none()
@@ -184,9 +273,17 @@ pub(super) fn raids(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,o
         &&obs.attack_target(u.entity_id).is_none()
         &&!super::advance::ordinary::member(brain,u.entity_id)
         &&!super::advance::siege_member(brain,now,u.entity_id)
-        &&!brain.census.detached.contains(&u.entity_id)) {
+        &&!brain.census.detached.contains(&u.entity_id)
+        &&(!super::opportunity_enabled()||(!brain.census.exclusive.contains(&u.entity_id)
+            &&!brain.joint_ops.reserves(u.entity_id)))) {
         let Some(ty)=obs.entity_type(rules,u.entity_id) else{continue;};
-        if !specialist(rules,ty,u)||screen(brain,rules,obs,u.entity_id)<2 {continue;}
+        let special=specialist(rules,ty,u);
+        let local_ground=super::opportunity_enabled()&&brain.census.main_available(u)
+            &&!brain.census.exclusive.contains(&u.entity_id)&&!brain.joint_ops.reserves(u.entity_id)
+            &&census::ground_combatant(rules,obs,u)&&!u.traits.suicide
+            &&!u.traits.captures&&!brain.census.mobile_aa.contains(&u.entity_id);
+        if !special&&!local_ground {continue;}
+        if !super::opportunity_enabled()&&screen(brain,rules,obs,u.entity_id)<2{continue;}
         let mut targets:Vec<_>=obs.visible_enemy_entities().filter(|e|
             cell_distance(u.cell,e.cell)<=24).collect();
         targets.sort_by_key(|e|(cell_distance(u.cell,e.cell),e.entity_id));
@@ -194,8 +291,15 @@ pub(super) fn raids(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,o
             t.resource_gatherer||t.category==ObjectCategory::Infantry)).take(12) {
             let Some(enemy)=obs.object_type(rules,e.type_id)else{continue;};
             if obs.destination(u.entity_id).is_some()&&cell_distance(u.cell,e.cell)>8 {continue;}
-            if eligible_target(rules,obs,u,ty,e.entity_id,enemy,e.cell) {
-                let priority=if enemy.resource_gatherer{0}else if enemy.engineer{1}else{2};
+            // Ordinary ground fighters intercept a nearby specialist or take
+            // an immediate compatible miner shot. Never start a remote chase.
+            if !special && !(enemy.engineer&&enemy.category==ObjectCategory::Infantry
+                ||enemy.resource_gatherer&&enemy.category==ObjectCategory::Vehicle){continue;}
+            if pressure_gate(brain,rules,obs,u,ty,enemy,e.cell)
+                &&eligible_target(rules,obs,u,ty,e.entity_id,enemy,e.cell) {
+                let priority=if super::opportunity_enabled()&&enemy.engineer{0}
+                    else if enemy.resource_gatherer{if super::opportunity_enabled(){1}else{0}}
+                    else if enemy.engineer{1}else{2};
                 choices.push((priority,cell_distance(u.cell,e.cell),u.entity_id,e.entity_id,e.cell,u.cell));
             }
         }
@@ -209,6 +313,12 @@ pub(super) fn raids(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,o
             brain.tracked.tasks.claim_requested(now,actor,JobKind::EconomicRaid,Some(target),Some(cell),from,goal);
             brain.advantage.next_raid=now.saturating_add(180);
             log::info!("auto play: skylyn_advantage_raid_proposed tick={now} actor={actor} target={target} cell={cell:?}");
+            if super::opportunity_enabled(){
+                let kind=obs.entity_type(rules,actor).zip(obs.entity_type(rules,target))
+                    .map(|(ty,enemy)|pressure_kind(rules,ty,enemy));
+                let task=brain.tracked.tasks.get(actor).map(|j|j.id.0);
+                log::info!("auto play: skylyn_pressure_proposed tick={now} task={task:?} actor={actor} target={target} kind={kind:?} from={from:?} cell={cell:?}");
+            }
             break;
         }
     }

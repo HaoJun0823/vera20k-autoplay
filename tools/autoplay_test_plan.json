@@ -1,5 +1,5 @@
 {
-  "candidate": "AP-024",
+  "candidate": "AP-025",
   "expected_test_names": [
     "ap003_only_screen_requests_the_engineer_handoff",
     "ap003_visible_garrison_without_authored_gun_blocks_capture",
@@ -190,7 +190,8 @@
     "ap022_native_dispatch_receipt_distinguishes_admission_from_execution",
     "ap023_cross_pause_keeps_exact_inflight_product_and_requires_fresh_target",
     "ap023_facility_receipt_requires_original_product_identity",
-    "ap024_raid_lease_is_exact_and_bounded"
+    "ap024_raid_lease_is_exact_and_bounded",
+    "ap025_first_income_never_reopens_after_loss"
   ],
   "required_client_tests": [
     "autoplay_v4_borrowed_cameo_ids_match_saved_order",
@@ -226,6 +227,11 @@
     "ap024_short_round_trip_beats_remote_stock",
     "ap024_bridge_demands_blocked_corridor",
     "ap024_raid_preserves_home_screen",
-    "ap024_pressure_prefers_nearby_economy_not_remote"
+    "ap024_pressure_prefers_nearby_economy_not_remote",
+    "ap025_opening_requires_an_opportunity_and_real_surplus",
+    "ap025_first_income_quote_is_not_double_committed",
+    "ap025_intercept_is_local_not_a_raiding_exemption",
+    "ap025_missing_mining_samples_do_not_prove_stall",
+    "ap025_core_lead_requires_credible_aim_and_range"
   ]
 }

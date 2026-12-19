@@ -57,6 +57,8 @@ fn sole(rows:&[u64])->Option<u64>{if let [id]=rows{Some(*id)}else{None}}
 pub(super) struct Board {
     core_at:Option<u64>,
     core:BTreeMap<u64,u64>, // visible attacker -> sole production/income asset
+    // Pre-contact projected danger, never a direct attack receipt.
+    lead:BTreeMap<u64,u64>,
     risk: vera20k_skylyn_core::CoreRisk,
     field_at:Option<u64>,
     layout:Option<Layout>,
@@ -66,10 +68,10 @@ pub(super) struct Board {
 }
 impl Board {
     pub(super) fn core_at_risk(&self)->bool{
-        !self.core.is_empty() || (super::strategic_projects_enabled() && self.risk.active())
+        !self.core.is_empty() || ((super::strategic_projects_enabled()||super::opportunity_enabled()) && self.risk.active())
     }
     pub(super) fn threatened_assets(&self)->impl Iterator<Item=u64>+'_ {self.risk.assets()}
-    pub(super) fn clear_risk(&mut self){self.risk.clear();self.core.clear();self.core_at=None;}
+    pub(super) fn clear_risk(&mut self){self.risk.clear();self.core.clear();self.lead.clear();self.core_at=None;}
     pub(super) fn core_contacts(&self)->&BTreeMap<u64,u64>{&self.core}
     pub(super) fn core_targeted(&self,id:u64)->bool{self.core.values().any(|target|*target==id)}
     fn region(&self,cell:Cell)->Option<Region>{
@@ -99,9 +101,13 @@ impl Board {
             &&obs.observed_object_cell(*target).is_some()
             &&obs.intelligence_contact(rules,attacker)
             &&obs.attack_target(attacker)==Some(*target));
+        self.lead.retain(|&attacker,target|obs.owns_object(*target)
+            &&obs.observed_object_cell(*target).is_some()
+            &&obs.intelligence_contact(rules,attacker)
+            &&obs.attack_target(attacker)==Some(*target));
         let now=obs.tick();
         if self.core_at.is_some_and(|at|now>=at&&now-at<CORE_TICKS){return;}
-        self.core_at=Some(now);self.core.clear();
+        self.core_at=Some(now);self.core.clear();self.lead.clear();
         let (mut yards,mut bays,mut factories)=(Vec::new(),Vec::new(),Vec::new());
         for u in census.units.iter().filter(|u|u.slot==Slot::Building
             &&obs.owns_object(u.entity_id)&&obs.observed_object_cell(u.entity_id).is_some()){
@@ -134,6 +140,9 @@ impl Board {
             let reach=super::tactics::actual_threat_reach(rules,obs,actor,target);
             if core_pressure(distance,reach,engage==Engage::Ready){
                 self.core.insert(actor,target);
+            }else if super::opportunity_enabled()
+                &&vera20k_skylyn_core::opportunity::approaching_core(distance,reach,true,engage==Engage::Ready){
+                self.lead.insert(actor,target);
             }
         }
     }
@@ -175,13 +184,16 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         brain.board=Board::default();return;
     }
     brain.board.refresh_core(rules,obs,&brain.census,sightings);
-    if super::strategic_projects_enabled() {
+    if super::strategic_projects_enabled()||super::opportunity_enabled() {
         // Only current validated contacts are usable tactical targets. The
         // strategic episode survives brief retargeting/fog, not ownership loss.
-        brain.board.risk.observe(obs.tick(), brain.board.core.values().copied(),
+        brain.board.risk.observe(obs.tick(), brain.board.core.values().chain(brain.board.lead.values()).copied(),
             |id| obs.owns_object(id) && obs.observed_object_cell(id).is_some(),120);
     }
     let now=obs.tick();
+    if super::opportunity_enabled()&&now%CORE_TICKS==0&&!brain.board.lead.is_empty(){
+        log::info!("auto play: skylyn_core_lead tick={now} approaching={:?}",brain.board.lead);
+    }
     if brain.board.field_at.is_some_and(|at|now>=at&&now-at<BOARD_TICKS){return;}
     brain.board.field_at=Some(now);brain.board.shore=None;
     // No graph rebuild here: the shadow graph is separately budgeted. Use

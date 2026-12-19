@@ -5,6 +5,7 @@
 
 pub mod contracts;
 pub mod advantage;
+pub mod opportunity;
 pub mod cognition;
 pub mod coordination;
 pub mod strategy;

@@ -1,0 +1,13 @@
+﻿seed,group,map,local,opponent,historical_outcome,historical_terminal_tick,historical_last_credits,historical_last_yards,historical_restore_open_tick,suggested_probe_ticks,question
+20568,early_loss,Barrel.mmx,cuba,russia,lost,12935,5730,0,10659,12000,最早的历史败局；开局能力、早期防御、首个不可逆损失
+20744,early_loss,Bermuda.mmx,cuba,germany,lost,16947,0,0,16399,12000,早期现金枯竭与基地安全
+20155,recovery,GoldSt.mmx,libya,greatbritain,timeout,200000,147560,0,10999,12000,历史首次恢复建造打开于10999；找前因而不是长时间等待
+20556,early_loss,Barrel.mmx,russia,america,lost,19519,1316,0,17282,16000,苏盟对抗；早期作战和建造链安全
+20422,economy_conversion,Arena.mmx,france,libya,lost,76417,53871,0,40245,24000,Arena；历史高现金非胜；观察可支配资金、可达目标、实际生产能力
+20553,win_control,Barrel.mmx,russia,korea,won,43092,2735,3,,12000,Barrel 同图不同组合，历史胜局；防止破坏已有开局
+20679,win_control,Bermuda.mmx,korea,korea,won,58196,4509,7,,12000,Bermuda 同图不同组合，历史胜局；防止破坏已有开局
+20150,win_control,GoldSt.mmx,greatbritain,greatbritain,won,74770,13220,6,,12000,GoldSt 同图不同组合，历史胜局；恢复病例的保护性对照
+21081,recovery,Death.mmx,libya,russia,lost,103137,210439,0,22221,24000,历史恢复建造打开于22221；检查资产丢失和现金转化
+20930,core_alarm,Carville.mmx,cuba,yuri,lost,58254,1017,0,53149,36000,历史30720附近反复报警；检查威胁证据和保护任务持续性
+20345,cross_region,Tsunami.mmx,libya,greatbritain,timeout,200000,1099,1,,24000,跨海/隔区病例；看初期是否建立可达目标，必要时按事件延长，非24k就可证明跨域问题
+20419,win_control,Arena.mmx,france,france,won,94236,5181,5,,24000,Arena 历史胜局；不同阵营组合，仅作保护性对照

@@ -151,6 +151,12 @@ pub(super) fn advantage_enabled() -> bool {
     *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_SKYLYN_AP024").ok().as_deref()))
 }
 
+/// AP-025 opportunity policy, reversible independently of earlier candidates.
+pub(super) fn opportunity_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_SKYLYN_AP025").ok().as_deref()))
+}
+
 /// P3-03A production-core budget and counter-priority policy.
 pub(super) fn p3_core_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -332,6 +338,7 @@ mod regional_production;
 mod operations;
 mod strategic_projects;
 mod advantage;
+mod opening;
 mod recovery_planning;
 mod super_ops;
 mod site_risk;
@@ -1717,6 +1724,15 @@ impl Brain for AssistBrain {
             let yard_cost = plan::proposed_cost(rules,obs,out);
             let line_input=budget.after_commitment(yard_cost);
             remaining=composition::fill_lines(self,rules,obs,&line_input,out);
+            if opportunity_enabled()&&obs.tick()%300==0 {
+                let infantry=self.census.line(crate::sim::production::ProductionCategory::Infantry);
+                let vehicle=self.census.line(crate::sim::production::ProductionCategory::Vehicle);
+                log::info!("auto play: skylyn_opportunity_budget tick={} cash={} committed={} input_free={} remaining_free={} yards={} bays={} miners={} infantry_busy={} vehicle_busy={} forces={} core_risk={} optional_miner={}",
+                    obs.tick(),obs.credits(),remaining.committed,line_input.free,remaining.free,
+                    self.census.yards,self.census.refineries,self.census.harvesters,
+                    infantry.busy(),vehicle.busy(),obs.forces_enabled(),self.board.core_at_risk(),
+                    advantage::optional_miner_allowed(self));
+            }
             if obs.tick() % 600 == 0 {
                 if let Some(survey)=self.ore_scan.as_ref() {
                     log::info!("auto play: v57_income_state tick={} miners={} bays={} target_miners={} target_bays={} ore={} income={} cash={} income_bank={}",
@@ -1802,6 +1818,7 @@ impl Brain for AssistBrain {
         performance.stamp(3);
         if obs.forces_enabled() {
             advanced::protect_base(self, rules, obs, out);
+            if advantage_enabled()&&opportunity_enabled(){advantage::raids(self,rules,obs,out);}
             advanced::station_home_reserve(self, rules, obs, out);
             advanced::secure_captured_assets(self,rules,obs,out,asset_review);
             advanced::repair_ifvs(self, rules, obs, out);
@@ -1822,7 +1839,7 @@ impl Brain for AssistBrain {
             advance::trailing_siege(self,rules,obs,out);
             advance::local_contacts(self,rules,obs,out);
             orders::naval_operations(self,rules,obs,out);
-            if advantage_enabled() { advantage::raids(self,rules,obs,out); }
+            if advantage_enabled()&&!opportunity_enabled() { advantage::raids(self,rules,obs,out); }
             micro::run(self, rules, obs, out);
             avoidance::run(self, rules, obs, out);
             // A capture can borrow one spare defender, without overruling
@@ -2041,9 +2058,10 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-024 parent=AP-023 contract=1",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-025 parent=AP-024 contract=1",obs.tick());
             log::info!("auto play: skylyn_policy tick={} strategic_projects={}",obs.tick(),strategic_projects_enabled());
             log::info!("auto play: skylyn_advantage_policy tick={} enabled={}",obs.tick(),advantage_enabled());
+            log::info!("auto play: skylyn_opportunity_policy tick={} enabled={}",obs.tick(),opportunity_enabled());
             log::info!("auto play: ap020_revision tick={} revision=AP-020 parent=AP-019 batch=R5f uca={} sbe={} barracks_first={}",obs.tick(),tactics::uca_enabled(),sbe_enabled(),barracks_first_enabled());
         }
         if obs.tick() % 600 == 0 {
@@ -2302,6 +2320,11 @@ impl Brain for AssistBrain {
         self.joint_ops.observe_receipts(self.last_tick,queued,true);
         self.joint_ops.observe_receipts(self.last_tick,standing,true);
         for &(actor,goal) in queued {
+            if opportunity_enabled() && let Goal::Attack{target}=goal
+                && let Some(job)=self.tracked.tasks.get(actor)
+                && job.kind==tasks::JobKind::EconomicRaid && job.target==Some(target) {
+                log::info!("auto play: skylyn_pressure_admitted tick={} task={} actor={actor} target={target}",self.last_tick,job.id.0);
+            }
             if goal == Goal::Deploy {
                 self.tracked.tasks.yard_queue_admitted(self.last_tick, actor);
             }

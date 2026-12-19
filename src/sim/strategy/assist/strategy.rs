@@ -242,6 +242,18 @@ impl Director {
         self.initialized && self.objective == Objective::RecoverIncome
     }
 
+    /// First income chain, not a later recovery of a previously working base.
+    pub(super) fn establishing_income(&self)->bool {
+        self.before_first_income() && !self.raided_now
+    }
+
+    /// A local interception may be the answer to the specialist alarm itself.
+    /// Callers must resolve the actual threat set before using this fact.
+    pub(super) fn before_first_income(&self)->bool {
+        self.initialized && !self.had_income_chain && !self.field_operation
+            && self.objective==Objective::RecoverIncome
+    }
+
     pub(super) fn protecting_base(&self) -> bool {
         self.initialized && self.objective == Objective::HoldBase
     }
@@ -419,6 +431,21 @@ mod tests {
         let lost=Signals{alternate_income:false,..signals};
         director.observe(601,lost);
         assert!(director.recovering_income());
+    }
+
+    #[test]
+    fn ap025_first_income_never_reopens_after_loss(){
+        let mut director=Director::default();
+        let opening=Signals{yards:1,credits:10000,..Default::default()};
+        director.observe(0,opening);
+        assert!(director.establishing_income());
+        director.observe(30,Signals{raiders_visible:1,..opening});
+        assert!(director.before_first_income());
+        assert!(!director.establishing_income());
+        director.observe(60,Signals{refineries:1,harvesters:1,..opening});
+        director.observe(90,opening);
+        assert!(!director.before_first_income());
+        assert!(!director.establishing_income());
     }
 
     fn base() -> Signals {

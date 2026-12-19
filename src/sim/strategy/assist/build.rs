@@ -374,6 +374,40 @@ fn funded_barracks<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>
     Some(plan::Chosen{step:None,item:Item::Barracks,ty:barracks,type_id})
 }
 
+/// Opportunity-led first infantry capability. Same native facility selector
+/// in normal and commissioning paths; no new production owner.
+fn opportunity_barracks<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>,
+    budget:&Budget,settling:bool)->Option<plan::Chosen<'r>> {
+    use vera20k_skylyn_core::opportunity as policy;
+    if !super::opening::eligible(brain,obs)
+        ||!first_core(rules,obs,&brain.census,Item::Barracks)
+        ||!first_core(rules,obs,&brain.census,Item::Weapons)
+        ||brain.census.line(ProductionCategory::Building).busy()
+        ||!brain.director.permits_build(Item::Barracks)
+        ||(!settling&&plan::power_short(rules,obs,&brain.census)){return None;}
+    let legal=|ty:&ObjectType,id|available_structure(brain,rules,obs,ty,id);
+    let (barracks,type_id)=available_core(rules,obs,&rules.build_barracks_types,Group::Barracks,
+        &|ty,id|legal(ty,id)&&(if settling{grid_can_wait_for_core(brain,rules,obs,Item::Barracks,ty)}
+            else{plan::power_deficit(rules,obs,&brain.census,ty.power.min(0))<=0}))?;
+    let (refinery,_)=available_core(rules,obs,&rules.build_refinery_types,Group::Proc,&legal)?;
+    let draw=barracks.power.min(0).saturating_add(refinery.power.min(0));
+    let power=if plan::power_deficit(rules,obs,&brain.census,draw)>0{
+        // Quote a native legal replacement plant, even if commissioning
+        // temporarily blocks its actual queue. This is a hold, not a purchase.
+        let (plant,_)=available_core(rules,obs,&rules.build_power_types,Group::Power,&|_,_|true)?;
+        obs.cost_of(rules,plant)
+    }else{0};
+    let interest=super::opening::interest(brain,rules,obs,false);
+    let decision=policy::opening_decision(interest.map(|i|i.evidence),true,budget.free,
+        obs.cost_of(rules,barracks),obs.cost_of(rules,refinery),power,
+        interest.map_or(0,|i|obs.cost_of(rules,i.engineer)));
+    if obs.tick()%300==0||decision==policy::OpeningDecision::Funded{
+        log::info!("auto play: skylyn_opening_choice tick={} evidence={:?} decision={decision:?} free={} barracks={} refinery={} power={} settling={settling}",
+            obs.tick(),interest.map(|i|i.evidence),budget.free,obs.cost_of(rules,barracks),obs.cost_of(rules,refinery),power);
+    }
+    (decision==policy::OpeningDecision::Funded).then_some(plan::Chosen{step:None,item:Item::Barracks,ty:barracks,type_id})
+}
+
 const GRID_SETTLE_LIMIT:u64=180;
 const RESEARCH_WAIT_LIMIT:u64=900;
 const RESEARCH_RETRY_LIMIT:u64=900;
@@ -511,10 +545,15 @@ pub(super) fn spend(
         // still run in the existing composition owner after spend returns.
         brain.research_bank.interrupt(obs.tick());
         brain.quality_reserve=0;
+        let opportunity=opportunity_barracks(brain,rules,obs,budget,true);
+        let selected_opportunity=opportunity.is_some();
         if !brain.census.line(ProductionCategory::Building).busy()
-            && let Some(choice)=settling_core(brain,rules,obs){
+            && let Some(choice)=opportunity.or_else(||settling_core(brain,rules,obs)){
             log::info!("auto play: ap020r5b_grid_core tick={} type={}",obs.tick(),choice.ty.id);
             build_next(brain,rules,obs,budget,out,Some(choice));
+            if selected_opportunity&&plan::line_proposed(rules,obs,out,ProductionCategory::Building){
+                log::info!("auto play: skylyn_opening_barracks_proposed tick={} free={}",obs.tick(),budget.free);
+            }
         }
         return;
     }
@@ -523,10 +562,16 @@ pub(super) fn spend(
     brain.quality_reserve = super::composition::prior_quality_reserve(brain,rules,obs);
     super::investment::observe(brain,rules,obs,budget);
     if brain.quality_reserve == 0 { brain.quality_bank.interrupt(obs.tick()); }
-    if let Some(choice)=funded_barracks(brain,rules,obs,budget){
+    let opportunity=opportunity_barracks(brain,rules,obs,budget,false);
+    let selected_opportunity=opportunity.is_some();
+    if let Some(choice)=opportunity.or_else(||funded_barracks(brain,rules,obs,budget)){
         build_next(brain,rules,obs,budget,out,Some(choice));
         if plan::line_proposed(rules,obs,out,ProductionCategory::Building){
-            log::info!("auto play: ap020_funded_barracks tick={} free={}",obs.tick(),budget.free);
+            if selected_opportunity{
+                log::info!("auto play: skylyn_opening_barracks_proposed tick={} free={}",obs.tick(),budget.free);
+            }else{
+                log::info!("auto play: ap020_funded_barracks tick={} free={}",obs.tick(),budget.free);
+            }
             queue_defense_in_parallel(brain,rules,obs,budget,out);return;
         }
     }
@@ -1640,7 +1685,7 @@ fn income_investment(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     let refinery=(screen && bays<brain.census.investment.refineries)
         .then(||available_core(rules,obs,&rules.build_refinery_types,Group::Proc,&ready))
         .flatten();
-    let miner=targets.is_some_and(|t|miners<t.harvesters)
+    let miner=(super::advantage::optional_miner_allowed(brain)&&targets.is_some_and(|t|miners<t.harvesters))
         .then(||harvester(rules,obs)).flatten().filter(|(ty,id)|ready(ty,*id));
     // The first additional miner may be purchased with the opening wallet
     // even before four combat units, but not by consuming the last screen's

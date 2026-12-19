@@ -644,6 +644,16 @@ impl TaskLedger {
                         if let Some(unit)=census.unit(actor){job.last_cell=unit.cell;}
                     }
                 }
+                if super::opportunity_enabled(){
+                    // Only the current visible witness is usable. Damage
+                    // may be dealt by someone else, so do not renew lease
+                    // or certify a kill from this observation.
+                    let hp=obs.current_contact(rules,target).map(|c|c.health);
+                    if let Some((before,after))=job.target_hp.zip(hp).filter(|(a,b)|b<a) {
+                        log::info!("auto play: skylyn_pressure_target_health tick={now} task={} actor={actor} target={target} before={before} after={after} attribution=unknown",job.id.0);
+                    }
+                    job.target_hp=hp;
+                }
                 // A matching own weapon cycle is activity, not proof of a
                 // kill or economic damage. It does not extend the hard lease.
                 if job.observe_counter_fire(now,obs.own_rearm_start(actor),

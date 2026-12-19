@@ -39,7 +39,7 @@ ARCHITECTURE = ["cargo", "test", "--locked", "-p", "vera20k-arch-guards", "--lib
                 "--features", "test-focus,tests-architecture-guards"]
 REQUIRED_ARCHITECTURE = frozenset(['production_dependency_edges_match_frozen_ledger_inventory', 'production_scenario_mode_reads_stay_behind_admission', 'engine_platform_and_process_reads_have_pinned_files', 'engine_per_client_reads_have_pinned_callers', 'sim_names_no_upper_layer_root_even_in_tests', 'sim_ai_layers_depend_one_way'])
 # Explicit, reviewed inputs only: never serialize the entire process environment.
-POLICY_ENV = ("AUTOPLAY_SKYLYN_AP024", "AUTOPLAY_SKYLYN_AP023", "VERA20K_BRAIN", "AUTOPLAY_UCA", "AUTOPLAY_SBE", "AUTOPLAY_HONEST",
+POLICY_ENV = ("AUTOPLAY_SKYLYN_AP025", "AUTOPLAY_SKYLYN_AP024", "AUTOPLAY_SKYLYN_AP023", "VERA20K_BRAIN", "AUTOPLAY_UCA", "AUTOPLAY_SBE", "AUTOPLAY_HONEST",
               "AUTOPLAY_U13_CACHE", "AUTOPLAY_U13_PROFILE", "AUTOPLAY_P1_SHOT_CACHE",
               "AUTOPLAY_P1_PERIMETER_CACHE", "AUTOPLAY_P1_SPATIAL_RANGE",
               "AUTOPLAY_P1_ROUTE_MEMO", "AUTOPLAY_P1_PRODUCTION_TRACE",
@@ -160,6 +160,14 @@ def portable_tests(plan: dict) -> set[str]:
         "ap024_raid_preserves_home_screen", "ap024_pressure_prefers_nearby_economy_not_remote",
     } <= set(names):
         raise ValueError("AP-024 requires pinned advantage policy tests")
+    if candidate and int(candidate.group(1)) >= 25 and not {
+        "ap025_opening_requires_an_opportunity_and_real_surplus",
+        "ap025_first_income_quote_is_not_double_committed",
+        "ap025_intercept_is_local_not_a_raiding_exemption",
+        "ap025_missing_mining_samples_do_not_prove_stall",
+        "ap025_core_lead_requires_credible_aim_and_range",
+    } <= set(names):
+        raise ValueError("AP-025 requires pinned opportunity policy tests")
     return set(names)
 
 

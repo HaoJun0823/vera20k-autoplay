@@ -60,6 +60,35 @@ class ManifestTests(unittest.TestCase):
 
 
 class ClassificationTests(unittest.TestCase):
+    def test_ap025_pair_requires_fixed_parents_and_binary(self):
+        base = dict(config={}, retail_inputs={}, jobs=1, platform="test", cpu_count=1,
+                    runner_sha256="runner", binary_sha256="bin", ai_profile="original",
+                    source_head="head", tracked_diff_sha256="diff", required_candidate="AP-025")
+        before = dict(base, performance_env={"AUTOPLAY_SKYLYN_AP023":"1","AUTOPLAY_SKYLYN_AP024":"1","AUTOPLAY_SKYLYN_AP025":"0"})
+        after = dict(base, performance_env=dict(before["performance_env"],AUTOPLAY_SKYLYN_AP025="1"))
+        b.validate_pair_identity(before, after, skylyn_ap025_ab=True)
+        with self.assertRaises(ValueError):
+            b.validate_pair_identity(before, dict(after, performance_env=dict(after["performance_env"],AUTOPLAY_SKYLYN_AP024="0")), skylyn_ap025_ab=True)
+        with self.assertRaises(ValueError):
+            b.validate_pair_identity(before, dict(after, binary_sha256="other"), skylyn_ap025_ab=True)
+
+    def test_ap025_receipts_distinguish_admission_and_unconfirmed_effect(self):
+        stamp = "auto play: skylyn_revision tick=0 candidate=AP-025 parent=AP-024 contract=1\n"
+        flag = "auto play: skylyn_opportunity_policy tick=0 enabled=true\n"
+        log = stamp + flag + "auto play: skylyn_policy tick=0 strategic_projects=true\n"
+        log += "auto play: skylyn_advantage_policy tick=0 enabled=true\n"
+        log += "auto play: skylyn_pressure_proposed tick=30 task=7 actor=3 target=4\n"
+        row = b.skylyn_diagnostics(log)
+        self.assertIs(row["skylyn_opportunity_observed"], True)
+        self.assertIs(row["skylyn_advantage_observed"], True)
+        self.assertIs(row["skylyn_policy_observed"], True)
+        self.assertEqual(row["skylyn_pressure_proposed"], 1)
+        self.assertEqual(row["skylyn_pressure_admitted"], 0)
+        self.assertEqual(row["skylyn_pressure_target_health"], 0)
+        self.assertIsNone(b.skylyn_diagnostics(log + flag.replace("true", "false"))["skylyn_pressure_proposed"])
+        self.assertIsNone(b.skylyn_diagnostics(stamp)["skylyn_pressure_proposed"])
+        self.assertIs(b.skylyn_diagnostics(stamp + flag.replace("true", "false"))["skylyn_opportunity_observed"], False)
+
     def test_skylyn_candidate_and_distinct_delivery_receipt(self):
         old = "auto play: ap020_revision tick=0 revision=AP-020"
         self.assertIsNone(b.skylyn_diagnostics(old)["skylyn_candidate"])

@@ -228,6 +228,9 @@ pub(super) fn fill_lines(
     {
         let hold=build::refinery_recovery_hold(brain,rules,obs,&budget,out);
         if hold>=budget.free.max(0){
+            // Only a real opening opportunity can access a bounded surplus.
+            // The recovery hold remains for all other mobile lines.
+            super::opening::purchase(brain,rules,obs,&mut budget,out);
             return budget.reserving(budget.free.max(0));
         }
         independent_recovery=true;
@@ -435,7 +438,8 @@ pub(super) fn fill_lines(
     // not let a cheap unit/specialist consume the vehicle line's purchase
     // opportunity first. The V57 income bank covers the unaffordable case
     // when measured income permits it. This is not a second reserve.
-    let miner_due = core_floor.is_none() && !hard_emergency && !vehicle_claimed
+    let miner_due = super::advantage::optional_miner_allowed(brain)
+        && core_floor.is_none() && !hard_emergency && !vehicle_claimed
         && !brain.director.under_attack_now() && brain.census.refineries>0
         && !brain.census.line(ProductionCategory::Vehicle).busy()
         && !brain.census.harvesters_served()
@@ -1545,7 +1549,7 @@ impl EngineerLedger {
     }
 
     /// A locally accepted request is not yet an observed production.
-    fn propose(&mut self,type_id:InternedId,tick:u64)->bool{
+    pub(super) fn propose(&mut self,type_id:InternedId,tick:u64)->bool{
         if self.proposed.is_some(){return false;}
         self.proposed=Some((type_id,tick));
         true
@@ -2685,6 +2689,7 @@ fn product_for<'r>(
     if category == ProductionCategory::Vehicle && brain.census.refineries>0
         && !brain.census.alternate_income
         && !brain.census.harvesters_served()
+        && super::advantage::optional_miner_allowed(brain)
         && (brain.census.harvesters==0 || core_armour_floor(brain,rules,obs).is_none())
         && let Some(found) = build::harvester(rules,obs).filter(|(ty,_)|
             obs.can_build(rules,ty,true)==CanBuild::Yes && obs.has_producer(rules,ty)) {
