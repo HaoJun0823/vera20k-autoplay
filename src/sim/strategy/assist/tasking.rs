@@ -546,6 +546,45 @@ fn attack_ok(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:En
         &&!obs.visible_enemy_invulnerable(e.entity_id)
         &&super::advance::ordinary::route_ok(brain,rules,obs,u,e)
 }
+/// Compare current in-range options, subject to the existing task and route
+/// gates. No remote target expansion, speculative shots or hidden contacts.
+fn best_local_fire(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
+    candidates:impl Iterator<Item=EnemyEntity>,assigned:Option<u64>,protected:bool)->Option<EnemyEntity>{
+    use crate::sim::control::knowledge_query::{Query,QueryBudget};
+    use vera20k_skylyn_core::knowledge::actions::{self,LocalFire};
+    let now=obs.tick();let id=u.entity_id;
+    let mut contacts:Vec<_>=candidates.filter(|e|local_fire(rules,obs,id,e.entity_id)
+        &&brain.tasking.ineffective.get(&(id,e.entity_id)).is_none_or(|&until|now>=until)).collect();
+    contacts.sort_by_key(|e|(cell_distance(u.cell,e.cell),e.entity_id));
+    let mut query=Query::new(obs,rules,QueryBudget::new(72));
+    let mut quotes=Vec::new();
+    for e in contacts.iter().take(12){
+        if !attack_ok(brain,rules,obs,u,*e){continue;}
+        let Some(fire)=query.fire(id,e.entity_id).value else{continue;};
+        let Some(ty)=obs.object_type(rules,e.type_id)else{continue;};
+        let retaliates=obs.can_hurt(rules,e.entity_id,id)&&obs.engage(rules,e.entity_id,id)==Engage::Ready;
+        let incoming=if retaliates{query.fire(e.entity_id,id).value
+            .filter(|q|!q.model.uncertain).map(|q|q.model.output90_milli)}else{Some(0)};
+        let value=u64::try_from(obs.cost_of(rules,ty).max(100)).unwrap_or(100);
+        let defended_threat=protected&&orders::is_combat_unit(rules,ty)
+            &&(super::convergence::near_income(&brain.census,e.cell)
+                ||brain.census.home_cells.iter().any(|&at|cell_distance(at,e.cell)<=12));
+        quotes.push(LocalFire{target:e.entity_id,value,finish:fire.finish_ticks,
+            incoming90_milli:incoming,own_health:u64::try_from(obs.health(id).unwrap_or(1).max(1)).unwrap_or(1),
+            retaliates,defended_threat,assigned:assigned==Some(e.entity_id),
+            current:obs.attack_target(id)==Some(e.entity_id),
+            distance:u32::try_from(cell_distance(u.cell,e.cell)).unwrap_or(u32::MAX)});
+    }
+    let chosen=actions::choose_fire(&quotes)?;
+    if obs.attack_target(id)!=Some(chosen){
+        if let Some(q)=quotes.iter().find(|q|q.target==chosen){
+            log::info!("auto play: ap042_local_choice tick={now} house={} actor={id} target={chosen} options={} finish={:?} incoming90={:?} score={}",
+                obs.house().index(),quotes.len(),q.finish,q.incoming90_milli,actions::fire_score(q));
+        }
+    }
+    contacts.into_iter().find(|e|e.entity_id==chosen)
+}
+
 fn pressure(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,spec:Spec,
     target:EnemyEntity,units:&[Unit])->bool{
     let now=obs.tick();
@@ -658,8 +697,12 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
         }
         if out.ordered_this_frame(id)||u.in_service()||brain.census.factory_handoffs.contains_key(&id){continue;}
         if local==Local::Defense{
-            if let Some(e)=visible.iter().copied().filter(|e|brain.census.home_cells.iter().any(|&at|cell_distance(at,e.cell)<=18)
-                &&attack_ok(brain,rules,obs,u,*e)).min_by_key(|e|(!local_fire(rules,obs,id,e.entity_id),cell_distance(u.cell,e.cell),e.entity_id)){
+            let home_contacts=||visible.iter().copied().filter(|e|brain.census.home_cells.iter().any(|&at|cell_distance(at,e.cell)<=18));
+            let selected=best_local_fire(brain,rules,obs,u,home_contacts(),None,true).or_else(||
+                home_contacts().filter(|e|!local_fire(rules,obs,id,e.entity_id)&&attack_ok(brain,rules,obs,u,*e)
+                    &&brain.tasking.ineffective.get(&(id,e.entity_id)).is_none_or(|&until|now>=until))
+                    .min_by_key(|e|(cell_distance(u.cell,e.cell),e.entity_id)));
+            if let Some(e)=selected{
                 if obs.attack_target(id)!=Some(e.entity_id){
                     let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
                         Goal::Attack{target:e.entity_id},step(Action::Attack,Local::Defense,Method::Native));
@@ -671,11 +714,41 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
             shelter(brain,rules,obs,out,u,visible,true);continue;
         }
         if !released.contains(&id)||local==Local::Rally{
-            rally(brain,rules,obs,out,u,anchor,visible);continue;
+            // Assembly is not a reason to ignore an immediate attacker.
+            // Stay in local firing range; never turn this into a remote rush.
+            if let Some(contact)=best_local_fire(brain,rules,obs,u,visible.iter().copied().filter(|e|
+                obs.can_hurt(rules,e.entity_id,id)&&obs.engage(rules,e.entity_id,id)==Engage::Ready),None,true){
+                if obs.attack_target(id)!=Some(contact.entity_id){
+                    let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(contact.entity_id),Some(contact.cell),
+                        Goal::Attack{target:contact.entity_id},step(Action::Attack,Local::LocalFire,Method::Local));
+                }
+            }else{rally(brain,rules,obs,out,u,anchor,visible);}
+            continue;
         }
         if let Some(e)=target{
+            if brain.tasking.ineffective.get(&(id,e.entity_id)).is_some_and(|&until|now<until){
+                if let Some(contact)=best_local_fire(brain,rules,obs,u,visible.iter().copied().filter(|v|v.entity_id!=e.entity_id),None,false){
+                    if obs.attack_target(id)!=Some(contact.entity_id){
+                        let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(contact.entity_id),Some(contact.cell),
+                            Goal::Attack{target:contact.entity_id},step(Action::Attack,Local::LocalFire,Method::Local));
+                    }
+                }else{rally(brain,rules,obs,out,u,anchor,visible);}
+                continue;
+            }
             if attack_ok(brain,rules,obs,u,e){
                 let ready=local_fire(rules,obs,id,e.entity_id);
+                if ready{
+                    let contact=best_local_fire(brain,rules,obs,u,visible.iter().copied().filter(|v|
+                        v.entity_id==e.entity_id||obs.can_hurt(rules,v.entity_id,id)
+                            &&obs.engage(rules,v.entity_id,id)==Engage::Ready),Some(e.entity_id),false);
+                    if let Some(v)=contact.filter(|v|v.entity_id!=e.entity_id){
+                        if obs.attack_target(id)!=Some(v.entity_id){
+                            let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(v.entity_id),Some(v.cell),
+                                Goal::Attack{target:v.entity_id},step(Action::Attack,Local::LocalFire,Method::Local));
+                        }
+                        continue;
+                    }
+                }
                 if matches!(spec.goal,Strategic::Breach(_))&&!ready{
                     let support=brain.tasking.book.iter().filter(|d|d.spec.goal==Strategic::ScreenBreach(e.entity_id))
                         .filter_map(|d|brain.census.unit(d.spec.lease.actor))
@@ -693,17 +766,19 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
                     if propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
                         Goal::Attack{target:e.entity_id},step(Action::Attack,local,Method::Native))&&!ready{batch.insert(id);}
                 }else if !remote_advantage{
-                    if let Some(contact)=visible.iter().copied().filter(|v|local_fire(rules,obs,id,v.entity_id)
-                        &&attack_ok(brain,rules,obs,u,*v)
-                        &&brain.tasking.ineffective.get(&(id,v.entity_id)).is_none_or(|&until|now>=until))
-                        .min_by_key(|v|(cell_distance(u.cell,v.cell),v.entity_id)){
+                    if let Some(contact)=best_local_fire(brain,rules,obs,u,visible.iter().copied(),Some(e.entity_id),false){
                         if obs.attack_target(id)!=Some(contact.entity_id){
                             let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(contact.entity_id),Some(contact.cell),
                                 Goal::Attack{target:contact.entity_id},step(Action::Attack,Local::LocalFire,Method::Local));
                         }
                     }else{rally(brain,rules,obs,out,u,anchor,visible);}
+                }else{rally(brain,rules,obs,out,u,anchor,visible);}
+            }else if let Some(contact)=best_local_fire(brain,rules,obs,u,visible.iter().copied(),None,false){
+                if obs.attack_target(id)!=Some(contact.entity_id){
+                    let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(contact.entity_id),Some(contact.cell),
+                        Goal::Attack{target:contact.entity_id},step(Action::Attack,Local::LocalFire,Method::Local));
                 }
-            }
+            }else{rally(brain,rules,obs,out,u,anchor,visible);}
         }else if let Local::Contest(prize)=local{
             if let Some(at)=obs.observed_object_cell(prize).and_then(|at|safe_post(brain,rules,obs,u,at,visible)){
                 if cell_distance(u.cell,at)>3&&obs.destination(id)!=Some(at){
@@ -775,9 +850,8 @@ fn screen_breach(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:
     let Some(at)=anchor else{return;};
     for u in units{
         let id=u.entity_id;
-        if let Some(e)=visible.iter().copied().filter(|e|e.entity_id!=target
-            &&cell_distance(at,e.cell)<=12&&local_fire(rules,obs,id,e.entity_id)
-            &&attack_ok(brain,rules,obs,u,*e)).min_by_key(|e|(cell_distance(u.cell,e.cell),e.entity_id)){
+        if let Some(e)=best_local_fire(brain,rules,obs,u,visible.iter().copied().filter(|e|e.entity_id!=target
+            &&cell_distance(at,e.cell)<=12),None,true){
             if obs.attack_target(id)!=Some(e.entity_id){
                 let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
                     Goal::Attack{target:e.entity_id},step(Action::Attack,Local::Screen(target),Method::Local));

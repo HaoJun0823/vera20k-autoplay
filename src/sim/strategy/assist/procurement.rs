@@ -39,6 +39,7 @@ pub(super) struct State{
     primary_pending:BTreeMap<ProductionCategory,Switch>,
     primary_next:BTreeMap<ProductionCategory,u64>,
     arrivals:BTreeMap<u64,Arrival>,
+    recent_delivery:BTreeMap<(DemandRef,Provider),(u64,u64)>,
     repair_used:Option<u64>,
     repair_proposal:Option<(u64,u64)>, // frame, exact actor
     repair_attempt:Option<(Attempt,u64)>,
@@ -65,6 +66,24 @@ impl State{
                 &&!obs.owned_by_hand(actor)&&obs.tick().saturating_sub(a.at)<240)
     }
 
+    /// Evidence of exact native execution, not submission or same-type
+    /// observation. Arrival evidence expires with the ordinary ledger view.
+    pub(super) fn purchase_progress(&self,demand:DemandRef,product:Provider,since:u64,obs:&Observation<'_>)->(bool,bool){
+        let mut in_flight=false;let mut delivered=false;
+        for t in self.ledger.tickets().filter(|t|t.quote.product==product
+            &&t.proposed_at>=since&&t.executed_at.is_some()
+            &&self.ledger.book().purchase(t.id).is_some_and(|p|p.origin==demand||p.beneficiary==demand)){
+            if let Some(actor)=t.product_actor{
+                let held=obs.factory_line(t.quote.line).is_some_and(|f|f.product_entity==Some(actor)
+                    &&f.product==Some(product.type_id));
+                in_flight|=held&&obs.owns_object(actor)&&!obs.owned_by_hand(actor);
+                delivered|=!held&&obs.owns_object(actor)&&!obs.owned_by_hand(actor)&&obs.observed_object_cell(actor).is_some();
+            }
+        }
+        delivered|=self.recent_delivery.get(&(demand,product)).is_some_and(|&(proposed,_)|proposed>=since);
+        (in_flight,delivered)
+    }
+
     pub(super) fn release_actor(&mut self,now:u64,actor:u64){
         if let Some(lease)=self.ledger.book().stock_lease(actor){
             self.ledger.release_stock(now,lease,StockRelease::ScopeReleased);
@@ -74,7 +93,7 @@ impl State{
     pub(super) fn scope_changed(&mut self,now:u64){
         let leases:Vec<_>=self.ledger.book().stock_leases().collect();
         for lease in leases{self.ledger.release_stock(now,lease,StockRelease::ScopeReleased);}
-        self.primary_pending.clear();self.primary_next.clear();self.dirty=true;
+        self.primary_pending.clear();self.primary_next.clear();self.recent_delivery.clear();self.dirty=true;
         // Keep a submitted maintenance token for exact late feedback.
         // Accepted native production is not a cancellable L2 reservation.
     }
@@ -144,6 +163,7 @@ impl State{
         self.arrivals.retain(|actor,a|obs.owns_object(*actor)&&!obs.owned_by_hand(*actor)
             &&obs.observed_object_cell(*actor).is_some()
             &&(now.saturating_sub(a.at)<EXIT_GRACE||obs.own_factory_handoff(rules,*actor).is_some()));
+        self.recent_delivery.retain(|_,(_,at)|now.saturating_sub(*at)<360);
         let before=self.ledger.tickets().count();
         self.ledger.expire_receipts(now,PERIOD,ADMISSION_TIMEOUT);
         if self.ledger.tickets().count()!=before{self.dirty=true;}
@@ -162,6 +182,10 @@ impl State{
             let prior=self.ledger.book().purchase(t.id);
             match self.ledger.observe_delivery(now,t.id,actor,delivery){
                 Ok(true)=>{
+                    if delivery==Delivery::Present{
+                        if let Some(p)=prior{self.recent_delivery.insert((p.origin,t.quote.product),(p.proposed_at,now));
+                            self.recent_delivery.insert((p.beneficiary,t.quote.product),(p.proposed_at,now));}
+                    }
                     if delivery==Delivery::Present&&t.quote.product.category!=ObjectCategory::Building
                         &&let Some(p)=prior{
                         self.arrivals.insert(actor,Arrival{key:p.key,product:t.quote.product,at:now});
@@ -410,7 +434,7 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
     rows
 }
 
-fn line_available(state:&State,obs:&Observation<'_>,line:ProductionCategory)->bool{
+pub(super) fn line_available(state:&State,obs:&Observation<'_>,line:ProductionCategory)->bool{
     supply::idle_line(obs,line)&&!state.ledger.line_pending(line)&&!state.primary_pending.contains_key(&line)
 }
 
@@ -496,7 +520,7 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
                     log::info!("auto play: ap032_native_quote {}",serde_json::json!({
                         "tick":now,"house":obs.house().index(),"purchase":id.0,
                         "decision":[row.demand.decision.id.0,u64::from(row.demand.decision.revision)],
-                        "slot":row.demand.slot,"type_id":sub.product.type_id.index(),
+                        "slot":row.demand.slot,"goal":format!("{:?}",row.goal()),"type_id":sub.product.type_id.index(),
                         "category":format!("{:?}",sub.product.category),"line":format!("{line:?}"),
                         "producer":producer,"cost":price}));
                     made=true;break; // at most one new purchase per requirement per review

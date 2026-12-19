@@ -483,8 +483,14 @@ impl<K:Copy+Ord> Council<K> {
     /// Explicit L1 portfolio selection can change an exact product. Ordinary
     /// candidate polling must never implicitly renew a previous allowance.
     pub fn reconcile_selected(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
-        mut funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>,
+        funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>,
         selected:Option<Goal>)->Vec<Change>{
+        self.reconcile_batch(now,scope,proposals,funds,completed,usage,&selected.into_iter().collect())
+    }
+    /// Explicit first-step authorizations across independent native lines.
+    pub fn reconcile_batch(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
+        mut funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>,
+        purchases:&BTreeSet<Goal>)->Vec<Change>{
         let previous_scope=self.scope;self.scope=scope;
         let scope_changed=previous_scope!=scope;
         let mut changes=Vec::new();
@@ -530,7 +536,7 @@ impl<K:Copy+Ord> Council<K> {
             let first_grant=existing.is_some_and(|r|r.decision.is_some()&&!r.granted&&allowance.is_some());
             // A genuine new selected exact substitute is a changed L1
             // choice, not an L2 retry or a silent edit of an old allowance.
-            let substitute_changed=selected==Some(g)&&existing.is_some_and(|r|r.granted&&allowance.is_some()
+            let substitute_changed=purchases.contains(&g)&&existing.is_some_and(|r|r.granted&&allowance.is_some()
                 &&!subs.is_empty()&&!subs.iter().any(|s|r.substitutes.iter().any(|old|old.product==s.product)));
             if !same||authority_changed||first_grant||substitute_changed {
                 let old=existing.and_then(|r|r.decision);

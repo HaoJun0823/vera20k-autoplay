@@ -425,3 +425,18 @@ fn ap041_distinct_selected_substitute_requires_revision(){
     assert_ne!(old,new);
     assert!(c.allows_product(2,new,9,1800));assert!(!c.allows_product(2,old,8,2000));
 }
+
+#[test]
+fn ap042_parallel_exact_substitutes_have_independent_revisions(){
+    let mut c=Council::new(32);let s=full();
+    let a=foundation(Capability::Refinery,1,108);
+    let b=foundation(Capability::InfantryFactory,1,90);
+    c.reconcile(1,s,&[proposal(a,0,vec![ready(1,1000)]),proposal(b,0,vec![ready(2,500)])],2000);
+    let old_a=c.demand(1,a.goal).unwrap();let old_b=c.demand(1,b.goal).unwrap();
+    c.reconcile_batch(2,s,&[proposal(a,0,vec![ready(3,1100)]),proposal(b,0,vec![ready(4,550)])],
+        2000,&[],&BTreeMap::new(),&[a.goal,b.goal].into_iter().collect());
+    let new_a=c.demand(2,a.goal).unwrap();let new_b=c.demand(2,b.goal).unwrap();
+    assert_ne!(old_a,new_a);assert_ne!(old_b,new_b);
+    assert!(c.allows_product(2,new_a,3,1100));assert!(c.allows_product(2,new_b,4,550));
+    assert!(!c.allows_product(2,new_a,4,550));assert!(!c.allows_product(2,new_b,3,1100));
+}

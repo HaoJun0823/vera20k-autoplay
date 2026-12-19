@@ -364,23 +364,40 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         let bays:Vec<_>=obs.own_entities().filter(|e|obs.object_type(rules,e.type_id).is_some_and(|t|t.resource_destination)
             &&obs.observed_object_cell(e.entity_id).is_some()).take(16)
             .flat_map(|e|obs.building_perimeter_rows(rules,e.entity_id).as_slice().to_vec()).collect();
-        let returnable=|at:Cell|ty.teleporter||bays.iter().any(|&bay|
-            obs.can_reach(ty.movement_zone,at,bay)&&super::super::safety::safe_leg(&guns,at,bay,false));
-        let target=if cargo>0 && obs.miner_cargo_full(id)==Some(true) && safe(u.cell){
-            Some(u.cell)
+        let return_distance=|at:Cell|bays.iter().filter(|&&bay|
+            (ty.teleporter||obs.can_reach(ty.movement_zone,at,bay))
+                &&super::super::safety::safe_leg(&guns,bay,bay,false))
+            .filter(|&&bay|ty.teleporter||super::super::safety::safe_leg(&guns,at,bay,false))
+            .map(|&bay|if ty.teleporter{0}else{u32::try_from(cell_distance(at,bay)).unwrap_or(u32::MAX)})
+            .min();
+        let target=if cargo>0 && obs.miner_cargo_full(id)==Some(true){
+            (safe(u.cell)&&return_distance(u.cell).is_some()).then_some(u.cell)
         }else{
-            brain.ore_known.range((u.cell.0.saturating_sub(40),0)..=(u.cell.0.saturating_add(40),u16::MAX))
-                .map(|(&at,_)|at).filter(|&at|
-                cell_distance(u.cell,at)<=40&&obs.is_cell_visible(at.0,at.1)
-                &&super::super::ore::at(rules,obs,at)&&safe(at)&&returnable(at))
-                .min_by_key(|&at|{
-                    let nearby=brain.mining.fields.iter().filter(|(actor,field)|
-                        **actor!=id&&cell_distance(**field,at)<=3).count().min(4) as i32;
-                    (cell_distance(u.cell,at).saturating_add(nearby*3),at)
-                })
-                // Newly idle native miner with no known ore: allow its own
-                // scanner to start from a verified safe local return region.
-                .or_else(||(!native&&safe(u.cell)&&returnable(u.cell)).then_some(u.cell))
+            use vera20k_skylyn_core::knowledge::actions::{self,MiningField};
+            let mut candidates:Vec<_>=brain.ore_known.range((u.cell.0.saturating_sub(40),0)..=(u.cell.0.saturating_add(40),u16::MAX))
+                .filter_map(|(&at,&stage)|{
+                    let distance=cell_distance(u.cell,at);
+                    (distance<=40&&obs.is_cell_visible(at.0,at.1)).then_some((distance,at,stage))
+                }).collect();
+            // Bound costly route checks; reserve some of the shortlist for
+            // richer seams rather than sorting solely on nearest distance.
+            candidates.sort_by_key(|&(d,at,stage)|(d.saturating_sub(i32::from(stage.min(15))*2),at));
+            let fields:Vec<_>=candidates.into_iter().take(128).filter_map(|(distance,at,stage)|{
+                if !super::super::ore::at(rules,obs,at)||!safe(at){return None;}
+                let returning=return_distance(at)?;
+                let competitors=brain.mining.fields.iter().filter(|(actor,field)|
+                    **actor!=id&&cell_distance(**field,at)<=3).count().min(8) as u32;
+                Some(MiningField{cell:at,stage,outbound:distance as u32,returning:Some(returning),competitors})
+            }).collect();
+            let chosen=actions::choose_mining(&fields);
+            if let Some(q)=fields.iter().find(|q|Some(q.cell)==chosen){
+                log::info!("auto play: ap042_mining_choice tick={now} house={} actor={id} field={:?} stage={} outbound={} return={:?} crowd={} options={} score={:?}",
+                    obs.house().index(),q.cell,q.stage,q.outbound,q.returning,q.competitors,fields.len(),actions::mining_score(q));
+            }
+            chosen
+                // A fresh idle miner can defer to the native ore scanner
+                // only from a verified local return region.
+                .or_else(||(!native&&safe(u.cell)&&return_distance(u.cell).is_some()).then_some(u.cell))
         };
         let Some(at)=target else{continue;};
         brain.tracked.void(id,TrackedKind::Harvest);

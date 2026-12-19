@@ -7,7 +7,7 @@ use crate::rules::locomotor_type::MovementZone;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::control::knowledge_query::{Provider,Query,QueryBudget,PrerequisiteQuote};
 use crate::sim::control::observation::{EnemyEntity,Observation};
-use crate::sim::production::CanBuild;
+use crate::sim::production::{CanBuild,ProductionCategory};
 use vera20k_skylyn_core::{contracts::{DecisionRef,DemandRef},decision::{self,Area,Asset,AssetKind,Capability as C,Council,Facts,Goal,Need,Product,Proposal,Readiness,Scope},
     knowledge::{economy::{CaptureScenario,MoneyRange,Periodic,project_capture},requirements::{Acquisition,Condition,Recipe,routes},
         time::TickRange,Coverage}};
@@ -35,7 +35,10 @@ pub(super) struct State {
     producers:BTreeMap<(DecisionRef,Provider),u64>,
     maintenance:Option<MaintenanceGrant>,
     task_blocked:BTreeMap<Goal,u64>,
-    selected_purchase:Option<(Goal,Provider)>,
+    selected_purchases:BTreeSet<(Goal,Provider)>,
+    plans:BTreeMap<Goal,portfolio_adapter::Plan>,
+    tail_hold:u64,
+    available_lines:Option<[bool;6]>,
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -50,7 +53,7 @@ impl State {
     /// Purchase selection is separate from the standing duty. Older live
     /// tranches may finish but cannot begin another speculative purchase.
     pub(super) fn purchase_selected(&self,goal:Goal,product:Provider)->bool{
-        self.selected_purchase==Some((goal,product))
+        self.selected_purchases.contains(&(goal,product))
     }
     pub(super) fn approved_producer(&self,demand:DemandRef,product:Provider)->Option<u64>{
         self.producers.get(&(demand.decision,product)).copied()
@@ -442,6 +445,13 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let emergency=signals.core_at_risk;
     let recovery=!signals.field_without_builder&&(brain.director.recovering_income()||objective==Objective::RecoverYard
         ||brain.director.rebuilding_force());
+    if brain.director.l1.council.scope()!=scope {brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;}
+    let lines=[ProductionCategory::Building,ProductionCategory::Defense,ProductionCategory::Infantry,
+        ProductionCategory::Vehicle,ProductionCategory::Aircraft,ProductionCategory::Ship]
+        .map(|line|super::procurement::line_available(&brain.procurement,obs,line));
+    let line_released=now%15==0&&brain.director.l1.available_lines.is_some_and(|old|
+        old.iter().zip(lines).any(|(&was,available)|!was&&available));
+    if now%15==0{brain.director.l1.available_lines=Some(lines);}
     let stamp=(scope,objective,emergency,recovery,brain.census.counts[0],signals.refineries,signals.harvesters);
     // A brief dog sighting or a completed foundation should wake L1 without
     // requiring the next full periodic strategic review. Disappearing
@@ -457,7 +467,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }else{false};
     let asset_satisfied=brain.director.l1.council.records().any(|r|match r.need.goal{
         Goal::Capture(id)|Goal::Contest(id)|Goal::SurveyAsset(id)=>obs.owns_object(id),_=>false});
-    if !new_asset&&!asset_satisfied&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
+    if !new_asset&&!asset_satisfied&&!line_released&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
         .is_some_and(|at|now>=at&&now-at<REVIEW_TICKS){return;}
     brain.director.l1.last=Some(now);brain.director.l1.signal=Some(stamp);
     let complete:Vec<_>=brain.director.l1.council.records().filter_map(|r|{
@@ -729,8 +739,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }
     apply_portfolio(brain,rules,obs,&facts,&assets,signals,&catalog,funds,&chains,&mut proposals);
     let usage=brain.procurement.authorization_usage();
-    let chosen_goal=brain.director.l1.selected_purchase.map(|(goal,_)|goal);
-    let mut changes=brain.director.l1.council.reconcile_selected(now,scope,&proposals,funds,&complete,&usage,chosen_goal);
+    let chosen_goals=brain.director.l1.selected_purchases.iter().map(|&(goal,_)|goal).collect();
+    let mut changes=brain.director.l1.council.reconcile_batch(now,scope,&proposals,funds,&complete,&usage,&chosen_goals);
     let mut requests=std::mem::take(&mut brain.director.l1.reviews);
     let mut priorities:Vec<_>=proposals.iter().collect();
     priorities.sort_by_key(|p|(Reverse(p.need.priority),p.need.goal));
@@ -756,6 +766,15 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     for (goal,request) in requests {
         log::info!("auto play: ap031_l1_review tick={now} goal={goal:?} request={:?} rejected=no_live_objective",request.reason);
     }
+    // Bind selected sequences to the actual resulting L1 revision, after
+    // all review requests have been processed. Never attribute a new order
+    // to a merely selected or historical capability.
+    let bindings:Vec<_>=brain.director.l1.plans.iter().filter(|(_,p)|
+        brain.director.l1.selected_purchases.contains(&p.first))
+        .map(|(&root,p)|(root,brain.director.l1.council.demand(now,p.first.0))).collect();
+    for (root,demand) in bindings{
+        if let Some(p)=brain.director.l1.plans.get_mut(&root){p.demand=demand;}
+    }
     // Approval is tied to the resulting exact revision and allowed product.
     // A changed/cleared route is not itself a new purchase authorization.
     let mut approvals=BTreeMap::new();
@@ -775,7 +794,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     brain.director.l1.producers=approvals;
     // Maintenance cannot consume the unused tail of a selected capital
     // sequence. Emergency maintenance still has its own explicit authority.
-    brain.director.l1.maintenance=if brain.director.l1.selected_purchase.is_some()&&!emergency{None}
+    brain.director.l1.maintenance=if (!brain.director.l1.selected_purchases.is_empty()||brain.director.l1.tail_hold>0)&&!emergency{None}
         else{maintenance_grant(brain,rules,obs,scope,emergency,economy_stable,free)};
     for change in changes {
         let record=brain.director.l1.council.records().find(|r|r.need.goal==change.goal&&r.decision==change.current);
