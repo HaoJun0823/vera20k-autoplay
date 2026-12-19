@@ -49,7 +49,8 @@ pub(super) struct State {
     available_lines:Option<[bool;6]>,
     front:Option<initiative_adapter::Front>,
     exhausted_front:Option<(u64,u64)>,
-    support:Option<super::front_support::Plan>,
+    support:BTreeMap<u64,super::front_support::Plan>,
+    income_guards:BTreeMap<u64,BTreeSet<u64>>,
     support_purchase_window:Option<(u64,u64)>,
 }
 
@@ -81,9 +82,33 @@ impl State {
             .map(|p|(p.window.until,p.preparing()))
     }
     pub(super) fn support_plan(&self,front:u64,now:u64)->Option<&super::front_support::Plan>{
-        self.support.as_ref().filter(|p|p.live(front,now)&&if p.parent==Goal::Attack(front){
-            self.front.as_ref().is_some_and(|f|f.target==front&&f.window.live(now)&&f.window.started==p.started)
-        }else{self.council.demand(now,p.parent).is_some()})
+        self.support.get(&front).filter(|p|p.live(front,now)
+            &&self.council.demand(now,p.parent)==Some(p.parent_demand)
+            &&if p.parent==Goal::Attack(front){
+                self.front.as_ref().is_some_and(|f|f.target==front&&f.window.live(now)&&f.window.started==p.started)
+            }else{true})
+    }
+    pub(super) fn income_stock(&self,site:u64,actor:u64)->bool{
+        self.income_guards.get(&site).is_some_and(|stock|stock.contains(&actor))
+    }
+    pub(super) fn income_reserved(&self,actor:u64)->bool{
+        self.income_guards.values().any(|stock|stock.contains(&actor))
+    }
+    /// Exact cross-patrol handoff permitted by the new joint quote. L2
+    /// still releases the donor lease before allocating and verifies the
+    /// actor is interruptible; this is never general-purpose recall.
+    pub(super) fn support_handoff(&self,from:Goal,to:Goal,actor:u64,now:u64)->bool{
+        let former=match from{
+            Goal::SupportFront(site)=>self.support_plan(site,now).is_some_and(|p|p.stock.contains(&actor)),
+            Goal::ProtectIncome(site)=>self.income_stock(site,actor),
+            _=>return false
+        };
+        let next=match to{
+            Goal::SupportFront(site)=>self.support_plan(site,now).is_some_and(|p|p.stock.contains(&actor)),
+            Goal::ProtectIncome(site)=>self.income_stock(site,actor),
+            _=>false
+        };
+        from!=to&&!former&&next
     }
     pub(super) fn approved_producer(&self,demand:DemandRef,product:Provider)->Option<u64>{
         self.producers.get(&(demand.decision,product)).copied()
@@ -504,7 +529,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         ||brain.director.rebuilding_force());
     if brain.director.l1.council.scope()!=scope {brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.owned_income_sites=None;
         brain.director.l1.front=None;brain.director.l1.exhausted_front=None;
-        brain.director.l1.support=None;brain.director.l1.support_purchase_window=None;}
+        brain.director.l1.support.clear();brain.director.l1.income_guards.clear();brain.director.l1.support_purchase_window=None;}
     let lines=[ProductionCategory::Building,ProductionCategory::Defense,ProductionCategory::Infantry,
         ProductionCategory::Vehicle,ProductionCategory::Aircraft,ProductionCategory::Ship]
         .map(|line|super::procurement::line_available(&brain.procurement,obs,line));
@@ -622,6 +647,11 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         &&(signals.field_without_builder||objective!=Objective::RecoverYard&&!brain.director.rebuilding_force());
     let purchase_allowed=stock_allowed&&harmful==0&&scope.production&&economy_stable&&!recovery&&!signals.field_without_builder
         &&!breach_commitment;
+    let income_guards=if scope.forces&&!emergency{
+        super::economic_control::protection_joint(brain,rules,obs,visible,|goal|
+            brain.director.l1.task_blocked.get(&goal).is_some_and(|&until|now<until))
+    }else{BTreeMap::new()};
+    brain.director.l1.income_guards=income_guards;
     let front=initiative_adapter::review(brain,rules,obs,signals,visible,&catalog,&region_field,
         free,stock_allowed,purchase_allowed);
     let valid_breach=|id:u64|obs.visible_enemy_contains(id)&&obs.is_hostile(id)
@@ -636,18 +666,6 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }else{None};
     brain.director.l1.front=front;
     let offensive=brain.director.l1.front.as_ref().map(|p|p.target);
-    let support_plan=if stock_allowed{
-        support_adapter::review(brain,rules,obs,visible,&catalog,&region_field,free,purchase_allowed)
-            .or_else(||support_adapter::specialist(brain,rules,obs,visible,&region_field,breach))
-    }else{None};
-    if let Some(old)=brain.director.l1.support.as_ref().filter(|old|
-        support_plan.as_ref().is_none_or(|p|p.parent!=old.parent||p.front!=old.front||p.started!=old.started)){
-        log::info!("auto play: ap048_support_release {}",serde_json::json!({
-            "tick":now,"house":obs.house().index(),"front":old.front,"started":old.started,
-            "stock":old.stock,"paid":old.paid,"reason":if offensive==Some(old.front){"NoCurrentSupportQuote"}else{"PrimaryChanged"}
-        }));
-    }
-    brain.director.l1.support=support_plan;
     if brain.director.l1.support_purchase_window.is_some_and(|(id,start)|
         brain.director.l1.front.as_ref().is_none_or(|p|p.target!=id||p.window.started!=start)){
         brain.director.l1.support_purchase_window=None;
@@ -657,20 +675,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let factory=|kind|brain.census.units.iter().any(|u|u.slot==Slot::Building&&obs.owns_object(u.entity_id)
         &&obs.observed_object_cell(u.entity_id).is_some()&&obs.object_type(rules,u.type_id).is_some_and(|t|t.factory_type()==Some(kind)&&!t.naval));
     let blocked_now=|goal|brain.director.l1.task_blocked.get(&goal).is_some_and(|&until|now<until);
-    let committed_protection=if scope.forces&&!emergency{
-        brain.director.l1.council.records().find_map(|r|{
-            let Goal::ProtectIncome(id)=r.need.goal else{return None;};
-            if blocked_now(r.need.goal)||super::economic_control::threats(rules,obs,id,visible).is_empty(){return None;}
-            let demand=brain.director.l1.council.demand(now,r.need.goal)?;
-            brain.procurement.stock_leases().any(|l|l.demand==demand&&obs.owns_object(l.actor)
-                &&!obs.owned_by_hand(l.actor)&&obs.observed_object_cell(l.actor).is_some())
-                .then_some((id,r.need.threshold))
-        })
-    }else{None};
-    let protect=if scope.forces&&!emergency&&committed_protection.is_none(){
-        super::economic_control::protection(brain,rules,obs,visible,blocked_now)
-    }else{None};
-    let protect_income=committed_protection.or_else(||protect.map(|p|(p.site,p.count())));
+    let protect_income=brain.director.l1.income_guards.iter().next()
+        .map(|(&site,stock)|(site,count(stock.len())));
     let raid=if scope.forces&&!emergency{
         super::economic_control::pressure(brain,rules,obs,visible,free,
             scope.production&&economy_stable&&!recovery,false,blocked_now)
@@ -795,10 +801,30 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         goals=decision::choose(facts,&assets);
     }
 
-    if let Some(p)=brain.director.l1.support.as_ref().filter(|p|
-        goals.iter().any(|n|n.goal==p.parent)){
+    // The portable base chooser retains the original single-site contract.
+    // Add every other exact joint protection obligation, no new purchases.
+    for (&site,stock) in &brain.director.l1.income_guards{
+        if !goals.iter().any(|n|n.goal==Goal::ProtectIncome(site)){
+            goals.push(decision::protect_income_need(site,count(stock.len())));
+        }
+    }
+    let income_reserved=brain.director.l1.income_guards.values()
+        .flat_map(|s|s.iter().copied()).collect::<BTreeSet<_>>();
+    let supports=if stock_allowed{
+        support_adapter::review_all(brain,rules,obs,visible,&catalog,&region_field,free,
+            purchase_allowed,&goals,&assets,&income_reserved)
+    }else{BTreeMap::new()};
+    for old in brain.director.l1.support.values().filter(|old|
+        supports.get(&old.front).is_none_or(|p|p.parent_demand!=old.parent_demand||p.started!=old.started)){
+        log::info!("auto play: ap048_support_release {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"front":old.front,"started":old.started,
+            "stock":old.stock,"paid":old.paid,"reason":if goals.iter().any(|n|n.goal==old.parent){"NoCurrentSupportQuote"}else{"PrimaryChanged"}
+        }));
+    }
+    brain.director.l1.support=supports;
+    for p in brain.director.l1.support.values(){
         goals.push(support_adapter::need(p,p.product.is_some()&&!p.paid));
-    }else{brain.director.l1.support=None;}
+    }
     let front_review=brain.director.l1.front.as_ref().map(|p|serde_json::json!({
         "target":p.target,"phase":format!("{:?}",p.phase),"required":p.required,
         "physical":p.stock.len(),"actors":p.stock,"paid":p.paid,
@@ -886,7 +912,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             }
             Proposal{need,stock_hint:count(raid_stock),products}
         }else if let Goal::ProtectIncome(site)=need.goal{
-            Proposal{need,stock_hint:protect.filter(|p|p.site==site).map_or(0,|p|p.available),products:Vec::new()}
+            Proposal{need,stock_hint:brain.director.l1.income_guards.get(&site).map_or(0,|s|count(s.len())),products:Vec::new()}
         }else if let Goal::Contest(site)=need.goal{
             Proposal{need,stock_hint:assets.iter().find(|a|a.target==site).map_or(0,|a|a.control_stock),products:Vec::new()}
         }else{
@@ -940,7 +966,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     // Mark a selected support authorization even before a native receipt.
     // No second purchase tranche in this exact primary window; a rejected
     // ticket is a research result, not permission to spam another.
-    if let Some(p)=brain.director.l1.support.as_mut(){
+    for p in brain.director.l1.support.values_mut(){
         if let Some(product)=p.product.filter(|_|!p.paid){
             if brain.director.l1.selected_purchases.contains(&(Goal::SupportFront(p.front),product.key)){
                 brain.director.l1.support_purchase_window=Some((p.front,p.started));
@@ -959,7 +985,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         }
     }
     proposals.retain(|p|p.need.threshold>0);
-    if brain.director.l1.support.as_ref().is_some_and(|p|p.required==0){brain.director.l1.support=None;}
+    brain.director.l1.support.retain(|_,p|p.required>0);
     let usage=brain.procurement.authorization_usage();
     let chosen_goals=brain.director.l1.selected_purchases.iter().map(|&(goal,_)|goal).collect();
     let mut changes=brain.director.l1.council.reconcile_batch(now,scope,&proposals,funds,&complete,&usage,&chosen_goals);

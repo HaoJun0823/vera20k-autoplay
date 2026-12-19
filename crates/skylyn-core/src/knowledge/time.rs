@@ -58,3 +58,15 @@ pub fn hold_window(horizon: Tick, arrival: TickRange, hold: TickRange) -> TickRa
         latest: horizon.saturating_sub(arrival.earliest).min(hold.latest),
     }
 }
+
+/// Lower/upper CONDITIONAL straight-leg quote in host native distance units.
+/// A zone connection is not a path ETA. Unknown or immobile stock cannot
+/// create a positive remote arrival quote. Ready local fire is zero travel.
+pub fn conditional_leg(near:u64,far:u64,speed:u64)->Option<TickRange>{
+    if far==0{return Some(TickRange::exact(0));}
+    if near>far||speed==0{return None;}
+    let lower=travel_lower_bound(near,speed)?;
+    let nominal=travel_lower_bound(far,speed)?;
+    let upper=nominal.saturating_mul(3).div_ceil(2).saturating_add(12);
+    TickRange::new(lower,upper)
+}

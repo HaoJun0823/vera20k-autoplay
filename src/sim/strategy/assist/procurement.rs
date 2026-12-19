@@ -386,8 +386,11 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
             // actor is held recovery supply, not available stock. L3 must
             // report its outcome before L2 buys a replacement.
             let support_removed=rows.iter().find(|r|r.demand==lease.demand).is_some_and(|r|
-                if let Goal::SupportFront(front)=r.goal(){
-                    brain.director.l1.support_plan(front,now).is_none_or(|p|
+                if let Goal::ProtectIncome(site)=r.goal(){
+                    !brain.director.l1.income_stock(site,lease.actor)
+                }else if let Goal::SupportFront(front)=r.goal(){
+                    brain.director.l1.income_reserved(lease.actor)
+                    ||brain.director.l1.support_plan(front,now).is_none_or(|p|
                         !p.stock.contains(&lease.actor)&&!p.product.is_some_and(|prod|
                             state.arrivals.get(&lease.actor).is_some_and(|a|a.key==r.key()&&a.product==prod.key)))
                 }else{false});
@@ -460,7 +463,8 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
             if let Some(old)=state.ledger.book().stock_lease(actor){
                 if old.demand==row.demand{continue;}
                 let Some(donor)=rows.iter().find(|r|r.demand==old.demand)else{continue;};
-                if !vera20k_skylyn_core::decision::recall_allowed(donor.record.need,row.record.need)
+                if !(vera20k_skylyn_core::decision::recall_allowed(donor.record.need,row.record.need)
+                    ||brain.director.l1.support_handoff(donor.goal(),row.goal(),actor,now))
                     ||!brain.census.unit(actor).is_some_and(|u|u.controllable()&&!u.in_service()
                         &&!brain.census.factory_handoffs.contains_key(&actor)
                         &&brain.tracked.tasks.get(actor).is_none()

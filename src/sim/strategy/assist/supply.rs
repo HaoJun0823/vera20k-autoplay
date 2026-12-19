@@ -113,6 +113,9 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     if !obs.owns_object(u.entity_id)||obs.observed_object_cell(u.entity_id).is_none()
         ||obs.health(u.entity_id).is_none_or(|hp|hp<=0){return false;}
     let Some(ty)=obs.object_type(rules,u.type_id)else{return false;};
+    if brain.director.l1.income_reserved(u.entity_id)&&!matches!(need.goal,Goal::ProtectIncome(_)|Goal::Defense|Goal::AirDefense){
+        return false;
+    }
     if let Area::Support{step,..}|Area::Infrastructure{step,..}=need.key.area{
         return u.slot==Slot::Building&&provider_step(Provider{category:ty.category,type_id:u.type_id})==step;
     }
@@ -123,7 +126,7 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
             .is_some_and(|e|super::economic_control::contest_actor(brain,rules,obs,u,id,e));
     }
     if let Goal::ProtectIncome(id)=need.goal{
-        if !u.controllable()||!super::mandates::fits(rules,ty,u.traits,C::Screen)
+        if !brain.director.l1.income_stock(id,u.entity_id)||!u.controllable()||!super::mandates::fits(rules,ty,u.traits,C::Screen)
             ||obs.observed_object_cell(id).is_none_or(|at|cell_distance(u.cell,at)>24){return false;}
         let opponents=super::economic_control::threats(rules,obs,id,visible);
         return obs.forces_enabled()&&super::economic_control::guard_actor(brain,rules,obs,u,id,&opponents,visible);
@@ -168,10 +171,11 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     if u.health_permille<400{return false;}
     if task==Some(false)||brain.joint_ops.reserves(u.entity_id){return false;}
     let assigned=brain.tasking.matches(u.entity_id,need.goal);
-    let recallable=brain.tasking.goal(u.entity_id).and_then(|goal|
-        brain.director.l1.council().records().find(|r|r.need.goal==goal))
-        .is_some_and(|donor|vera20k_skylyn_core::decision::recall_allowed(donor.need,need)
-            &&!u.in_service()&&obs.attack_target(u.entity_id).is_none()&&task.is_none());
+    let recallable=brain.tasking.goal(u.entity_id).is_some_and(|goal|
+        (brain.director.l1.support_handoff(goal,need.goal,u.entity_id,obs.tick())
+            ||brain.director.l1.council().records().find(|r|r.need.goal==goal)
+                .is_some_and(|donor|vera20k_skylyn_core::decision::recall_allowed(donor.need,need)))
+        &&!u.in_service()&&obs.attack_target(u.entity_id).is_none()&&task.is_none());
     let native_mining=need.goal==Goal::Foundation(C::Harvester)
         &&matches!(u.mission.known(),Some(crate::sim::mission::MissionType::Harvest
             |crate::sim::mission::MissionType::Unload));

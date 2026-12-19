@@ -1,5 +1,6 @@
-//! AP048 L1 selection: support is its own bounded, exact demand. It does not
-//! raise the primary attack threshold or promise suppression of enemy guns.
+//! AP050 L1 joint protection adapter. Quote every selected, actually leased
+//! parent first, then compete for physical stock in the portable selector.
+//! No reservation, order, fictional damage or speculative capture purchase.
 use super::*;
 use super::super::{front_support as host,regional_advantage::{self,Field}};
 use vera20k_skylyn_core::{demand::Purpose,knowledge::support::{self,MAX_GUARDS}};
@@ -16,79 +17,23 @@ fn available(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&super::su
     !primary.contains(&u.entity_id)&&regional_advantage::usable(brain,obs,u)&&u.health_permille>=650
         &&brain.tracked.tasks.get(u.entity_id).is_none()&&!brain.joint_ops.reserves(u.entity_id)
         &&brain.tasking.goal(u.entity_id).is_none_or(|g|g==Goal::SupportFront(front)
-            ||matches!(g,Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Rebuild)
+            ||matches!(g,Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Rebuild|Goal::SupportFront(_)|Goal::ProtectIncome(_))
                 &&obs.attack_target(u.entity_id).is_none())
         &&(obs.attack_target(u.entity_id).is_none()||brain.tasking.matches(u.entity_id,Goal::SupportFront(front)))
         &&obs.object_type(rules,u.type_id).is_some_and(|t|fits(rules,t,u.traits,C::CombatSupport))
 }
 
-pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity],
-    catalog:&[Catalog<'_>],field:&Field,free:i32,buy_allowed:bool)->Option<host::Plan>{
-    let now=obs.tick();let front=brain.director.l1.front.as_ref()?;
-    // A preparation quote prices the *whole* line gap. Do not quietly
-    // consume that capital on a second purchase or count projected allies.
-    if front.preparing()||!front.window.live(now)||!obs.visible_enemy_contains(front.target)
-        ||brain.director.l1.task_blocked.get(&Goal::SupportFront(front.target)).is_some_and(|&until|now<until){return None;}
-    let mut primary=front.stock.clone();
-    let parent=brain.director.l1.council.demand(now,Goal::Attack(front.target));
-    if let Some(d)=parent{
-        primary.extend(brain.procurement.stock_leases().filter(|l|l.demand==d).map(|l|l.actor));
-    }
-    let a=host::anchor(brain,rules,obs,&primary,front.target)?;
-    if a.members.len()<2&&front.required>1{return None;}
-    let opponents=host::opponents(brain,rules,obs,&a,front.target,visible);
-    if opponents.is_empty(){return None;}
-    let threats:Vec<_>=opponents.iter().map(|e|e.quote).collect();
-    let old=brain.director.l1.support.as_ref().filter(|p|
-        p.parent==Goal::Attack(front.target)&&p.front==front.target&&p.started==front.window.started&&p.live(front.target,now));
-    let same_window=brain.director.l1.support_purchase_window==Some((front.target,front.window.started));
-    let demand=brain.director.l1.council.demand(now,Goal::SupportFront(front.target));
-    let arrived=old.and_then(|p|p.product).zip(demand).map_or_else(BTreeSet::new,|(prod,d)|
-        brain.procurement.arrivals_for(d,prod.key,front.window.started,obs));
-    let pending=old.and_then(|p|p.product).filter(|prod|
-        demand.is_some_and(|d|brain.procurement.purchase_progress(d,prod.key,front.window.started,obs).0)
-        ||arrived.iter().any(|&id|brain.census.factory_handoffs.contains_key(&id)
-            ||brain.census.unit(id).is_none_or(|u|!u.controllable()||u.in_service())));
-    let mut units:Vec<_>=brain.census.units.iter().filter(|u|
-        available(brain,rules,obs,u,front.target,&primary)&&cell_distance(u.cell,a.cell)<=24).collect();
-    units.sort_by_key(|u|(!old.is_some_and(|p|p.stock.contains(&u.entity_id)),
-        cell_distance(u.cell,a.cell),u.entity_id));units.truncate(32);
-    let mut rows=Vec::new();
-    for u in units{for &e in &opponents{
-        if let Some((c,_))=host::candidate(brain,rules,obs,u,&a,e,field,visible){rows.push(c);}
-    }}
-    let coverage=support::select(&threats,&rows,&primary,MAX_GUARDS-usize::from(pending.is_some()));
-    let mut stock:BTreeSet<_>=coverage.assigned.iter().map(|r|r.actor).collect();
-    // Keep an exact already delivered or previously leased guard which
-    // must travel to its ally. This is inventory only, never projected
-    // coverage of the threat while it is walking.
-    let mut transit=BTreeSet::new();
-    let mut joining:Vec<_>=arrived.iter().copied().chain(old.into_iter()
-        .flat_map(|p|p.stock.iter().copied()).filter(|&id|demand.is_some_and(|d|
-            brain.procurement.stock_owner(id)==Some(d)))).collect();
-    joining.sort_by_key(|id|(!arrived.contains(id),*id));joining.dedup();
-    for id in joining{
-        if stock.len()+usize::from(pending.is_some())>=MAX_GUARDS{break;}
-        if stock.contains(&id){continue;}
-        let Some(u)=brain.census.unit(id)else{continue;};
-        if !available(brain,rules,obs,u,front.target,&primary)
-            ||cell_distance(u.cell,a.cell)<=host::FOLLOW_RADIUS
-            ||cell_distance(u.cell,a.cell).max(0) as u64*24>=front.window.remaining(now)
-            ||!obs.object_type(rules,u.type_id).is_some_and(|ty|host::route(obs,ty,u.cell,a.cell))
-            ||!opponents.iter().any(|e|coverage.residual.get(&e.quote.target).copied().unwrap_or(0)>0
-                &&host::direct(rules,obs,u,e.contact).is_some()){continue;}
-        stock.insert(id);transit.insert(id);
-    }
-    let mut plan=host::Plan{parent:Goal::Attack(front.target),front:front.target,started:front.window.started,until:front.window.until,
-        duration:old.map_or_else(||front.window.remaining(now).max(1),|p|p.duration),
-        primary,anchor:a,threats:threats.iter().map(|t|t.target).collect(),required:count(stock.len())+u32::from(pending.is_some()),stock,
-        product:pending,
-        paid:pending.is_some(),arrival:None,utility:0,purchase_target:old.and_then(|p|p.purchase_target).filter(|_|pending.is_some())};
-    if pending.is_none()&&buy_allowed&&!same_window&&plan.stock.len()<MAX_GUARDS
-        &&parent.is_some()&&free>0{
-        // One observed threat, one spare product, at most one selected
-        // acquisition per primary window. The common portfolio must still
-        // select it. No prerequisite chain or alternate factory speculation.
+struct Draft{
+    plan:host::Plan,
+    opponents:Vec<host::Opponent>,
+    rows:Vec<support::Candidate>,
+    scouts:Vec<u64>,
+    joining:Vec<u64>,
+    residual:BTreeMap<u64,u64>,
+}
+fn purchase(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,catalog:&[Catalog<'_>],
+    field:&Field,free:i32,plan:&mut host::Plan,opponents:&[host::Opponent],residual:&BTreeMap<u64,u64>){
+    let now=obs.tick();
         let mut query=Query::new(obs,rules,QueryBudget::new(320));
         let mut types:Vec<_>=catalog.iter().copied().filter(|r|
             !r.traits.scout&&fits(rules,r.ty,r.traits,C::CombatSupport)&&obs.can_build(rules,r.ty,true)==CanBuild::Yes
@@ -105,9 +50,9 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visi
         }
         let mut best=None;
         for r in shortlist{
-            let Some(producer)=obs.current_producer(rules,r.ty)else{continue;};
-            if !obs.owns_object(producer)||obs.owned_by_hand(producer){continue;}
-            let mut exits=super::super::orders::building_perimeter(rules,obs,producer);
+            let mut exits:Vec<_>=obs.eligible_producers(rules,r.ty).into_iter().take(8)
+                .filter(|&producer|obs.owns_object(producer)&&!obs.owned_by_hand(producer))
+                .flat_map(|producer|super::super::orders::building_perimeter(rules,obs,producer)).collect();
             exits.retain(|&at|obs.is_cell_visible(at.0,at.1)&&obs.is_ground_walkable(at.0,at.1)
                 &&host::route(obs,r.ty,at,plan.anchor.cell));
             exits.sort_by_key(|&at|(cell_distance(at,plan.anchor.cell),at));
@@ -116,8 +61,8 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visi
             let mut product=read_product(r.key,0,&q);
             if product.readiness!=Readiness::Ready||product.price>free as u64{continue;}
             let Some(ticks)=product.base_ticks else{continue;};
-            for &e in &opponents{
-                let left=coverage.residual.get(&e.quote.target).copied().unwrap_or(0);
+            for &e in opponents{
+                let left=residual.get(&e.quote.target).copied().unwrap_or(0);
                 if left<e.quote.hp.div_ceil(3){continue;}
                 let Some(mut fire)=query.prospective_fire_for(r.key,e.quote.target).value else{continue;};
                 if fire.unknown||fire.per90==0{
@@ -127,9 +72,9 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visi
                 let Some((loss,travel))=exits.iter().take(2).filter_map(|&at|
                     host::projected(rules,obs,r.ty,at,&plan.anchor,e,f,field)).min()else{continue;};
                 let arrival=(ticks.saturating_mul(3)/2).saturating_add(travel).saturating_add(30);
-                if arrival>900{continue;}
+                if arrival>900||e.deadline.is_some_and(|t|arrival.saturating_add(support::WINDOW)>t){continue;}
                 let Some(score)=support::purchase(e.quote,left,f.output90_milli,loss,product.price,
-                    arrival,front.window.remaining(now))else{continue;};
+                    arrival,plan.until.saturating_sub(now))else{continue;};
                 if score==0{continue;}
                 product.suitability=score;
                 let key=(score,Reverse(product.price),Reverse(arrival),Reverse(r.key));
@@ -141,91 +86,210 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visi
         if let Some((_,p,arrival,utility,target))=best{
             plan.required+=1;plan.product=Some(p);plan.arrival=Some(arrival);plan.utility=utility;plan.purchase_target=Some(target);
         }
-    }
-    if plan.required==0{return None;}
-    log::info!("auto play: ap048_support_review {}",serde_json::json!({
-        "tick":now,"house":obs.house().index(),"front":plan.front,"started":plan.started,
-        "until":plan.until,"anchor":plan.anchor.cell,"protected":plan.anchor.members,
-        "primary":plan.primary,"required":plan.required,"stock":plan.stock,"transit":transit,"paid":plan.paid,
-        "threats":threats.iter().map(|t|serde_json::json!({"target":t.target,"hp":t.hp,
-            "exposed":t.exposed,"responding90":t.responding90,
-            "residual":coverage.residual.get(&t.target)})).collect::<Vec<_>>(),
-        "choices":coverage.assigned.iter().map(|r|serde_json::json!({"actor":r.actor,
-            "target":r.target,"pressure":r.pressure,"score":r.score})).collect::<Vec<_>>(),
-        "product":plan.product.map(|p|p.key.type_id.index()),"price":plan.product.map(|p|p.price),"arrival":plan.arrival,
-        "utility":plan.utility,"purchase_target":plan.purchase_target,"purchase":plan.product.is_some()&&!plan.paid
-    }));
-    Some(plan)
 }
 
-/// Stock-only support for a live exact engineer or siege duty. This never
-/// buys a second army; no support is published before the parent has stock.
-pub(super) fn specialist(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
-    visible:&[EnemyEntity],field:&Field,breach:Option<u64>)->Option<host::Plan>{
+/// Prepare exact parent evidence only after current L1 base goals are known.
+/// The parent demand is the live revision which actually owns the anchor.
+pub(super) fn review_all(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity],
+    catalog:&[Catalog<'_>],field:&Field,free:i32,buy_allowed:bool,goals:&[Need],assets:&[Asset],
+    income_reserved:&BTreeSet<u64>)->BTreeMap<u64,host::Plan>{
     let now=obs.tick();
-    // Positive economic captures first. A nearby idle/observing scout may
-    // be explicitly recalled for a real capture threat, not a crate job.
-    let mut parents:Vec<_>=brain.director.l1.council.records().filter_map(|r|{
-        let (site,priority)=match r.need.goal{
+    let council=brain.director.l1.council();
+    let mut drafts=Vec::new();
+    // Do not borrow actual members of any selected primary, nor a newly
+    // modeled attack actor or an exact planned income guard.
+    let mut reserved=income_reserved.clone();
+    if let Some(f)=brain.director.l1.front.as_ref(){reserved.extend(f.stock.iter().copied());}
+    let primary_demands:BTreeSet<_>=council.records().filter(|r|
+        !matches!(r.need.goal,Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Rebuild
+            |Goal::Survey|Goal::SupportFront(_)))
+        .filter_map(|r|council.demand(now,r.need.goal)).collect();
+    reserved.extend(brain.procurement.stock_leases().filter(|l|primary_demands.contains(&l.demand)
+        &&!matches!(brain.tasking.goal(l.actor),Some(Goal::ProtectIncome(_)))
+        ||income_reserved.contains(&l.actor)).map(|l|l.actor));
+    for need in goals.iter().filter(|n|matches!(n.goal,Goal::Breach(_))){
+        let mut stock:Vec<_>=brain.census.units.iter().filter(|u|
+            super::super::supply::stock_qualified(brain,rules,obs,*need,u,visible)).collect();
+        let Goal::Breach(target)=need.goal else{continue;};
+        stock.sort_by_key(|u|(!super::super::siege_work::ready(rules,obs,u,target,visible),
+            super::super::siege_work::post(rules,obs,u,target,visible,None)
+                .map_or(i32::MAX,|at|cell_distance(u.cell,at)),Reverse(u.health_permille),u.entity_id));
+        reserved.extend(stock.into_iter().take(need.threshold as usize).map(|u|u.entity_id));
+    }
+    let mut parents:Vec<_>=goals.iter().filter_map(|n|{
+        let site=match n.goal{
+            Goal::Attack(site)=>site,
+            Goal::Breach(site)=>site,
             Goal::Capture(site) if !obs.owns_object(site)&&obs.observed_object_cell(site).is_some()
                 &&obs.entity_type(rules,site).is_some_and(|t|t.produce_cash_amount>0||t.produce_cash_startup>0
-                    ||super::super::asset_ops::immediate_public(rules,t))=>(site,2),
-            Goal::Breach(site) if breach==Some(site)=>(site,1),
-            _=>return None,
+                    ||super::super::asset_ops::immediate_public(rules,t))=>site,
+            _=>return None
         };
-        let d=brain.director.l1.council.demand(now,r.need.goal)?;
-        let until=r.deadline.unwrap_or(now.saturating_add(360));
-        let started=until.saturating_sub(r.need.window.unwrap_or(360));
-        (now<until).then_some((Reverse(priority),site,r.need.goal,d,started,until))
+        let parent=council.demand(now,n.goal)?;
+        let record=council.records().find(|r|r.need.goal==n.goal)?;
+        let (started,until)=if let Goal::Attack(_)=n.goal{
+            let f=brain.director.l1.front.as_ref().filter(|f|f.target==site&&!f.preparing()&&f.window.live(now))?;
+            (f.window.started,f.window.until)
+        }else{
+            let until=record.deadline?;
+            (until.saturating_sub(record.need.window.unwrap_or(360)),until)
+        };
+        if now>=until||brain.director.l1.task_blocked.get(&Goal::SupportFront(site)).is_some_and(|&t|now<t){return None;}
+        Some((Reverse(n.priority),site,n.goal,parent,started,until))
     }).collect();
+    // Parent order bounds work, not allocation priority.
     parents.sort_by_key(|p|(p.0,p.1));
-    for (_,site,parent,d,started,until) in parents{
-        if brain.director.l1.task_blocked.get(&Goal::SupportFront(site)).is_some_and(|&t|now<t){continue;}
-        let primary:BTreeSet<_>=brain.procurement.stock_leases().filter(|l|l.demand==d).map(|l|l.actor).collect();
+    let mut sites=BTreeSet::new();
+    for (_,site,parent,parent_demand,started,until) in parents.into_iter().take(support::MAX_DUTIES){
+        if !sites.insert(site){continue;}
+        let primary:BTreeSet<_>=brain.procurement.stock_leases().filter(|l|l.demand==parent_demand).map(|l|l.actor).collect();
+        if primary.is_empty(){continue;}
         let Some(a)=host::anchor_for(brain,rules,obs,&primary,parent,site)else{continue;};
+        if matches!(parent,Goal::Attack(_))&&a.members.len()<2
+            &&brain.director.l1.front.as_ref().is_some_and(|f|f.required>1){continue;}
         let opponents=host::opponents(brain,rules,obs,&a,site,visible);
         if opponents.is_empty(){continue;}
-        let threats:Vec<_>=opponents.iter().map(|e|e.quote).collect();
-        let mut units:Vec<_>=brain.census.units.iter().filter(|u|
-            cell_distance(u.cell,a.cell)<=18&&(available(brain,rules,obs,u,site,&primary)
+        let stake=if matches!(parent,Goal::Capture(_)){
+            assets.iter().find(|a|a.target==site).map_or(0,|a|{
+                let own=a.own_net.map_or(0,|v|v.low().max(0) as u64);
+                let denial=a.denial.map_or(0,|v|v.low().max(0) as u64);
+                own.saturating_add(denial)
+            })
+        }else{0};
+        let old=brain.director.l1.support.get(&site).filter(|p|p.parent==parent
+            &&p.parent_demand==parent_demand&&p.started==started&&p.live(site,now));
+        let demand=council.demand(now,Goal::SupportFront(site));
+        let arrived=old.and_then(|p|p.product).zip(demand).map_or_else(BTreeSet::new,|(prod,d)|
+            brain.procurement.arrivals_for(d,prod.key,started,obs));
+        let pending=old.and_then(|p|p.product).filter(|prod|
+            demand.is_some_and(|d|brain.procurement.purchase_progress(d,prod.key,started,obs).0)
+            ||arrived.iter().any(|&id|brain.census.factory_handoffs.contains_key(&id)
+                ||brain.census.unit(id).is_none_or(|u|!u.controllable()||u.in_service())));
+        let mut joining:Vec<_>=arrived.iter().copied().chain(old.into_iter()
+            .flat_map(|p|p.stock.iter().copied()).filter(|&id|demand.is_some_and(|d|
+                brain.procurement.stock_owner(id)==Some(d)))).collect();
+        joining.sort_by_key(|id|(!arrived.contains(id),*id));joining.dedup();
+        let mut units:Vec<_>=brain.census.units.iter().filter(|u|!reserved.contains(&u.entity_id)
+            &&cell_distance(u.cell,a.cell)<=24&&(available(brain,rules,obs,u,site,&primary)
                 ||matches!(parent,Goal::Capture(_))&&u.traits.scout
                     &&cell_distance(u.cell,a.cell)<=host::FOLLOW_RADIUS+2
                     &&brain.tasking.goal(u.entity_id)==Some(Goal::Survey)
                     &&regional_advantage::usable(brain,obs,u)&&u.health_permille>=700
                     &&brain.tracked.tasks.get(u.entity_id).is_none()
-                    &&!brain.joint_ops.reserves(u.entity_id)&&obs.attack_target(u.entity_id).is_none()
-                    &&!primary.contains(&u.entity_id))).collect();
-        units.sort_by_key(|u|(cell_distance(u.cell,a.cell),u.entity_id));units.truncate(32);
-        let mut rows=Vec::new();
-        for u in &units{
+                    &&!brain.joint_ops.reserves(u.entity_id)&&obs.attack_target(u.entity_id).is_none())).collect();
+        units.sort_by_key(|u|(!old.is_some_and(|p|p.stock.contains(&u.entity_id)),
+            cell_distance(u.cell,a.cell),u.entity_id));units.truncate(32);
+        let mut rows=Vec::new();let mut scouts=Vec::new();
+        for u in units{
             for &e in &opponents{
                 if let Some((c,_))=host::candidate(brain,rules,obs,u,&a,e,field,visible){rows.push(c);}
             }
-        }
-        let coverage=support::select(&threats,&rows,&primary,MAX_GUARDS);
-        let mut stock:BTreeSet<_>=coverage.assigned.iter().map(|r|r.actor).collect();
-        // One witnessed native anti-infantry response if ordinary direct
-        // coverage did not answer it. A dog can follow, but no remote Attack
-        // and no guessed rate for limbo/parasite weapons.
-        if matches!(parent,Goal::Capture(_))&&stock.len()<MAX_GUARDS{
-            if let Some(u)=units.into_iter().filter(|u|!stock.contains(&u.entity_id)&&u.traits.scout
+            if matches!(parent,Goal::Capture(_))&&u.traits.scout
                 &&cell_distance(u.cell,a.cell)<=host::FOLLOW_RADIUS+2
-                &&super::super::safety::safe_attack_leg(rules,obs,u,u.cell,visible))
-                .find(|u|opponents.iter().any(|e|coverage.residual.get(&e.quote.target).copied().unwrap_or(0)>0
-                    &&host::scout_escort(rules,obs,u,e.contact))){
-                stock.insert(u.entity_id);
+                &&super::super::safety::safe_attack_leg(rules,obs,u,u.cell,visible)
+                &&opponents.iter().any(|e|host::scout_escort(rules,obs,u,e.contact)){
+                scouts.push(u.entity_id);
             }
         }
-        if stock.is_empty(){continue;}
-        let duration=brain.director.l1.support.as_ref().filter(|p|p.parent==parent&&p.started==started)
-            .map_or(until.saturating_sub(now).max(1),|p|p.duration);
-        log::info!("auto play: ap049_specialist_support {}",serde_json::json!({
-            "tick":now,"house":obs.house().index(),"parent":format!("{parent:?}"),
-            "front":site,"primary":primary,"protected":a.members,"stock":stock,"threats":threats.iter().map(|t|t.target).collect::<Vec<_>>(),
-            "purchase":false,"until":until}));
-        return Some(host::Plan{parent,front:site,started,until,duration,primary,anchor:a,
-            threats:threats.iter().map(|t|t.target).collect(),required:count(stock.len()),stock,
-            product:None,paid:false,arrival:None,utility:0,purchase_target:None});
+        let plan=host::Plan{parent,parent_demand,stake,front:site,started,until,
+            duration:old.map_or(until.saturating_sub(now).max(1),|p|p.duration),
+            primary,anchor:a,threats:opponents.iter().map(|t|t.quote.target).collect(),required:0,
+            stock:BTreeSet::new(),product:pending,paid:pending.is_some(),arrival:None,utility:0,
+            purchase_target:old.and_then(|p|p.purchase_target).filter(|_|pending.is_some())};
+        drafts.push(Draft{plan,opponents,rows,scouts,joining,residual:BTreeMap::new()});
     }
-    None
+    let mut duties=Vec::new();let mut threats=Vec::new();let mut offers=Vec::new();
+    for d in &drafts{
+        let p=&d.plan;
+        duties.push(support::Duty{site:p.front,remaining:p.until.saturating_sub(now),
+            seats:MAX_GUARDS-usize::from(p.paid),stake:p.stake});
+        for e in &d.opponents{
+            threats.push(support::LocalThreat{site:p.front,threat:e.quote,horizon:e.deadline.unwrap_or(support::WINDOW)});
+        }
+        for &c in &d.rows{
+            offers.push(support::Offer{site:p.front,candidate:c,
+                incumbent:brain.director.l1.support.get(&p.front).is_some_and(|old|old.parent_demand==p.parent_demand&&old.stock.contains(&c.actor))});
+        }
+    }
+    let paid=drafts.iter().filter(|d|d.plan.paid).count();
+    let cap=support::MAX_JOINT_GUARDS.saturating_sub(paid);
+    let coverage=support::select_joint(&duties,&threats,&offers,&reserved,cap);
+    let mut used=reserved.clone();
+    for choice in &coverage.assigned{
+        if let Some(d)=drafts.iter_mut().find(|d|d.plan.front==choice.site){
+            d.plan.stock.insert(choice.choice.actor);used.insert(choice.choice.actor);
+        }
+    }
+    let mut allocated=coverage.assigned.len();
+    // Non-DPS scout work is an independent local ability quote, never an
+    // extra contribution to direct pressure. Consider the most valuable
+    // remaining capture first, and never duplicate the same hostile response.
+    drafts.sort_by_key(|d|(Reverse(d.plan.stake),d.plan.front));
+    let mut special_contacts=BTreeSet::new();
+    for d in &mut drafts{
+        let p=&mut d.plan;
+        d.residual=d.opponents.iter().map(|e|(e.quote.target,
+            coverage.residual.get(&e.quote.target).copied().unwrap_or(0).min(
+                coverage.local_residual.get(&(p.front,e.quote.target)).copied().unwrap_or(0)))).collect();
+        if allocated<cap&&p.stock.len()+usize::from(p.paid)<MAX_GUARDS{
+            if let Some((id,target))=d.scouts.iter().filter(|id|!used.contains(*id)).find_map(|&id|{
+                let u=brain.census.unit(id)?;
+                d.opponents.iter().filter(|e|!special_contacts.contains(&e.quote.target)
+                    &&d.residual.get(&e.quote.target).copied().unwrap_or(0)>0
+                    &&host::scout_escort(rules,obs,u,e.contact)).find_map(|e|{
+                        // A dog may close only a safe tethered leg; require
+                        // a plausible arrival before current exposure ends.
+                        let ty=obs.object_type(rules,u.type_id)?;
+                        let local=obs.engage(rules,id,e.quote.target)==crate::sim::control::observation::Engage::Ready;
+                        let travel=if local{0}else{super::super::action_tools::travel_time(ty,u.cell,p.anchor.cell)?.latest()};
+                        (travel<e.deadline.unwrap_or(support::WINDOW).min(p.until.saturating_sub(now)))
+                            .then_some((id,e.quote.target))
+                    })
+            }){
+                p.stock.insert(id);used.insert(id);special_contacts.insert(target);allocated+=1;
+            }
+        }
+        // Existing paid/delivered or leased transit stock has a place only
+        // for a still-uncovered compatible threat. Walking is not pressure.
+        for &id in &d.joining{
+            if allocated>=cap||p.stock.len()+usize::from(p.paid)>=MAX_GUARDS{break;}
+            if used.contains(&id){continue;}
+            let Some(u)=brain.census.unit(id)else{continue;};
+            let Some(ty)=obs.object_type(rules,u.type_id)else{continue;};
+            let Some(eta)=super::super::action_tools::travel_time(ty,u.cell,p.anchor.cell)else{continue;};
+            if !available(brain,rules,obs,u,p.front,&p.primary)||cell_distance(u.cell,p.anchor.cell)<=host::FOLLOW_RADIUS
+                ||eta.latest()>=p.until.saturating_sub(now)||!host::route(obs,ty,u.cell,p.anchor.cell)
+                ||!d.opponents.iter().any(|e|d.residual.get(&e.quote.target).copied().unwrap_or(0)>0
+                    &&eta.latest()<e.deadline.unwrap_or(u64::MAX)&&host::direct(rules,obs,u,e.contact).is_some()){continue;}
+            p.stock.insert(id);used.insert(id);allocated+=1;
+        }
+        p.required=count(p.stock.len())+u32::from(p.paid);
+    }
+    // AP048's one optional ordinary-front paid tranche stays separate.
+    // No buying for engineering/siege escorts or for another already-covered contact.
+    for d in &mut drafts{
+        let p=&mut d.plan;
+        if allocated<cap&&matches!(p.parent,Goal::Attack(_))&&!p.paid&&buy_allowed&&free>0
+            &&brain.director.l1.support_purchase_window!=Some((p.front,p.started))
+            &&p.stock.len()<MAX_GUARDS{
+            purchase(brain,rules,obs,catalog,field,free,p,&d.opponents,&d.residual);
+        }
+    }
+    if !drafts.is_empty(){log::info!("auto play: ap050_support_joint {}",serde_json::json!({
+        "tick":now,"house":obs.house().index(),"reserved":reserved,"cap":cap,"used":allocated,
+        "choices":coverage.assigned.iter().map(|c|serde_json::json!({"site":c.site,"actor":c.choice.actor,
+            "target":c.choice.target,"pressure":c.choice.pressure,"score":c.choice.score,"travel":c.travel,
+            "horizon":c.horizon})).collect::<Vec<_>>(),
+        "contacts":threats.iter().map(|t|serde_json::json!({"site":t.site,"target":t.threat.target,
+            "hp":t.threat.hp,"responding90":t.threat.responding90,"exposed":t.threat.exposed,
+            "horizon":t.horizon.min(support::WINDOW).min(duties.iter().find(|d|d.site==t.site).map_or(0,|d|d.remaining)),
+            "residual":coverage.residual.get(&t.threat.target)})).collect::<Vec<_>>(),
+        "plans":drafts.iter().filter(|d|d.plan.required>0).map(|d|serde_json::json!({
+            "site":d.plan.front,"parent":format!("{:?}",d.plan.parent),"primary":d.plan.primary,
+            "protected":d.plan.anchor.members,"stock":d.plan.stock,"stake":d.plan.stake,
+            "required":d.plan.required,"paid":d.plan.paid,"purchase":d.plan.product.is_some()&&!d.plan.paid,
+            "until":d.plan.until,"started":d.plan.started
+        })).collect::<Vec<_>>()
+    }));}
+    drafts.into_iter().filter(|d|d.plan.required>0).map(|d|(d.plan.front,d.plan)).collect()
 }

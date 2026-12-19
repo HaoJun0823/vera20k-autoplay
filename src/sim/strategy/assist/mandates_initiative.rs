@@ -71,7 +71,8 @@ fn value(rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity)->Value{
 }
 
 fn available(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&super::super::census::Unit,target:u64)->bool{
-    super::super::regional_advantage::usable(brain,obs,u)&&u.health_permille>=650
+    !brain.director.l1.income_reserved(u.entity_id)
+        &&super::super::regional_advantage::usable(brain,obs,u)&&u.health_permille>=650
         &&brain.tracked.tasks.get(u.entity_id).is_none()
         &&!brain.joint_ops.reserves(u.entity_id)
         &&brain.tasking.goal(u.entity_id).is_none_or(|g|g==Goal::Attack(target)
@@ -109,7 +110,7 @@ fn committed(brain:&AssistBrain,obs:&Observation<'_>,target:u64)->bool{
 }
 
 fn retained_stock(brain:&AssistBrain,obs:&Observation<'_>,front:&Front)->BTreeSet<u64>{
-    let mut stock=front.stock.iter().copied().filter(|&id|obs.owns_object(id)
+    let mut stock=front.stock.iter().copied().filter(|&id|!brain.director.l1.income_reserved(id)&&obs.owns_object(id)
         &&!obs.owned_by_hand(id)&&obs.observed_object_cell(id).is_some()).collect::<BTreeSet<_>>();
     if let Some(d)=brain.director.l1.council.demand(obs.tick(),Goal::Attack(front.target)){
         stock.extend(brain.procurement.stock_leases().filter(|l|l.demand==d)
@@ -126,6 +127,20 @@ fn line_wait(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType)->Option<u64>{
     let product=obs.object_type(rules,id)?;
     let ticks=u64::try_from(obs.base_build_ticks(rules,product)).ok()?.max(1);
     Some(ticks.saturating_mul(1u64.saturating_add(f.queued as u64)))
+}
+
+/// Conditional time until the slowest selected physical contributor can
+/// reach its quoted position. Ready local actors have no travel charge.
+fn cohort_travel(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    rows:&[region::Actor],selected:&BTreeSet<u64>)->Option<u64>{
+    let mut latest=0;
+    for a in rows.iter().filter(|a|selected.contains(&a.id)&&!a.ready){
+        let distance=a.entry?.distance;
+        let ty=obs.object_type(rules,brain.census.unit(a.id)?.type_id)?;
+        let eta=super::super::action_tools::travel_cells(ty,distance)?;
+        latest=latest.max(eta.latest());
+    }
+    Some(latest)
 }
 
 fn assembly_quote(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity,
@@ -158,8 +173,8 @@ fn assembly_quote(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,e:Enemy
     let same=old.filter(|p|p.target==e.entity_id&&p.provider==Some(row.key)&&p.preparing());
     let window=same.map_or_else(||Window::new(now,PREP_HORIZON),|p|p.window);
     let time=window.remaining(now);
-    let travel=u64::from(plan.distance).max(u64::try_from(cell_distance(from,e.cell).max(0)).unwrap_or(0))
-        .saturating_mul(24);
+    let travel=cohort_travel(brain,rules,obs,existing,&stock)?
+        .max(super::super::action_tools::travel_time(row.ty,from,e.cell)?.latest());
     let p=Preparation{required:n,physical:count(stock.len()),paid,unit_cost:catalog_product.price,
         unit_ticks:catalog_product.base_ticks?,line_wait:line_wait(rules,obs,row.ty)?,
         travel,useful:plan.useful,horizon:time};
@@ -228,9 +243,9 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
             let eligible:BTreeSet<_>=q.members.iter().filter(|m|q.eligible(m.id)).map(|m|m.id).collect();
             let ready=count(roster.iter().filter(|a|eligible.contains(&a.id)&&a.ready).count());
             let score=if q.verdict==vera20k_skylyn_core::knowledge::region::Verdict::Favorable{
-                q.useful_ticks.and_then(|useful|model::stock_score(val,Stock{count:count(eligible.len()),
-                    in_range:ready,travel:u64::from(q.distance).saturating_mul(24),useful,
-                    exposure_value:q.value_at_risk}))
+                q.useful_ticks.and_then(|useful|cohort_travel(brain,rules,obs,roster,&eligible)
+                    .and_then(|travel|model::stock_score(val,Stock{count:count(eligible.len()),
+                        in_range:ready,travel,useful,exposure_value:q.value_at_risk})))
             }else{None};
             (q,eligible,ready,score)
         };
@@ -246,7 +261,9 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
         physical_rows.insert(e.entity_id,rows);
         stock_options.push(serde_json::json!({"target":e.entity_id,"verdict":format!("{:?}",q.verdict),
             "eligible":q.admitted,"ready":ready,"rate":q.modeled_rate,"repair":q.repair_rate,
-            "ticks":q.useful_ticks,"risk_value":q.value_at_risk,"score":score}));
+            "ticks":q.useful_ticks,"risk_value":q.value_at_risk,"score":score,
+            "travel_upper":cohort_travel(brain,rules,obs,physical_rows.get(&e.entity_id)
+                .map(Vec::as_slice).unwrap_or(&[]),&eligible)}));
         let Some(score)=score.filter(|&s|s>0) else{continue;};
         let window=past.filter(|p|p.target==e.entity_id&&p.window.live(now)).map_or_else(||
             Window::new(now,EXCHANGE_WINDOW),|p|p.window);

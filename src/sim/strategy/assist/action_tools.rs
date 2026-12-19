@@ -30,3 +30,22 @@ pub(super) fn capture_detour(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
     }
     orders::reachable(rules,obs,id,post).then_some((post,route.cost))
 }
+
+/// Type speed is a native conversion, but terrain/turns and the actual
+/// route remain unknown. Expose a conditional interval, not a promised ETA.
+pub(super) fn travel_time(ty:&crate::rules::object_type::ObjectType,from:Cell,to:Cell)->Option<vera20k_skylyn_core::knowledge::time::TickRange>{
+    let dx=u64::from(from.0.abs_diff(to.0));
+    let dy=u64::from(from.1.abs_diff(to.1));
+    let per=crate::util::lepton::LEPTONS_PER_CELL_I32 as u64;
+    let speed=crate::util::fixed_math::ra2_speed_to_leptons_per_frame(ty.speed).max(0) as u64;
+    vera20k_skylyn_core::knowledge::time::conditional_leg(dx.max(dy).saturating_mul(per),
+        dx.saturating_add(dy).saturating_mul(per),speed)
+}
+/// A distance-only quote when a regional assessment intentionally does
+/// not export the native candidate cell. Use a diagonal upper proxy.
+pub(super) fn travel_cells(ty:&crate::rules::object_type::ObjectType,cells:u32)
+    ->Option<vera20k_skylyn_core::knowledge::time::TickRange>{
+    let distance=u64::from(cells).saturating_mul(crate::util::lepton::LEPTONS_PER_CELL_I32 as u64);
+    let speed=crate::util::fixed_math::ra2_speed_to_leptons_per_frame(ty.speed).max(0) as u64;
+    vera20k_skylyn_core::knowledge::time::conditional_leg(distance,distance.saturating_mul(2),speed)
+}

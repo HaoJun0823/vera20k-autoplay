@@ -198,8 +198,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
     // Emergency home defence remains higher priority.
     if f.scope.forces&&!f.emergency {
         if let Some((site,n))=f.protect_income.filter(|(_,n)|*n>0){
-            goals.push(need(Goal::ProtectIncome(site),C::Screen,Area::Target(site),
-                Purpose::Defense,n.min(3),0,116,None,true));
+            goals.push(protect_income_need(site,n));
         }
     }
     if !f.emergency && f.scope.forces {
@@ -390,6 +389,13 @@ pub fn infrastructure_step(parent:Need,step:u64)->Option<Need>{
     Some(need(Goal::Infrastructure{capability,step},Capability::Technology,
         Area::Infrastructure{capability,step},Purpose::Economy,1,1,
         parent.priority.saturating_add(1),None,false))
+}
+
+/// A stock-only exact protection duty. Native L1 may publish several
+/// independently witnessed sites after joint actor/contact allocation.
+pub fn protect_income_need(site:ActorId,n:u32)->Need{
+    need(Goal::ProtectIncome(site),Capability::Screen,Area::Target(site),
+        Purpose::Defense,n.min(3),0,116,None,true)
 }
 
 /// Recall flexible standing stock, not a second strategic decision. The

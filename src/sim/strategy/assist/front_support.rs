@@ -12,7 +12,7 @@ pub(super) const CONTACT_RADIUS:i32=15;
 #[derive(Debug,Clone)]
 pub(super) struct Anchor{pub cell:Cell,pub members:BTreeSet<u64>}
 #[derive(Debug,Clone,Copy)]
-pub(super) struct Opponent{pub contact:EnemyEntity,pub quote:Threat}
+pub(super) struct Opponent{pub contact:EnemyEntity,pub quote:Threat,pub deadline:Option<u64>}
 
 pub(super) fn anchor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,ids:&BTreeSet<u64>,target:u64)->Option<Anchor>{
     let to=obs.observed_object_cell(target)?;
@@ -43,7 +43,7 @@ pub(super) fn opponents(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,a
         // Stationary secondary guns are threats only when operational;
         // unmodeled occupied weapons still count in native individual risk.
         if ty.category==ObjectCategory::Building&&!obs.visible_enemy_building_operational(rules,id){continue;}
-        let mut exposed=0;let mut response=0u64;
+        let mut exposed=0;let mut response=0u64;let mut deadline:Option<u64>=None;
         for u in a.members.iter().filter_map(|&id|brain.census.unit(id)){
             let victim=u.entity_id;
             let model=obs.fire_estimate(rules,id,victim);
@@ -53,13 +53,34 @@ pub(super) fn opponents(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,a
                 let value=obs.object_type(rules,u.type_id).map_or(0,|t|obs.cost_of(rules,t).max(0) as u64);
                 let damage=model.output90_milli.max(model.volley_milli).saturating_mul(2).min(hp);
                 exposed=exposed.max(value.saturating_mul(damage)/hp);
+                // A witnessed current ready shot at this exact victim is a
+                // conditional loss deadline, not a prediction of movement.
+                if obs.attack_target(id)==Some(victim)&&obs.engage(rules,id,victim)==Engage::Ready{
+                    if let Some(t)=vera20k_skylyn_core::knowledge::support::exposure_window(
+                        hp,model.volley_milli,model.output90_milli){
+                        deadline=Some(deadline.map_or(t,|old|old.min(t)));
+                    }
+                }
             }
             if obs.attack_target(victim)==Some(id)&&obs.engage(rules,victim,id)==Engage::Ready{
                 if let Some(f)=direct(rules,obs,u,e){response=response.saturating_add(f.output90_milli.saturating_mul(3)/4);}
             }
         }
+        // An already firing, actually allocated economic guard is a
+        // witnessed response. Do not claim planned future guard damage,
+        // and never count the same protected primary twice.
+        if exposed>0{
+            for u in brain.census.units.iter().filter(|u|!a.members.contains(&u.entity_id)
+                &&cell_distance(u.cell,a.cell)<=CONTACT_RADIUS
+                &&regional_advantage::usable(brain,obs,u)
+                &&matches!(brain.tasking.goal(u.entity_id),Some(vera20k_skylyn_core::decision::Goal::ProtectIncome(site))
+                    if brain.director.l1.income_stock(site,u.entity_id))
+                &&obs.attack_target(u.entity_id)==Some(id)&&obs.engage(rules,u.entity_id,id)==Engage::Ready).take(16){
+                if let Some(f)=direct(rules,obs,u,e){response=response.saturating_add(f.output90_milli.saturating_mul(3)/4);}
+            }
+        }
         let hp=obs.health(id).unwrap_or(0).max(0) as u64*1000;
-        if exposed>0&&hp>0{rows.push(Opponent{contact:e,quote:Threat{target:id,hp,exposed,responding90:response}});}
+        if exposed>0&&hp>0{rows.push(Opponent{contact:e,quote:Threat{target:id,hp,exposed,responding90:response},deadline});}
     }
     rows.sort_by_key(|r|(Reverse(r.quote.exposed),cell_distance(a.cell,r.contact.cell),r.quote.target));
     rows.truncate(8);rows
@@ -127,10 +148,10 @@ pub(super) fn candidate(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u
         cell_distance(at,a.cell)<=FOLLOW_RADIUS&&valid(obs,ty,u.cell,at)&&in_range(at,e.contact,f)).collect();
     choices.sort_by_key(|&at|(cell_distance(u.cell,at),at));choices.dedup();
     choices.into_iter().take(4).filter(|&at|
-        at==u.cell&&obs.engage(rules,u.entity_id,e.contact.entity_id)==Engage::Ready
-            ||safety::safe_attack_leg(rules,obs,u,at,visible))
+        if at==u.cell{obs.engage(rules,u.entity_id,e.contact.entity_id)==Engage::Ready}
+        else{safety::safe_attack_leg(rules,obs,u,at,visible)})
         .filter_map(|at|{
-            let travel=cell_distance(u.cell,at).max(0) as u64*8;
+            let travel=super::action_tools::travel_time(ty,u.cell,at)?.latest();
             let loss=loss(current,field.pressure(rules,obs,u.entity_id,at)?,hp,travel)?;
             Some((Candidate{actor:u.entity_id,target:e.quote.target,rate90:f.output90_milli,
                 loss_permille:loss,travel,cost},at))
@@ -144,7 +165,7 @@ pub(super) fn projected(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType,from:
     let mut choices:Vec<_>=posts(a.cell).filter(|&at|valid(obs,ty,from,at)&&in_range(at,e.contact,f)).collect();
     choices.sort_by_key(|&at|(cell_distance(from,at),at));
     choices.into_iter().take(4).filter_map(|at|{
-            let travel=cell_distance(from,at).max(0) as u64*24;
+            let travel=super::action_tools::travel_time(ty,from,at)?.latest();
             Some((loss(current,field.prospective_pressure(rules,obs,ty,at)?,hp,travel)?,travel))
         }).min()
 }
@@ -168,6 +189,8 @@ pub(super) fn follow_post(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,a:&Anchor,
 #[derive(Debug,Clone)]
 pub(super) struct Plan{
     pub parent:vera20k_skylyn_core::decision::Goal,
+    pub parent_demand:vera20k_skylyn_core::contracts::DemandRef,
+    pub stake:u64,
     pub front:u64,pub started:u64,pub until:u64,pub duration:u64,
     pub primary:BTreeSet<u64>,pub anchor:Anchor,pub threats:BTreeSet<u64>,
     pub stock:BTreeSet<u64>,

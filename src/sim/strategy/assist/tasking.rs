@@ -458,9 +458,9 @@ fn capture_detour(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out
     // Need not rely on an old still-pending Capture order.
     if propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(post),goal,
         step(Action::Move,Local::Capture(target),Method::Local)){
-        let d=u64::try_from(cell_distance(u.cell,post).max(1)).unwrap_or(1);
-        brain.tasking.moves.insert(id,Motion::new(task,now,u.cell,post,
-            TickRange::new(d*4,d*24).unwrap()));
+        let eta=obs.object_type(rules,u.type_id).and_then(|t|super::action_tools::travel_time(t,u.cell,post))
+            .unwrap_or(TickRange::exact(240));
+        brain.tasking.moves.insert(id,Motion::new(task,now,u.cell,post,eta));
         brain.tracked.tasks.claim_requested(now,id,JobKind::Engineer,Some(target),Some(site),u.cell,goal);
         log::info!("auto play: ap041_route_step tick={now} actor={id} task={} target={target} waypoint={post:?} known_cost={path_cost}",task.0);
         return true;
@@ -874,10 +874,9 @@ fn stage_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&m
         Goal::Move{cell:post},step(Action::Move,local,Method::Local)){
         // Resubmission of the same post keeps the original motion clock.
         if prior.is_none_or(|m|m.waypoint!=post){
-            let d=cell_distance(u.cell,post).max(1) as u64;
-            if let Some(time)=TickRange::new(d*4,d*24){
-                brain.tasking.front_moves.insert(id,Motion::new(task,now,u.cell,post,time));
-            }
+            let eta=obs.object_type(rules,u.type_id).and_then(|t|super::action_tools::travel_time(t,u.cell,post))
+                .unwrap_or(TickRange::exact(240));
+            brain.tasking.front_moves.insert(id,Motion::new(task,now,u.cell,post,eta));
         }
         log::info!("auto play: ap043_stage_step tick={now} actor={id} task={} target={} waypoint={post:?}",task.0,target.entity_id);
         return true;
@@ -1375,10 +1374,9 @@ fn breach_work(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&m
                 if propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(at),Goal::Move{cell:at},
                     step(Action::Move,local,Method::Local)){
                     if prior.is_none_or(|m|m.task!=task||m.waypoint!=at){
-                        let d=cell_distance(u.cell,at).max(1) as u64;
-                        if let Some(t)=TickRange::new(d*4,d*24){
-                            brain.tasking.front_moves.insert(id,Motion::new(task,now,u.cell,at,t));
-                        }
+                        let eta=obs.object_type(rules,u.type_id).and_then(|t|super::action_tools::travel_time(t,u.cell,at))
+                            .unwrap_or(TickRange::exact(240));
+                        brain.tasking.front_moves.insert(id,Motion::new(task,now,u.cell,at,eta));
                     }
                 }else{
                     brain.tasking.recovery.entry(id).or_insert_with(||
@@ -1422,16 +1420,21 @@ fn support_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:
         }
         return;
     };
+    let Some(plan)=brain.director.l1.support_plan(front,now)else{return;};
+    let remaining=plan.until.saturating_sub(now);
+    let parent=plan.parent;let stake=plan.stake;
     let threats=host::opponents(brain,rules,obs,&a,front,visible);
-    let quotes:Vec<_>=threats.iter().map(|e|e.quote).collect();
+    let quotes:Vec<_>=threats.iter().map(|e|support::LocalThreat{site:front,threat:e.quote,
+        horizon:e.deadline.unwrap_or(support::WINDOW)}).collect();
     let mut rows=Vec::new();
     for u in units.iter().filter(|u|!out.ordered_this_frame(u.entity_id)){
         for &e in &threats{
             if let Some(row)=host::candidate(brain,rules,obs,u,&a,e,field,visible){rows.push(row);}
         }
     }
-    let candidate_rows:Vec<_>=rows.iter().map(|(c,_)|*c).collect();
-    let coverage=support::select(&quotes,&candidate_rows,&a.members,support::MAX_GUARDS);
+    let offers:Vec<_>=rows.iter().map(|(c,_)|support::Offer{site:front,candidate:*c,incumbent:true}).collect();
+    let coverage=support::select_joint(&[support::Duty{site:front,remaining,seats:units.len(),stake}],
+        &quotes,&offers,&a.members,support::MAX_GUARDS);
     for u in units{
         let id=u.entity_id;
         if out.ordered_this_frame(id)||!u.controllable()||u.in_service()
@@ -1440,12 +1443,13 @@ fn support_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:
         if u.health_permille<550{
             shelter(brain,rules,obs,out,u,visible,true);continue;
         }
-        let chosen=coverage.assigned.iter().find(|c|c.actor==id);
+        let chosen=coverage.assigned.iter().map(|c|&c.choice).find(|c|c.actor==id);
         let ready=chosen.and_then(|c|threats.iter().find(|e|e.quote.target==c.target))
             .map(|e|e.contact).or_else(||brain.director.l1.support_plan(front,now)
                 .filter(|p|matches!(p.parent,Strategic::Capture(_))&&u.traits.scout)
                 .and_then(|_|threats.iter().map(|e|e.contact).find(|&e|
-                    host::scout_escort(rules,obs,u,e)&&obs.engage(rules,id,e.entity_id)==Engage::Ready)))
+                    host::scout_escort(rules,obs,u,e)&&obs.engage(rules,id,e.entity_id)==Engage::Ready
+                        &&threats.iter().any(|t|t.quote.target==e.entity_id&&t.deadline!=Some(0)))))
             .filter(|&e|host::legal_fire(brain,rules,obs,u,front,e.entity_id,visible)
                 &&brain.tasking.ineffective.get(&(id,e.entity_id)).is_none_or(|&until|now>=until));
         if let Some(e)=ready{
@@ -1481,9 +1485,14 @@ fn support_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:
         let preferred=chosen.and_then(|c|rows.iter().find(|(r,_)|r.actor==id&&r.target==c.target))
             .map(|(_,at)|*at).filter(|&at|Some(at)!=excluded&&support::tether_step(u.cell,at,a.cell));
         let moving=cell_distance(u.cell,a.cell)>host::FOLLOW_RADIUS;
-        // Delay a long follow if there is no current uncovered opponent.
-        // An ended threat is a hold/review, not a new chasing objective.
-        let post=preferred.or_else(||(moving&&!threats.is_empty()).then(||
+        let eta_to_anchor=obs.object_type(rules,u.type_id).and_then(|t|super::action_tools::travel_time(t,u.cell,a.cell));
+        let timely=threats.iter().any(|e|coverage.residual.get(&e.quote.target).copied().unwrap_or(0)>0
+            &&host::compatible_guard(rules,obs,u,e.contact,parent)
+            &&eta_to_anchor.is_some_and(|eta|eta.latest()<e.deadline.unwrap_or(remaining).min(remaining)));
+        // A real residual with an arrival window may justify closing the
+        // tether. A late, already covered or vanished opportunity is not
+        // permission to continue walking behind the protected actor.
+        let post=preferred.or_else(||(moving&&timely).then(||
             host::follow_post(rules,obs,u,&a,visible,excluded)).flatten());
         if brain.tasking.recovery.get(&id).is_some_and(|r|r.exhausted(now)){
             blocked(brain,now,id,EndReason::NoProgress);front_review_hold(brain,rules,obs,out,u,visible);continue;
@@ -1492,18 +1501,16 @@ fn support_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:
             if obs.destination(id)!=Some(at)||!brain.tasking.front_moves.contains_key(&id){
                 if propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(at),Goal::Move{cell:at},
                     step(Action::Move,local,Method::Native)){
-                    let eta=vera20k_skylyn_core::knowledge::time::TickRange::exact(cell_distance(u.cell,at).max(1) as u64*12);
-                    if brain.tasking.front_moves.get(&id).is_none_or(|m|m.task!=task||m.waypoint!=at){
-                        brain.tasking.front_moves.insert(id,Motion::new(task,now,u.cell,at,eta));
+                    if let Some(eta)=obs.object_type(rules,u.type_id).and_then(|t|super::action_tools::travel_time(t,u.cell,at)){
+                        if brain.tasking.front_moves.get(&id).is_none_or(|m|m.task!=task||m.waypoint!=at){
+                            brain.tasking.front_moves.insert(id,Motion::new(task,now,u.cell,at,eta));
+                        }
                     }
                     trace_support(obs,id,front,&a,"Follow",chosen.map(|c|c.target),Some(at),false);
                 }
             }
         }else{
-            let uncovered=threats.iter().any(|e|coverage.residual.get(&e.quote.target).copied().unwrap_or(0)>0
-                &&brain.director.l1.support_plan(front,now).is_some_and(|p|
-                    host::compatible_guard(rules,obs,u,e.contact,p.parent)));
-            if (moving&&!threats.is_empty())||chosen.is_some()||uncovered{
+            if chosen.is_some()||timely{
                 brain.tasking.recovery.entry(id).or_insert_with(||vera20k_skylyn_core::execution::Recovery::new(task,now));
             }else{brain.tasking.recovery.remove(&id);}
             brain.tasking.front_moves.remove(&id);
@@ -1540,6 +1547,12 @@ fn protect_income(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out
         shelter(brain,rules,obs,out,u,visible,true);return;
     };
     let opponents=control::threats(rules,obs,site,visible);
+    if opponents.is_empty(){
+        brain.tasking.front_moves.remove(&id);
+        brain.tasking.front_excluded.remove(&id);
+        brain.tasking.recovery.remove(&id);
+        front_review_hold(brain,rules,obs,out,u,visible);return;
+    }
     // Do not continue an old enemy click after the mobile protected subject
     // has withdrawn or the rival left the protection region.
     if let Some(e)=best_local_fire(brain,rules,obs,u,opponents.iter().copied().filter(|e|
@@ -1625,9 +1638,9 @@ fn protect_income(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out
     if propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(at),Goal::Move{cell:at},
         step(Action::Move,Local::ProtectIncome(site),Method::Native)){
         if brain.tasking.front_moves.get(&id).is_none_or(|m|m.task!=task||m.waypoint!=at){
-            let eta=vera20k_skylyn_core::knowledge::time::TickRange::exact(
-                (cell_distance(u.cell,at).max(1) as u64).saturating_mul(12));
-            brain.tasking.front_moves.insert(id,Motion::new(task,now,u.cell,at,eta));
+            if let Some(eta)=obs.object_type(rules,u.type_id).and_then(|t|super::action_tools::travel_time(t,u.cell,at)){
+                brain.tasking.front_moves.insert(id,Motion::new(task,now,u.cell,at,eta));
+            }
         }
         log::info!("auto play: ap044_guard_step {}",serde_json::json!({
             "tick":now,"house":obs.house().index(),"actor":id,"task":task.0,"site":site,
@@ -1907,8 +1920,34 @@ pub(super) fn filter(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                         _=>{}
                     }
                 }
+                if let Local::ProtectIncome(site)=d.contract.objective{
+                    if work.method!=Method::Safety&&!brain.director.l1.income_stock(site,actor){return false;}
+                    let Some(u)=brain.census.unit(actor)else{return false;};
+                    match o.goal{
+                        Goal::Attack{target}=>{
+                            let Some(at)=super::economic_control::own_subject(rules,obs,site)else{return false;};
+                            if cell_distance(u.cell,at)>super::economic_control::GUARD_RADIUS+2
+                                ||obs.engage(rules,actor,target)!=Engage::Ready||!obs.can_hurt(rules,actor,target)
+                                ||!obs.visible_enemy_contains(target)||!obs.is_hostile(target)
+                                ||!(obs.attack_target(target)==Some(actor)||super::economic_control::threats(rules,obs,site,visible)
+                                    .iter().any(|e|e.entity_id==target)){return false;}
+                        }
+                        Goal::Move{cell} if work.method!=Method::Safety=>{
+                            let Some(at)=super::economic_control::own_subject(rules,obs,site)else{return false;};
+                            if super::economic_control::threats(rules,obs,site,visible).is_empty()
+                                ||!super::economic_control::valid_post(rules,obs,u,at,cell,visible){return false;}
+                        }
+                        Goal::AttackMove{..}=>return false,
+                        _=>{}
+                    }
+                }
                 if let Local::SupportFront(front)=d.contract.objective{
                     let Some(u)=brain.census.unit(actor)else{return false;};
+                    if work.method!=Method::Safety&&brain.director.l1.support_plan(front,now).is_none_or(|p|
+                        obs.object_type(rules,u.type_id).is_none_or(|ty|!p.stock_or_product(actor,
+                            crate::sim::control::knowledge_query::Provider{category:ty.category,type_id:u.type_id}))){
+                        return false;
+                    }
                     match o.goal{
                         Goal::Attack{target} if !super::front_support::legal_fire(brain,rules,obs,u,front,target,visible)=>return false,
                         Goal::Move{cell} if work.method!=Method::Safety=>{

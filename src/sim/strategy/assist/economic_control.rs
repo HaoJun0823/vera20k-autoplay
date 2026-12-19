@@ -1,6 +1,7 @@
 //! AP044 native L0 adapter. Economic subjects are actual owned property or
 //! currently observed rival units. Conditional proxies never enter the wallet.
 //! L1 chooses the obligation; L2 reserves actual stock; L3 verifies each leg.
+use std::collections::{BTreeMap,BTreeSet};
 use crate::{rules::{object_type::{ObjectCategory,ObjectType},ruleset::RuleSet},
     sim::control::observation::{EnemyEntity,Observation}};
 use vera20k_skylyn_core::{decision::{Capability,Goal},
@@ -62,7 +63,7 @@ fn field_available(brain:&AssistBrain,obs:&Observation<'_>,u:&Unit,goal:Goal)->b
     if assigned==Some(goal){return true;}
     if obs.attack_target(u.entity_id).is_some(){return false;}
     match assigned{
-        Some(Goal::MobileStandby|Goal::Reserve|Goal::Muster|Goal::Rebuild)=>true,
+        Some(Goal::MobileStandby|Goal::Reserve|Goal::Muster|Goal::Rebuild|Goal::ProtectIncome(_)|Goal::SupportFront(_))=>true,
         None=>!brain.census.exclusive.contains(&u.entity_id)&&brain.procurement.stock_lease(u.entity_id).is_none(),
         _=>false,
     }
@@ -123,9 +124,12 @@ pub(super) fn guard_actor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         })
 }
 
-pub(super) fn protection(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
-    visible:&[EnemyEntity],blocked:impl Fn(Goal)->bool)->Option<Protection>{
-    if visible.len()>MAX_CONTACTS{return None;}
+/// AP050: compare several endangered income channels using one exact
+/// stock pool. Never assign the same enemy twice just because it threatens
+/// nearby miners, and never buy a reserve army for an observed snapshot.
+pub(super) fn protection_joint(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    visible:&[EnemyEntity],blocked:impl Fn(Goal)->bool)->BTreeMap<u64,BTreeSet<u64>>{
+    if visible.len()>MAX_CONTACTS{return BTreeMap::new();}
     let mut subjects:Vec<_>=obs.own_entities().filter_map(|e|{
         let ty=obs.object_type(rules,e.type_id)?;
         if !income_subject(ty)||e.health<=0{return None;}
@@ -140,31 +144,64 @@ pub(super) fn protection(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     }).take(128).collect();
     subjects.sort_by_key(|&(id,at,capital,receipts,critical)|(
         !critical,std::cmp::Reverse(capital.saturating_add(receipts)),at,id));
-    let mut offers=Vec::new();
-    // Multiple nearby miners may share a threat. Only one exact protection
-    // group is selected; the same threatening unit is not a second army.
+    let mut offers=Vec::new();let mut rows=Vec::new();
+    let field=super::regional_advantage::Field::read(rules,obs,visible);
+    // Bound actual spatial queries, not the number of goals an arbitrary
+    // site is entitled to own. Every offer is evaluated with current rules.
     for (id,at,capital,future_receipts,critical) in subjects.into_iter().take(MAX_SITES){
         if blocked(Goal::ProtectIncome(id)){continue;}
         let hostile=threats(rules,obs,id,visible);
         if hostile.is_empty(){continue;}
         let mut suspects:Vec<_>=brain.census.units.iter().filter(|u|field_available(brain,obs,u,Goal::ProtectIncome(id))
-            &&cell_distance(u.cell,at)<=24).take(MAX_ACTORS).collect();
-        suspects.sort_by_key(|u|(cell_distance(u.cell,at),u.entity_id));
-        let stock:Vec<_>=suspects.into_iter().take(12)
-            .filter(|u|guard_actor(brain,rules,obs,u,id,&hostile,visible)).take(3).collect();
-        let offer=Protection{site:id,capital,future_receipts,critical,
+            &&cell_distance(u.cell,at)<=24).collect();
+        suspects.sort_by_key(|u|(!brain.tasking.matches(u.entity_id,Goal::ProtectIncome(id)),
+            cell_distance(u.cell,at),u.entity_id));
+        let mut actors=BTreeSet::new();
+        let mut distance=u32::MAX;
+        let hp=obs.health(id).unwrap_or(0).max(0) as u64*1000;
+        for u in suspects.into_iter().take(12){
+            let actor=u.entity_id;
+            let Some(ty)=obs.object_type(rules,u.type_id)else{continue;};
+            if !super::mandates::fits(rules,ty,u.traits,Capability::Screen)
+                ||!hostile.iter().any(|e|obs.can_hurt(rules,actor,e.entity_id)){continue;}
+            let post=guard_post(rules,obs,u,at,&hostile,visible,None);
+            for e in &hostile{
+                if !obs.can_hurt(rules,actor,e.entity_id){continue;}
+                let ready=obs.engage(rules,actor,e.entity_id)==crate::sim::control::observation::Engage::Ready
+                    &&cell_distance(u.cell,at)<=GUARD_RADIUS
+                    &&{let q=super::regional_advantage::quote(brain,rules,obs,*e,std::slice::from_ref(u),&field,|_|true);
+                        q.verdict==vera20k_skylyn_core::knowledge::region::Verdict::Favorable&&q.eligible(actor)};
+                let Some(travel)=(if ready{Some(0)}else{post.filter(|&p|p!=u.cell&&
+                    cell_distance(p,e.cell)<=super::tactics::actual_threat_reach(rules,obs,actor,e.entity_id).saturating_add(1))
+                    .and_then(|p|super::action_tools::travel_time(ty,u.cell,p)).map(|t|t.latest())})else{continue;};
+                let model=obs.fire_estimate(rules,e.entity_id,id);
+                let horizon=if !model.uncertain&&obs.attack_target(e.entity_id)==Some(id)
+                    &&obs.engage(rules,e.entity_id,id)==crate::sim::control::observation::Engage::Ready{
+                    vera20k_skylyn_core::knowledge::support::exposure_window(hp,model.volley_milli,model.output90_milli)
+                        .unwrap_or(180)
+                }else{180};
+                if travel>=horizon{continue;}
+                rows.push(leverage::GuardOffer{site:id,actor,contact:e.entity_id,travel,horizon,
+                    incumbent:brain.tasking.matches(actor,Goal::ProtectIncome(id)),ready});
+                actors.insert(actor);distance=distance.min(cell_distance(u.cell,at).max(0) as u32);
+            }
+        }
+        offers.push(Protection{site:id,capital,future_receipts,critical,
             threats:hostile.len() as u32,aimed:hostile.iter().any(|e|obs.attack_target(e.entity_id)==Some(id)),
-            available:stock.len() as u32,distance:stock.first().map_or(u32::MAX,|u|cell_distance(u.cell,at).max(0) as u32)};
-        offers.push(offer);
+            available:actors.len() as u32,distance});
     }
-    let selected=leverage::protection(&offers);
-    if !offers.is_empty(){log::info!("auto play: ap044_protection_review {}",serde_json::json!({
-        "tick":obs.tick(),"house":obs.house().index(),"selected":selected.map(|p|p.site),
-        "options":offers.iter().map(|p|serde_json::json!({"site":p.site,"capital":p.capital,
-            "future":p.future_receipts,"critical":p.critical,"threats":p.threats,
-            "qualified":p.available,"distance":p.distance,"count":p.count(),"score":p.score()})).collect::<Vec<_>>()
+    let chosen=leverage::allocate_protection(&offers,&rows,&BTreeSet::new(),8);
+    let mut out:BTreeMap<u64,BTreeSet<u64>>=BTreeMap::new();
+    for c in &chosen{out.entry(c.site).or_default().insert(c.actor);}
+    if !offers.is_empty(){log::info!("auto play: ap050_income_joint {}",serde_json::json!({
+        "tick":obs.tick(),"house":obs.house().index(),
+        "plans":out,"choices":chosen.iter().map(|c|serde_json::json!({
+            "site":c.site,"actor":c.actor,"target":c.contact,"score":c.score,
+            "travel":rows.iter().find(|r|r.site==c.site&&r.actor==c.actor&&r.contact==c.contact).map(|r|r.travel),
+            "horizon":rows.iter().find(|r|r.site==c.site&&r.actor==c.actor&&r.contact==c.contact).map(|r|r.horizon)
+        })).collect::<Vec<_>>()
     }));}
-    selected
+    out
 }
 
 /// Rival engineer near a *currently visible* income prize. A neutral oil

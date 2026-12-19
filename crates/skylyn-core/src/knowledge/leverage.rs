@@ -114,3 +114,61 @@ mod tests {
         assert_eq!(pressure(&[p,q]),Some(q));
     }
 }
+
+/// AP050 stock-only economic protection. Compatibility, reachable post and
+/// travel come from the host; each row is only one actual response to an
+/// observed contact, not a damage or rescue guarantee.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct GuardOffer {
+    pub site:ActorId,pub actor:ActorId,pub contact:ActorId,
+    pub travel:u64,pub horizon:u64,pub incumbent:bool,pub ready:bool,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct GuardChoice {pub site:ActorId,pub actor:ActorId,pub contact:ActorId,pub score:u64}
+pub fn allocate_protection(subjects:&[Protection],offers:&[GuardOffer],
+    reserved:&std::collections::BTreeSet<ActorId>,limit:usize)->Vec<GuardChoice>{
+    use std::{cmp::Reverse,collections::{BTreeMap,BTreeSet}};
+    let subjects:BTreeMap<_,_>=subjects.iter().take(24).map(|p|(p.site,*p)).collect();
+    let mut used=reserved.clone();let mut contacts=BTreeSet::new();
+    let mut counts=BTreeMap::<ActorId,u32>::new();let mut out=Vec::new();
+    for _ in 0..limit.min(12){
+        let best=offers.iter().take(24*12*12).filter(|o|!used.contains(&o.actor)&&!contacts.contains(&o.contact))
+            .filter_map(|o|{
+                let p=subjects.get(&o.site)?;
+                let n=counts.get(&o.site).copied().unwrap_or(0);
+                if n>=p.count()||o.travel>=o.horizon{return None;}
+                let value=p.capital.saturating_add(p.future_receipts).max(1);
+                let urgency=1+u64::from(p.aimed)+u64::from(p.critical);
+                // Earlier arrival, actual readiness and diminishing
+                // additional seats, not a fixed "three for every oil".
+                let friction=32u64.saturating_add(o.travel/4).saturating_add(u64::from(n)*32);
+                let score=value.saturating_mul(urgency).saturating_mul(1024)/friction;
+                let score=score.saturating_add(if o.ready{score/4}else{0});
+                let weighted=score.saturating_add(if o.incumbent{score/8}else{0});
+                (score>0).then_some(((weighted,score,Reverse(o.travel),Reverse(o.site),Reverse(o.actor),Reverse(o.contact)),
+                    GuardChoice{site:o.site,actor:o.actor,contact:o.contact,score}))
+            }).max_by_key(|(rank,_)|*rank);
+        let Some((_,g))=best else{break;};
+        used.insert(g.actor);contacts.insert(g.contact);*counts.entry(g.site).or_default()+=1;out.push(g);
+    }
+    out
+}
+#[cfg(test)]
+mod protection_joint_tests{
+    use super::*;
+    use std::collections::BTreeSet;
+    fn p(site:u64,critical:bool)->Protection{
+        Protection{site,capital:1000,future_receipts:500,critical,threats:2,aimed:true,available:3,distance:1}
+    }
+    fn o(site:u64,actor:u64,contact:u64,travel:u64)->GuardOffer{
+        GuardOffer{site,actor,contact,travel,horizon:180,incumbent:false,ready:travel==0}
+    }
+    #[test]fn one_threat_and_one_actor_not_three_asset_claims(){
+        let q=allocate_protection(&[p(1,false),p(2,true)],&[o(1,3,9,0),o(2,3,9,0),o(1,4,9,0),o(1,5,10,20)],&BTreeSet::new(),6);
+        assert_eq!(q.len(),2);assert_eq!(q[0].site,2);assert_eq!(q[1].actor,5);
+    }
+    #[test]fn timely_exact_candidates_only(){
+        let q=allocate_protection(&[p(1,true),p(2,false)],&[o(1,3,8,180),o(2,3,9,1),o(1,4,8,0)],&BTreeSet::from([4]),6);
+        assert_eq!(q.len(),1);assert_eq!(q[0].site,2);
+    }
+}

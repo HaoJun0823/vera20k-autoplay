@@ -125,3 +125,155 @@ mod tests{
         assert!(purchase(target,100_000,30_000,100,900,240,900).is_none());
     }
 }
+
+// AP050: compare independent duties over one physical stock pool. A local
+// threat is still relative to its protected actors; a hostile ID has only
+// one shared damage budget even if it threatens two adjacent duties.
+pub const MAX_DUTIES:usize=8;
+pub const MAX_JOINT_GUARDS:usize=12;
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Duty {
+    pub site:ActorId,
+    pub remaining:u64,
+    pub seats:usize,
+    /// Conditional stake of a positive economic opportunity. Never cash
+    /// and never assumed guaranteed damage prevented.
+    pub stake:u64,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct LocalThreat {
+    pub site:ActorId,
+    pub threat:Threat,
+    /// Observed opportunity bound (e.g. protected actor under ready fire).
+    /// No known current loss deadline means the parent window suffices.
+    pub horizon:u64,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Offer { pub site:ActorId,pub candidate:Candidate,pub incumbent:bool }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct JointChoice { pub site:ActorId,pub choice:Choice,pub horizon:u64,pub travel:u64 }
+#[derive(Debug,Clone,Default,PartialEq,Eq)]
+pub struct JointCoverage {
+    pub assigned:Vec<JointChoice>,
+    pub residual:BTreeMap<ActorId,u64>,
+    pub local_residual:BTreeMap<(ActorId,ActorId),u64>,
+}
+fn timed_rank(t:Threat,c:Candidate,left:u64,horizon:u64,stake:u64)->Option<(u64,u64)>{
+    if t.hp==0||t.exposed==0||left==0||c.rate90==0||c.loss_permille>450||c.travel>=horizon{return None;}
+    let p=(c.rate90.saturating_mul(horizon.saturating_sub(c.travel))/90).saturating_mul(3)/4;
+    let p=p.min(left);
+    if p==0||p<t.hp.div_ceil(12).min(left){return None;}
+    // A conditional economic stake magnifies the protected asset value
+    // without allowing an arbitrarily cheap actor to invent huge benefit.
+    let economic=stake.min(t.exposed.saturating_mul(4));
+    let benefit=t.exposed.saturating_add(economic).saturating_mul(p)/t.hp;
+    let friction=1000u64.saturating_add(u64::from(c.loss_permille)*2)
+        .saturating_add(c.travel.saturating_mul(4)).saturating_add(c.cost/4);
+    let score=benefit.saturating_mul(1000)/friction;
+    (score>0).then_some((score,p))
+}
+
+/// A single deterministic greedy marginal comparison, not a sequence of
+/// parent-owned allocators. Shared contacts consume a common residual and
+/// all selected/leased primary actors are excluded. An existing guard gets
+/// only a small continuity preference; a better real opportunity can win.
+pub fn select_joint(duties:&[Duty],threats:&[LocalThreat],offers:&[Offer],
+    reserved:&BTreeSet<ActorId>,limit:usize)->JointCoverage{
+    let duties:BTreeMap<_,_>=duties.iter().take(MAX_DUTIES)
+        .filter(|d|d.remaining>0&&d.seats>0).map(|d|(d.site,*d)).collect();
+    let mut local=BTreeMap::new();
+    let mut out=JointCoverage::default();
+    for t in threats.iter().take(MAX_DUTIES*8){
+        let Some(d)=duties.get(&t.site)else{continue;};
+        if t.threat.hp==0||t.threat.exposed==0{continue;}
+        let horizon=t.horizon.min(d.remaining).min(WINDOW);
+        if horizon==0{continue;}
+        let key=(t.site,t.threat.target);
+        let left=t.threat.hp.saturating_sub(t.threat.responding90.saturating_mul(horizon)/90);
+        local.insert(key,(t.threat,horizon,d.stake));
+        out.local_residual.insert(key,left);
+        // Use the largest observed ready response, not a sum of the same
+        // actor's overlapping response quotes. Never award > target HP.
+        out.residual.entry(t.threat.target).and_modify(|old|*old=(*old).min(left)).or_insert(left);
+    }
+    let mut seats=BTreeMap::<ActorId,usize>::new();
+    let mut used=reserved.clone();
+    for _ in 0..limit.min(MAX_JOINT_GUARDS){
+        let best=offers.iter().take(MAX_DUTIES*256).filter(|o|!used.contains(&o.candidate.actor))
+            .filter_map(|o|{
+                let d=duties.get(&o.site)?;
+                if seats.get(&o.site).copied().unwrap_or(0)>=d.seats.min(MAX_GUARDS){return None;}
+                let c=o.candidate;
+                let &(t,horizon,stake)=local.get(&(o.site,c.target))?;
+                let left=out.residual.get(&c.target).copied()?.min(*out.local_residual.get(&(o.site,c.target))?);
+                let (score,p)=timed_rank(t,c,left,horizon,stake)?;
+                let continuity=if o.incumbent{score/8}else{0};
+                let rank=(score.saturating_add(continuity),score,Reverse(c.travel),Reverse(o.site),Reverse(c.actor),Reverse(c.target));
+                Some((rank,JointChoice{site:o.site,choice:Choice{actor:c.actor,target:c.target,pressure:p,score},
+                    horizon,travel:c.travel}))
+            }).max_by_key(|(rank,_)|*rank);
+        let Some((_,choice))=best else{break;};
+        used.insert(choice.choice.actor);
+        *seats.entry(choice.site).or_default()+=1;
+        let target=choice.choice.target;let p=choice.choice.pressure;
+        if let Some(left)=out.residual.get_mut(&target){*left=left.saturating_sub(p);}
+        // Local quotes must not re-credit the same global hostile body.
+        for (&(_,id),left) in &mut out.local_residual{
+            if id==target{*left=left.saturating_sub(p);}
+        }
+        out.assigned.push(choice);
+    }
+    out
+}
+
+/// Conditional lifetime under a currently ready known incoming weapon.
+/// A volley alone can exhaust the actor; do not promise rescue from a
+/// reinforcement that arrives afterwards. Unknown damage is not zero DPS.
+pub fn exposure_window(hp:u64,volley:u64,rate90:u64)->Option<u64>{
+    if hp==0||rate90==0{return None;}
+    let after=hp.saturating_sub(volley);
+    Some(after.saturating_mul(90).div_ceil(rate90))
+}
+
+#[cfg(test)]
+mod joint_tests{
+    use super::*;
+    fn duty(site:u64,stake:u64,remaining:u64)->Duty{Duty{site,remaining,seats:3,stake}}
+    fn threat(site:u64,target:u64,exposed:u64,horizon:u64)->LocalThreat{
+        LocalThreat{site,horizon,threat:Threat{target,hp:100_000,exposed,responding90:0}}
+    }
+    fn offer(site:u64,actor:u64,target:u64,travel:u64)->Offer{
+        Offer{site,incumbent:false,candidate:Candidate{actor,target,rate90:90_000,loss_permille:0,travel,cost:100}}
+    }
+    #[test]fn scarce_guard_compares_parents_not_input_order(){
+        let ds=[duty(1,0,180),duty(2,1000,180)];
+        let ts=[threat(1,10,200,180),threat(2,20,300,180)];
+        let os=[offer(1,5,10,0),offer(2,5,20,0),offer(1,6,10,0)];
+        let q=select_joint(&ds,&ts,&os,&BTreeSet::new(),3);
+        assert_eq!(q.assigned.iter().map(|c|(c.site,c.choice.actor)).collect::<Vec<_>>(),vec![(2,5),(1,6)]);
+        let p=select_joint(&ds,&ts,&os,&BTreeSet::from([5]),3);
+        assert_eq!(p.assigned.len(),1);
+        assert_eq!(p.assigned[0].choice.actor,6);
+    }
+    #[test]fn overlapping_contact_gets_one_health_budget(){
+        let ds=[duty(1,0,180),duty(2,0,180)];
+        let ts=[threat(1,10,200,180),threat(2,10,300,180)];
+        let os=[offer(1,5,10,0),offer(2,6,10,0),offer(2,7,10,0)];
+        let q=select_joint(&ds,&ts,&os,&BTreeSet::new(),8);
+        assert_eq!(q.assigned.len(),1);
+        assert_eq!(q.residual[&10],0);
+        assert_eq!(q.local_residual[&(1,10)],0);
+    }
+    #[test]fn timely_weakly_exposed_duty_beats_too_late_reinforcement(){
+        let ds=[duty(1,5000,180),duty(2,0,180)];
+        let ts=[threat(1,10,5000,35),threat(2,20,100,180)];
+        let os=[offer(1,5,10,35),offer(2,5,20,0)];
+        let q=select_joint(&ds,&ts,&os,&BTreeSet::new(),3);
+        assert_eq!(q.assigned[0].site,2);
+        assert!(super::super::time::conditional_leg(256,256,0).is_none());
+        assert_eq!(super::super::time::conditional_leg(0,0,0).unwrap().latest(),0);
+        assert!(super::super::time::conditional_leg(256,512,15).unwrap().latest()>super::super::time::conditional_leg(256,512,30).unwrap().latest());
+        assert_eq!(exposure_window(100_000,100_000,90_000),Some(0));
+    }
+}
