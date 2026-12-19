@@ -123,6 +123,11 @@ pub struct Facts {
     pub preferred_asset:Option<ActorId>,
     pub committed_capture:Option<(ActorId,u32)>,pub committed_contest:Option<(ActorId,u32)>,
     pub offensive_target:Option<ActorId>,pub offensive_size:u32,
+    /// AP046: only a current feasible acquisition quote can buy new
+    /// front stock. Existing or committed stock gives a stock-only duty.
+    pub offensive_preparation:bool,pub offensive_window:Option<Tick>,
+    /// A positive, bounded L1 readiness purchase when no exact front exists.
+    pub readiness_size:Option<u32>,
     pub breach_target:Option<ActorId>,pub raid_target:Option<ActorId>,pub intercept_target:Option<ActorId>,
     pub protect_income:Option<(ActorId,u32)>,pub raid_stock_only:bool,
 }
@@ -283,32 +288,44 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
             goals.push(need(Goal::Rebuild,C::LineCombat,Area::Delivery,
                 Purpose::Recovery,n,3,102,None,false));
         }
-        if f.field_only {
-            if let Some(target)=f.offensive_target {
-                goals.push(need(Goal::Attack(target),C::LineCombat,Area::Target(target),
-                    Purpose::ImmediateTask,f.offensive_size.clamp(1,16),0,90,Some(2700),true));
-            }
+        // A witnessed favorable force is not a purchase request. Existing
+        // physical stock can exploit a window even without a mature ore
+        // economy; host evidence excludes unsafe/recovery commitments.
+        let stock_front=f.offensive_target.filter(|_|!f.offensive_preparation);
+        if let Some(target)=stock_front{
+            goals.push(need(Goal::Attack(target),C::LineCombat,Area::Target(target),
+                Purpose::ImmediateTask,f.offensive_size.clamp(1,16),0,90,
+                f.offensive_window.or(Some(2700)),true));
         }
         if f.economy_stable&&!f.recovery&&!f.field_only {
-            if let Some(target)=f.breach_target {
-                // Siege capability is not protection. A separate, higher
-                // priority mobile screen is required before siege release.
-                goals.push(need(Goal::ScreenBreach(target),C::Escort,Area::Field,
-                    Purpose::Defense,3,2,97,Some(2700),true));
-                goals.push(need(Goal::Breach(target),C::Siege,Area::Target(target),
-                    Purpose::ImmediateTask,3,2,95,Some(2700),true));
-            }else if let Some(target)=f.offensive_target {
-                let n=f.offensive_size.clamp(1,16);
-                goals.push(need(Goal::Attack(target),C::LineCombat,Area::Target(target),
-                    Purpose::ImmediateTask,n,3,90,Some(2700),true));
-            }else if f.existing_line>0 {
-                // Without a concrete threat/target, organize actual stock
-                // instead of buying a scripted opening army.
-                let n=16; // assignment ceiling, never a purchase target
-                goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
-                    Purpose::ImmediateTask,n,0,87,None,true));
+            if stock_front.is_none(){
+                if let Some(target)=f.breach_target {
+                    // Siege capability is not protection. A separate higher
+                    // priority mobile screen is required before siege release.
+                    goals.push(need(Goal::ScreenBreach(target),C::Escort,Area::Field,
+                        Purpose::Defense,3,2,97,Some(2700),true));
+                    goals.push(need(Goal::Breach(target),C::Siege,Area::Target(target),
+                        Purpose::ImmediateTask,3,2,95,Some(2700),true));
+                }else if let Some(target)=f.offensive_target {
+                    let n=f.offensive_size.clamp(1,16);
+                    goals.push(need(Goal::Attack(target),C::LineCombat,Area::Target(target),
+                        Purpose::ImmediateTask,n,u32::from(f.scope.production&&f.offensive_preparation),
+                        90,f.offensive_window.or(Some(2700)),true));
+                }else if f.existing_line>0||f.readiness_size.is_some(){
+                    // Existing stock may muster. A measured and bounded
+                    // readiness gap is the only reason to buy without a
+                    // concrete counter/assault target.
+                    let n=f.readiness_size.unwrap_or(0);
+                    let threshold=if n>0{n.max(f.existing_line).clamp(1,16)}else{16};
+                    goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
+                        Purpose::ImmediateTask,threshold,u32::from(f.scope.production&&n>f.existing_line),
+                        87,None,true));
+                }
             }
-            if f.expand&&f.scope.production {
+            // A second base is a competing project, not an obligation once
+            // a viable stock opportunity is observed. The portfolio still
+            // judges optional expansion when no immediate front is ready.
+            if f.expand&&f.scope.production&&stock_front.is_none() {
                 goals.push(need(Goal::Expansion,C::YardMaker,Area::Field,
                     Purpose::Economy,1,1,85,Some(3600),true));
             }
@@ -346,9 +363,10 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
     if f.scope.production&&!f.scope.forces&&!f.emergency&&!f.recovery&&!f.rebuild_force&&f.economy_stable
         &&(f.infantry_factory||f.vehicle_factory)
         &&f.breach_target.is_none()&&f.offensive_target.is_none() {
-        let n=if f.existing_line<2 {2}else{4};
-        goals.push(need(Goal::Reserve,C::LineCombat,Area::Delivery,
-            Purpose::StrategicReserve,n,2,72,None,false));
+        if let Some(n)=f.readiness_size.filter(|&n|n>f.existing_line){
+            goals.push(need(Goal::Reserve,C::LineCombat,Area::Delivery,
+                Purpose::StrategicReserve,n.clamp(1,8),1,72,None,false));
+        }
     }
     goals.retain(|n|n.permitted(f.scope));
     goals.sort_by_key(|n|(std::cmp::Reverse(n.priority),n.goal));
@@ -386,7 +404,7 @@ pub fn recall_allowed(from:Need,to:Need)->bool{
         Goal::MobileStandby|Goal::Reserve=>matches!(to.goal,Goal::Defense|Goal::AirDefense|
             Goal::Attack(_)|Goal::Breach(_)|Goal::Contest(_)|Goal::Muster|Goal::Rebuild|
             Goal::Garrison(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::ScreenBreach(_)|Goal::ProtectIncome(_)),
-        Goal::Muster|Goal::Rebuild=>matches!(to.goal,Goal::Defense|Goal::AirDefense|Goal::Contest(_)|Goal::ScreenBreach(_)|Goal::ProtectIncome(_)|Goal::Raid(_)|Goal::Intercept(_)),
+        Goal::Muster|Goal::Rebuild=>matches!(to.goal,Goal::Defense|Goal::AirDefense|Goal::Contest(_)|Goal::ScreenBreach(_)|Goal::ProtectIncome(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::Attack(_)),
         Goal::ProtectIncome(_)=>matches!(to.goal,Goal::Defense|Goal::AirDefense),
         _=>false,
     }

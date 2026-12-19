@@ -7,7 +7,7 @@ use crate::{rules::ruleset::RuleSet,sim::{control::{Goal,brain::{Outbox,Proposal
 use vera20k_skylyn_core::{assignment::{Action,Book,Change,Cohort,Local,Method,Phase,PressureWatch,Receipt,Request,Spec},
     autonomy::{Risk,Step},contracts::{DemandRef,EndReason,TaskId},decision::{Capability,Goal as Strategic},
     execution::{ApproachWatch,FrontEvidence,FrontMethod,FrontPolicy,FrontWatch,Motion,Progress},
-    knowledge::region::{HealthTrend,Verdict}};
+    knowledge::{region::{HealthTrend,Verdict},initiative::{Assembly,AssemblyWatch}}};
 use super::{AssistBrain,advance::cell_distance,census::{Slot,Unit},orders,safety,
     tasks::{JobEnd,JobKind},tracked::TrackedKind};
 type Cell=(u16,u16);
@@ -33,6 +33,7 @@ pub(super) struct State{
     recovery:BTreeMap<u64,vera20k_skylyn_core::execution::Recovery>,
     excluded_post:BTreeMap<u64,Cell>,
     fronts:BTreeMap<DemandRef,FrontWatch>,
+    assemblies:BTreeMap<u64,AssemblyWatch>,
     front_moves:BTreeMap<u64,Motion>,
     front_excluded:BTreeMap<u64,Cell>,
     trends:BTreeMap<u64,HealthTrend>,
@@ -93,7 +94,7 @@ impl State{
         self.pressure.clear();self.fire_samples.clear();self.stalemate=None;self.ineffective.clear();
         self.returning.clear();self.notified.clear();self.coordinated=false;
         self.moves.clear();self.recovery.clear();self.excluded_post.clear();
-        self.fronts.clear();self.front_moves.clear();self.front_excluded.clear();self.trends.clear();self.front_veto.clear();self.approaches.clear();self.approach_retry.clear();
+        self.fronts.clear();self.assemblies.clear();self.front_moves.clear();self.front_excluded.clear();self.trends.clear();self.front_veto.clear();self.approaches.clear();self.approach_retry.clear();
     }
     pub(super) fn receipts(&mut self,now:u64,rows:&[(u64,Goal)],kind:Receipt){
         for &(actor,goal) in rows{
@@ -176,6 +177,10 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
             }
         }
     }
+    // Preserve a watch across exact mandate revisions for the same L1
+    // window. Revoked targets do not retain an independent L3 task.
+    state.assemblies.retain(|&target,w|brain.director.l1.front_assembly(target,now)
+        .is_some_and(|(until,_)|until==w.until));
     let changes=state.book.sync(now,desired,obs.forces_enabled()||obs.production_enabled());
     for (next,(old,threshold,actors)) in carry{
         if let Some(cohort)=state.groups.get(&old){
@@ -815,6 +820,33 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
         Local::Contest(prize)=>super::economic_control::contest_defender(brain,rules,obs,prize,visible),
         _=>None,
     };
+    if let Strategic::Attack(id)=spec.goal{
+        if released.is_empty()&&target.is_some(){
+            if let Some((until,preparing))=brain.director.l1.front_assembly(id,now){
+                let distance=units.iter().filter(|u|usable(u)).map(|u|
+                    u64::try_from(cell_distance(u.cell,anchor)).unwrap_or(0)).sum::<u64>();
+                let watch=brain.tasking.assemblies.entry(id)
+                    .or_insert_with(||AssemblyWatch::new(now,until,anchor));
+                if watch.until!=until{*watch=AssemblyWatch::new(now,until,anchor);}
+                let outcome=watch.observe(now,members.len() as u32,assembled.len() as u32,
+                    spec.threshold,preparing,anchor,distance);
+                if now%150==0||outcome==Assembly::Review{
+                    log::info!("auto play: ap046_assembly {}",serde_json::json!({
+                        "tick":now,"house":obs.house().index(),"target":id,"until":until,
+                        "required":spec.threshold,"members":members.len(),"assembled":assembled.len(),
+                        "preparing":preparing,"outcome":format!("{outcome:?}")
+                    }));
+                }
+                if outcome==Assembly::Review{
+                    for u in units{
+                        blocked(brain,now,u.entity_id,EndReason::NoProgress);
+                        shelter(brain,rules,obs,out,u,visible,true);
+                    }
+                    return;
+                }
+            }
+        }else if !released.is_empty(){brain.tasking.assemblies.remove(&id);}
+    }
     if matches!(local,Local::Assault(_))&&target.is_some_and(|e|pressure(brain,rules,obs,spec,e,units)){
         for u in units{
             if let (Some(e),Some(task))=(target,brain.tasking.book.get(u.entity_id).map(|d|d.id)){

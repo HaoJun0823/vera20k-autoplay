@@ -102,15 +102,8 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
     assets:&[Asset],signals:Signals,catalog:&[Catalog<'_>],funds:u64,chains:&[ChainRow],
     proposals:&mut Vec<Proposal<Provider>>){
     let now=obs.tick();
-    let working_miners=brain.census.units.iter().any(|u|u.traits.harvester&&u.controllable()
-        &&matches!(u.mission.known(),Some(crate::sim::mission::MissionType::Harvest|
-            crate::sim::mission::MissionType::Unload|crate::sim::mission::MissionType::Enter)));
-    let recurring=obs.own_entities().any(|e|obs.object_type(rules,e.type_id).is_some_and(|t|t.produce_cash_amount>0));
     let measured=signals.income_per_minute.is_some_and(|v|v>0);
-    let witnessed=super::advantage::ordinary_income_witness(brain)
-        .unwrap_or(working_miners&&!facts.mining_stalled);
-    let working_income=signals.alternate_income||measured&&(recurring||
-        facts.refineries>0&&witnessed);
+    let working_income=initiative_adapter::witnessed_income(brain,rules,obs,signals);
     // Advance prior projects only on exact L2 receipts. The root must still
     // be demanded, and a delivered step is re-quoted, not charged twice.
     let mut plans=std::mem::take(&mut brain.director.l1.plans);
@@ -159,8 +152,21 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                     x.utility=x.utility.saturating_add(product.suitability.min(240));
                     let root=p.need.goal;
                     let remaining=product.price.saturating_mul(quantity.saturating_sub(1));
-                    let tail=x.total_cost.saturating_sub(x.first_cost).saturating_sub(remaining);
-                    let staged=working_income&&measured&&quantity>1&&matches!(x.intent,Intent::Force|Intent::Protect);
+                    let mut tail=x.total_cost.saturating_sub(x.first_cost).saturating_sub(remaining);
+                    let attack=matches!(root,Goal::Attack(_));
+                    if let Goal::Attack(id)=root{
+                        // Exact AP046 quote prices the complete remaining
+                        // physical deficit. Do not phase away its cost/time.
+                        let Some(front)=brain.director.l1.front.as_ref().filter(|f|
+                            f.target==id&&f.buy()&&f.provider==Some(product.key))else{continue;};
+                        let Some(q)=front.quote else{continue;};
+                        x.total_cost=q.new_cost;x.time=q.time;
+                        x.utility=600u64.saturating_add(front.value.useful().min(2400))
+                            .saturating_add(product.suitability.min(240));
+                        tail=q.tail_hold.min(x.total_cost.saturating_sub(x.first_cost));
+                    }
+                    let staged=!attack&&!(matches!(root,Goal::Muster|Goal::Reserve)&&facts.readiness_size.is_some())
+                        &&working_income&&measured&&quantity>1&&matches!(x.intent,Intent::Force|Intent::Protect);
                     full_costs.push(x.total_cost);phased.push(staged);
                     if staged{
                         x.total_cost=x.total_cost.saturating_sub(remaining);
@@ -173,7 +179,7 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                 }
             }
             for &(g,k,parent,root,cost,time) in chains{
-                if first!=(g,k)||in_flight_roots.contains(&parent){continue;}
+                if first!=(g,k)||in_flight_roots.contains(&parent)||matches!(parent,Goal::Attack(_)){continue;}
                 let remainder=if facts.emergency&&matches!(parent,Goal::Defense|Goal::AirDefense){0}else{
                     proposals.iter().find(|p|p.need.goal==parent).map_or(0,|p|
                         u64::from(p.need.threshold.saturating_sub(p.stock_hint).saturating_sub(1))) };
@@ -210,7 +216,10 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
             let same=prior.filter(|old|old.first==p.first&&!old.executed);
             plans.insert(row.root,portfolio::Sequence{first:p.first,demand:same.and_then(|old|old.demand),
                 since:same.map_or(now,|old|old.since),
-                until:now.saturating_add(p.time.latest().max(180)).saturating_add(180),
+                until:if let Goal::Attack(id)=row.root{
+                    brain.director.l1.front.as_ref().filter(|f|f.target==id)
+                        .map_or(now,|f|f.window.until)
+                }else{now.saturating_add(p.time.latest().max(180)).saturating_add(180)},
                 tail:tails[i],executed:false,recovery:p.intent==Intent::RestoreIncome&&p.renewable&&!p.conditional});
         }
     }

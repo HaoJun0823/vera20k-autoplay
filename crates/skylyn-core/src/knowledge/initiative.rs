@@ -1,0 +1,238 @@
+//! AP046: exchange timing and investment evidence. No actor handles, native
+//! queues, purchases, authority, wall clock, or map names belong here.
+use crate::Tick;
+use super::time::TickRange;
+
+/// An observed replacement-cost proxy and conditional economic importance.
+/// A useful exchange is not the certainty of a kill or the rival's cash loss.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Value {
+    pub replacement:u64,
+    pub service:u64,
+    pub conditional_denial:u64,
+}
+impl Value {
+    /// AP043's exchange horizon prices partial effect (roughly 25% HP).
+    /// Never credit an entire destroyed building or predicted cash.
+    pub fn useful(self)->u64{
+        (self.replacement/4).saturating_add(self.service/2)
+            .saturating_add(self.conditional_denial.min(self.replacement)/4).max(1)
+    }
+}
+/// Current free cash after the host's actual native commitments. A witnessed
+/// income stream may inform future planning, never authorize a present debit.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Funding {
+    pub free:u64,
+    /// A currently witnessed and measured stream, credits per 900 ticks.
+    pub income_per_900:Option<u64>,
+}
+impl Funding {
+    pub fn forecast(self,span:Tick)->u64{
+        self.income_per_900.unwrap_or(0).saturating_mul(span.min(5400))/1800
+    }
+    pub fn saving_time(self,cost:u64)->Option<Tick>{
+        let deficit=cost.saturating_sub(self.free);
+        if deficit==0{return Some(0);}
+        let income=self.income_per_900.filter(|&n|n>0)?;
+        u64::try_from((u128::from(deficit)*1800).div_ceil(u128::from(income))).ok()
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Stock {
+    pub count:u32,pub in_range:u32,pub travel:Tick,pub useful:Tick,
+    pub exposure_value:u64,
+}
+pub fn stock_score(value:Value,s:Stock)->Option<u64>{
+    // An isolated distant combatant is not a coordinated expedition.
+    // A safe in-range actor can still make useful local fire.
+    if s.count==0||s.count==1&&s.in_range==0{return None;}
+    let friction=s.travel.saturating_add(s.useful.max(15))
+        .saturating_add(s.exposure_value/3).saturating_add(u64::from(s.count)*15);
+    Some(value.useful().saturating_mul(4096)/friction.max(1))
+}
+
+/// One known homogeneous acquisition scenario, measured against one
+/// conditional local exchange. Physical units and exact in-flight products
+/// are separate inputs. No hypothetical body counts as physical stock.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Preparation{
+    pub required:u32,
+    pub physical:u32,
+    pub paid:u32,
+    pub unit_cost:u64,
+    pub unit_ticks:Tick,
+    pub line_wait:Tick,
+    pub travel:Tick,
+    pub useful:Tick,
+    pub horizon:Tick,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Quote{
+    pub missing:u32,
+    pub new_cost:u64,
+    pub time:TickRange,
+    pub saving:Tick,
+    pub score:u64,
+    /// Advisory tail hold while an exact first step is in flight. Future
+    /// income is discounted; no extra wallet or independent reserve.
+    pub tail_hold:u64,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Reject{Invalid,NoGap,NoFunding,TooLate}
+pub fn preparation(value:Value,p:Preparation,f:Funding)->Result<Quote,Reject>{
+    if p.required==0||p.unit_ticks==0||p.horizon==0{return Err(Reject::Invalid);}
+    let missing=p.required.saturating_sub(p.physical).saturating_sub(p.paid);
+    if missing==0{return Err(Reject::NoGap);}
+    let cost=p.unit_cost.saturating_mul(u64::from(missing));
+    let saving=f.saving_time(cost).ok_or(Reject::NoFunding)?;
+    let serial=p.unit_ticks.saturating_mul(u64::from(missing));
+    let effect=p.travel.saturating_add(p.useful.max(15)).saturating_add(60);
+    // Native base build times and geometric routes are estimates. Saving
+    // and producing can overlap, but their serial sum is a cautious bound.
+    let low=p.line_wait.saturating_add(serial).saturating_add(effect).max(saving);
+    let high=p.line_wait.saturating_add(serial.saturating_mul(3)/2).saturating_add(effect)
+        .saturating_add(saving).max(low);
+    if high>p.horizon{return Err(Reject::TooLate);}
+    let time=TickRange::new(low,high).ok_or(Reject::Invalid)?;
+    let score=value.useful().saturating_mul(4096)/
+        high.saturating_add(cost/4).max(1);
+    let remaining=cost.saturating_sub(p.unit_cost);
+    // Discounted income over the eventual serial acquisition interval is
+    // applied once; the actual L2 queue debt is already excluded from free.
+    let tail_hold=remaining.saturating_sub(f.forecast(serial.saturating_sub(p.unit_ticks)));
+    Ok(Quote{missing,new_cost:cost,time,saving,score,tail_hold})
+}
+
+/// An absolute preparation window, fixed when the exact target/product
+/// plan is chosen. Polling, refusals and merely re-quoting do not renew it.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Window{pub started:Tick,pub until:Tick}
+impl Window{
+    pub fn new(now:Tick,duration:Tick)->Self{
+        Self{started:now,until:now.saturating_add(duration)}
+    }
+    pub fn remaining(self,now:Tick)->Tick{self.until.saturating_sub(now)}
+    pub fn live(self,now:Tick)->bool{now>=self.started&&now<self.until}
+}
+
+/// L3 measures physical assembly, not repeated accepted orders or
+/// hypothetical deliveries. The absolute L1 window cannot be renewed.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct AssemblyWatch{
+    pub until:Tick,
+    last_progress:Tick,
+    members:u32,
+    assembled:u32,
+    anchor:(u16,u16),
+    distance:u64,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Assembly{Waiting,Ready,Review}
+impl AssemblyWatch{
+    pub fn new(now:Tick,until:Tick,anchor:(u16,u16))->Self{
+        Self{until,last_progress:now,members:0,assembled:0,anchor,distance:u64::MAX}
+    }
+    pub fn observe(&mut self,now:Tick,members:u32,assembled:u32,required:u32,
+        preparing:bool,anchor:(u16,u16),distance:u64)->Assembly{
+        if now>=self.until{return Assembly::Review;}
+        if assembled>=required.max(1){return Assembly::Ready;}
+        // Anchor changes alone are not progress. Compare distances only
+        // with the same roster size and same gathering point.
+        if members>self.members||assembled>self.assembled||
+            members==self.members&&anchor==self.anchor&&distance.saturating_add(2)<self.distance{
+            self.last_progress=now;
+        }
+        if anchor!=self.anchor||members!=self.members{self.distance=distance;}else{self.distance=self.distance.min(distance);}
+        self.members=members;self.assembled=assembled;
+        self.anchor=anchor;
+        if preparing&&members<required{return Assembly::Waiting;}
+        if now.saturating_sub(self.last_progress)>=450{Assembly::Review}else{Assembly::Waiting}
+    }
+}
+
+/// Demand-driven readiness if no worthwhile exact front exists. Use actual
+/// protected income sites and observed threats, not elapsed opening time.
+/// Unit cost is a feasible ordinary ground product proxy. One bounded
+/// purchase is a L1 choice; no ongoing L2 army-production permission.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Readiness{
+    pub sites:u32,pub threats:u32,pub existing:u32,pub unit_cost:u64,
+    pub working_income:bool,pub measured_income:bool,pub funding:Funding,
+}
+pub fn readiness(r:Readiness)->Option<u32>{
+    if !r.working_income||!r.measured_income||r.unit_cost==0
+        ||r.sites==0&&r.threats==0{return None;}
+    // Retain funds for at least one more ordinary response rather than
+    // consuming all currently available liquidity on a general reserve.
+    if r.funding.free<r.unit_cost.saturating_mul(2){return None;}
+    let need=r.threats.min(6).saturating_add(r.sites.min(2)).clamp(1,8);
+    (need>r.existing).then_some(need)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn v()->Value{Value{replacement:2000,service:1000,conditional_denial:500}}
+    fn p()->Preparation{Preparation{required:4,physical:1,paid:1,unit_cost:700,
+        unit_ticks:150,line_wait:150,travel:200,useful:90,horizon:2700}}
+    #[test]fn stock_is_not_future_purchase_and_lone_remote_actor_is_not_a_cohort(){
+        let a=Stock{count:1,in_range:0,travel:100,useful:50,exposure_value:0};
+        assert!(stock_score(v(),a).is_none());
+        assert!(stock_score(v(),Stock{in_range:1,..a}).is_some());
+        assert!(stock_score(v(),Stock{count:2,..a}).is_some());
+    }
+    #[test]fn full_deficit_and_timing_are_quoted(){
+        let f=Funding{free:2000,income_per_900:None};
+        let q=preparation(v(),p(),f).unwrap();
+        assert_eq!(q.missing,2);assert_eq!(q.new_cost,1400);
+        assert!(q.time.latest()>q.time.earliest());assert_eq!(q.tail_hold,700);
+        assert!(matches!(preparation(v(),Preparation{horizon:300,..p()},f),Err(Reject::TooLate)));
+    }
+    #[test]fn real_income_may_fund_future_but_not_current_purchase(){
+        let f=Funding{free:400,income_per_900:Some(1800)};
+        let q=preparation(v(),p(),f).unwrap();
+        assert_eq!(q.saving,1000);assert_eq!(f.free,400);
+        assert_eq!(preparation(v(),p(),Funding{free:400,income_per_900:None}),Err(Reject::NoFunding));
+    }
+    #[test]fn slower_or_costlier_equivalent_has_lower_score(){
+        let f=Funding{free:5000,income_per_900:None};
+        let a=preparation(v(),p(),f).unwrap();
+        let b=preparation(v(),Preparation{unit_ticks:500,unit_cost:1000,..p()},f).unwrap();
+        assert!(a.score>b.score);
+    }
+    #[test]fn paid_pipeline_is_not_stock_and_does_not_buy_duplicate(){
+        let f=Funding{free:2000,income_per_900:None};
+        assert_eq!(preparation(v(),Preparation{physical:2,paid:2,..p()},f),Err(Reject::NoGap));
+        let q=preparation(v(),Preparation{physical:0,paid:1,..p()},f);
+        assert_eq!(q,Err(Reject::NoFunding));
+    }
+    #[test]fn clock_does_not_renew_on_review(){
+        let w=Window::new(100,700);
+        assert_eq!(w.remaining(400),400);
+        assert!(w.live(799));assert!(!w.live(800));assert_eq!(w.remaining(900),0);
+    }
+    #[test]fn assembly_waits_for_real_delivery_but_not_forever(){
+        let mut w=AssemblyWatch::new(0,1000,(1,1));
+        assert_eq!(w.observe(0,1,1,3,true,(1,1),0),Assembly::Waiting);
+        assert_eq!(w.observe(700,1,1,3,true,(1,1),0),Assembly::Waiting);
+        assert_eq!(w.observe(1000,1,1,3,true,(1,1),0),Assembly::Review);
+    }
+    #[test]fn physical_progress_not_repeated_orders_controls_assembly(){
+        let mut w=AssemblyWatch::new(0,2000,(1,1));
+        assert_eq!(w.observe(0,2,0,2,false,(1,1),20),Assembly::Waiting);
+        assert_eq!(w.observe(300,2,1,2,false,(1,1),10),Assembly::Waiting);
+        assert_eq!(w.observe(600,2,1,2,false,(2,1),10),Assembly::Waiting);
+        assert_eq!(w.observe(750,2,1,2,false,(2,1),10),Assembly::Review);
+        assert_eq!(w.observe(800,2,2,2,false,(2,1),0),Assembly::Ready);
+    }
+    #[test]fn reserve_is_bounded_by_actual_need_and_free_cash(){
+        let r=Readiness{sites:1,threats:2,existing:0,unit_cost:500,
+            working_income:true,measured_income:true,funding:Funding{free:1000,income_per_900:Some(1000)}};
+        assert_eq!(readiness(r),Some(3));assert_eq!(readiness(Readiness{existing:3,..r}),None);
+        assert_eq!(readiness(Readiness{measured_income:false,..r}),None);
+        assert_eq!(readiness(Readiness{funding:Funding{free:999,..r.funding},..r}),None);
+        assert_eq!(readiness(Readiness{sites:0,threats:0,..r}),None);
+    }
+}

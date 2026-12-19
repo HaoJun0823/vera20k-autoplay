@@ -135,6 +135,10 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     }
     if !u.controllable()||obs.owned_by_hand(u.entity_id)
         ||brain.census.factory_handoffs.contains_key(&u.entity_id){return false;}
+    if let Goal::Attack(target)=need.goal{
+        if !brain.director.l1.front_stock(target,u.entity_id,Provider{category:ty.category,type_id:u.type_id},
+            u.health_permille){return false;}
+    }
     let task=matching_task(brain,need,u);
     // Holding an already delegated specialist is not permission to enter a
     // dangerous site. Preserve the exact lease during L3/L4 recovery instead

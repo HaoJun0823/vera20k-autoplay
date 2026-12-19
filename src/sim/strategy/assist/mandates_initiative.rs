@@ -1,0 +1,308 @@
+//! AP046 L1/L0 adapter. Native observations -> relative strategic quotes.
+//! One front selection, no actor reservation, movement or production here.
+use super::*;
+use vera20k_skylyn_core::{demand::Purpose,knowledge::initiative::{self as model,Funding,Preparation,Quote as PreparationQuote,Stock,Value,Window}};
+
+const TARGET_LIMIT:usize=8;
+const PREP_LIMIT:usize=4;
+const PREP_HORIZON:u64=5400;
+const EXCHANGE_WINDOW:u64=2700;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum Phase { Exploit, Assemble, Continue }
+
+#[derive(Clone,Debug)]
+pub(super) struct Front{
+    pub(super) target:u64,
+    pub(super) phase:Phase,
+    pub(super) required:u32,
+    pub(super) stock:BTreeSet<u64>,
+    pub(super) provider:Option<Provider>,
+    pub(super) product:Option<Product<Provider>>,
+    pub(super) quote:Option<PreparationQuote>,
+    pub(super) window:Window,
+    pub(super) value:Value,
+    pub(super) score:u64,
+    pub(super) paid:u32,
+}
+impl Front{
+    pub(super) fn qualified(&self,target:u64,actor:u64,product:Provider)->bool{
+        self.target==target&&(self.stock.contains(&actor)
+            ||self.phase==Phase::Assemble&&self.provider==Some(product))
+    }
+    pub(super) fn preparing(&self)->bool{self.phase==Phase::Assemble}
+    pub(super) fn buy(&self)->bool{self.preparing()&&self.product.is_some()&&self.quote.is_some()}
+}
+
+pub(super) fn witnessed_income(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals)->bool{
+    let native=brain.census.units.iter().any(|u|u.traits.harvester&&
+        matches!(u.mission.known(),Some(crate::sim::mission::MissionType::Harvest|
+            crate::sim::mission::MissionType::Unload|crate::sim::mission::MissionType::Enter)));
+    let witnessed=super::super::advantage::ordinary_income_witness(brain)
+        .unwrap_or(native&&!super::super::advantage::mining_stalled(brain));
+    let recurring=obs.own_entities().any(|e|e.health>0&&obs.observed_object_cell(e.entity_id).is_some()
+        &&obs.object_type(rules,e.type_id).is_some_and(|t|t.produce_cash_amount>0));
+    signals.alternate_income||signals.income_per_minute.is_some_and(|v|v>0)
+        &&(recurring||signals.refineries>0&&witnessed)
+}
+fn funding(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals,free:i32)->Funding{
+    Funding{free:u64::try_from(free.max(0)).unwrap_or(0),income_per_900:
+        witnessed_income(brain,rules,obs,signals).then_some(signals.income_per_minute)
+            .flatten().and_then(|v|u64::try_from(v).ok()).filter(|&n|n>0)}
+}
+
+fn value(rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity)->Value{
+    let Some(ty)=obs.object_type(rules,e.type_id)else{return Value::default();};
+    let price=obs.cost_of(rules,ty).max(0) as u64;
+    let operational=ty.category!=ObjectCategory::Building||obs.visible_enemy_building_operational(rules,e.entity_id);
+    let service=if !operational{0}else if ty.resource_destination{price/2}
+        else if ty.factory_type().is_some()||ty.produce_cash_amount>0{price/3}
+        else if ty.power>0||ty.build_const_eligible(){price/4}else{0};
+    let denial=if operational&&ty.produce_cash_amount>0{
+        let mut q=Query::new(obs,rules,QueryBudget::new(3));
+        q.capture_income(e.entity_id).value.map_or(0,|terms|match terms.if_operating{
+            Periodic::Known{amount,period,..} if amount>0&&period>0=>
+                (900/period).saturating_mul(u64::try_from(amount).unwrap_or(0)),
+            _=>0
+        })
+    }else{0};
+    Value{replacement:price,service,conditional_denial:denial}
+}
+
+fn available(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&super::super::census::Unit,target:u64)->bool{
+    super::super::regional_advantage::usable(brain,obs,u)&&u.health_permille>=650
+        &&brain.tracked.tasks.get(u.entity_id).is_none()
+        &&!brain.joint_ops.reserves(u.entity_id)
+        &&brain.tasking.goal(u.entity_id).is_none_or(|g|g==Goal::Attack(target)
+            ||matches!(g,Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Rebuild)
+                &&obs.attack_target(u.entity_id).is_none())
+        &&obs.attack_target(u.entity_id).is_none_or(|id|id==target)
+        &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat))
+}
+
+fn exact_need(target:u64)->Need{
+    Need{goal:Goal::Attack(target),key:decision::NeedKey{capability:C::LineCombat,area:Area::Target(target)},
+        purpose:Purpose::ImmediateTask,threshold:1,max_new:1,priority:90,
+        window:Some(PREP_HORIZON),requires_forces:true}
+}
+
+fn building_target(rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity)->bool{
+    obs.object_type(rules,e.type_id).is_some_and(|t|t.category==ObjectCategory::Building
+        &&(t.resource_destination||t.factory_type().is_some()||t.produce_cash_amount>0
+            ||t.build_const_eligible()||t.power>0))
+}
+
+fn local_target(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity,field_only:bool)->bool{
+    let ground=obs.object_type(rules,e.type_id).is_some_and(|t|
+        matches!(t.category,ObjectCategory::Vehicle|ObjectCategory::Infantry)
+            &&!flying(t)&&!t.naval&&super::super::orders::is_combat_unit(rules,t));
+    ground&&(field_only||near_home(brain,e.cell)||brain.census.units.iter().take(256).any(|u|
+        available(brain,rules,obs,u,e.entity_id)&&cell_distance(u.cell,e.cell)<=14))
+}
+
+fn committed(brain:&AssistBrain,obs:&Observation<'_>,target:u64)->bool{
+    let goal=Goal::Attack(target);
+    brain.director.l1.council.demand(obs.tick(),goal).is_some_and(|d|
+        brain.director.l1.council.records().find(|r|r.need.goal==goal)
+            .is_some_and(|r|brain.procurement.has_commitment(d,r.need.key,obs)))
+}
+
+fn retained_stock(brain:&AssistBrain,obs:&Observation<'_>,front:&Front)->BTreeSet<u64>{
+    let mut stock=front.stock.iter().copied().filter(|&id|obs.owns_object(id)
+        &&!obs.owned_by_hand(id)&&obs.observed_object_cell(id).is_some()).collect::<BTreeSet<_>>();
+    if let Some(d)=brain.director.l1.council.demand(obs.tick(),Goal::Attack(front.target)){
+        stock.extend(brain.procurement.stock_leases().filter(|l|l.demand==d)
+            .map(|l|l.actor).filter(|&id|obs.owns_object(id)&&!obs.owned_by_hand(id)));
+    }
+    stock
+}
+
+fn line_wait(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType)->Option<u64>{
+    let line=crate::sim::production::category_for_object(ty);
+    let Some(f)=obs.factory_line(line)else{return Some(0);};
+    if f.suspended{return None;}
+    let Some(id)=f.product else{return (f.queued==0).then_some(0);};
+    let product=obs.object_type(rules,id)?;
+    let ticks=u64::try_from(obs.base_build_ticks(rules,product)).ok()?.max(1);
+    Some(ticks.saturating_mul(1u64.saturating_add(f.queued as u64)))
+}
+
+fn assembly_quote(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity,
+    row:Catalog<'_>,catalog_product:Product<Provider>,region:&super::super::regional_advantage::Field,
+    visible:&[EnemyEntity],fire:vera20k_skylyn_core::combat_value::Fire,
+    f:Funding,old:Option<&Front>)->Option<Front>{
+    if catalog_product.readiness!=Readiness::Ready{return None;}
+    let producer=super::super::supply::strategic_producer(brain,rules,obs,exact_need(e.entity_id),row.key,visible)?;
+    let from=obs.observed_object_cell(producer)?;
+    let (n,useful)=super::super::regional_advantage::prospective_count(rules,obs,row.ty,from,e,fire,region,
+        brain.tasking.observed_recovery(e.entity_id,obs.tick()))?;
+    let n=n.max(2);
+    if old.is_some_and(|p|p.preparing()&&p.target==e.entity_id&&p.provider==Some(row.key)&&n>p.required){return None;}
+    let stock:BTreeSet<_>=brain.census.units.iter().filter(|u|u.type_id==row.key.type_id
+        &&available(brain,rules,obs,u,e.entity_id)
+        &&obs.can_hurt(rules,u.entity_id,e.entity_id)
+        &&super::super::supply::route_from(brain,rules,obs,row.ty,exact_need(e.entity_id),u.cell))
+        .map(|u|u.entity_id).take(n as usize).collect();
+    let paid=u32::from(old.filter(|p|p.provider==Some(row.key)&&p.target==e.entity_id)
+        .and_then(|p|brain.director.l1.council.demand(obs.tick(),Goal::Attack(p.target)).map(|d|(p,d)))
+        .is_some_and(|(p,d)|brain.procurement.purchase_progress(d,row.key,p.window.started,obs).0));
+    let now=obs.tick();
+    let same=old.filter(|p|p.target==e.entity_id&&p.provider==Some(row.key)&&p.preparing());
+    let window=same.map_or_else(||Window::new(now,PREP_HORIZON),|p|p.window);
+    let time=window.remaining(now);
+    let travel=u64::try_from(cell_distance(from,e.cell).max(0)).unwrap_or(0).saturating_mul(24);
+    let p=Preparation{required:n,physical:count(stock.len()),paid,unit_cost:catalog_product.price,
+        unit_ticks:catalog_product.base_ticks?,line_wait:line_wait(rules,obs,row.ty)?,
+        travel,useful,horizon:time};
+    let val=value(rules,obs,e);
+    let quote=model::preparation(val,p,f).ok()?;
+    if quote.score==0{return None;}
+    // Time to useful effect plus a bounded margin. Never extend an existing
+    // plan merely because the quote was repeated at a later tick.
+    let window=same.map_or_else(||Window::new(now,
+        quote.time.latest().saturating_add(300).min(PREP_HORIZON)),|p|p.window);
+    Some(Front{target:e.entity_id,phase:Phase::Assemble,required:n,stock,provider:Some(row.key),
+        product:Some(catalog_product),quote:Some(quote),window,value:val,score:quote.score,paid})
+}
+
+/// Read all opportunity evidence without selecting a second purchase owner.
+pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals,
+    visible:&[EnemyEntity],catalog:&[Catalog<'_>],region:&super::super::regional_advantage::Field,
+    free:i32,stock_allowed:bool,buy_allowed:bool)->Option<Front>{
+    let now=obs.tick();
+    if !stock_allowed{return None;}
+    let past=brain.director.l1.front.as_ref();
+    let blocked=|id|brain.director.l1.task_blocked.get(&Goal::Attack(id)).is_some_and(|&until|now<until);
+    let held=past.filter(|p|p.window.live(now)&&!blocked(p.target)&&!obs.owns_object(p.target)
+        &&committed(brain,obs,p.target)
+        &&!visible.iter().find(|e|e.entity_id==p.target).is_some_and(|e|
+            super::super::orders::active_capture_prize(brain,rules,obs,*e)));
+    let f=funding(brain,rules,obs,signals,free);
+    let mut candidates:Vec<_>=visible.iter().take(4096).copied().filter(|e|!blocked(e.entity_id)
+        &&obs.visible_enemy_contains(e.entity_id)&&obs.is_hostile(e.entity_id)
+        &&!obs.visible_enemy_invulnerable(e.entity_id)
+        &&!super::super::orders::active_capture_prize(brain,rules,obs,*e)
+        &&(building_target(rules,obs,*e)||local_target(brain,rules,obs,*e,signals.field_without_builder)))
+        .collect();
+    let base=home(brain);
+    candidates.sort_by_key(|e|(held.is_none_or(|p|p.target!=e.entity_id),
+        base.map_or(i32::MAX,|at|cell_distance(at,e.cell)),Reverse(value(rules,obs,*e).useful()),e.entity_id));
+    candidates.truncate(TARGET_LIMIT);
+    let mut stock_options=Vec::new();
+    let mut best:Option<Front>=None;
+    for &e in &candidates{
+        if held.is_some_and(|p|p.target!=e.entity_id){continue;}
+        let mut fighters:Vec<_>=brain.census.units.iter().filter(|u|available(brain,rules,obs,u,e.entity_id))
+            .copied().collect();
+        fighters.sort_by_key(|u|(cell_distance(u.cell,e.cell),u.entity_id));fighters.truncate(16);
+        let val=value(rules,obs,e);
+        let evaluate=|roster:&[super::super::census::Unit]|{
+            let q=super::super::regional_advantage::quote(brain,rules,obs,e,roster,region,|u|
+                super::super::advance::ordinary::route_ok(brain,rules,obs,u,e)
+                    &&obs.can_hurt(rules,u.entity_id,e.entity_id)
+                    &&obs.object_type(rules,u.type_id).is_some_and(|ty|
+                        super::super::supply::route_from(brain,rules,obs,ty,exact_need(e.entity_id),u.cell)));
+            let eligible:BTreeSet<_>=q.members.iter().filter(|m|q.eligible(m.id)).map(|m|m.id).collect();
+            let ready=count(roster.iter().filter(|u|eligible.contains(&u.entity_id)
+                &&obs.engage(rules,u.entity_id,e.entity_id)==crate::sim::control::observation::Engage::Ready).count());
+            let score=if q.verdict==vera20k_skylyn_core::knowledge::region::Verdict::Favorable{
+                q.useful_ticks.and_then(|useful|model::stock_score(val,Stock{count:count(eligible.len()),
+                    in_range:ready,travel:u64::from(q.distance).saturating_mul(24),useful,
+                    exposure_value:q.value_at_risk}))
+            }else{None};
+            (q,eligible,ready,score)
+        };
+        let (mut q,mut eligible,mut ready,mut score)=evaluate(&fighters);
+        // One smaller real cohort comparison keeps cheap local opportunities
+        // from monopolizing all 16 candidates. Preserve active commitments.
+        if held.is_none()&&score.is_some()&&eligible.len()>2{
+            let subset:Vec<_>=fighters.iter().copied().filter(|u|eligible.contains(&u.entity_id))
+                .take((eligible.len()/2).max(2)).collect();
+            let (alt,ids,r,s)=evaluate(&subset);
+            if s.is_some()&&s>=score{q=alt;eligible=ids;ready=r;score=s;}
+        }
+        stock_options.push(serde_json::json!({"target":e.entity_id,"verdict":format!("{:?}",q.verdict),
+            "eligible":q.admitted,"ready":ready,"rate":q.modeled_rate,"repair":q.repair_rate,
+            "ticks":q.useful_ticks,"risk_value":q.value_at_risk,"score":score}));
+        let Some(score)=score.filter(|&s|s>0) else{continue;};
+        let window=past.filter(|p|p.target==e.entity_id&&p.window.live(now)).map_or_else(||
+            Window::new(now,EXCHANGE_WINDOW),|p|p.window);
+        let candidate=Front{target:e.entity_id,phase:Phase::Exploit,required:count(eligible.len()),
+            stock:eligible,provider:None,product:None,quote:None,window,value:val,score,paid:0};
+        if best.as_ref().is_none_or(|p|(score,Reverse(e.entity_id))>(p.score,Reverse(p.target))){best=Some(candidate);}
+    }
+    log::info!("auto play: ap043_offensive_review {}",serde_json::json!({
+        "tick":now,"house":obs.house().index(),"options":stock_options,
+        "selected":best.as_ref().map(|p|(p.target,p.required)),"committed":held.map(|p|(p.target,p.required))}));
+    if best.is_some(){return best;}
+    // An already committed, released front is reviewed by L3, not converted
+    // into speculative replacement purchases because the local quote fell.
+    if let Some(old)=held.filter(|p|!p.preparing()){
+        let mut p=old.clone();p.phase=Phase::Continue;p.stock=retained_stock(brain,obs,old);
+        p.product=None;p.quote=None;return Some(p);
+    }
+    if buy_allowed{
+        let mut query=Query::new(obs,rules,QueryBudget::new(512));
+        let mut types:Vec<_>=catalog.iter().copied().filter(|r|fits(rules,r.ty,r.traits,C::LineCombat)
+            &&obs.can_build(rules,r.ty,true)==CanBuild::Yes).collect();
+        // Diverse bounded shortlist: inexpensive, long reach, and higher
+        // strength-per-credit; current weapon/route quote is decisive later.
+        types.sort_by_key(|r|(r.price,r.key));
+        let mut shortlist:Vec<_>=types.iter().take(12).copied().collect();
+        types.sort_by_key(|r|(Reverse(r.reach),r.price,r.key));
+        for row in types.iter().take(8){if !shortlist.iter().any(|r|r.key==row.key){shortlist.push(*row);}}
+        types.sort_by_key(|r|(Reverse(u64::try_from(r.ty.strength.max(0)).unwrap_or(0).saturating_mul(1000)/r.price.max(1)),r.key));
+        for row in types.iter().take(8){if !shortlist.iter().any(|r|r.key==row.key){shortlist.push(*row);}}
+        if let Some(key)=held.and_then(|p|p.provider){
+            if let Some(row)=catalog.iter().find(|r|r.key==key){
+                if !shortlist.iter().any(|r|r.key==key){shortlist.insert(0,*row);}
+            }
+        }
+        for &e in candidates.iter().filter(|e|building_target(rules,obs,**e)
+            &&held.is_none_or(|p|p.target==e.entity_id)
+            &&brain.director.l1.exhausted_front.is_none_or(|(id,until)|id!=e.entity_id||now>=until))
+            .take(PREP_LIMIT){
+            for row in &shortlist{
+                if held.is_some_and(|p|p.provider!=Some(row.key)){continue;}
+                let Some(fire)=query.prospective_fire_for(row.key,e.entity_id).value else{continue;};
+                if fire.unknown||fire.per90==0{continue;}
+                let Some(report)=query.prerequisites_for(row.key).value else{continue;};
+                let product=read_product(row.key,fire.per90.saturating_mul(100)/row.price.max(1),&report);
+                let Some(p)=assembly_quote(brain,rules,obs,e,*row,product,region,visible,fire,f,past.filter(|p|p.window.live(now)))else{continue;};
+                let key=(p.score,Reverse(p.quote.map_or(u64::MAX,|q|q.time.latest())),Reverse(p.target),Reverse(row.key));
+                if best.as_ref().is_none_or(|old|key>(old.score,Reverse(old.quote.map_or(u64::MAX,|q|q.time.latest())),
+                    Reverse(old.target),Reverse(old.provider.expect("prepared candidate")))){best=Some(p);}
+            }
+        }
+    }
+    if best.is_none(){
+        // Continue a bounded existing assembly even if funding/visibility is
+        // temporarily missing. This is stock-only: do not authorize purchase
+        // and do not move the absolute window.
+        if let Some(old)=held.filter(|p|p.preparing()){
+            let mut p=old.clone();p.stock=retained_stock(brain,obs,old);
+            p.product=None;p.quote=None;return Some(p);
+        }
+    }
+    best
+}
+
+/// No viable exact front: allow a deliberate response reserve if there is
+/// an exposed income commitment and enough real measured cash/funding.
+pub(super) fn readiness(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals,
+    visible:&[EnemyEntity],catalog:&[Catalog<'_>],free:i32,existing:u32)->Option<u32>{
+    let f=funding(brain,rules,obs,signals,free);
+    let sites=count(obs.own_entities().filter(|e|e.health>0&&obs.observed_object_cell(e.entity_id).is_some()
+        &&obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category==ObjectCategory::Building
+            &&(ty.resource_destination||ty.produce_cash_amount>0))).count());
+    let threats=count(visible.iter().filter(|e|obs.is_hostile(e.entity_id)
+        &&obs.object_type(rules,e.type_id).is_some_and(|ty|
+            matches!(ty.category,ObjectCategory::Infantry|ObjectCategory::Vehicle)&&!ty.naval&&!flying(ty)
+            &&super::super::orders::is_combat_unit(rules,ty))
+        &&brain.census.home_cells.iter().any(|&at|cell_distance(at,e.cell)<=36)).take(6).count());
+    let price=catalog.iter().filter(|r|r.price>0&&fits(rules,r.ty,r.traits,C::LineCombat)
+        &&obs.can_build(rules,r.ty,true)==CanBuild::Yes&&obs.current_producer(rules,r.ty).is_some())
+        .map(|r|r.price).min()?;
+    model::readiness(model::Readiness{sites,threats,existing,unit_cost:price,
+        working_income:witnessed_income(brain,rules,obs,signals),measured_income:f.income_per_900.is_some(),funding:f})
+}

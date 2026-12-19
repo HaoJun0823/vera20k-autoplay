@@ -216,7 +216,9 @@ fn full_autoplay_requests_a_coherent_group_and_does_not_stockpile_as_reserve() {
     assert!(!rows.iter().any(|n|n.goal==Goal::Reserve));
     let f=Facts{scope:Scope{production:true,..Scope::default()},..f};
     let rows=choose(f,&[]);
-    assert!(rows.iter().any(|n|n.goal==Goal::Reserve&&n.purpose==Purpose::StrategicReserve));
+    assert!(!rows.iter().any(|n|n.goal==Goal::Reserve));
+    let rows=choose(Facts{existing_line:1,readiness_size:Some(3),..f},&[]);
+    assert!(rows.iter().any(|n|n.goal==Goal::Reserve&&n.purpose==Purpose::StrategicReserve&&n.max_new==1));
     assert!(!rows.iter().any(|n|n.goal==Goal::Muster));
 }
 #[test]
@@ -505,4 +507,34 @@ fn ap045_incremental_income_requires_positive_worker_witness(){
     assert_eq!(choose(q,&[]).iter().find(|n|n.goal==Goal::Foundation(Capability::Refinery)).unwrap().max_new,1);
     assert_eq!(choose(Facts{mining_stalled:true,..q},&[]).iter().find(|n|
         n.goal==Goal::Foundation(Capability::Refinery)).unwrap().max_new,0);
+}
+
+
+#[test]
+fn ap046_physical_front_is_not_an_acquisition_and_beats_speculative_breach(){
+    let f=Facts{offensive_target:Some(8),offensive_size:2,breach_target:Some(9),
+        economy_stable:false,offensive_window:Some(750),..base()};
+    let needs=choose(f,&[]);
+    assert!(needs.iter().any(|n|n.goal==Goal::Attack(8)&&n.threshold==2&&n.max_new==0&&n.window==Some(750)));
+    assert!(!needs.iter().any(|n|matches!(n.goal,Goal::Breach(_))));
+}
+#[test]
+fn ap046_exact_preparation_buys_only_one_with_stable_economy(){
+    let f=Facts{offensive_target:Some(8),offensive_size:5,offensive_preparation:true,..base()};
+    assert!(choose(f,&[]).iter().any(|n|n.goal==Goal::Attack(8)&&n.threshold==5&&n.max_new==1));
+    assert!(!choose(Facts{economy_stable:false,..f},&[]).iter().any(|n|n.goal==Goal::Attack(8)));
+    assert!(!choose(Facts{emergency:true,..f},&[]).iter().any(|n|n.goal==Goal::Attack(8)));
+    assert!(choose(Facts{scope:Scope{forces:true,..Scope::default()},..f},&[])
+        .iter().any(|n|n.goal==Goal::Attack(8)&&n.max_new==0));
+}
+#[test]
+fn ap046_readiness_has_positive_l1_evidence_and_can_be_recalled(){
+    let f=Facts{existing_line:1,readiness_size:Some(3),..base()};
+    let needs=choose(f,&[]);
+    let muster=*needs.iter().find(|n|n.goal==Goal::Muster).unwrap();
+    assert_eq!((muster.threshold,muster.max_new),(3,1));
+    let attack=choose(Facts{offensive_target:Some(4),offensive_size:2,..f},&[])
+        .into_iter().find(|n|n.goal==Goal::Attack(4)).unwrap();
+    assert!(recall_allowed(muster,attack));
+    assert!(choose(Facts{existing_line:3,..f},&[]).iter().any(|n|n.goal==Goal::Muster&&n.max_new==0));
 }
