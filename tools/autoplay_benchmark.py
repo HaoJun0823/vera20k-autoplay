@@ -210,11 +210,14 @@ SKYLYN_AP023_EVENTS = ("skylyn_project_holds", "skylyn_project_proposals",
                       "skylyn_reserve_loan_changes", "skylyn_recovery_capture_proposals",
                       "skylyn_recovery_capture_orders", "skylyn_recovery_capture_owned")
 
+SKYLYN_AP024_EVENTS = ("skylyn_advantage_economy_samples", "skylyn_advantage_raid_proposals",
+                      "skylyn_advantage_raid_purchases", "skylyn_advantage_raid_activity",
+                      "skylyn_advantage_raid_effects", "skylyn_advantage_raid_unconfirmed")
 SKYLYN_FIELDS = ("skylyn_candidate", "skylyn_candidate_observed", "skylyn_operation_opens",
                  "skylyn_operation_withdrawals", "skylyn_operation_deliveries",
                  "skylyn_operation_unconfirmed", "skylyn_backup_proposals",
                  "skylyn_backup_bound", "skylyn_exact_placements",
-                 "skylyn_policy_observed", *SKYLYN_AP023_EVENTS)
+                 "skylyn_policy_observed", *SKYLYN_AP023_EVENTS, "skylyn_advantage_observed", *SKYLYN_AP024_EVENTS)
 
 
 def skylyn_diagnostics(text: str) -> dict:
@@ -227,7 +230,7 @@ def skylyn_diagnostics(text: str) -> dict:
     deliveries = set(re.findall(
         r"auto play: skylyn_operation_delivery tick=\d+ id=(\d+) actor=(\d+)", text))
     policies = set(re.findall(r"auto play: skylyn_policy tick=\d+ strategic_projects=(true|false)\b", text))
-    policy = next(iter(policies)) == "true" if len(policies) == 1 and revisions == ["AP-023"] else None
+    policy = next(iter(policies)) == "true" if len(policies) == 1 and revisions in (["AP-023"], ["AP-024"]) else None
     events = dict.fromkeys(SKYLYN_AP023_EVENTS)
     if policy is not None:
         tags = ("skylyn_project_hold", "skylyn_project_attempt", "skylyn_project_receipt",
@@ -237,7 +240,16 @@ def skylyn_diagnostics(text: str) -> dict:
         events = {key: text.count(f"auto play: {tag} tick=") for key, tag in zip(SKYLYN_AP023_EVENTS, tags)}
         events["skylyn_project_proposals"] = len(re.findall(
             r"auto play: skylyn_project_attempt tick=\d+ [^\n]*?proposed=true\b", text))
-    return dict(skylyn_policy_observed=policy, **events, skylyn_candidate=revisions[0] if len(revisions) == 1 else None,
+    advantage_policies = set(re.findall(r"auto play: skylyn_advantage_policy tick=\d+ enabled=(true|false)\b", text))
+    advantage = next(iter(advantage_policies)) == "true" if len(advantage_policies) == 1 and revisions == ["AP-024"] else None
+    ae = dict.fromkeys(SKYLYN_AP024_EVENTS)
+    if advantage is not None:
+        for key, tag in zip(SKYLYN_AP024_EVENTS[:4], ("economy", "raid_proposed", "raid_purchase", "raid_activity")):
+            ae[key] = text.count(f"auto play: skylyn_advantage_{tag} tick=")
+        ends = re.findall(r"auto play: skylyn_advantage_raid_end tick=\d+ [^\n]*?reason=(\w+)", text)
+        ae["skylyn_advantage_raid_effects"] = ends.count("EffectObserved")
+        ae["skylyn_advantage_raid_unconfirmed"] = len(ends) - ends.count("EffectObserved")
+    return dict(skylyn_advantage_observed=advantage, **ae, skylyn_policy_observed=policy, **events, skylyn_candidate=revisions[0] if len(revisions) == 1 else None,
                 skylyn_candidate_observed=",".join(revisions),
                 skylyn_operation_opens=operation_states.count("open"),
                 skylyn_operation_withdrawals=operation_states.count("withdrawn"),
@@ -546,8 +558,8 @@ def validate_pair_identity(old: dict, new: dict, *, p3_ab: bool = False,
                            p3_asset_ab: bool = False,
                            p3_endgame_ab: bool = False,
                            p3_transport_ab: bool = False,
-                           p3_economy_ab: bool = False, skylyn_ap023_ab: bool = False) -> None:
-    if sum((p3_ab, p3_continuity_ab, p3_core_ab, p3_asset_ab, p3_endgame_ab, p3_transport_ab, p3_economy_ab, skylyn_ap023_ab)) > 1:
+                           p3_economy_ab: bool = False, skylyn_ap023_ab: bool = False, skylyn_ap024_ab: bool = False) -> None:
+    if sum((p3_ab, p3_continuity_ab, p3_core_ab, p3_asset_ab, p3_endgame_ab, p3_transport_ab, p3_economy_ab, skylyn_ap023_ab, skylyn_ap024_ab)) > 1:
         raise ValueError("isolate one policy per A/B")
     for k in ("config", "retail_inputs", "jobs", "platform", "cpu_count", "runner_sha256"):
         if old[k] != new[k]:
@@ -594,6 +606,17 @@ def validate_pair_identity(old: dict, new: dict, *, p3_ab: bool = False,
             raise ValueError("AP-023 A/B requires same binary, source provenance, explicit AI profile and AP-023 revision")
         if (a.pop("AUTOPLAY_SKYLYN_AP023", None), b.pop("AUTOPLAY_SKYLYN_AP023", None)) != ("0", "1"):
             raise ValueError("AP-023 A/B requires before=0 and after=1")
+    if skylyn_ap024_ab:
+        if (old.get("ai_profile") not in ("original", "vera")
+                or not new.get("binary_sha256") or old.get("binary_sha256") != new.get("binary_sha256")
+                or not new.get("source_head") or old.get("source_head") != new.get("source_head")
+                or not new.get("tracked_diff_sha256") or old.get("tracked_diff_sha256") != new.get("tracked_diff_sha256")
+                or any(m.get("required_candidate") != "AP-024" for m in (old, new))):
+            raise ValueError("AP-024 A/B requires same binary, source provenance, explicit AI profile and AP-024 revision")
+        if (a.pop("AUTOPLAY_SKYLYN_AP024", None), b.pop("AUTOPLAY_SKYLYN_AP024", None)) != ("0", "1"):
+            raise ValueError("AP-024 A/B requires before=0 and after=1")
+        if a.get("AUTOPLAY_SKYLYN_AP023") != "1" or b.get("AUTOPLAY_SKYLYN_AP023") != "1":
+            raise ValueError("AP-024 A/B requires AP-023 explicitly enabled on both sides")
     if a != b:
         raise ValueError("comparison configuration mismatch: performance_env")
 
@@ -682,6 +705,11 @@ def run_case(binary: Path, ra2: Path, case: dict, config: dict, run_dir: Path,
                                      if skylyn_policy is not None else None)
     if row["outcome"] in OUTCOMES[:4] and row["skylyn_policy_verified"] is False:
         row.update(outcome="protocol_error", error="AP-023 policy receipt missing, mixed or mismatched")
+    advantage_policy = os.environ.get("AUTOPLAY_SKYLYN_AP024")
+    row["skylyn_advantage_verified"] = (row.get("skylyn_advantage_observed") is (advantage_policy == "1")
+                                        if advantage_policy is not None else None)
+    if row["outcome"] in OUTCOMES[:4] and row["skylyn_advantage_verified"] is False:
+        row.update(outcome="protocol_error", error="AP-024 policy receipt missing, mixed or mismatched")
     if row["outcome"] in OUTCOMES[:4] and row["p3_integration_verified"] is False:
         row.update(outcome="protocol_error", error="integration policy receipt missing or mismatched")
     if row["outcome"] in OUTCOMES[:4] and any(row[k] is False for k in (
@@ -754,7 +782,7 @@ def execute(args) -> int:
     ai_profile = getattr(args, "ai_profile", None)
     if ai_profile not in (None, "original", "vera"):
         raise ValueError("invalid AI profile")
-    for key in ("AUTOPLAY_SKYLYN_AP023", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE"):
+    for key in ("AUTOPLAY_SKYLYN_AP024", "AUTOPLAY_SKYLYN_AP023", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE"):
         if os.environ.get(key) not in (None, "0", "1"):
             raise ValueError(f"{key} must be 0 or 1")
     custom_seeds = getattr(args, "stage_seeds", None)
@@ -790,7 +818,7 @@ def execute(args) -> int:
                         **source_provenance(args.source_dir.resolve()),
                         python=sys.version, platform=sys.platform, cpu_count=os.cpu_count(),
                         performance_env={k: os.environ.get(k) for k in (
-                             "RAYON_NUM_THREADS", "VERA20K_IDLE_SLEEP", "AUTOPLAY_SKYLYN_AP023", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE", "AUTOPLAY_TRACE",
+                             "RAYON_NUM_THREADS", "VERA20K_IDLE_SLEEP", "AUTOPLAY_SKYLYN_AP024", "AUTOPLAY_SKYLYN_AP023", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE", "AUTOPLAY_TRACE",
                              "AUTOPLAY_UCA", "AUTOPLAY_SBE", "AUTOPLAY_HONEST", "AUTOPLAY_BARRACKS_FIRST", "VERA20K_BRAIN",
                              "AUTOPLAY_U13_CACHE", "AUTOPLAY_U13_PROFILE",
                              "AUTOPLAY_P1_SHOT_CACHE", "AUTOPLAY_P1_PERIMETER_CACHE",
@@ -895,12 +923,13 @@ def compare(args) -> int:
     p3_transport_ab = getattr(args, "p3_transport_ab", False)
     p3_economy_ab = getattr(args, "p3_economy_ab", False)
     skylyn_ap023_ab = getattr(args, "skylyn_ap023_ab", False)
-    if (p3_ab or p3_continuity_ab or p3_core_ab or p3_asset_ab or p3_endgame_ab or p3_transport_ab or p3_economy_ab or skylyn_ap023_ab) and not args.before:
+    skylyn_ap024_ab = getattr(args, "skylyn_ap024_ab", False)
+    if (p3_ab or p3_continuity_ab or p3_core_ab or p3_asset_ab or p3_endgame_ab or p3_transport_ab or p3_economy_ab or skylyn_ap023_ab or skylyn_ap024_ab) and not args.before:
         raise ValueError("policy A/B requires --before")
     if args.before:
         old, before = read_run(args.before)
         validate_pair_identity(old, meta, p3_ab=p3_ab, p3_continuity_ab=p3_continuity_ab,
-                               p3_core_ab=p3_core_ab, p3_asset_ab=p3_asset_ab, p3_endgame_ab=p3_endgame_ab, p3_transport_ab=p3_transport_ab, p3_economy_ab=p3_economy_ab, skylyn_ap023_ab=skylyn_ap023_ab)
+                               p3_core_ab=p3_core_ab, p3_asset_ab=p3_asset_ab, p3_endgame_ab=p3_endgame_ab, p3_transport_ab=p3_transport_ab, p3_economy_ab=p3_economy_ab, skylyn_ap023_ab=skylyn_ap023_ab, skylyn_ap024_ab=skylyn_ap024_ab)
         print("Same recorded configuration; confirm both runs used the same machine and engine controls.")
         if old["source_head"] != meta["source_head"]:
             print("WARNING: different Git HEADs; changes cannot be attributed to policy alone.")
@@ -932,7 +961,12 @@ def compare(args) -> int:
               or (skylyn_ap023_ab and (not all(row.get("profile_verified") is True
                    and row.get("skylyn_policy_verified") is True and row.get("skylyn_candidate") == "AP-023" for row in (a,b))
                    or not a.get("profile_rules_hash") or a.get("profile_rules_hash") != b.get("profile_rules_hash")
-                   or a.get("skylyn_policy_observed") is not False or b.get("skylyn_policy_observed") is not True))):
+                   or a.get("skylyn_policy_observed") is not False or b.get("skylyn_policy_observed") is not True))
+              or (skylyn_ap024_ab and (not all(row.get("profile_verified") is True
+                   and row.get("skylyn_policy_verified") is True and row.get("skylyn_policy_observed") is True
+                   and row.get("skylyn_advantage_verified") is True and row.get("skylyn_candidate") == "AP-024" for row in (a,b))
+                   or not a.get("profile_rules_hash") or a.get("profile_rules_hash") != b.get("profile_rules_hash")
+                   or a.get("skylyn_advantage_observed") is not False or b.get("skylyn_advantage_observed") is not True))):
             drift.append(s)
         else:
             # Enrich comparison copies rather than change historical manifest
@@ -1023,7 +1057,7 @@ def compare(args) -> int:
                     **{key: median(key) for key in ("native_spent_delta","peak_committed_credits","peak_investment_bank","assault_max_retry_cooldown")},
                     **{key: total(key) for key in ("p3_standoff_samples", "psychic_escape_requests", "counter_commitment_reports")},
                     median_p3_standoff_peak_pairs=median("p3_standoff_peak_pairs"),
-                    **{key: total(key) for key in (*CONTINUITY_FIELDS, *CORE_FIELDS, *ASSET_FIELDS, *ENDGAME_FIELDS, *TRANSPORT_FIELDS, *P3_ECONOMY_FIELDS, *RECOVERY_FIELDS, *SKYLYN_FIELDS[2:9], *SKYLYN_AP023_EVENTS)},
+                    **{key: total(key) for key in (*CONTINUITY_FIELDS, *CORE_FIELDS, *ASSET_FIELDS, *ENDGAME_FIELDS, *TRANSPORT_FIELDS, *P3_ECONOMY_FIELDS, *RECOVERY_FIELDS, *SKYLYN_FIELDS[2:9], *SKYLYN_AP023_EVENTS, *SKYLYN_AP024_EVENTS)},
                     median_observed_tick_rate=median("observed_tick_rate"),
                     losses_without_yard_sample=sum(r["outcome"] == "lost" and r.get("last_yards") == 0 for r in rows))
     print("paired diagnostics before:", diagnostic_summary([a for _, a, _ in valid]))
@@ -1079,6 +1113,7 @@ def main(argv=None):
         else:
             p.add_argument("--before", type=Path, help="compare against another run directory rather than historical V41")
             modes=p.add_mutually_exclusive_group()
+            modes.add_argument("--skylyn-ap024-ab", action="store_true", help="compare AP-024 policy 0->1 with AP-023 fixed on")
             modes.add_argument("--skylyn-ap023-ab", action="store_true", help="compare AP-023 policy 0->1, same binary, source and verified AI profile")
             modes.add_argument("--p3-ab", action="store_true", help="allow only P3 standoff policy 0->1 with the same binary and verified AI profile")
             modes.add_argument("--p3-continuity-ab", action="store_true", help="allow only P3 continuity 0->1 with fixed standoff, same binary and verified AI profile")

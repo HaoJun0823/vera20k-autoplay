@@ -1,6 +1,6 @@
-//! L3: pure strategic recovery prioritization.
+//! L1: pure strategic recovery prioritization.
 
-/// L3: use actual asset capabilities, rather than stock names or factions.
+/// L1: use actual asset capabilities, rather than stock names or factions.
 /// Only the native host can determine legal capture and effective ownership.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RecoveryNeed {

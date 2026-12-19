@@ -1013,7 +1013,7 @@ const RECON_STEP_CELLS: u16 = 6;
 /// The value of a mining raid is denying deliveries, not trading our own
 /// expensive units under the opponent's fixed defences. Every test below is
 /// grounded in a currently visible weapon, its real reach and a native path.
-fn safe_mining_raid_leg(
+pub(super) fn safe_mining_raid_leg(
     rules: &RuleSet, obs: &Observation<'_>, actor: u64,
     from: (u16, u16), to: (u16, u16),
 ) -> bool {
@@ -1169,7 +1169,7 @@ fn peripheral_raid_rank(ty:&ObjectType)->Option<u8> {
 /// The centre of a deployed mine occupies ground. A zone query to that exact
 /// square can fail although a tank can legally approach its *perimeter* to
 /// attack it. Preserve the regular connected-zone check for moving miners.
-fn raid_target_reachable(
+pub(super) fn raid_target_reachable(
     rules: &RuleSet, obs: &Observation<'_>, actor: u64,
     target: &ObjectType, target_cell: (u16,u16),
 ) -> bool {

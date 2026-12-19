@@ -579,6 +579,12 @@ pub(super) fn spend(
     // coordinator. Essential opening/recovery and a real local counter have
     // first refusal. A chosen lease either uses the ordinary build/queue path
     // or sets this frame's existing yard_reserve, never a second wallet.
+    if super::advantage_enabled() && super::advantage::income_priority(brain,rules,obs)
+        && income_investment(brain,rules,obs,budget,out) {
+        log::info!("auto play: skylyn_advantage_income_first tick={}",obs.tick());
+        brain.expansion_bank.interrupt(obs.tick());
+        queue_defense_in_parallel(brain,rules,obs,budget,out);return;
+    }
     if super::strategic_projects_enabled()
         && super::strategic_projects::run(brain,rules,obs,budget,out) {
         // queue_defense_in_parallel already applies the yard bank once;
@@ -1647,9 +1653,14 @@ fn income_investment(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     let capital=if miners>=2 || miner.is_none() {
         capital_candidate(brain,rules,obs,&raw,&ready)
     } else {None};
-    let choice=capital.map(|(item,ty,id)|(Some(item),ty,id))
-        .or_else(||refinery.map(|(ty,id)|(Some(Item::Refinery),ty,id)))
-        .or_else(||miner.map(|(ty,id)|(None,ty,id)));
+    let capital=capital.map(|(item,ty,id)|(Some(item),ty,id));
+    let refinery=refinery.map(|(ty,id)|(Some(Item::Refinery),ty,id));
+    let miner=miner.map(|(ty,id)|(None,ty,id));
+    let choice=if super::advantage_enabled()&&super::advantage::income_priority(brain,rules,obs) {
+        // Low measured gross receipts and a working but undersized income
+        // chain: prioritize actual extraction/unloading capacity, not tech.
+        refinery.or(miner).or(capital)
+    }else{capital.or(refinery).or(miner)};
     let Some((mut item,mut ty,mut id))=choice else {
         // Without a valid investment candidate there is no funded plan.
         // A live but busy *eligible* line is handled by hold_income below;

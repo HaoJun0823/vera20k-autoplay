@@ -1,8 +1,8 @@
-//! L4: evidence memory, independent of native queries.
+//! L0: evidence memory, independent of native queries.
 use crate::contracts::{ActorId, Tick};
 use std::collections::BTreeMap;
 
-/// L4: recent positive observations of threatened friendly assets. A temporary
+/// L0: recent positive observations of threatened friendly assets. A temporary
 /// loss of the attack pointer is unknown, not a proof of safety. Host-provided
 /// own-asset existence is definitive; retained identity grants no attack right.
 #[derive(Debug, Default)]

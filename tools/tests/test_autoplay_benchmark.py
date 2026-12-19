@@ -83,6 +83,33 @@ class ClassificationTests(unittest.TestCase):
         self.assertIsNone(b.skylyn_diagnostics(stamp)["skylyn_project_proposals"])
         self.assertIsNone(b.skylyn_diagnostics(stamp + policy + policy.replace("true", "false"))["skylyn_policy_observed"])
 
+    def test_ap024_policy_and_effect_counts_are_independent(self):
+        stamp = "auto play: skylyn_revision tick=0 candidate=AP-024 parent=AP-023 contract=1\n"
+        policy = "auto play: skylyn_policy tick=0 strategic_projects=true\n"
+        advantage = "auto play: skylyn_advantage_policy tick=0 enabled=true\n"
+        activity = "auto play: skylyn_advantage_raid_activity tick=100 actor=7 target=8\n"
+        end = "auto play: skylyn_advantage_raid_end tick=101 actor=7 target=Some(8) reason=Unconfirmed\n"
+        effect = end.replace("Unconfirmed", "EffectObserved")
+        row = b.skylyn_diagnostics(stamp + policy + advantage + activity + end + effect)
+        self.assertIs(row["skylyn_policy_observed"], True)
+        self.assertIs(row["skylyn_advantage_observed"], True)
+        self.assertEqual(row["skylyn_advantage_raid_effects"], 1)
+        self.assertEqual(row["skylyn_advantage_raid_unconfirmed"], 1)
+        self.assertEqual(row["skylyn_advantage_raid_activity"], 1)
+        self.assertIsNone(b.skylyn_diagnostics(stamp + advantage + advantage.replace("true", "false"))["skylyn_advantage_observed"])
+
+    def test_ap024_ab_identity_requires_fixed_ap023(self):
+        before = dict(config={}, retail_inputs={}, jobs=1, platform="win32", cpu_count=8,
+                      runner_sha256="runner", ai_profile="original", binary_sha256="binary",
+                      source_head="head", tracked_diff_sha256="diff", required_candidate="AP-024",
+                      performance_env={"AUTOPLAY_SKYLYN_AP023": "1", "AUTOPLAY_SKYLYN_AP024": "0"})
+        after = dict(before, performance_env={"AUTOPLAY_SKYLYN_AP023": "1", "AUTOPLAY_SKYLYN_AP024": "1"})
+        b.validate_pair_identity(before, after, skylyn_ap024_ab=True)
+        with self.assertRaises(ValueError):
+            b.validate_pair_identity(before, dict(after, performance_env={"AUTOPLAY_SKYLYN_AP023": "0", "AUTOPLAY_SKYLYN_AP024": "1"}), skylyn_ap024_ab=True)
+        with self.assertRaises(ValueError):
+            b.validate_pair_identity(before, dict(after, binary_sha256="other"), skylyn_ap024_ab=True)
+
     def test_ap023_ab_identity_requires_same_binary_and_explicit_receipts(self):
         before = dict(config={}, retail_inputs={}, jobs=1, platform="win32", cpu_count=8,
                       runner_sha256="runner", ai_profile="original", binary_sha256="binary",

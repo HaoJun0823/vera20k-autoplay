@@ -947,7 +947,12 @@ fn plan_fronts(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             pool.iter().map(|u|cell_distance(u.cell,e.cell)).min().unwrap_or(i32::MAX)
         };
         if mode.is_some(){audit.score(*e,distance,pool.len(),index.is_some());}
-        (new_front,not_delivery,not_clearance,distance,e.entity_id)
+        let ap024=super::super::advantage_enabled();
+        let not_home_response=ap024&&!home_threat(brain,rules,obs,*e);
+        let economic=ap024&&obs.object_type(rules,e.type_id).is_some_and(|ty|
+            ty.resource_gatherer||ty.resource_destination);
+        let score=vera20k_skylyn_core::advantage::pressure_distance(distance,economic);
+        (new_front,not_delivery,not_clearance,not_home_response,score,e.entity_id)
     });
     if mode.is_some(){audit.sorted(&options);}
     // Do not retain spatial scratch into member allocation/route checks.

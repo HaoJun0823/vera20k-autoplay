@@ -39,7 +39,7 @@ ARCHITECTURE = ["cargo", "test", "--locked", "-p", "vera20k-arch-guards", "--lib
                 "--features", "test-focus,tests-architecture-guards"]
 REQUIRED_ARCHITECTURE = frozenset(['production_dependency_edges_match_frozen_ledger_inventory', 'production_scenario_mode_reads_stay_behind_admission', 'engine_platform_and_process_reads_have_pinned_files', 'engine_per_client_reads_have_pinned_callers', 'sim_names_no_upper_layer_root_even_in_tests', 'sim_ai_layers_depend_one_way'])
 # Explicit, reviewed inputs only: never serialize the entire process environment.
-POLICY_ENV = ("AUTOPLAY_SKYLYN_AP023", "VERA20K_BRAIN", "AUTOPLAY_UCA", "AUTOPLAY_SBE", "AUTOPLAY_HONEST",
+POLICY_ENV = ("AUTOPLAY_SKYLYN_AP024", "AUTOPLAY_SKYLYN_AP023", "VERA20K_BRAIN", "AUTOPLAY_UCA", "AUTOPLAY_SBE", "AUTOPLAY_HONEST",
               "AUTOPLAY_U13_CACHE", "AUTOPLAY_U13_PROFILE", "AUTOPLAY_P1_SHOT_CACHE",
               "AUTOPLAY_P1_PERIMETER_CACHE", "AUTOPLAY_P1_SPATIAL_RANGE",
               "AUTOPLAY_P1_ROUTE_MEMO", "AUTOPLAY_P1_PRODUCTION_TRACE",
@@ -154,6 +154,12 @@ def portable_tests(plan: dict) -> set[str]:
     candidate = re.fullmatch(r"AP-(\d+)", str(plan.get("candidate", "")))
     if candidate and int(candidate.group(1)) >= 23 and not REQUIRED_PORTABLE <= set(names):
         raise ValueError("AP-023 and later require pinned portable policy tests")
+    if candidate and int(candidate.group(1)) >= 24 and not {
+        "ap024_wallet_flow_distinguishes_spending_from_income", "ap024_cargo_is_not_payment",
+        "ap024_short_round_trip_beats_remote_stock", "ap024_bridge_demands_blocked_corridor",
+        "ap024_raid_preserves_home_screen", "ap024_pressure_prefers_nearby_economy_not_remote",
+    } <= set(names):
+        raise ValueError("AP-024 requires pinned advantage policy tests")
     return set(names)
 
 

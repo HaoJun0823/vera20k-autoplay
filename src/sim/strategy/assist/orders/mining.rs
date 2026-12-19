@@ -45,6 +45,12 @@ fn clear_witness(old:Option<(u64,u64)>,now:u64,clear:bool)->(Option<(u64,u64)>,b
 }
 
 impl Director {
+    /// Read-only current route demand for L0; no second owner of expeditions.
+    pub(in crate::sim::strategy::assist) fn route_demands(&self)
+        ->impl Iterator<Item=(u64,Cell)>+'_ {
+        self.journeys.iter().map(|(&actor,&(field,_,_))|(actor,field))
+    }
+
     pub(in crate::sim::strategy::assist) fn note_raid(&mut self,now:u64,at:Cell) {
         // The original finite lease is a safety bound, not a clearance
         // witness. A fresh attack can renew it; missing sight cannot.
@@ -443,6 +449,38 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
         };
         let haul=|at:(u16,u16)|bays.iter().map(|bay|
             cell_distance(*bay,at)).min().unwrap_or(i32::MAX/4);
+        let ap024=super::super::advantage_enabled();
+        // A mining order needs an actual return leg as well as an approach.
+        // Only test known own native refinery perimeter cells. Chrono miners
+        // keep their own return FSM; a missing zone map is not proof of failure.
+        let return_bays:Vec<_>=if ap024&&!ty.teleporter&&obs.has_zone_grid(){
+            obs.own_entities().filter(|site|obs.object_type(rules,site.type_id)
+                .is_some_and(|t|t.resource_destination))
+                .map(|site|(site.cell,obs.building_perimeter_rows(rules,site.entity_id)
+                    .as_slice().to_vec())).filter(|(_,cells)|!cells.is_empty()).collect()
+        }else{Vec::new()};
+        let return_safe=|brain:&AssistBrain,at:Cell|{
+            return_bays.is_empty()||return_bays.iter().any(|(_,cells)|cells.iter().any(|&post|
+                mining_leg_safe(brain,obs,zone,at,post,&guns)))
+        };
+        let bay_loads:BTreeMap<Cell,usize>=if ap024 {
+            let mut counts=BTreeMap::new();
+            for (&other,&field) in &brain.mining.fields {
+                if other==id{continue;}
+                if let Some(bay)=bays.iter().min_by_key(|bay|(cell_distance(**bay,field),**bay)){
+                    *counts.entry(*bay).or_insert(0)+=1;
+                }
+            }
+            counts
+        }else{BTreeMap::new()};
+        let rank=|brain:&AssistBrain,at:Cell,workers:usize|{
+            if !ap024{return ore_rank(from,at,haul(at),workers);}
+            let bay_load=bays.iter().min_by_key(|bay|(cell_distance(**bay,at),**bay))
+                .and_then(|bay|bay_loads.get(bay)).copied().unwrap_or(0);
+            let stage=brain.ore_known.get(&at).copied().unwrap_or(0);
+            (false,vera20k_skylyn_core::advantage::mining_rank(
+                cell_distance(from,at),haul(at),workers,stage,bay_load),at)
+        };
 
         // An active native Harvest is not a free truck. Accept it if
         // its actual destination is safe, or if it is collecting at its
@@ -460,7 +498,7 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
             let sample=brain.mining.samples.entry(id)
                 .or_insert_with(||MineSample::new(now,field,from,cargo));
             sample.observe(now,field,from,cargo);
-            let stalled=now.saturating_sub(sample.last)>=900;
+            let stalled=now.saturating_sub(sample.last)>=if ap024&&cargo==0 {600}else{900};
             if stalled && cargo==0 {
                 // No actual cargo or approach progress. Only now interrupt
                 // the native empty scanner. Keep the failure local and finite.
@@ -518,7 +556,7 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
                 }
                 // An interrupted or timed-out detour is not progress.
             }
-            if safe(brain,target) && haul(target)<=64 {
+            if safe(brain,target) && haul(target)<=64 && return_safe(brain,target) {
                 if cell_distance(from,target)<=3 {
                     if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
                         TrackedKind::Harvest,None,None,Goal::Harvest{cell:target}) {
@@ -614,13 +652,13 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
             .map(|at|{
                 let workers=brain.mining.fields.iter().filter(|(other,field)|
                     **other!=id && cell_distance(**field,at)<=4).count();
-                (ore_rank(from,at,haul(at),workers),at)
+                (rank(brain,at,workers),at)
             })
             .collect();
         candidates.sort_by_key(|(rank,_)|*rank);
         // Risk/connectivity is checked lazily in the ranked list, not for
         // every remote cell on every productive miner's frame.
-        let mut candidate=candidates.into_iter().find(|(_,at)|safe(brain,*at))
+        let mut candidate=candidates.into_iter().find(|(_,at)|safe(brain,*at)&&return_safe(brain,*at))
             .map(|(_,at)|at);
         // A snapshot's list may omit a currently workable ore tile even
         // while our legally observed memory still contains it. Sample that
@@ -632,8 +670,8 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
                     && cell_distance(from,*at)<=super::super::ore::REMOTE_WORK_CELLS
                     && !brain.mining.rejected.get(&id).is_some_and(|(bad,end)|
                         now<*end && cell_distance(*bad,*at)<=8)
-                    && safe(brain,*at))
-                .min_by_key(|at|(ore_rank(from,*at,haul(*at),0),*at));
+                    && safe(brain,*at)&&return_safe(brain,*at))
+                .min_by_key(|at|(rank(brain,*at,0),*at));
             if let Some(field)=candidate {
                 log::info!("auto play: u28_miner_ore_memory_recovery tick={now} actor={id} field={field:?}");
             }

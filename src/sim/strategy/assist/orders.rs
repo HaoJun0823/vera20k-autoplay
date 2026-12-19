@@ -984,7 +984,7 @@ pub(super) fn resume_specialist_jobs(
                 { continue; }
                 (TrackedKind::Enter, Some(target), Goal::Grind { target })
             }
-            JobKind::Yard|JobKind::Bunker|JobKind::Counter|JobKind::Disarm=>continue,
+            JobKind::Yard|JobKind::Bunker|JobKind::Counter|JobKind::Disarm|JobKind::EconomicRaid=>continue,
         };
         brain.tracked.void(actor, kind);
         if issue_tracked(&mut brain.tracked, brain.trace, out, rules, obs,
@@ -1561,6 +1561,10 @@ pub(super) fn bridge_objectives(brain:&AssistBrain,rules:&RuleSet,obs:&Observati
         if brain.tracked.tasks.pending_at(JobKind::Bridge,id)>0
             ||brain.census.units.iter().any(|u|u.traits.engineer
                 &&super::safety::native_capture_target(obs,u)==Some(id)){return None;}
+        if super::advantage_enabled() {
+            return super::advantage::bridge_score(brain,rules,obs,site.cell)
+                .map(|score|(id,site.cell,score));
+        }
         let front=fronts.iter()
             .map(|(_,at)|super::advance::cell_distance(*at,site.cell)).min();
         let near=brain.census.near_controllable_combat(site.cell,24);

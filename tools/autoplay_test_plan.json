@@ -1,5 +1,5 @@
 {
-  "candidate": "AP-023",
+  "candidate": "AP-024",
   "expected_test_names": [
     "ap003_only_screen_requests_the_engineer_handoff",
     "ap003_visible_garrison_without_authored_gun_blocks_capture",
@@ -189,7 +189,8 @@
     "ap022_cross_operation_target_change_retires_old_attempt",
     "ap022_native_dispatch_receipt_distinguishes_admission_from_execution",
     "ap023_cross_pause_keeps_exact_inflight_product_and_requires_fresh_target",
-    "ap023_facility_receipt_requires_original_product_identity"
+    "ap023_facility_receipt_requires_original_product_identity",
+    "ap024_raid_lease_is_exact_and_bounded"
   ],
   "required_client_tests": [
     "autoplay_v4_borrowed_cameo_ids_match_saved_order",
@@ -219,6 +220,12 @@
     "delivery_does_not_count_duplicate_or_lost_holder",
     "reserve_loans_keep_local_strength_and_unique_ownership",
     "recovery_prefers_direct_yard_then_missing_dependencies",
-    "capital_policy_never_outbids_critical_work"
+    "capital_policy_never_outbids_critical_work",
+    "ap024_wallet_flow_distinguishes_spending_from_income",
+    "ap024_cargo_is_not_payment",
+    "ap024_short_round_trip_beats_remote_stock",
+    "ap024_bridge_demands_blocked_corridor",
+    "ap024_raid_preserves_home_screen",
+    "ap024_pressure_prefers_nearby_economy_not_remote"
   ]
 }

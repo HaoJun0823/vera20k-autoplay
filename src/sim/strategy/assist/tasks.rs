@@ -38,6 +38,7 @@ pub(super) enum JobKind {
     Counter,
     Yard,
     Recycle,
+    EconomicRaid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +110,7 @@ impl Job {
         // A crate's last_cell is the closest reached cell. Oscillation is
         // not progress; a detour may use the existing no-progress allowance.
         if matches!(self.kind,JobKind::Crate|JobKind::Engineer|JobKind::Bridge|JobKind::Disarm|JobKind::Spy
-            |JobKind::Garrison|JobKind::Bunker|JobKind::Counter|JobKind::Yard|JobKind::Recycle)
+            |JobKind::Garrison|JobKind::Bunker|JobKind::Counter|JobKind::Yard|JobKind::Recycle|JobKind::EconomicRaid)
             && !self.cell.is_some_and(|at|
                 squared_distance(cell,at)<squared_distance(self.last_cell,at)){return false;}
         self.last_cell=cell;
@@ -145,6 +146,7 @@ impl Job {
             JobKind::Engineer|JobKind::Bridge|JobKind::Spy=>no_progress>=450,
             JobKind::Disarm=>no_progress>=240,
             JobKind::Counter=>no_progress>=450,
+            JobKind::EconomicRaid=>no_progress>=300 || now.saturating_sub(self.assigned_at)>=900,
             JobKind::Yard => no_progress >= 720,
             JobKind::Recycle => no_progress >= 600,
         }
@@ -601,7 +603,7 @@ impl TaskLedger {
             JobKind::Engineer | JobKind::Bridge | JobKind::Spy | JobKind::Garrison =>
                 matches!(goal, Goal::Capture { target } if Some(target) == job.target),
             JobKind::Bunker=>matches!(goal,Goal::Enter{target} if Some(target)==job.target),
-            JobKind::Disarm=>matches!(goal,Goal::Attack{target} if Some(target)==job.target),
+            JobKind::Disarm|JobKind::EconomicRaid=>matches!(goal,Goal::Attack{target} if Some(target)==job.target),
             JobKind::Counter=>matches!(goal,Goal::Attack{target} if Some(target)==job.target)
                 ||matches!(goal,Goal::Move{cell} if Some(cell)==job.cell),
             JobKind::Yard => matches!(goal, Goal::Move { .. } | Goal::Deploy),
@@ -629,6 +631,26 @@ impl TaskLedger {
         for (id,at,goal) in stale{self.settle_request(at,id,goal,false);}
         let mut ended = Vec::new();
         for (&actor,job) in &mut self.jobs {
+            if job.kind==JobKind::EconomicRaid {
+                let Some(target)=job.target.filter(|id|obs.visible_enemy_contains(*id)&&obs.is_hostile(*id)) else{
+                    ended.push((actor,EndReason::Unconfirmed));continue;
+                };
+                if obs.visible_parasite_source(target)==Some(actor) {
+                    ended.push((actor,EndReason::EffectObserved));continue;
+                }
+                if let Some(cell)=obs.observed_object_cell(target) {
+                    if job.cell!=Some(cell) {
+                        job.cell=Some(cell);
+                        if let Some(unit)=census.unit(actor){job.last_cell=unit.cell;}
+                    }
+                }
+                // A matching own weapon cycle is activity, not proof of a
+                // kill or economic damage. It does not extend the hard lease.
+                if job.observe_counter_fire(now,obs.own_rearm_start(actor),
+                    obs.own_ammo(actor),obs.attack_target(actor)==Some(target)) {
+                    log::info!("auto play: skylyn_advantage_raid_activity tick={now} actor={actor} target={target}");
+                }
+            }
             if job.kind==JobKind::Disarm {
                 let Some(target)=job.target else{ended.push((actor,EndReason::TargetChanged));continue;};
                 if !obs.own_visible_bomb(target)||!obs.owns_object(target){
@@ -774,6 +796,23 @@ impl TaskLedger {
 #[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
+    #[test]
+    fn ap024_raid_lease_is_exact_and_bounded() {
+        let mut ledger=TaskLedger::default();
+        let goal=Goal::Attack{target:80};
+        ledger.claim_requested(10,7,JobKind::EconomicRaid,Some(80),Some((30,30)),(2,2),goal);
+        assert!(ledger.permits(7,Some(TrackedKind::Attack),goal));
+        assert!(!ledger.permits(7,Some(TrackedKind::Attack),Goal::Attack{target:81}));
+        assert!(!ledger.permits(7,Some(TrackedKind::Move),Goal::Move{cell:(3,3)}));
+        assert!(ledger.settle_request(10,7,goal,false));
+        assert!(ledger.get(7).is_none());
+        ledger.claim(20,7,JobKind::EconomicRaid,Some(80),Some((30,30)),(2,2));
+        let mut job=ledger.get(7).unwrap();
+        job.last_progress=919;
+        assert!(!job.stale(919));
+        assert!(job.stale(920));
+    }
+
 
     fn assert_target_projection(ledger:&TaskLedger) {
         let mut expected=BTreeMap::<TargetKey,usize>::new();

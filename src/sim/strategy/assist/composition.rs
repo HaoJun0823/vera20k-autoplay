@@ -641,6 +641,15 @@ pub(super) fn fill_lines(
             return budget;
         }
     }
+    if super::advantage_enabled()&&!hard_emergency&&!vehicle_claimed&&!miner_due
+        &&counter_line.is_none()&&air_claimed.is_empty()&&brain.yard_reserve==0
+        &&prior_quality_hold==0&&!brain.census.line(ProductionCategory::Vehicle).busy()
+        &&let Some((ty,id))=super::advantage::raid_purchase(brain,rules,obs,budget.free){
+        if queue_unit(rules,obs,&mut budget,out,Some((ty,id))){
+            vehicle_claimed=true;
+            log::info!("auto play: skylyn_advantage_raid_purchase tick={} type={}",obs.tick(),ty.id);
+        }
+    }
     // The first locally needed siege, emergency counter, engineering and
     // ordinary core floor already had first refusal. A strong repeatable
     // assault type now has a real surplus slot BEFORE per-enemy mix churn.

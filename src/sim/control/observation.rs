@@ -1290,6 +1290,13 @@ impl<'a> Observation<'a> {
             .is_some_and(|entity| entity.is_deployed())
     }
 
+    /// Exact own parasite source, only on a currently visible enemy.
+    pub(crate) fn visible_parasite_source(&self, victim: u64) -> Option<u64> {
+        if !self.visible_enemy_contains(victim) { return None; }
+        let source=self.sim.entities().get(victim)?.parasite().eater()?;
+        self.owns_object(source).then_some(source)
+    }
+
     /// A parasite inside a vehicle is a repair-depot emergency even when the
     /// vehicle itself is still healthy. Exposed read-only so the controller
     /// never needs to look through the observation boundary.

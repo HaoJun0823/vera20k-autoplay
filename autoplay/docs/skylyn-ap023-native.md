@@ -40,17 +40,17 @@ budget/Outbox paths, not charged by the portable kernel.
 
 ## Five logical layers: concrete port seam
 
-The existing architecture's L3 -> L2 -> L1 order remains. L0 is the
-host/gateway boundary; L4 is shared cognitive knowledge, not a superior
+The existing engine dependency order remains. In SkyLyn logical responsibility
+numbering L0 is shared read-only knowledge and L4 is native admission, not a superior
 commander. Do not move native behavior across the boundary just to rename it.
 
 | Responsibility | New portable implementation | Native integration / remaining dependency |
 | --- | --- | --- |
-| L0 observation/authority contracts | `crates/skylyn-core/src/contracts.rs`: typed tick, actor identity, generic catalog key & quote | Observation, RuleSet, visibility, ControlBoard, Scope, Outbox and typed receipts remain native. Host maps identities; no ABI assumed. |
-| L1 execution | none in new kernel | Existing `build`, `composition`, `expand`, `orders`, `advance/ordinary`, `siege_counter`, `naval` retain execution and precise native queries. |
+| L0 observation/identity contracts | `crates/skylyn-core/src/contracts.rs`: typed tick, actor identity, generic catalog key & quote | Observation, RuleSet, visibility, ControlBoard, Scope, Outbox and typed receipts remain native. Host maps identities; no ABI assumed. |
+| L4 admission and execution | none in new kernel | Existing `build`, `composition`, `expand`, `orders`, `advance/ordinary`, `siege_counter`, `naval` retain execution and precise native queries. |
 | L2 coordination | `coordination.rs`: lease, deterministic review, exact distinct delivery and defender loan selector | `strategic_projects.rs`, `operations.rs`, normal ordinary owner adapt and settle receipts. Existing single wallet and single ordinary combat owner. |
-| L3 strategy | `strategy.rs`: readiness, investment/continuity priorities, recovery capability ranking | Native adapters project rule-specific capabilities and quote options; objective selection still partly native. |
-| L4 cognition | `cognition.rs`: recent positive pressure with expiry/revocation | `strategic_board.rs` extracts current legally observed pressure; cross topology, native site and route knowledge remain in native owners. |
+| L1 strategy | `strategy.rs`: readiness, investment/continuity priorities, recovery capability ranking | Native adapters project rule-specific capabilities and quote options; objective selection still partly native. |
+| L0 cognition | `cognition.rs`: recent positive pressure with expiry/revocation | `strategic_board.rs` extracts current legally observed pressure; cross topology, native site and route knowledge remain in native owners. |
 
 ```
 native Observation + RuleSet

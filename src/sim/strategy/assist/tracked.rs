@@ -789,7 +789,7 @@ impl Tracker {
                 Goal::Capture{target})=>job.target==Some(target),
             (JobKind::Bunker,Goal::Enter{target})=>job.target==Some(target),
             (JobKind::Recycle,Goal::Grind{target})=>job.target==Some(target),
-            (JobKind::Disarm|JobKind::Counter,Goal::Attack{target})=>
+            (JobKind::Disarm|JobKind::Counter|JobKind::EconomicRaid,Goal::Attack{target})=>
                 job.target==Some(target),
             _=>false,
         };

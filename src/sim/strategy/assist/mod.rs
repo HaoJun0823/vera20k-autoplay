@@ -145,6 +145,12 @@ pub(super) fn strategic_projects_enabled() -> bool {
     *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_SKYLYN_AP023").ok().as_deref()))
 }
 
+/// AP-024 advantage policies, independent of AP-023 capital projects.
+pub(super) fn advantage_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_SKYLYN_AP024").ok().as_deref()))
+}
+
 /// P3-03A production-core budget and counter-priority policy.
 pub(super) fn p3_core_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -325,6 +331,7 @@ mod factory_handoff;
 mod regional_production;
 mod operations;
 mod strategic_projects;
+mod advantage;
 mod recovery_planning;
 mod super_ops;
 mod site_risk;
@@ -701,6 +708,7 @@ pub struct AssistBrain {
     pub(super) cross_region:composition::CrossRegion,
     pub(super) operations:operations::Director,
     pub(super) projects: strategic_projects::Projects,
+    pub(super) advantage: advantage::Advantage,
     /// Spy purchases are independent of engineer captures; one infiltration
     /// expedition must not be starved by unsuccessful engineer rushes.
     pub(super) next_spy_purchase: u64,
@@ -970,6 +978,7 @@ impl AssistBrain {
             cross_region:composition::CrossRegion::default(),
             operations:operations::Director::default(),
             projects: strategic_projects::Projects::default(),
+            advantage: advantage::Advantage::default(),
             next_spy_purchase: 0,
             garrison_release_after: BTreeMap::new(),
             next_garrison_purchase_scan:0,
@@ -1162,6 +1171,9 @@ impl AssistBrain {
         }
         let tasks::JobEnd{actor,job,reason}=end;
         self.tracked.retire_ended_job(actor,job);
+        if job.kind==JobKind::EconomicRaid {
+            self.advantage.raid_ended(now,actor,job.target,reason);
+        }
         log::debug!("auto play: ap016_job_end tick={now} actor={actor} kind={:?} target={:?} reason={reason:?}",job.kind,job.target);
         advance::ordinary::observation_changed(self);
         if !end.needs_replan(){return;}
@@ -1203,6 +1215,7 @@ impl AssistBrain {
 
     fn release_actor_to_player(&mut self, actor: u64) {
         self.operations.release_actor(actor);
+        self.advantage.release_actor(actor);
         self.expansion_deploy_attempt.remove(&actor);
         self.specialist_shuttles.retain(|carrier, task|
             *carrier != actor && !task.has_passenger(actor));
@@ -1406,6 +1419,7 @@ impl Brain for AssistBrain {
         let change=self.director.observe(obs.tick(), signals);
         operations::observe(self,rules,obs);
         self.projects.observe(obs);
+        if advantage_enabled() { advantage::observe(self,rules,obs); }
         // Invalidate promises on a new core alarm even if an ordinary raid
         // already put the director in HoldBase. Never cancel paid queues.
         if new_core || change.is_some_and(|(_,to)|matches!(to,
@@ -1808,6 +1822,7 @@ impl Brain for AssistBrain {
             advance::trailing_siege(self,rules,obs,out);
             advance::local_contacts(self,rules,obs,out);
             orders::naval_operations(self,rules,obs,out);
+            if advantage_enabled() { advantage::raids(self,rules,obs,out); }
             micro::run(self, rules, obs, out);
             avoidance::run(self, rules, obs, out);
             // A capture can borrow one spare defender, without overruling
@@ -2026,8 +2041,9 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-023 parent=AP-022 contract=1",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-024 parent=AP-023 contract=1",obs.tick());
             log::info!("auto play: skylyn_policy tick={} strategic_projects={}",obs.tick(),strategic_projects_enabled());
+            log::info!("auto play: skylyn_advantage_policy tick={} enabled={}",obs.tick(),advantage_enabled());
             log::info!("auto play: ap020_revision tick={} revision=AP-020 parent=AP-019 batch=R5f uca={} sbe={} barracks_first={}",obs.tick(),tactics::uca_enabled(),sbe_enabled(),barracks_first_enabled());
         }
         if obs.tick() % 600 == 0 {
@@ -2232,6 +2248,16 @@ impl Brain for AssistBrain {
 
     fn work_scope_changed(&mut self, production: bool, forces: bool, _abilities: bool) {
         self.operations.scope_changed(self.last_tick,production,forces);
+        if advantage_enabled() && !forces {
+            self.advantage.release_forces();
+            let raids:Vec<_>=self.tracked.tasks.entries().filter(|(_,job)|job.kind==tasks::JobKind::EconomicRaid)
+                .collect();
+            for (actor,job) in raids {
+                self.tracked.tasks.release(actor);
+                self.tracked.retire_ended_job(actor,job);
+            }
+        }
+
         if strategic_projects_enabled() && (!production || !forces) {
             self.projects.revoke(self.last_tick);
             self.board.clear_risk();
