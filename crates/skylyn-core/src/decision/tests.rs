@@ -19,7 +19,8 @@ fn first_income_is_a_requirement_not_infinite_building() {
     let f=Facts{scope:full(),yard:true,opening:true,..Facts::default()};
     let plans=choose(f,&[]);
     assert!(plans.iter().any(|n|n.goal==Goal::Foundation(Capability::Refinery)&&n.threshold==1));
-    assert!(!plans.iter().any(|n|matches!(n.goal,Goal::Reserve|Goal::Foundation(Capability::VehicleFactory))));
+    assert!(!plans.iter().any(|n|matches!(n.goal,Goal::Reserve)));
+    assert!(plans.iter().any(|n|matches!(n.goal,Goal::Foundation(Capability::VehicleFactory))));
     let f=Facts{power_short:true,power_plants:3,..f};
     assert!(choose(f,&[]).iter().any(|n|n.key.capability==Capability::PowerPlant&&n.threshold==4&&n.max_new==1));
 }
@@ -209,9 +210,9 @@ fn ambiguous_goal_is_not_an_extra_grant() {
 
 #[test]
 fn full_autoplay_requests_a_coherent_group_and_does_not_stockpile_as_reserve() {
-    let f=Facts{offensive_size:9,..base()};
+    let f=Facts{offensive_size:9,existing_line:9,..base()};
     let rows=choose(f,&[]);
-    assert!(rows.iter().any(|n|n.goal==Goal::Muster&&n.threshold==12&&n.max_new==3));
+    assert!(rows.iter().any(|n|n.goal==Goal::Muster&&n.threshold==16&&n.max_new==0));
     assert!(!rows.iter().any(|n|n.goal==Goal::Reserve));
     let f=Facts{scope:Scope{production:true,..Scope::default()},..f};
     let rows=choose(f,&[]);
@@ -341,21 +342,21 @@ fn ap034_siege_protection_is_separate_and_recall_is_bounded(){
 }
 
 #[test]
-fn ap035_barracks_precedes_first_refinery_and_no_early_second_refinery(){
+fn ap041_foundation_candidates_not_fixed_order_and_expand_on_pressure(){
     let f=Facts{scope:full(),yard:true,opening:true,power_short:true,..Facts::default()};
     let plans=choose(f,&[]);
     let power=*plans.iter().find(|n|n.goal==Goal::Foundation(Capability::PowerPlant)).unwrap();
     let barracks=*plans.iter().find(|n|n.goal==Goal::Foundation(Capability::InfantryFactory)).unwrap();
     let refinery=*plans.iter().find(|n|n.goal==Goal::Foundation(Capability::Refinery)).unwrap();
-    assert!(power.priority>barracks.priority&&barracks.priority>refinery.priority);
+    assert_eq!(power.priority,barracks.priority);assert_eq!(barracks.priority,refinery.priority);
     let f=Facts{refineries:1,active_miners:1,refinery_capacity:Some(2),mining_capacity:Some(4),
         infantry_factory:true,economy_stable:true,power_short:false,..f};
     let plans=choose(f,&[]);
     assert_eq!(plans.iter().find(|n|n.goal==Goal::Foundation(Capability::Refinery)).unwrap().threshold,1);
-    assert_eq!(plans.iter().find(|n|n.goal==Goal::Foundation(Capability::Harvester)).unwrap().max_new,0);
+    assert_eq!(plans.iter().find(|n|n.goal==Goal::Foundation(Capability::Harvester)).unwrap().max_new,1);
     assert!(plans.iter().any(|n|n.goal==Goal::Survey&&n.max_new==1));
     assert!(plans.iter().any(|n|n.goal==Goal::Foundation(Capability::VehicleFactory)));
-    let f=Facts{opening:false,vehicle_factory:true,active_miners:2,..f};
+    let f=Facts{opening:false,vehicle_factory:true,active_miners:2,refinery_pressure:true,..f};
     assert_eq!(choose(f,&[]).iter().find(|n|n.goal==Goal::Foundation(Capability::Refinery)).unwrap().threshold,2);
 }
 
@@ -396,4 +397,31 @@ fn ap035_opening_asset_survey_can_recall_general_scout_without_extra_purchase(){
     let exact=*goals.iter().find(|n|n.goal==Goal::SurveyAsset(9)).unwrap();
     assert!(recall_allowed(general,exact));
     assert_eq!((general.max_new,exact.max_new),(0,0));
+}
+
+#[test]
+fn ap041_mod_with_no_power_deficit_does_not_invent_power_requirement(){
+    let f=Facts{scope:full(),yard:true,opening:true,power_plants:0,power_short:false,..Facts::default()};
+    let goals=choose(f,&[]);
+    assert!(!goals.iter().any(|n|n.goal==Goal::Foundation(Capability::PowerPlant)));
+    assert!(goals.iter().any(|n|n.goal==Goal::Foundation(Capability::Refinery)));
+    assert!(goals.iter().any(|n|n.goal==Goal::Foundation(Capability::InfantryFactory)));
+}
+#[test]
+fn ap041_actual_paid_capture_survives_temporary_danger(){
+    let f=Facts{committed_capture:Some((5,0)),existing_engineers:1,..base()};
+    let unsafe_oil=oil(5,900,true,false);
+    let plans=choose(f,&[unsafe_oil]);
+    assert!(plans.iter().any(|n|n.goal==Goal::Capture(5)&&n.max_new==0));
+    assert!(!plans.iter().any(|n|n.goal==Goal::Contest(5)));
+}
+#[test]
+fn ap041_distinct_selected_substitute_requires_revision(){
+    let mut c=Council::new(32);let s=full();let n=foundation(Capability::Refinery,1,108);
+    c.reconcile(1,s,&[proposal(n,0,vec![ready(8,2000)])],3000);
+    let old=c.demand(1,n.goal).unwrap();
+    c.reconcile_selected(2,s,&[proposal(n,0,vec![ready(9,1800)])],3000,&[],&BTreeMap::new(),Some(n.goal));
+    let new=c.demand(2,n.goal).unwrap();
+    assert_ne!(old,new);
+    assert!(c.allows_product(2,new,9,1800));assert!(!c.allows_product(2,old,8,2000));
 }

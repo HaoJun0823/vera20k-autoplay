@@ -442,10 +442,12 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
             let Ok(p)=state.ledger.book().progress(now,c.mandates(),row.demand,&row.usable)else{continue;};p
         };
         if progress.procurement_gap()<=row.external||progress.unallocated!=0||row.record.need.max_new==0{continue;}
+        if !row.record.candidates.iter().any(|c|brain.director.l1.purchase_selected(row.goal(),c.key)){continue;}
         let mut made=false;let mut busy=false;let mut switched=false;let mut route_blocked=false;
         let mut no_cash=false;let mut exhausted=false;let mut wait=false;
         let (approved_n,approved_cost)=state.ledger.book().approved_usage(row.demand);
         for sub in &row.record.substitutes{
+            if !brain.director.l1.purchase_selected(row.goal(),sub.product){continue;}
             let Some(ty)=supply::exact_type(rules,obs,sub.product)else{continue;};
             let line=category_for_object(ty);
             if !line_available(state,obs,line)||super::plan::line_proposed(rules,obs,out,line){

@@ -6,6 +6,8 @@ pub mod economy;
 pub mod requirements;
 pub mod risk;
 pub mod time;
+pub mod portfolio;
+pub mod navigation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {

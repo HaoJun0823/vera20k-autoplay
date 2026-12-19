@@ -117,9 +117,18 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
         // infrastructure. Native CanBuild remains the operational gate.
         return true;
     }
-    if !u.controllable()||obs.owned_by_hand(u.entity_id)||u.health_permille<400
+    if !u.controllable()||obs.owned_by_hand(u.entity_id)
         ||brain.census.factory_handoffs.contains_key(&u.entity_id){return false;}
     let task=matching_task(brain,need,u);
+    // Holding an already delegated specialist is not permission to enter a
+    // dangerous site. Preserve the exact lease during L3/L4 recovery instead
+    // of treating temporary exposure as loss of stock and buying a replacement.
+    if let Goal::Capture(id)=need.goal{
+        if brain.tasking.matches(u.entity_id,need.goal)&&task!=Some(false)&&!obs.owns_object(id){
+            return true;
+        }
+    }
+    if u.health_permille<400{return false;}
     if task==Some(false)||brain.joint_ops.reserves(u.entity_id){return false;}
     let assigned=brain.tasking.matches(u.entity_id,need.goal);
     let recallable=brain.tasking.goal(u.entity_id).and_then(|goal|
@@ -167,8 +176,11 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
         // checks the current site and exact producer-to-site route.
         if visible.len()>512{return false;}
         let Some(site)=obs.current_contact(rules,id)else{return false;};
-        if !super::site_risk::capture_site_safe(&brain.census,rules,obs,id,visible)
-            ||super::site_risk::engineer_route_risk(rules,obs,ty,visible,u.cell,site.cell)>2{return false;}
+        if !super::site_risk::capture_site_safe(&brain.census,rules,obs,id,visible){return false;}
+        if super::site_risk::engineer_route_risk(rules,obs,ty,visible,u.cell,site.cell)>2{
+            let posts=super::orders::building_perimeter(rules,obs,id);
+            if super::action_tools::capture_detour(rules,obs,u,&posts,visible,None).is_none(){return false;}
+        }
     }
     true
 }

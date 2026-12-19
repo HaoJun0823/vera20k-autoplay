@@ -373,7 +373,11 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                 .map(|(&at,_)|at).filter(|&at|
                 cell_distance(u.cell,at)<=40&&obs.is_cell_visible(at.0,at.1)
                 &&super::super::ore::at(rules,obs,at)&&safe(at)&&returnable(at))
-                .min_by_key(|&at|(cell_distance(u.cell,at),at))
+                .min_by_key(|&at|{
+                    let nearby=brain.mining.fields.iter().filter(|(actor,field)|
+                        **actor!=id&&cell_distance(**field,at)<=3).count().min(4) as i32;
+                    (cell_distance(u.cell,at).saturating_add(nearby*3),at)
+                })
                 // Newly idle native miner with no known ore: allow its own
                 // scanner to start from a verified safe local return region.
                 .or_else(||(!native&&safe(u.cell)&&returnable(u.cell)).then_some(u.cell))

@@ -190,6 +190,12 @@ impl Book {
         }
         true
     }
+    /// A temporary method interruption is not a strategic termination.
+    pub fn suspend(&mut self,now:Tick,actor:ActorId,task:TaskId)->bool{
+        let Some(d)=self.rows.get_mut(&actor)else{return false;};
+        if d.id!=task||d.phase==Phase::AwaitReview{return false;}
+        d.phase=Phase::Recovering;d.retry_at=now;d.pending=None;true
+    }
     pub fn expire_requests(&mut self,now:Tick){
         for d in self.rows.values_mut(){
             if d.pending.is_some_and(|r|r.tick<now){d.pending=None;}

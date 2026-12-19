@@ -104,7 +104,8 @@ pub struct Facts {
     pub recovery:bool,pub alternate_income:bool,pub yard:bool,pub yard_maker:bool,
     pub power_short:bool,pub power_plants:u32,pub refineries:u32,pub active_miners:u32,
     pub mining_capacity:Option<u32>,pub refinery_capacity:Option<u32>,
-    pub mining_stalled:bool,pub income_strained:bool,
+    pub mining_stalled:bool,pub income_strained:bool,pub refinery_pressure:bool,
+    pub observed_opponents:u32,
     pub infantry_factory:bool,pub vehicle_factory:bool,
     pub home_raiders:u32,pub air_threats:u32,pub economy_stable:bool,
     pub survey_needed:bool,pub expand:bool,pub rebuild_force:bool,
@@ -136,44 +137,29 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                 Purpose::Recovery,1,1,120,None,false));
         } else {
             if f.power_short {
-                let mut p=foundation(C::PowerPlant,f.power_plants.saturating_add(1),118);
+                let mut p=foundation(C::PowerPlant,f.power_plants.saturating_add(1),108);
                 p.max_new=1;goals.push(p);
             }
-            // Opening is a dependency plan, not a collection of parallel
-            // maximum-capacity goals. First barracks outranks first refinery
-            // when native prerequisites permit it. A ruleset that genuinely
-            // requires a refinery can still take its lower-priority step.
-            if !f.infantry_factory {
-                goals.push(foundation(C::InfantryFactory,1,117));
-            } else {
-                goals.push(foundation(C::InfantryFactory,1,106));
-            }
+            // These are candidate capability gaps, NOT an ordered build script.
+            // Native L0 quotes feasibility and the L1 portfolio compares full
+            // acquisition sequences before any new allowance is published.
+            if !f.infantry_factory {goals.push(foundation(C::InfantryFactory,1,108));}
+            if !f.vehicle_factory {goals.push(foundation(C::VehicleFactory,1,108));}
             if !f.alternate_income {
-                let mature=f.infantry_factory&&f.vehicle_factory&&!f.opening
-                    &&f.economy_stable&&!f.emergency&&!f.recovery;
-                let expand_bays=mature&&!f.income_strained&&!f.mining_stalled
-                    &&f.active_miners>=2&&f.refinery_capacity.is_some_and(|n|n>=2);
-                // A delivered bay remains inventory; no second bay during
-                // the opening or before the initial production chain.
-                let bays=if f.refineries>=2||expand_bays{2}else{1};
-                goals.push(foundation(C::Refinery,bays,if bays>1&&f.refineries>0{82}else{116}));
+                let expand_bays=f.refineries>0&&f.refinery_pressure&&f.economy_stable&&!f.emergency&&!f.recovery
+                    &&!f.mining_stalled&&f.active_miners>=2
+                    &&f.refinery_capacity.is_some_and(|n|n>f.refineries);
+                let bays=f.refineries.max(1).saturating_add(u32::from(expand_bays));
+                let mut bay=foundation(C::Refinery,bays,108);bay.max_new=u32::from(f.refineries==0||expand_bays);
+                goals.push(bay);
                 if f.refineries>0 {
-                    let desired=if !f.vehicle_factory||!f.infantry_factory||f.mining_stalled||f.emergency||f.recovery{1}
-                        else if mature&&!f.income_strained {
-                            f.mining_capacity.unwrap_or(2).clamp(1,4).min(f.active_miners.saturating_add(1).max(2))
-                        }else{2};
-                    // Existing trucks remain assigned even during a stall;
-                    // a stall is not a reason to revoke productive stock.
-                    let miners=desired.max(f.active_miners.min(4));
-                    let mut work=foundation(C::Harvester,miners,if f.active_miners==0{114}else{83});
-                    if f.active_miners>0&&(f.mining_stalled||f.emergency||f.recovery||!f.vehicle_factory){
-                        work.max_new=0;
-                    }
+                    let extra=f.economy_stable&&!f.emergency&&!f.recovery&&!f.mining_stalled
+                        &&f.mining_capacity.is_some_and(|n|n>f.active_miners);
+                    let desired=f.active_miners.max(1).saturating_add(u32::from(extra&&f.active_miners>0));
+                    let mut work=foundation(C::Harvester,desired,108);
+                    work.max_new=u32::from(f.active_miners==0||extra);
                     goals.push(work);
                 }
-            }
-            if f.infantry_factory&&(f.refineries>0||f.alternate_income) {
-                goals.push(foundation(C::VehicleFactory,1,105));
             }
         }
     } else if f.scope.forces&&!f.field_only&&!f.alternate_income&&f.refineries>0 {
@@ -200,7 +186,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
             goals.push(need(Goal::Intercept(target),C::Raider,Area::Target(target),
                 Purpose::Defense,1,0,115,Some(450),true));
         }
-        let opening_scout=f.opening&&f.infantry_factory&&f.yard;
+        let opening_scout=f.opening&&f.yard; // capability gap, quoted before purchase
         if f.survey_needed||f.existing_scouts>0||opening_scout {
             // Existing dogs continue to explore even when the first box or
             // initial intelligence goal is gone. Only buy for a real gap.
@@ -218,7 +204,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
         // Keep paid or physically assigned exact capture while its latest
         // evidence is not disproved. Loss of sight is not evidence of loss.
         let committed=f.committed_capture.and_then(|(id,_)|assets.iter().copied()
-            .find(|a|a.target==id&&(a.remembered||a.entry_candidate&&a.risk_known_acceptable))
+            .find(|a|a.target==id)
             .filter(|a|a.rank(f.recovery).is_some()));
         let selected=committed.or_else(||match (best,preferred) {
             (Some((best_rank,best)),Some((old_rank,old))) if best_rank.0==old_rank.0
@@ -227,8 +213,8 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
             (best,_)=>best.map(|(_,a)|a),
         });
         if let Some(asset)=selected {
-            if asset.entry_candidate&&asset.risk_known_acceptable
-                ||asset.remembered&&(f.existing_engineers>0||committed.is_some()){
+            if asset.entry_candidate&&asset.risk_known_acceptable||committed.is_some()
+                ||asset.remembered&&f.existing_engineers>0{
                 let max_new=f.committed_capture.filter(|(id,_)|*id==asset.target)
                     .map_or(u32::from(!asset.remembered),|(_,max_new)|max_new);
                 goals.push(need(Goal::Capture(asset.target),C::Engineer,Area::Target(asset.target),
@@ -247,7 +233,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
         // directive. L3 cannot pick a hospital or repair depot on its own.
         // Select positive-value safe targets through the same L1 ordering.
         let used=u32::from(selected.is_some_and(|a|a.entry_candidate&&a.risk_known_acceptable
-            ||a.remembered&&(f.existing_engineers>0||committed.is_some())));
+            ||committed.is_some()||a.remembered&&f.existing_engineers>0));
         let extra=f.existing_engineers.saturating_sub(used).min(3);
         let mut alternatives:Vec<_>=assets.iter().copied()
             .filter(|a|selected.is_none_or(|first|first.target!=a.target)
@@ -278,15 +264,15 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                 goals.push(need(Goal::Breach(target),C::Siege,Area::Target(target),
                     Purpose::ImmediateTask,3,2,95,Some(2700),true));
             }else if let Some(target)=f.offensive_target {
-                let n=f.offensive_size.clamp(4,16).div_ceil(4)*4;
+                let n=if f.offensive_size<=2{f.offensive_size.max(1)}else{f.offensive_size.clamp(3,16).div_ceil(4)*4};
                 goals.push(need(Goal::Attack(target),C::LineCombat,Area::Target(target),
                     Purpose::ImmediateTask,n,3,90,Some(2700),true));
-            }else if f.scope.production&&(f.infantry_factory||f.vehicle_factory) {
-                // A concrete group-readiness objective, distinct from a
-                // strategic reserve. L2 must deliver a coherent force.
-                let n=if !f.vehicle_factory{2}else if f.opening{4}else{f.offensive_size.clamp(4,16).div_ceil(4)*4};
+            }else if f.existing_line>0 {
+                // Without a concrete threat/target, organize actual stock
+                // instead of buying a scripted opening army.
+                let n=16; // assignment ceiling, never a purchase target
                 goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
-                    Purpose::ImmediateTask,n,n.min(3),87,None,true));
+                    Purpose::ImmediateTask,n,0,87,None,true));
             }
             if let Some(target)=f.raid_target {
                 goals.push(need(Goal::Raid(target),C::Raider,Area::Target(target),
@@ -330,7 +316,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
     if f.scope.production&&!f.scope.forces&&!f.emergency&&!f.recovery&&!f.rebuild_force&&f.economy_stable
         &&(f.infantry_factory||f.vehicle_factory)
         &&f.breach_target.is_none()&&f.offensive_target.is_none() {
-        let n=if f.opening {2}else{4};
+        let n=if f.existing_line<2 {2}else{4};
         goals.push(need(Goal::Reserve,C::LineCombat,Area::Delivery,
             Purpose::StrategicReserve,n,2,72,None,false));
     }
@@ -351,7 +337,9 @@ pub fn technology_step(parent:Need,step:u64)->Option<Need>{
 /// An explicit L1 support step for a blocked critical foundation. It
 /// is a distinct requirement, not authority for L2 to recursively buy tech.
 pub fn infrastructure_step(parent:Need,step:u64)->Option<Need>{
-    let Goal::Foundation(capability)=parent.goal else{return None;};
+    let capability=match parent.goal{Goal::Foundation(c)=>c,
+        Goal::Capture(_)|Goal::SurveyAsset(_)|Goal::Survey|Goal::Defense|Goal::AirDefense=>parent.key.capability,
+        _=>return None};
     Some(need(Goal::Infrastructure{capability,step},Capability::Technology,
         Area::Infrastructure{capability,step},Purpose::Economy,1,1,
         parent.priority.saturating_add(1),None,false))
@@ -489,7 +477,14 @@ impl<K:Copy+Ord> Council<K> {
     /// Actual approvals already consumed by L2 do not hold back the same
     /// money a second time: native debt is already in the host wallet quote.
     pub fn reconcile_with_usage(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
-        mut funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>)->Vec<Change>{
+        funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>)->Vec<Change>{
+        self.reconcile_selected(now,scope,proposals,funds,completed,usage,None)
+    }
+    /// Explicit L1 portfolio selection can change an exact product. Ordinary
+    /// candidate polling must never implicitly renew a previous allowance.
+    pub fn reconcile_selected(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
+        mut funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>,
+        selected:Option<Goal>)->Vec<Change>{
         let previous_scope=self.scope;self.scope=scope;
         let scope_changed=previous_scope!=scope;
         let mut changes=Vec::new();
@@ -533,7 +528,11 @@ impl<K:Copy+Ord> Council<K> {
             // never granted one is a positive new L1 choice. A previously
             // granted (possibly consumed) tranche cannot be silently reset.
             let first_grant=existing.is_some_and(|r|r.decision.is_some()&&!r.granted&&allowance.is_some());
-            if !same||authority_changed||first_grant {
+            // A genuine new selected exact substitute is a changed L1
+            // choice, not an L2 retry or a silent edit of an old allowance.
+            let substitute_changed=selected==Some(g)&&existing.is_some_and(|r|r.granted&&allowance.is_some()
+                &&!subs.is_empty()&&!subs.iter().any(|s|r.substitutes.iter().any(|old|old.product==s.product)));
+            if !same||authority_changed||first_grant||substitute_changed {
                 let old=existing.and_then(|r|r.decision);
                 let cause=if scope_changed {DecisionCause::AuthorizationChanged}
                     else if existing.is_none(){DecisionCause::StrategicChoice}else{DecisionCause::ChangedEvidence};

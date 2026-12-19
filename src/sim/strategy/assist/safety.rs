@@ -2911,7 +2911,8 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                         .is_some_and(|s|s.posts.contains(&cell)),
                     _=>false,
                 });
-            let capture_path=matches!(native,Some(Goal::Capture{..}))
+            let capture_waypoint=|g:Goal|matches!(g,Goal::Move{cell} if brain.tasking.route_waypoint(id,cell));
+            let capture_path=(matches!(native,Some(Goal::Capture{..}))||native.is_some_and(capture_waypoint))
                 &&!agent&&(unit.traits.engineer||garrison_entry);
             let capture_risk=(!agent&&(unit.traits.engineer||garrison_entry)
                 &&(capture_path||matches!(next,Some(Goal::Capture{..})))).then(||{
@@ -2955,7 +2956,7 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                     }else{false};
                     if let Goal::Move{cell}=g{
                         if unit.traits.engineer&&!agent
-                            &&(memory_post(cell)||brain.specialist_waypoints.get(&id).is_some_and(|(_,post,_,_,_)|*post==cell))
+                            &&(memory_post(cell)||brain.tasking.route_waypoint(id,cell)||brain.specialist_waypoints.get(&id).is_some_and(|(_,post,_,_,_)|*post==cell))
                         {
                             return learned||!capture_leg_safe(rules,obs,id,unit.cell,cell,&visible)
                                 ||!valid_cell(rules,obs,unit,cell);
@@ -2990,7 +2991,7 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                 else{safe_leg(guns,unit.cell,at,escape)};
             let waypoint=brain.specialist_waypoints.get(&id).map(|(_,post,_,_,_)|*post)
                 .or_else(||next.or(native).and_then(|g|match g{
-                    Goal::Move{cell} if memory_post(cell)=>Some(cell),_=>None,
+                    Goal::Move{cell} if memory_post(cell)||brain.tasking.route_waypoint(id,cell)=>Some(cell),_=>None,
                 }));
             let safe_waypoint=unit.traits.engineer&&!agent&&waypoint.is_some_and(|post|
                 (next==Some(Goal::Move{cell:post})&&!next_bad)

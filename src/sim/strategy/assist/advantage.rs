@@ -23,6 +23,7 @@ pub(super) struct Advantage {
     collected:u64,
     unloading:u64,
     unexplained:u64,
+    congested_since:Option<u64>,
 }
 
 impl Advantage {
@@ -39,19 +40,26 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     if super::opportunity_enabled() && state.last_sample.is_some_and(|at|now<=at||now-at>15){
         state.anchor=None;state.flow=None;state.fleet_stalled=false;
         state.cargo.clear();state.continuous.clear();state.progressed.clear();
-        state.collected=0;state.unloading=0;state.unexplained=0;
+        state.collected=0;state.unloading=0;state.unexplained=0;state.congested_since=None;
     }
     state.last_sample=Some(now);
     let mut next=BTreeMap::new();
     let mut idle=0usize;
     let mut harvesting=0usize;let mut docking_count=0usize;let mut moving=0usize;
+    let mut bay_wait:BTreeMap<u64,usize>=BTreeMap::new();
     for u in &brain.census.units {
         if !u.traits.harvester {continue;}
         let Some(cargo)=obs.miner_cargo_bales(u.entity_id) else{continue;};
         let docking=u.mission.known()==Some(MissionType::Unload)
             ||obs.own_destination_object(u.entity_id).is_some_and(|id|
                 obs.owns_object(id)&&obs.entity_type(rules,id).is_some_and(|ty|ty.resource_destination));
-        if docking{docking_count+=1;}
+        if docking{docking_count+=1;
+            if obs.miner_cargo_full(u.entity_id)==Some(true){
+                if let Some(bay)=obs.own_destination_object(u.entity_id).filter(|&b|obs.owns_object(b)){
+                    *bay_wait.entry(bay).or_default()+=1;
+                }
+            }
+        }
         else if u.mission.known()==Some(MissionType::Harvest){harvesting+=1;}
         else if obs.destination(u.entity_id).is_some(){moving+=1;}
         if cargo==0&&!docking&&obs.destination(u.entity_id).is_none(){idle+=1;}
@@ -70,6 +78,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         state.fleet_stalled=false;
     }
     state.continuous.retain(|id|next.contains_key(id));
+    if bay_wait.values().any(|&n|n>=2){state.congested_since.get_or_insert(now);}
+    else{state.congested_since=None;}
     state.cargo=next;
     match state.anchor {
         None=>{
@@ -105,6 +115,10 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
 
 /// A fully observed nonproductive fleet should be diagnosed before optional
 /// extra trucks. Missing telemetry and last/second worker are never vetoed.
+pub(super) fn refinery_pressure(brain:&AssistBrain,now:u64)->bool{
+    brain.advantage.congested_since.is_some_and(|at|now.saturating_sub(at)>=90)
+}
+
 pub(super) fn optional_miner_allowed(brain:&AssistBrain)->bool {
     !super::opportunity_enabled()||!super::advantage_enabled()
         ||brain.census.harvesters<2||!brain.advantage.fleet_stalled
