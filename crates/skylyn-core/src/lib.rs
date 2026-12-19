@@ -4,6 +4,12 @@
 #![forbid(unsafe_code)]
 
 pub mod contracts;
+pub mod autonomy;
+pub mod budget;
+pub mod demand;
+pub mod evidence;
+pub mod history;
+pub mod task_record;
 pub mod commitment;
 pub mod combat_value;
 pub mod tempo;
@@ -21,3 +27,6 @@ pub use strategy::{RecoveryNeed, AssetCapability, CapitalReadiness, continuity_p
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod contract_tests;

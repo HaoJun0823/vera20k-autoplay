@@ -852,7 +852,7 @@ impl Tracker {
     /// A new ownership/relocation lifecycle cannot inherit an old hold
     /// or a rejected command from the actor's previous assignment.
     pub(super) fn reset_actor(&mut self,actor:u64) {
-        self.cancel_for_safety(actor);
+        self.cancel_with_reason(actor,super::tasks::EndReason::ScopeReleased);
         self.held.remove(&actor);
         self.refused.retain(|(id,_),_|*id!=actor);
     }
@@ -874,12 +874,16 @@ impl Tracker {
     /// A safety abort is not a temporary dodge. Never resume its old target
     /// or keep a task reservation for an order that was vetoed.
     pub(super) fn cancel_for_safety(&mut self, unit: u64) {
+        self.cancel_with_reason(unit,super::tasks::EndReason::SafetyBlocked);
+    }
+
+    fn cancel_with_reason(&mut self, unit:u64, reason:super::tasks::EndReason) {
         if let Some(p)=self.pending_orders.remove(&unit){
             self.superseded_orders.push((unit,p.goal));
         }
         self.intents.remove(&unit);
         self.forget_primary(unit);
-        self.tasks.release(unit);
+        self.tasks.release_with_reason(unit,reason);
     }
 
     /// Drop an intent the world does not show.

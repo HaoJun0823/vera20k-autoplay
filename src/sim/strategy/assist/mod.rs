@@ -786,6 +786,7 @@ pub struct AssistBrain {
     last_tick: u64,
     // Diagnostic context for synchronous L2 receipts; never used by policy.
     task_trace_house: Option<InternedId>,
+    task_history_cursor: u64,
     // Audit only: number of generic ranking evaluations using a pending credit.
     supply_credit_evaluations: u64,
     resume_audit: mission::ResumeAudit,
@@ -1033,6 +1034,7 @@ impl AssistBrain {
             issued: [0; 5],
             last_tick: 0,
             task_trace_house: None,
+            task_history_cursor: 0,
             supply_credit_evaluations: 0,
             resume_audit: mission::ResumeAudit::default(),
             managed_retreat_retry_after: BTreeMap::new(),
@@ -1346,6 +1348,7 @@ impl Brain for AssistBrain {
     fn think(&mut self, rules: &RuleSet, obs: &Observation<'_>, out: &mut Outbox) {
         let mut performance=perf::Clock::start(obs.decision_profile_enabled());
         self.last_tick = obs.tick();
+        self.tracked.tasks.set_history_tick(obs.tick());
         self.task_trace_house = if task_receipt_enabled() { Some(obs.house()) } else { None };
         self.fallback_receipts.begin_frame(obs.tick());
         if obs.tick() % 150 == 0 {
@@ -1440,6 +1443,7 @@ impl Brain for AssistBrain {
         readiness::report(self,rules,obs);
         if self.task_trace_house.is_some() && obs.tick() % 600 == 0 {
             task_receipt::sample(self, obs);
+            self.task_history_cursor = task_receipt::history(self, obs, self.task_history_cursor);
         }
         if self.census.role_sample.is_some() {
             capability_receipt::sample(self, rules, obs);
@@ -2329,7 +2333,7 @@ impl Brain for AssistBrain {
             let raids:Vec<_>=self.tracked.tasks.entries().filter(|(_,job)|job.kind==tasks::JobKind::EconomicRaid)
                 .collect();
             for (actor,job) in raids {
-                self.tracked.tasks.release(actor);
+                self.tracked.tasks.release_with_reason(actor,tasks::EndReason::ScopeReleased);
                 self.tracked.retire_ended_job(actor,job);
             }
         }

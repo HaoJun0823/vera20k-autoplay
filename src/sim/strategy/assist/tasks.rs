@@ -48,20 +48,11 @@ pub(super) enum Phase {
     Interrupted,
 }
 
-/// Terminal *observations*, not a claim that the assigned actor caused the
-/// effect. These reasons are emitted by the existing ledger, not another
-/// task owner. In particular loss of sight or actor disappearance is unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EndReason {
-    EffectObserved,
-    ActorUnavailable,
-    ScopeReleased,
-    TargetChanged,
-    Unconfirmed,
-    NoProgress,
-    RefusalsExhausted,
-    SafetyBlocked,
-}
+// Portable identity and terminal vocabulary; all native observation and
+// decision policies remain here.
+pub(super) use vera20k_skylyn_core::contracts::{EndReason, TaskId};
+use vera20k_skylyn_core::{contracts::TaskIds, history::History,
+    task_record::{Origin, TaskEvent, TaskRecord}};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct JobEnd {
@@ -76,10 +67,6 @@ impl JobEnd {
             || self.job.kind==JobKind::Counter && self.reason==EndReason::TargetChanged
     }
 }
-
-/// Identity of a task instance within one AssistBrain lifetime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct TaskId(pub u64);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Job {
@@ -211,10 +198,28 @@ fn observed_yard_result(obs:&Observation<'_>,actor:u64,job:&Job,
         .map(|e| e.entity_id)
 }
 
+/// Small projected facts, no native Goal/Observation or pointers in history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct JobDetail {
+    pub kind: JobKind,
+    pub target: Option<u64>,
+    pub cell: Option<(u16, u16)>,
+}
+
+fn record(actor: u64, job: Job) -> TaskRecord<JobDetail> {
+    TaskRecord {
+        id: job.id, actor, origin: Origin::LegacyUnattributed,
+        assigned_at: job.assigned_at,
+        detail: JobDetail { kind: job.kind, target: job.target, cell: job.cell },
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct TaskLedger {
     jobs: BTreeMap<u64, Job>,
-    next_task_id: u64,
+    task_ids: TaskIds,
+    history: History<TaskEvent<JobDetail>>,
+    history_tick: u64,
     // Same-frame writes caused by an accepted Outbox proposal. An observed
     // native job and a proposed replacement are not interchangeable.
     proposed:BTreeMap<u64,JobProposal>,
@@ -234,11 +239,35 @@ impl TaskLedger {
 
     fn with_target_index(mode:Option<bool>)->Self {
         Self {
-            jobs:BTreeMap::new(),next_task_id:1,proposed:BTreeMap::new(),
+            jobs:BTreeMap::new(),task_ids:TaskIds::default(),proposed:BTreeMap::new(),
+            history:History::new(2048),history_tick:0,
             yard_witnesses:BTreeMap::new(),
             target_index_mode:mode,
             target_counts:(mode==Some(true)).then(BTreeMap::new),
             target_audit:std::sync::Mutex::new(TargetAudit::default()),
+        }
+    }
+
+    pub(super) fn history(&self) -> &History<TaskEvent<JobDetail>> { &self.history }
+
+    pub(super) fn set_history_tick(&mut self, now: u64) {
+        self.history_tick = self.history_tick.max(now);
+    }
+
+    fn record_commitment(&mut self, actor: u64, previous: Option<Job>,
+                         next: Option<Job>, removal: EndReason) {
+        if let Some(event) = TaskEvent::committed(previous.map(|j| record(actor,j)),
+            next.map(|j| record(actor,j)), removal) {
+            self.history.record(self.history_tick, event);
+        }
+    }
+
+    fn record_rejection(&mut self, actor:u64, previous:Option<Job>, proposed:Option<Job>) {
+        // Routine retry of the same assignment is not an identity change.
+        let previous=previous.map(|j|record(actor,j));
+        let proposed=proposed.map(|j|record(actor,j));
+        if previous!=proposed {
+            self.history.record(self.history_tick, TaskEvent::ProposalRejected {previous,proposed});
         }
     }
 
@@ -369,11 +398,21 @@ impl TaskLedger {
     }
 
     pub fn release(&mut self, actor: u64) {
-        self.proposed.remove(&actor);
+        self.release_with_reason(actor, EndReason::Released);
+    }
+
+    pub(super) fn release_with_reason(&mut self, actor:u64, reason:EndReason) {
+        let staged = self.get(actor);
+        let committed = if let Some(p) = self.proposed.remove(&actor) {
+            self.record_rejection(actor, p.before, staged);
+            p.before
+        } else { staged };
         self.remove_job(actor);
+        self.record_commitment(actor, committed, None, reason);
     }
 
     pub(super) fn begin_request(&mut self,now:u64,actor:u64,goal:Goal){
+        self.set_history_tick(now);
         if let Some(p)=self.proposed.get(&actor).copied(){
             if p.at==now&&p.goal==goal{return;}
             self.settle_request(p.at,actor,p.goal,false);
@@ -388,7 +427,12 @@ impl TaskLedger {
         let Some(p)=self.proposed.get(&actor).copied()else{return false;};
         if p.at!=now||p.goal!=goal{return false;}
         self.proposed.remove(&actor);
-        if !accepted{
+        self.set_history_tick(now);
+        let staged = self.get(actor);
+        if accepted {
+            self.record_commitment(actor, p.before, staged, EndReason::Transferred);
+        } else {
+            self.record_rejection(actor, p.before, staged);
             if goal==Goal::Deploy && self.yard_witnesses.get(&actor).is_some_and(|w|w.at==now) {
                 self.yard_witnesses.remove(&actor);
             }
@@ -431,15 +475,14 @@ impl TaskLedger {
     /// planning. Proposal-dependent callers use claim_requested instead.
     pub fn claim(&mut self, now: u64, actor: u64, kind: JobKind,
         target: Option<u64>, cell: Option<(u16, u16)>, from: (u16, u16)) {
+        self.set_history_tick(now);
         if self.jobs.get(&actor).is_some_and(|job| job.same(kind, target, cell)) {
             if let Some(job) = self.jobs.get_mut(&actor) { job.last_requested = now; }
             return;
         }
-        let id = TaskId(self.next_task_id);
-        // Exhaustion is not permitted to alias an earlier live identity.
-        let Some(next) = self.next_task_id.checked_add(1) else { return; };
-        self.next_task_id = next;
-        self.insert_job(actor, Job {
+        let Some(id) = self.task_ids.allocate() else { return; };
+        let previous = self.get(actor);
+        let next = Job {
             id, kind, target, cell, phase: Phase::Traveling,
             assigned_at: now, last_progress: now, last_cell: from,
             last_requested: now, refusals: 0, expected_building: None,
@@ -448,7 +491,11 @@ impl TaskLedger {
             }else{None},
             target_hp:None,
             last_rearm:None,last_ammo:None,
-        });
+        };
+        self.insert_job(actor, next);
+        if !self.proposed.contains_key(&actor) {
+            self.record_commitment(actor, previous, Some(next), EndReason::Superseded);
+        }
     }
 
     /// A counter may change from a firing post to direct attack without
@@ -456,10 +503,15 @@ impl TaskLedger {
     /// update the approach; all other passes read permits().
     pub(super) fn counter_claim(&mut self,now:u64,actor:u64,target:u64,
         post:(u16,u16),from:(u16,u16),hp:Option<i32>) {
+        self.set_history_tick(now);
+        let previous = self.get(actor);
         if let Some(job)=self.jobs.get_mut(&actor)
             &&job.kind==JobKind::Counter&&job.target==Some(target) {
             if job.cell!=Some(post){job.cell=Some(post);job.last_cell=from;}
             job.last_requested=now;
+            if !self.proposed.contains_key(&actor) {
+                self.record_commitment(actor,previous,self.get(actor),EndReason::Superseded);
+            }
             return;
         }
         self.claim(now,actor,JobKind::Counter,Some(target),Some(post),from);
@@ -467,10 +519,14 @@ impl TaskLedger {
     }
 
     pub(super) fn counter_post(&mut self,actor:u64,target:u64,post:(u16,u16),from:(u16,u16)) {
+        let previous = self.get(actor);
         if let Some(job)=self.jobs.get_mut(&actor)
             &&job.kind==JobKind::Counter&&job.target==Some(target)&&job.cell!=Some(post) {
             job.cell=Some(post);
             job.last_cell=from;
+            if !self.proposed.contains_key(&actor) {
+                self.record_commitment(actor,previous,self.get(actor),EndReason::Superseded);
+            }
         }
     }
 
@@ -549,13 +605,16 @@ impl TaskLedger {
     /// pressing Deploy are steps of one task, not competing assignments.
     pub fn yard_site(&mut self, now: u64, actor: u64,
         cell: (u16, u16), from: (u16, u16)) {
+        self.set_history_tick(now);
+        let mut discarded = None;
+        let old = self.get(actor);
         if let Some(job) = self.jobs.get_mut(&actor)
             && job.kind == JobKind::Yard
         {
             if job.cell!=Some(cell){
                 // Explicit plot replacement ends the previous deployment
                 // proposal; its late receipt must not restore the old plot.
-                self.proposed.remove(&actor);
+                discarded = self.proposed.remove(&actor).map(|p| p.before);
                 self.yard_witnesses.remove(&actor);
                 job.cell=Some(cell);
                 job.last_cell=from;
@@ -565,6 +624,14 @@ impl TaskLedger {
             }
         } else {
             self.claim(now, actor, JobKind::Yard, None, Some(cell), from);
+            return;
+        }
+        if let Some(previous) = discarded {
+            // Explicit replanning commits the new plot, invalidating the
+            // old request without pretending the new assignment was refused.
+            self.record_commitment(actor, previous, self.get(actor), EndReason::Superseded);
+        } else if !self.proposed.contains_key(&actor) {
+            self.record_commitment(actor, old, self.get(actor), EndReason::Superseded);
         }
     }
 
@@ -593,7 +660,7 @@ impl TaskLedger {
         job.phase = Phase::Interrupted;
         if job.refusals < 3 { return None; }
         let end=JobEnd{actor,job:*job,reason:EndReason::RefusalsExhausted};
-        self.release(actor);
+        self.release_with_reason(actor, end.reason);
         Some(end)
     }
 
@@ -624,6 +691,7 @@ impl TaskLedger {
 
     pub fn reconcile(&mut self, now: u64, rules: &RuleSet,
         obs: &Observation<'_>, census: &Census) -> Vec<JobEnd> {
+        self.set_history_tick(now);
         // Board receipts are synchronous. If an embedding skipped them,
         // do not carry a provisional reservation into a later decision.
         let stale:Vec<_>=self.proposed.iter().filter_map(|(&id,p)|
@@ -795,7 +863,7 @@ impl TaskLedger {
         }
         let released:Vec<_>=ended.into_iter().filter_map(|(actor,reason)|
             self.jobs.get(&actor).copied().map(|job|JobEnd{actor,job,reason})).collect();
-        for end in &released{self.release(end.actor);}
+        for end in &released{self.release_with_reason(end.actor,end.reason);}
         let jobs=&self.jobs;
         self.yard_witnesses.retain(|actor,w|jobs.get(actor)
             .is_some_and(|j|yard_witness_matches(j,w,now)));
@@ -806,6 +874,54 @@ impl TaskLedger {
 #[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
+    #[test]
+    fn ap029_history_follows_committed_assignments_not_provisional_requests() {
+        let mut ledger=TaskLedger::with_target_index(Some(true));
+        ledger.claim(1,7,JobKind::Engineer,Some(80),Some((10,10)),(2,2));
+        let initial=ledger.get(7).unwrap().id;
+        let next=Goal::Capture{target:81};
+        ledger.claim_requested(2,7,JobKind::Engineer,Some(81),Some((11,11)),(2,2),next);
+        let refused=ledger.get(7).unwrap().id;
+        assert_eq!(ledger.history().len(),1);
+        assert!(ledger.settle_request(2,7,next,false));
+        assert_eq!(ledger.get(7).unwrap().id,initial);
+        ledger.claim_requested(3,7,JobKind::Engineer,Some(81),Some((11,11)),(2,2),next);
+        let accepted=ledger.get(7).unwrap().id;
+        assert_ne!(accepted,refused);
+        assert!(ledger.settle_request(3,7,next,true));
+        let later=Goal::Capture{target:82};
+        ledger.claim_requested(4,7,JobKind::Engineer,Some(82),Some((12,12)),(2,2),later);
+        ledger.release_with_reason(7,EndReason::ScopeReleased);
+        assert!(!ledger.settle_request(4,7,later,true));
+        assert!(ledger.get(7).is_none());
+        let rows:Vec<_>=ledger.history().entries().map(|e|e.event).collect();
+        assert_eq!(rows.len(),5);
+        assert!(matches!(rows[0],TaskEvent::Assigned(task) if task.id==initial));
+        assert!(matches!(rows[1],TaskEvent::ProposalRejected{previous:Some(a),proposed:Some(b)}
+            if a.id==initial&&b.id==refused));
+        assert!(matches!(rows[2],TaskEvent::Replaced{previous,successor}
+            if previous.id==initial&&successor.id==accepted));
+        assert!(matches!(rows[3],TaskEvent::ProposalRejected{previous:Some(a),..} if a.id==accepted));
+        assert!(matches!(rows[4],TaskEvent::Retired{task,reason:EndReason::ScopeReleased} if task.id==accepted));
+        assert_target_projection(&ledger);
+    }
+
+    #[test]
+    fn ap029_ferry_transfer_rejection_preserves_original_assignment() {
+        let mut ledger=TaskLedger::with_target_index(Some(true));
+        ledger.claim(1,7,JobKind::Engineer,Some(80),Some((10,10)),(2,2));
+        let original=ledger.get(7).unwrap().id;
+        assert!(ledger.yield_engineer_to_ferry(2,7,80,99));
+        assert!(ledger.settle_request(2,7,Goal::Enter{target:99},false));
+        assert_eq!(ledger.get(7).unwrap().id,original);
+        assert!(ledger.yield_engineer_to_ferry(3,7,80,99));
+        assert!(ledger.settle_request(3,7,Goal::Enter{target:99},true));
+        assert!(matches!(ledger.history().entries().last().unwrap().event,
+            TaskEvent::Retired{task,reason:EndReason::Transferred} if task.id==original));
+        assert!(ledger.get(7).is_none());
+        assert_target_projection(&ledger);
+    }
+
     #[test]
     fn ap024_raid_lease_is_exact_and_bounded() {
         let mut ledger=TaskLedger::default();

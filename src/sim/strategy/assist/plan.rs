@@ -115,56 +115,8 @@ impl IncomeMeter {
     }
 }
 
-/// What the wallet can actually spend this frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Budget {
-    /// What the lines have been promised and have not paid out yet.
-    pub(super) committed: i32,
-    /// The wallet minus the commitment.
-    pub(super) free: i32,
-    /// Credits per minute, when the meter has a window.
-    pub(super) income: Option<i32>,
-}
-
-impl Budget {
-    pub(super) fn without_reserve(self, credits: i32) -> Self {
-        Self { free: credits.saturating_sub(self.committed), ..self }
-    }
-
-    /// Reserve an *accepted* new queue request against this frame's shared
-    /// wallet. A building, soldier, aircraft and vehicle all see the same
-    /// available credits; production itself charges later, so without this
-    /// ledger each idle line can independently spend the entire snapshot.
-    pub(super) fn try_commit(&mut self, cost: i32) -> bool {
-        if cost < 0 || self.free < cost {
-            return false;
-        }
-        self.free = self.free.saturating_sub(cost);
-        self.committed = self.committed.saturating_add(cost);
-        true
-    }
-
-    /// Account for already proposed same-frame purchases. This is debt,
-    /// not an optional reserve which emergency code may release.
-    pub(super) fn after_commitment(self, cost: i32) -> Self {
-        Self { committed: self.committed.saturating_add(cost.max(0)),
-            free: self.free.saturating_sub(cost.max(0)), ..self }
-    }
-
-    /// The same budget with `credits` held back.
-    ///
-    /// The yard reserves what it is saving for ([`super::build`]), and a
-    /// factory that spends it is a house that never finishes the structure it
-    /// decided on. One owner for "how much may the lines spend", so a caller
-    /// cannot reserve money one place and spend it in another.
-    pub(super) fn reserving(&self, credits: i32) -> Self {
-        Self {
-            committed: self.committed,
-            free: self.free.saturating_sub(credits.max(0)),
-            income: self.income,
-        }
-    }
-}
+// The portable wallet is the same per-think value; no second cash owner.
+pub(super) use vera20k_skylyn_core::budget::Budget;
 
 /// Accepted-for-submission proposals still have to be paid by native factories.
 pub(super) fn proposed_cost(rules: &RuleSet, obs: &Observation<'_>, out: &crate::sim::control::brain::Outbox) -> i32 {

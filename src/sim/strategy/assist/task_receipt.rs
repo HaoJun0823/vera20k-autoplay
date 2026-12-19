@@ -132,3 +132,34 @@ pub(super) fn ended(house: InternedId, now: u64, end: JobEnd) {
         "last_requested": job.last_requested, "refusals": job.refusals,
     }));
 }
+
+/// Export the bounded portable lifecycle suffix. This trace is optional and
+/// separate from the previous utilization/terminal receipt schema.
+pub(super) fn history(brain:&AssistBrain,obs:&Observation<'_>,cursor:u64)->u64 {
+    use vera20k_skylyn_core::task_record::{TaskEvent,TaskRecord};
+    use super::tasks::JobDetail;
+    fn row(task:TaskRecord<JobDetail>)->serde_json::Value {
+        json!({"id":task.id.0,"actor":task.actor,"origin":format!("{:?}",task.origin),
+            "assigned_at":task.assigned_at,"kind":format!("{:?}",task.detail.kind),
+            "target":task.detail.target,"cell":task.detail.cell})
+    }
+    let history=brain.tracked.tasks.history();
+    if cursor<history.discarded() {
+        log::info!("auto play: ap029_commitment {}",
+            json!({"event":"history_gap","schema":1,"house_id":obs.house().index(),
+                "tick":obs.tick(),"after_sequence":cursor,"discarded_through":history.discarded()}));
+    }
+    for entry in history.entries().filter(|e|e.sequence>cursor) {
+        let (kind,before,after,reason)=match entry.event {
+            TaskEvent::Assigned(task)=>("assigned",None,Some(row(task)),None),
+            TaskEvent::Replaced{previous,successor}=>("replaced",Some(row(previous)),Some(row(successor)),None),
+            TaskEvent::Adjusted{previous,current}=>("adjusted",Some(row(previous)),Some(row(current)),None),
+            TaskEvent::Retired{task,reason}=>("retired",Some(row(task)),None,Some(format!("{reason:?}"))),
+            TaskEvent::ProposalRejected{previous,proposed}=>("proposal_rejected",previous.map(row),proposed.map(row),None),
+        };
+        log::info!("auto play: ap029_commitment {}",
+            json!({"event":kind,"schema":1,"house_id":obs.house().index(),"tick":entry.tick,
+                "sequence":entry.sequence,"previous":before,"next":after,"reason":reason}));
+    }
+    history.sequence()
+}
