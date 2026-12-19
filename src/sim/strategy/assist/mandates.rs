@@ -69,6 +69,9 @@ impl State {
         self.front.as_ref().filter(|p|p.target==target).is_some_and(|p|
             p.qualified(target,actor,product)&&(p.stock.contains(&actor)||health>=650))
     }
+    pub(super) fn front_preferred(&self,target:u64,actor:u64)->bool{
+        self.front.as_ref().is_some_and(|p|p.target==target&&p.stock.contains(&actor))
+    }
     pub(super) fn front_assembly(&self,target:u64,now:u64)->Option<(u64,bool)>{
         self.front.as_ref().filter(|p|p.target==target&&p.window.live(now))
             .map(|p|(p.window.until,p.preparing()))
@@ -507,8 +510,21 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let asset_satisfied=brain.director.l1.council.records().any(|r|match r.need.goal{
         Goal::Capture(id)|Goal::Contest(id)|Goal::SurveyAsset(id)=>obs.owns_object(id),
         Goal::ProtectIncome(id)=>!obs.owns_object(id)||obs.observed_object_cell(id).is_none(),_=>false});
+    // Observe the current target even between full strategic reviews.
+    // Missing contact is not death. After a short absence release the
+    // exact objective (also when no physical actors have arrived yet).
+    let mut front_changed=None;
+    if let Some(p)=brain.director.l1.front.as_mut(){
+        if obs.owns_object(p.target)||obs.current_contact(rules,p.target).is_some()&&!obs.is_hostile(p.target){
+            front_changed=Some("OwnershipChanged");
+        }else if obs.visible_enemy_contains(p.target)&&obs.is_hostile(p.target){
+            p.last_seen=now;
+        }else if now.saturating_sub(p.last_seen)>=120{
+            front_changed=Some("ContactUnconfirmed");
+        }
+    }
     let front_expired=brain.director.l1.front.as_ref().is_some_and(|p|!p.window.live(now));
-    if !front_expired&&!new_asset&&!income_threat_changed&&!pressure_changed&&!asset_satisfied&&!line_released&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
+    if !front_expired&&front_changed.is_none()&&!new_asset&&!income_threat_changed&&!pressure_changed&&!asset_satisfied&&!line_released&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
         .is_some_and(|at|now>=at&&now-at<REVIEW_TICKS){return;}
     brain.director.l1.last=Some(now);brain.director.l1.signal=Some(stamp);brain.director.l1.task_review_dirty=false;
     let complete:Vec<_>=brain.director.l1.council.records().filter_map(|r|{
@@ -547,10 +563,18 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             if pick.is_none_or(|old:(i32,u64)|(d,e.entity_id)<old){*pick=Some((d,e.entity_id));}
         }
     }
-    // L1 chooses an actual exchange, a bounded homogeneous acquisition,
+    // L1 chooses an actual exchange, a bounded mixed acquisition,
     // or a previously committed exact objective. Cash/time and present
     // combat stock are different evidence, not a phase script.
     let region_field=super::regional_advantage::Field::read(rules,obs,visible);
+    if let Some(reason)=front_changed{
+        if let Some(old)=brain.director.l1.front.take(){
+            log::info!("auto play: ap047_front_release {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"target":old.target,
+                "reason":reason,"last_seen":old.last_seen,"stock":old.stock.len()
+            }));
+        }
+    }
     if front_expired{
         if let Some(old)=brain.director.l1.front.take(){
             if old.preparing(){
@@ -704,6 +728,21 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         "saving":p.quote.map(|q|q.saving),"tail_hold":p.quote.map(|q|q.tail_hold),
         "score":p.score,"useful_value":p.value.useful(),"started":p.window.started,"until":p.window.until
     }));
+    if let Some(p)=brain.director.l1.front.as_ref(){
+        let mut composition=BTreeMap::new();
+        for &actor in &p.stock{
+            if let Some(u)=brain.census.unit(actor){
+                *composition.entry(u.type_id.index()).or_insert(0u32)+=1;
+            }
+        }
+        log::info!("auto play: ap047_composition {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"target":p.target,"required":p.required,
+            "physical":p.stock.len(),"types":composition,"paid":p.paid,
+            "provider":p.provider.map(|k|k.type_id.index()),"missing":p.quote.map(|q|q.missing),
+            "new_cost":p.quote.map(|q|q.new_cost),"until":p.window.until,
+            "purchase":p.buy()
+        }));
+    }
     log::info!("auto play: ap046_initiative {}",serde_json::json!({
         "tick":now,"house":obs.house().index(),"free":free,"income":signals.income_per_minute,
         "working_income":initiative_adapter::witnessed_income(brain,rules,obs,signals),

@@ -1,7 +1,7 @@
 //! AP046 L1/L0 adapter. Native observations -> relative strategic quotes.
 //! One front selection, no actor reservation, movement or production here.
 use super::*;
-use vera20k_skylyn_core::{demand::Purpose,knowledge::initiative::{self as model,Funding,Preparation,Quote as PreparationQuote,Stock,Value,Window}};
+use vera20k_skylyn_core::{demand::Purpose,knowledge::{formation,region,initiative::{self as model,Funding,Preparation,Quote as PreparationQuote,Stock,Value,Window}}};
 
 const TARGET_LIMIT:usize=8;
 const PREP_LIMIT:usize=4;
@@ -24,6 +24,7 @@ pub(super) struct Front{
     pub(super) value:Value,
     pub(super) score:u64,
     pub(super) paid:u32,
+    pub(super) last_seen:u64,
 }
 impl Front{
     pub(super) fn qualified(&self,target:u64,actor:u64,product:Provider)->bool{
@@ -130,39 +131,50 @@ fn line_wait(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType)->Option<u64>{
 fn assembly_quote(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity,
     row:Catalog<'_>,catalog_product:Product<Provider>,region:&super::super::regional_advantage::Field,
     visible:&[EnemyEntity],fire:vera20k_skylyn_core::combat_value::Fire,
-    f:Funding,old:Option<&Front>)->Option<Front>{
+    existing:&[region::Actor],f:Funding,old:Option<&Front>)->Option<Front>{
     if catalog_product.readiness!=Readiness::Ready{return None;}
     let producer=super::super::supply::strategic_producer(brain,rules,obs,exact_need(e.entity_id),row.key,visible)?;
-    let from=obs.observed_object_cell(producer)?;
-    let (n,useful)=super::super::regional_advantage::prospective_count(rules,obs,row.ty,from,e,fire,region,
-        brain.tasking.observed_recovery(e.entity_id,obs.tick()))?;
-    let n=n.max(2);
+    // A factory's origin is a structure footprint, not a walkable unit
+    // spawn. Quote verified visible perimeter exits instead.
+    let mut exits=super::super::orders::building_perimeter(rules,obs,producer);
+    exits.retain(|&at|obs.is_cell_visible(at.0,at.1)&&obs.is_ground_walkable(at.0,at.1)
+        &&super::super::supply::route_from(brain,rules,obs,row.ty,exact_need(e.entity_id),at));
+    exits.sort_by_key(|&at|(cell_distance(at,e.cell),at));
+    let hp=obs.health(e.entity_id)?.max(0) as u64*1000;
+    let recovery=brain.tasking.observed_recovery(e.entity_id,obs.tick());
+    let (plan,from)=exits.into_iter().take(2).flat_map(|at|
+        super::super::regional_advantage::prospective_rows(rules,obs,row.ty,at,e,fire,region)
+            .into_iter().map(move |template|(template,at)))
+        .filter_map(|(template,at)|formation::reinforce(existing,template,hp,recovery,
+            super::super::regional_advantage::POLICY,16).map(|m|(m,at)))
+        .min_by_key(|(m,at)|(m.future,m.useful,m.exposed_value,m.distance,*at))?;
+    let n=count(plan.physical.len()).saturating_add(plan.future);
     if old.is_some_and(|p|p.preparing()&&p.target==e.entity_id&&p.provider==Some(row.key)&&n>p.required){return None;}
-    let stock:BTreeSet<_>=brain.census.units.iter().filter(|u|u.type_id==row.key.type_id
-        &&available(brain,rules,obs,u,e.entity_id)
-        &&obs.can_hurt(rules,u.entity_id,e.entity_id)
-        &&super::super::supply::route_from(brain,rules,obs,row.ty,exact_need(e.entity_id),u.cell))
-        .map(|u|u.entity_id).take(n as usize).collect();
+    let stock=plan.physical;
     let paid=u32::from(old.filter(|p|p.provider==Some(row.key)&&p.target==e.entity_id)
         .and_then(|p|brain.director.l1.council.demand(obs.tick(),Goal::Attack(p.target)).map(|d|(p,d)))
-        .is_some_and(|(p,d)|brain.procurement.purchase_progress(d,row.key,p.window.started,obs).0));
+        .is_some_and(|(p,d)|brain.procurement.purchase_progress(d,row.key,p.window.started,obs).0)).min(plan.future);
     let now=obs.tick();
     let same=old.filter(|p|p.target==e.entity_id&&p.provider==Some(row.key)&&p.preparing());
     let window=same.map_or_else(||Window::new(now,PREP_HORIZON),|p|p.window);
     let time=window.remaining(now);
-    let travel=u64::try_from(cell_distance(from,e.cell).max(0)).unwrap_or(0).saturating_mul(24);
+    let travel=u64::from(plan.distance).max(u64::try_from(cell_distance(from,e.cell).max(0)).unwrap_or(0))
+        .saturating_mul(24);
     let p=Preparation{required:n,physical:count(stock.len()),paid,unit_cost:catalog_product.price,
         unit_ticks:catalog_product.base_ticks?,line_wait:line_wait(rules,obs,row.ty)?,
-        travel,useful,horizon:time};
+        travel,useful:plan.useful,horizon:time};
     let val=value(rules,obs,e);
-    let quote=model::preparation(val,p,f).ok()?;
+    let mut quote=model::preparation(val,p,f).ok()?;
+    // An inexpensive but exposed composition is not equivalent to an
+    // equally timely low-risk one. These are conditional exposure proxies.
+    quote.score=quote.score.saturating_mul(1024)/(1024u64.saturating_add(plan.exposed_value/2));
     if quote.score==0{return None;}
     // Time to useful effect plus a bounded margin. Never extend an existing
     // plan merely because the quote was repeated at a later tick.
     let window=same.map_or_else(||Window::new(now,
         quote.time.latest().saturating_add(300).min(PREP_HORIZON)),|p|p.window);
     Some(Front{target:e.entity_id,phase:Phase::Assemble,required:n,stock,provider:Some(row.key),
-        product:Some(catalog_product),quote:Some(quote),window,value:val,score:quote.score,paid})
+        product:Some(catalog_product),quote:Some(quote),window,value:val,score:quote.score,paid,last_seen:now})
 }
 
 /// Read all opportunity evidence without selecting a second purchase owner.
@@ -185,10 +197,18 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
         &&(building_target(rules,obs,*e)||local_target(brain,rules,obs,*e,signals.field_without_builder)))
         .collect();
     let base=home(brain);
+    let mobile:Vec<_>=brain.census.units.iter().filter(|u|
+        super::super::regional_advantage::usable(brain,obs,u)&&u.health_permille>=650
+        &&brain.tasking.goal(u.entity_id).is_none_or(|g|matches!(g,Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Attack(_)))
+        &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat)))
+        .map(|u|u.cell).take(64).collect();
     candidates.sort_by_key(|e|(held.is_none_or(|p|p.target!=e.entity_id),
-        base.map_or(i32::MAX,|at|cell_distance(at,e.cell)),Reverse(value(rules,obs,*e).useful()),e.entity_id));
+        mobile.iter().map(|&at|cell_distance(at,e.cell)).min().unwrap_or_else(||
+            base.map_or(i32::MAX,|at|cell_distance(at,e.cell))),
+        Reverse(value(rules,obs,*e).useful()),e.entity_id));
     candidates.truncate(TARGET_LIMIT);
     let mut stock_options=Vec::new();
+    let mut physical_rows=BTreeMap::new();
     let mut best:Option<Front>=None;
     for &e in &candidates{
         if held.is_some_and(|p|p.target!=e.entity_id){continue;}
@@ -196,15 +216,17 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
             .copied().collect();
         fighters.sort_by_key(|u|(cell_distance(u.cell,e.cell),u.entity_id));fighters.truncate(16);
         let val=value(rules,obs,e);
-        let evaluate=|roster:&[super::super::census::Unit]|{
-            let q=super::super::regional_advantage::quote(brain,rules,obs,e,roster,region,|u|
-                super::super::advance::ordinary::route_ok(brain,rules,obs,u,e)
-                    &&obs.can_hurt(rules,u.entity_id,e.entity_id)
-                    &&obs.object_type(rules,u.type_id).is_some_and(|ty|
-                        super::super::supply::route_from(brain,rules,obs,ty,exact_need(e.entity_id),u.cell)));
+        let rows=super::super::regional_advantage::actor_rows(brain,rules,obs,e,&fighters,region,|u|
+            super::super::advance::ordinary::route_ok(brain,rules,obs,u,e)
+                &&obs.can_hurt(rules,u.entity_id,e.entity_id)
+                &&obs.object_type(rules,u.type_id).is_some_and(|ty|
+                    super::super::supply::route_from(brain,rules,obs,ty,exact_need(e.entity_id),u.cell)));
+        let hp=obs.health(e.entity_id).unwrap_or(0).max(0) as u64*1000;
+        let recovery=brain.tasking.observed_recovery(e.entity_id,now);
+        let evaluate=|roster:&[region::Actor]|{
+            let q=region::assess(roster,hp,recovery,super::super::regional_advantage::POLICY);
             let eligible:BTreeSet<_>=q.members.iter().filter(|m|q.eligible(m.id)).map(|m|m.id).collect();
-            let ready=count(roster.iter().filter(|u|eligible.contains(&u.entity_id)
-                &&obs.engage(rules,u.entity_id,e.entity_id)==crate::sim::control::observation::Engage::Ready).count());
+            let ready=count(roster.iter().filter(|a|eligible.contains(&a.id)&&a.ready).count());
             let score=if q.verdict==vera20k_skylyn_core::knowledge::region::Verdict::Favorable{
                 q.useful_ticks.and_then(|useful|model::stock_score(val,Stock{count:count(eligible.len()),
                     in_range:ready,travel:u64::from(q.distance).saturating_mul(24),useful,
@@ -212,23 +234,38 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
             }else{None};
             (q,eligible,ready,score)
         };
-        let (mut q,mut eligible,mut ready,mut score)=evaluate(&fighters);
+        let (mut q,mut eligible,mut ready,mut score)=evaluate(&rows);
         // One smaller real cohort comparison keeps cheap local opportunities
         // from monopolizing all 16 candidates. Preserve active commitments.
         if held.is_none()&&score.is_some()&&eligible.len()>2{
-            let subset:Vec<_>=fighters.iter().copied().filter(|u|eligible.contains(&u.entity_id))
+            let subset:Vec<_>=rows.iter().copied().filter(|a|eligible.contains(&a.id))
                 .take((eligible.len()/2).max(2)).collect();
             let (alt,ids,r,s)=evaluate(&subset);
             if s.is_some()&&s>=score{q=alt;eligible=ids;ready=r;score=s;}
         }
+        physical_rows.insert(e.entity_id,rows);
         stock_options.push(serde_json::json!({"target":e.entity_id,"verdict":format!("{:?}",q.verdict),
             "eligible":q.admitted,"ready":ready,"rate":q.modeled_rate,"repair":q.repair_rate,
             "ticks":q.useful_ticks,"risk_value":q.value_at_risk,"score":score}));
         let Some(score)=score.filter(|&s|s>0) else{continue;};
         let window=past.filter(|p|p.target==e.entity_id&&p.window.live(now)).map_or_else(||
             Window::new(now,EXCHANGE_WINDOW),|p|p.window);
+        // A local defensive response can temporarily remove a member
+        // from the primary quote. Keep its exact live stock duty while the
+        // existing front remains useful; L3 decides its local method.
+        if held.is_some_and(|p|!p.preparing()){
+            if let Some(d)=brain.director.l1.council.demand(now,Goal::Attack(e.entity_id)){
+                let mut retained:BTreeSet<_>=brain.procurement.stock_leases().filter(|l|l.demand==d)
+                    .map(|l|l.actor).filter(|&id|obs.owns_object(id)&&!obs.owned_by_hand(id)
+                        &&obs.observed_object_cell(id).is_some()).collect();
+                for actor in eligible.iter().copied(){if retained.len()<16{retained.insert(actor);}}
+                // A quote's actual contributors cannot be replaced by
+                // stale leased actors just to preserve an old headcount.
+                if eligible.is_subset(&retained){eligible=retained;}
+            }
+        }
         let candidate=Front{target:e.entity_id,phase:Phase::Exploit,required:count(eligible.len()),
-            stock:eligible,provider:None,product:None,quote:None,window,value:val,score,paid:0};
+            stock:eligible,provider:None,product:None,quote:None,window,value:val,score,paid:0,last_seen:now};
         if best.as_ref().is_none_or(|p|(score,Reverse(e.entity_id))>(p.score,Reverse(p.target))){best=Some(candidate);}
     }
     log::info!("auto play: ap043_offensive_review {}",serde_json::json!({
@@ -264,11 +301,14 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
             .take(PREP_LIMIT){
             for row in &shortlist{
                 if held.is_some_and(|p|p.provider!=Some(row.key)){continue;}
-                let Some(fire)=query.prospective_fire_for(row.key,e.entity_id).value else{continue;};
-                if fire.unknown||fire.per90==0{continue;}
+                let Some(mut fire)=query.prospective_fire_for(row.key,e.entity_id).value else{continue;};
+                if fire.unknown||fire.per90==0{
+                    let Some(mobile)=super::super::regional_advantage::mobile_primary(rules,obs,row.ty,e)else{continue;};
+                    fire=mobile;
+                }
                 let Some(report)=query.prerequisites_for(row.key).value else{continue;};
                 let product=read_product(row.key,fire.per90.saturating_mul(100)/row.price.max(1),&report);
-                let Some(p)=assembly_quote(brain,rules,obs,e,*row,product,region,visible,fire,f,past.filter(|p|p.window.live(now)))else{continue;};
+                let Some(p)=assembly_quote(brain,rules,obs,e,*row,product,region,visible,fire,physical_rows.get(&e.entity_id).map_or(&[][..],|rows|rows.as_slice()),f,past.filter(|p|p.window.live(now)))else{continue;};
                 let key=(p.score,Reverse(p.quote.map_or(u64::MAX,|q|q.time.latest())),Reverse(p.target),Reverse(row.key));
                 if best.as_ref().is_none_or(|old|key>(old.score,Reverse(old.quote.map_or(u64::MAX,|q|q.time.latest())),
                     Reverse(old.target),Reverse(old.provider.expect("prepared candidate")))){best=Some(p);}

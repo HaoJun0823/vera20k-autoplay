@@ -97,7 +97,8 @@ pub fn assess(actors:&[Actor],hp:u64,recovery90:Option<u64>,policy:Policy)->Quot
         let danger=a.current.and_then(|f|risk::damage(f,90)).is_some_and(|n|n>=a.health/2&&a.health>0);
         let fit=if !seen.insert(a.id)||a.health==0{Fit::Unavailable}
             else if a.entry.is_none()||a.current.is_none(){Fit::Unavailable}
-            else if a.outgoing.per90==0&&!a.outgoing.unknown{Fit::Incompatible}
+            else if a.outgoing.unknown{Fit::Unknown}
+            else if a.outgoing.per90==0{Fit::Incompatible}
             else if a.entry.is_some_and(|e|e.pressure.unknown)||a.current.is_some_and(|f|f.unknown){Fit::Unknown}
             else if loss(a,30).is_none_or(|n|n>allowed(a,policy)){Fit::Excess}
             else{Fit::Eligible};
@@ -238,6 +239,14 @@ mod tests{
         let b=Actor{id:2,entry:None,..a};
         let q=assess(&[a,a,b],500_000,None,policy());
         assert_eq!(q.admitted,1);
+        assert_eq!(q.modeled_rate,65_000);
+    }
+    #[test]
+    fn unknown_special_cannot_supply_modeled_remote_cohesion(){
+        let a=actor(1,100_000,Fire::default());
+        let b=Actor{id:2,outgoing:Fire{unknown:true,per90:100_000,volley:0},..a};
+        let q=assess(&[a,b],500_000,None,policy());
+        assert_eq!(q.admitted,1);assert!(!q.eligible(2));
         assert_eq!(q.modeled_rate,65_000);
     }
     #[test]

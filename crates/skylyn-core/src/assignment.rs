@@ -238,6 +238,16 @@ impl Cohort{
         let retained:BTreeSet<_>=old.released.intersection(members).copied().collect();
         if retained.len()>=threshold as usize && threshold>0{self.released=retained;}
     }
+    /// AP047: one reinforcement may join only *after* the host witnesses
+    /// its physical arrival beside an already released group. This is not
+    /// permission to send a lone replacement forward from a factory.
+    pub fn join_supported(&mut self,members:&BTreeSet<ActorId>,beside:&BTreeSet<ActorId>)->BTreeSet<ActorId>{
+        self.released.retain(|id|members.contains(id));
+        if self.released.len()>=2{
+            self.released.extend(beside.intersection(members).copied());
+        }
+        self.released.clone()
+    }
     pub fn update(&mut self,threshold:u32,members:&BTreeSet<ActorId>,assembled:&BTreeSet<ActorId>)->BTreeSet<ActorId>{
         self.released.retain(|id|members.contains(id));
         if threshold==0{return self.released.clone();}

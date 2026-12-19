@@ -350,8 +350,18 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
     state.ledger.reconcile_mandates(now,council.mandates());
     let mut rows:Vec<_>=council.records().filter_map(|record|{
         let demand=council.demand(now,record.need.goal)?;
-        let usable=brain.census.units.iter().take(MAX_STOCK_SCAN).filter(|u|
-            supply::stock_qualified(brain,rules,obs,record.need,u,visible)).map(|u|u.entity_id).collect();
+        let usable=brain.census.units.iter().take(MAX_STOCK_SCAN).filter(|u|{
+            if !supply::stock_qualified(brain,rules,obs,record.need,u,visible){return false;}
+            if let Goal::Attack(target)=record.need.goal{
+                // Same-type unrelated units are not the exact modeled mixed
+                // roster. Only chosen physical stock, current exact leases
+                // and observed arrivals for this specific NeedKey may join.
+                brain.director.l1.front_preferred(target,u.entity_id)
+                    ||state.ledger.book().stock_owner(u.entity_id)==Some(demand)
+                    ||state.arrivals.get(&u.entity_id).is_some_and(|a|
+                        a.key==record.need.key&&a.product.type_id==u.type_id)
+            }else{true}
+        }).map(|u|u.entity_id).collect();
         Some(Row{demand,record:record.clone(),usable,external:0})
     }).collect();
     rows.sort_by_key(|r|(Reverse(r.priority()),r.goal()));
@@ -383,9 +393,12 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
         // assigned unless their exact demand no longer needs the surplus.
         if progress.surplus()>0{
             let surplus=progress.surplus() as usize;
-            let excess:Vec<_>=state.ledger.book().stock_leases().filter(|l|l.demand==row.demand
+            let mut excess:Vec<_>=state.ledger.book().stock_leases().filter(|l|l.demand==row.demand
                 &&row.usable.contains(&l.actor)).collect();
-            for lease in excess.into_iter().rev().take(surplus){
+            if let Goal::Attack(target)=row.goal(){
+                excess.sort_by_key(|l|(brain.director.l1.front_preferred(target,l.actor),Reverse(l.actor)));
+            }else{excess.reverse();}
+            for lease in excess.into_iter().take(surplus){
                 state.ledger.release_stock(now,lease,StockRelease::Reassigned);
             }
             progress=state.ledger.book().progress(now,council.mandates(),row.demand,&row.usable).unwrap_or(progress);
@@ -396,6 +409,13 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
             let at=obs.observed_object_cell(target);
             available.sort_by_key(|&id|(at.zip(obs.observed_object_cell(id))
                 .map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),id));
+        }
+        if let Goal::Attack(target)=row.goal(){
+            let at=obs.observed_object_cell(target);
+            // First allocate the exact heterogeneous actors which L1 modeled,
+            // then validated same-product arrivals. No new lease authority.
+            available.sort_by_key(|&id|(!brain.director.l1.front_preferred(target,id),
+                at.zip(obs.observed_object_cell(id)).map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),id));
         }
         for actor in available{
             if missing==0{break;}

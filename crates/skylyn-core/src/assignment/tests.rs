@@ -132,3 +132,13 @@ fn ap044_guard_requires_exact_site_and_lease_and_has_no_capture_authority(){
     assert!(!d.allows(2,StockLease{id:13,..s.lease},true,step(Action::Move,Local::ProtectIncome(90))));
     assert!(!d.allows(2,s.lease,false,step(Action::Move,Local::ProtectIncome(90))));
 }
+
+
+#[test]
+fn ap047_single_replacement_requires_observed_arrival_beside_a_live_front(){
+    let mut c=Cohort::default();let members=BTreeSet::from([1,2,3,4]);
+    assert_eq!(c.update(2,&members,&BTreeSet::from([1,2])),BTreeSet::from([1,2]));
+    assert_eq!(c.join_supported(&members,&BTreeSet::new()),BTreeSet::from([1,2]));
+    assert_eq!(c.join_supported(&members,&BTreeSet::from([3,99])),BTreeSet::from([1,2,3]));
+    assert_eq!(c.join_supported(&BTreeSet::from([3,4]),&BTreeSet::from([4])),BTreeSet::from([3]));
+}
