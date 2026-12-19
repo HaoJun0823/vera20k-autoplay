@@ -742,15 +742,8 @@ fn foundation_reserve(truck:i32,armour:i32,urgent:bool)->i32 {
 /// left to native admission. Repeated mentions of one missing building are
 /// not multiple missing requirements.
 fn single_missing_direct(reqs:&[Prerequisite],owned:impl Fn(i32)->Option<bool>)->Option<i32>{
-    let mut missing=None;
-    for req in reqs {
-        let Prerequisite::Building(index)=*req else{return None;};
-        if !owned(index)? {
-            if missing.is_some_and(|old|old!=index){return None;}
-            missing=Some(index);
-        }
-    }
-    missing
+    vera20k_skylyn_core::knowledge::requirements::single_missing(
+        reqs.iter().map(|r|match *r{Prerequisite::Building(index)=>Some(index),_=>None}),owned)
 }
 
 /// Conservative direct-ground weapon evidence, not a new combat model.

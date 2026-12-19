@@ -153,6 +153,26 @@ impl Shadow {
                 ty.id,profile.tech_level,profile.prerequisites.len(),profile.prerequisite_override.len(),
                 quote.eligibility,quote.producer,quote.price,profile.cost,answer.coverage);
         }
+        // AP030 shadow only: independent work allowance, no orders or
+        // influence on the existing pair/build diagnostic budget.
+        let mut l0=Query::new(obs,rules,QueryBudget::new(128));
+        for intent in intents.iter().filter(|i|matches!(i,Intent::QueueProduction{..})).take(MAX_BUILD_QUOTES) {
+            let Intent::QueueProduction{type_id}=intent else{continue;};
+            let answer=l0.prerequisites(*type_id);
+            if let Some(q)=answer.value {
+                log::info!("auto play: ap030_l0_build tick={tick} type={type_id:?} ordinary={:?} branches={} base_ticks={:?} cost={} can_build={:?} producer={:?} coverage={:?}",
+                    q.ordinary.condition(),q.ordinary.branches.len(),q.base_build_ticks,q.build.price,
+                    q.build.eligibility,q.build.producer,answer.coverage);
+            } else {
+                log::info!("auto play: ap030_l0_build tick={tick} type={type_id:?} coverage={:?}",answer.coverage);
+            }
+        }
+        for structure in obs.visible_map_structures().take(24) {
+            let answer=l0.capture_income(structure.entity_id);
+            let Some(q)=answer.value else{continue;};
+            log::info!("auto play: ap030_l0_capture tick={tick} actor={} passive={} hostile={} phase={:?} startup={:?} periodic={:?} coverage={:?}",
+                structure.entity_id,q.passive,q.hostile,q.phase,q.base_terms.startup,q.base_terms.periodic,answer.coverage);
+        }
         log::info!("auto play: ap013_shadow tick={tick} pairs={} ineligible={} unresolved={} no_output={} slow={} effective={} elapsed_us={} field_tick={:?}",
             counts.iter().sum::<usize>(),counts[0],counts[1],counts[2],counts[3],counts[4],
             timer.finish().map_or(0,|n|n.into_iter().fold(0u128,u128::saturating_add)/1000),

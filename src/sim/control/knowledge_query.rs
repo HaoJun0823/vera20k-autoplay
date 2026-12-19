@@ -4,7 +4,7 @@
 //! A caller must not treat missing/partial/model output as rule admission.
 
 use crate::rules::ai_knowledge::{CapabilityProfile, Knowledge};
-use crate::rules::combat_capability::{FireEstimate, WeaponEffect, weapon_effect};
+use crate::rules::combat_capability::{FireEstimate, WeaponEffect, WeaponMatch, weapon_effect};
 use crate::rules::object_type::ObjectCategory;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::control::observation::{CurrentContact, Engage, Observation};
@@ -22,22 +22,16 @@ pub struct Stamp {
     pub rule_source_hash: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Evidence {
-    ResolvedRules,
-    CurrentObservation,
-    RememberedObservation,
-    NativeRead,
-    Model,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Coverage {
-    Complete,
-    Partial,
-    Unknown,
-    BudgetExhausted,
-}
+// Same native API, shared portable vocabulary and local work counter.
+pub use vera20k_skylyn_core::knowledge::{Source as Evidence, Coverage, QueryBudget};
+use vera20k_skylyn_core::knowledge::{
+    economy::{CashTerms, CaptureScenario, Liquidity, Periodic, Projection, project_capture},
+    time::TickRange,
+    combat::{Exchange, WeaponOption, best_alternative, exchange},
+};
+use vera20k_skylyn_core::knowledge::requirements::{Branch, Clause, Condition, Report};
+use crate::rules::prerequisite::{Prerequisite, PrerequisiteGroup};
+use vera20k_skylyn_core::combat_value::Fire;
 
 #[derive(Debug, Clone)]
 pub struct Answer<T> {
@@ -45,21 +39,6 @@ pub struct Answer<T> {
     pub evidence: Evidence,
     pub coverage: Coverage,
     pub value: Option<T>,
-}
-
-/// Charge before doing work; independently supplied by each caller.
-#[derive(Debug, Clone, Copy)]
-pub struct QueryBudget {
-    remaining: usize,
-}
-impl QueryBudget {
-    pub fn new(limit: usize) -> Self { Self { remaining: limit } }
-    pub fn remaining(&self) -> usize { self.remaining }
-    pub fn take(&mut self, cost: usize) -> bool {
-        if cost > self.remaining { return false; }
-        self.remaining -= cost;
-        true
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +54,45 @@ pub struct BuildQuote {
     pub price: i32,
 }
 
+/// Category disambiguates names that exist in more than one rule array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Provider {
+    pub category: ObjectCategory,
+    pub type_id: InternedId,
+}
+
+/// A rule explanation, not a second CanBuild implementation. Ordinary lists
+/// and alternative grants/negative gates remain separate.
+#[derive(Debug, Clone)]
+pub struct PrerequisiteQuote {
+    pub build: BuildQuote,
+    pub base_build_ticks: Option<u64>,
+    pub ordinary: Report<Provider>,
+    pub overrides: Vec<Clause<Provider>>,
+    pub negatives: Vec<Clause<Provider>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturePhase {
+    RearmedByCapture,
+    ExistingPhaseUnknown,
+    NoPeriodic,
+    Unmodeled,
+}
+
+/// Base-type terms only; existing upgrade cash, timer phase or future
+/// operational interruptions are not guessed. `if_operating` is a separate
+/// conditional scenario for recapture, not evidence that the timer is armed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureIncomeQuote {
+    pub passive: bool,
+    pub hostile: bool,
+    pub phase: CapturePhase,
+    pub base_terms: CashTerms,
+    pub if_operating: Periodic,
+    pub base_only: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EconomyQuote {
     pub credits: i32,
@@ -86,6 +104,10 @@ pub struct EconomyQuote {
 impl EconomyQuote {
     pub fn committed(self) -> i32 {
         self.unpaid_production.saturating_add(self.remaining_repairs)
+    }
+    pub fn liquidity(self, protected: i64) -> Liquidity {
+        Liquidity { wallet:i64::from(self.credits), unpaid:i64::from(self.unpaid_production)
+            +i64::from(self.remaining_repairs), protected }
     }
 }
 
@@ -110,6 +132,16 @@ pub struct FireQuote {
     pub model: FireEstimate,
     /// Conditional direct-fire finish estimate; not a time or success promise.
     pub finish_ticks: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CombatScenario {
+    pub incoming:Fire,
+    pub approach:u64,
+    pub firing:u64,
+    pub withdrawal:u64,
+    pub recovery_per90:Option<u64>,
+    pub uptime_permille:u16,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -183,6 +215,81 @@ fn observed_corridor(
     (Coverage::Unknown,None)
 }
 
+/// Resolved single prerequisite clause. Native evaluation owns current
+/// satisfaction (including upgrades, on-map alternates and Ares semantics).
+/// Provider projection is advisory and deliberately not recursive through
+/// generic groups that native itself does not recurse into.
+fn project_clause(
+    obs:&Observation<'_>, rules:&RuleSet, budget:&mut QueryBudget, entry:Prerequisite,
+    stock_override:bool,
+) -> Option<Clause<Provider>> {
+    if !budget.take(1) {return None;}
+    let observed=if stock_override {
+        // Stock override tests active building counts rather than ordinary
+        // upgrade/group qualification. Do not infer it from that evaluator.
+        if matches!(entry,Prerequisite::Building(_)) {Condition::Unknown}
+        else {Condition::Missing}
+    } else {
+        match obs.prerequisite_entry_met(rules,entry) {
+            Some(true)=>Condition::Met,Some(false)=>Condition::Missing,None=>Condition::Unknown,
+        }
+    };
+    let mut providers=Vec::new();
+    let mut complete=true;
+    let add=|providers:&mut Vec<Provider>,complete:&mut bool,category:ObjectCategory,name:Option<&str>| {
+        if let Some(id)=name.and_then(|n|obs.type_id(n)) {
+            providers.push(Provider{category,type_id:id});
+        }else{*complete=false;}
+    };
+    if let Prerequisite::Building(index)=entry {
+        add(&mut providers,&mut complete,ObjectCategory::Building,rules.type_array_at(ObjectCategory::Building,index).map(|ty|ty.id.as_str()));
+    } else if stock_override {
+        complete=false;
+    } else if rules.ares_form() {
+        if let Some(group)=rules.ares_prerequisite_group(entry) {
+            for member in group.members() {
+                if !budget.take(1){return None;}
+                if let Prerequisite::Building(index)=*member {
+                    add(&mut providers,&mut complete,ObjectCategory::Building,rules.type_array_at(ObjectCategory::Building,index).map(|ty|ty.id.as_str()));
+                }
+            }
+            for alternate in group.alternates() {
+                if !budget.take(1){return None;}
+                add(&mut providers,&mut complete,alternate.category(),Some(alternate.id()));
+            }
+        } else if let Prerequisite::Group(group)=entry {
+            // Native falls back to the stock generic list if no Ares group.
+            for member in rules.prerequisite_list(group) {
+                if !budget.take(1){return None;}
+                if let Prerequisite::Building(index)=*member {
+                    add(&mut providers,&mut complete,ObjectCategory::Building,rules.type_array_at(ObjectCategory::Building,index).map(|ty|ty.id.as_str()));
+                }
+            }
+            if group==PrerequisiteGroup::Proc {
+                if let Some(name)=rules.general.prerequisite_proc_alternate.as_deref() {
+                    if !budget.take(1){return None;}
+                    add(&mut providers,&mut complete,ObjectCategory::Vehicle,rules.object_in_category(ObjectCategory::Vehicle,name).map(|ty|ty.id.as_str()));
+                }
+            }
+        } else {complete=false;}
+    } else if let Prerequisite::Group(group)=entry {
+        for member in rules.prerequisite_list(group) {
+            if !budget.take(1){return None;}
+            if let Prerequisite::Building(index)=*member {
+                add(&mut providers,&mut complete,ObjectCategory::Building,rules.type_array_at(ObjectCategory::Building,index).map(|ty|ty.id.as_str()));
+            }
+        }
+        if group==PrerequisiteGroup::Proc {
+            if let Some(name)=rules.general.prerequisite_proc_alternate.as_deref() {
+                if !budget.take(1){return None;}
+                add(&mut providers,&mut complete,ObjectCategory::Vehicle,rules.object_in_category(ObjectCategory::Vehicle,name).map(|ty|ty.id.as_str()));
+            }
+        }
+    }else{complete=false;}
+    providers.sort_unstable();providers.dedup();
+    Some(Clause{observed,providers,providers_complete:complete})
+}
+
 pub struct Query<'a, 'world> {
     obs: &'a Observation<'world>,
     rules: &'a RuleSet,
@@ -246,12 +353,120 @@ impl<'a, 'world> Query<'a, 'world> {
         let Some(ty) = self.obs.object_type(self.rules, type_id) else {
             return self.answer(e, Coverage::Unknown, None);
         };
-        let quote = BuildQuote {
+        self.answer(e, Coverage::Complete, Some(self.read_build_quote(ty)))
+    }
+
+    fn read_build_quote(&self,ty:&crate::rules::object_type::ObjectType)->BuildQuote {
+        BuildQuote {
             eligibility: self.obs.can_build(self.rules, ty, true),
             producer: self.obs.current_producer(self.rules, ty),
             price: self.obs.cost_of(self.rules, ty),
+        }
+    }
+
+    /// Native prerequisite facts plus bounded rule-defined provider choices.
+    /// Do not interpret the ordinary-list condition as the complete build
+    /// gate: Secret Labs, reverse-engineering, stolen tech, room bans,
+    /// factory eligibility and build limits still belong to CanBuild.
+    pub fn prerequisites(&mut self,type_id:InternedId)->Answer<PrerequisiteQuote> {
+        self.prerequisites_impl(type_id,None)
+    }
+
+    /// Exact registry-aware form for expanding a provider returned in a clause.
+    pub fn prerequisites_for(&mut self,provider:Provider)->Answer<PrerequisiteQuote> {
+        self.prerequisites_impl(provider.type_id,Some(provider.category))
+    }
+
+    fn prerequisites_impl(&mut self,type_id:InternedId,category:Option<ObjectCategory>)
+        ->Answer<PrerequisiteQuote> {
+        let e=Evidence::NativeRead;
+        if !self.budget.take(4){return self.answer(e,Coverage::BudgetExhausted,None);}
+        let ty=match category {
+            Some(category)=>self.obs.object_type_in_category(self.rules,type_id,category),
+            None=>self.obs.object_type(self.rules,type_id),
         };
-        self.answer(e, Coverage::Complete, Some(quote))
+        let Some(ty)=ty else{return self.answer(e,Coverage::Unknown,None);};
+        let build=self.read_build_quote(ty);
+        let base_build_ticks=u64::try_from(self.obs.base_build_ticks(self.rules,ty)).ok().filter(|v|*v>0);
+        let lists=ty.ares_prerequisite_lists().take(if self.rules.ares_form(){usize::MAX}else{1});
+        let mut branches=Vec::new();
+        for list in lists {
+            if !self.budget.take(1){return self.answer(e,Coverage::BudgetExhausted,None);}
+            let mut clauses=Vec::new();
+            for &entry in list {
+                let Some(clause)=project_clause(self.obs,self.rules,&mut self.budget,entry,false)
+                    else{return self.answer(e,Coverage::BudgetExhausted,None);};
+                clauses.push(clause);
+            }
+            branches.push(Branch{clauses});
+        }
+        let mut overrides=Vec::new();
+        for &entry in &ty.prerequisite_override {
+            let Some(clause)=project_clause(self.obs,self.rules,&mut self.budget,entry,!self.rules.ares_form())
+                else{return self.answer(e,Coverage::BudgetExhausted,None);};
+            overrides.push(clause);
+        }
+        let mut negatives=Vec::new();
+        if self.rules.ares_form() {
+            for &entry in ty.techno_combat().prerequisites().negatives() {
+                let Some(clause)=project_clause(self.obs,self.rules,&mut self.budget,entry,false)
+                    else{return self.answer(e,Coverage::BudgetExhausted,None);};
+                negatives.push(clause);
+            }
+        }
+        let ordinary=Report{branches};
+        let incomplete=!ordinary.providers_complete() || base_build_ticks.is_none()
+            || ordinary.branches.iter().flat_map(|b|b.clauses.iter())
+                .chain(overrides.iter()).chain(negatives.iter())
+                .any(|c|!c.providers_complete||c.observed==Condition::Unknown);
+        self.answer(e,if incomplete{Coverage::Partial}else{Coverage::Complete},
+            Some(PrerequisiteQuote{build,base_build_ticks,ordinary,overrides,negatives}))
+    }
+
+    /// Visible, current foreign structure only. No guessed enemy cash timer
+    /// or upgrade inventory. Ares and stock have different recurring clocks.
+    pub fn capture_income(&mut self,actor:u64)->Answer<CaptureIncomeQuote> {
+        let e=Evidence::Model;
+        if !self.budget.take(3){return self.answer(e,Coverage::BudgetExhausted,None);}
+        let Some(contact)=self.obs.current_contact(self.rules,actor)else{return self.answer(e,Coverage::Unknown,None);};
+        if contact.own{return self.answer(e,Coverage::Unknown,None);}
+        let Some(ty)=self.obs.object_type(self.rules,contact.type_id)else{return self.answer(e,Coverage::Unknown,None);};
+        if ty.category!=ObjectCategory::Building||!ty.capturable{return self.answer(e,Coverage::Unknown,None);}
+        let passive=self.obs.visible_passive_structure(actor);
+        let hostile=self.obs.is_hostile(actor);
+        if !passive&&!hostile{return self.answer(e,Coverage::Unknown,None);}
+        let ares=self.rules.ares_form();
+        let startup=if passive{i64::from(ty.produce_cash_startup)}else{0};
+        let delay=ty.produce_cash_delay;
+        let amount=i64::from(ty.produce_cash_amount);
+        // Stock fires at D-1; Ares restarts at D+1 and fires at D.
+        // D<=1 in stock is degenerate and not modeled as a 1-tick stream.
+        let period=if ares{u64::try_from(delay).ok().filter(|d|*d>0&&*d<i32::MAX as u64)}
+            else{u64::try_from(delay).ok().and_then(|d|d.checked_sub(1)).filter(|d|*d>0)};
+        let (phase,periodic,if_operating)=if amount==0 || (ares&&delay<=0) {
+            (CapturePhase::NoPeriodic,Periodic::None,Periodic::None)
+        } else if let Some(period)=period {
+            let conditional=Periodic::Known{amount,period,first:TickRange::new(0,period).expect("valid interval")};
+            if passive && (ares||ty.produce_cash_startup!=0) {
+                let fresh=Periodic::Known{amount,period,first:TickRange::exact(period)};
+                (CapturePhase::RearmedByCapture,fresh,fresh)
+            } else {
+                // Ares positive-delay timers restart without pay; stock can
+                // remain dead after a skipped expiry. Keep base model unknown.
+                (CapturePhase::ExistingPhaseUnknown,Periodic::Unknown,conditional)
+            }
+        } else {(CapturePhase::Unmodeled,Periodic::Unknown,Periodic::Unknown)};
+        self.answer(e,Coverage::Partial,Some(CaptureIncomeQuote{passive,hostile,phase,
+            base_terms:CashTerms{startup:Some(startup),periodic},if_operating,base_only:ares}))
+    }
+
+    /// Only the base rule quote can be projected. Explicitly estimated and
+    /// conditional on capture/continued operation; not a wallet receipt.
+    pub fn capture_projection(&mut self,actor:u64,scenario:CaptureScenario)->Answer<Projection> {
+        let quote=self.capture_income(actor);
+        let Some(value)=quote.value else{return self.answer(quote.evidence,quote.coverage,None);};
+        if !self.budget.take(1){return self.answer(Evidence::Model,Coverage::BudgetExhausted,None);}
+        self.answer(Evidence::Model,Coverage::Partial,Some(project_capture(value.base_terms,scenario)))
     }
 
     /// Read processed slots of one visible instance, including elite and the
@@ -300,6 +515,62 @@ impl<'a, 'world> Query<'a, 'world> {
         let finish_ticks = if model.uncertain || engagement == Engage::Cannot { None } else { model.finish_ticks(victim.health) };
         self.answer(e, if model.uncertain { Coverage::Partial } else { Coverage::Complete },
             Some(FireQuote { engagement, model, finish_ticks }))
+    }
+
+    /// Prospective base-rank product against a current hostile target. No
+    /// native admission, range, line of sight or future unit is invented.
+    /// Static multipliers use the native armor/projectile evaluator. Complex
+    /// deployment, naval, gunner, passenger and special modes remain partial.
+    pub fn prospective_fire(&mut self, type_id:InternedId, target:u64)->Answer<Fire> {
+        let e=Evidence::Model;
+        if !self.budget.take(2){return self.answer(e,Coverage::BudgetExhausted,None);}
+        let Some(contact)=self.obs.current_contact(self.rules,target)else{return self.answer(e,Coverage::Unknown,None);};
+        if contact.own||!self.obs.is_hostile(target){return self.answer(e,Coverage::Unknown,None);}
+        let (Some(ty),Some(victim))=(self.obs.object_type(self.rules,type_id),
+            self.obs.object_type(self.rules,contact.type_id))else{return self.answer(e,Coverage::Unknown,None);};
+        let airborne=victim.category==ObjectCategory::Aircraft||victim.balloon_hover
+            ||(victim.jumpjet&&!self.obs.is_deployed(target));
+        let mut choices=Vec::new();
+        if ty.gunner||ty.open_topped||ty.bunker||ty.can_occupy_fire||ty.deploy_fire
+            ||ty.naval||victim.underwater||ty.spawns.is_some()||ty.c4||ty.explodes {
+            choices.push(WeaponOption::Unknown);
+        }
+        for slot in 0..ty.weapon_record_count() {
+            if !self.budget.take(1){return self.answer(e,Coverage::BudgetExhausted,None);}
+            let Some(name)=ty.weapon_at(slot)else{continue;};
+            let Some(weapon)=self.rules.weapon(name)else{choices.push(WeaponOption::Unknown);continue;};
+            choices.push(match self.obs.cached_weapon_match(self.rules,weapon,victim,airborne){
+                WeaponMatch::Direct(shot)=>WeaponOption::Direct(Fire{
+                    volley:shot.volley_milli,per90:shot.output90_milli,unknown:false}),
+                WeaponMatch::Incompatible=>WeaponOption::Incompatible,
+                WeaponMatch::Unmodeled(_)=>WeaponOption::Unknown,
+            });
+        }
+        self.answer(e,Coverage::Partial,Some(best_alternative(choices)))
+    }
+
+    /// Explicit local exchange scenario. Incoming is a caller's own bounded
+    /// visible-pressure estimate (not an enemy command/intent query); unknown
+    /// recovery or pressure is retained. Native sustained output is used
+    /// without joining it to the independent maximum opening volley.
+    pub fn combat_projection(&mut self, actor:u64, target:u64, scenario:CombatScenario)
+        -> Answer<Exchange> {
+        let e=Evidence::Model;
+        if !self.budget.take(2){return self.answer(e,Coverage::BudgetExhausted,None);}
+        let (Some(own),Some(enemy))=(self.obs.current_contact(self.rules,actor),
+            self.obs.current_contact(self.rules,target))else{return self.answer(e,Coverage::Unknown,None);};
+        if !own.own || enemy.own || !self.obs.is_hostile(target)
+            || own.health<=0 || enemy.health<=0 {
+            return self.answer(e,Coverage::Unknown,None);
+        }
+        let answer=self.fire(actor,target);
+        let Some(fire)=answer.value else{return self.answer(e,answer.coverage,None);};
+        let outgoing=Fire{volley:0,per90:fire.model.output90_milli,
+            unknown:fire.model.uncertain||fire.engagement==Engage::Cannot};
+        self.answer(e,Coverage::Partial,Some(exchange(
+            u64::from(own.health as u32)*1000,u64::from(enemy.health as u32)*1000,
+            outgoing,scenario.incoming,scenario.approach,scenario.firing,scenario.withdrawal,
+            scenario.recovery_per90,scenario.uptime_permille)))
     }
 
     /// Estimate direct committed fire in a caller-selected area. This does
@@ -487,6 +758,12 @@ mod tests {
             assert_eq!(contact.coverage, Coverage::Unknown);
             assert!(contact.value.is_none());
             assert!(query.fire(actor, target).value.is_none());
+            let mut hidden=Query::new(&observation,&rules,QueryBudget::new(12));
+            let actor_type=observation.current_contact(&rules,actor).unwrap().type_id;
+            assert_eq!(hidden.prospective_fire(actor_type,target).coverage,Coverage::Unknown);
+            assert_eq!(hidden.combat_projection(actor,target,CombatScenario{
+                incoming:Fire{unknown:true,..Fire::default()},approach:0,firing:90,withdrawal:0,
+                recovery_per90:None,uptime_permille:1000}).coverage,Coverage::Unknown);
             assert!(matches!(query.contact(None, actor).value, Some(Contact::Current(_))));
             // A revealed current contact is observable; same API, no raw
             // host-world read or hidden actor-state side channel.
@@ -498,6 +775,72 @@ mod tests {
             };
             assert_eq!(contact.cell, hidden_cell);
         }
+    }
+
+    #[test]
+    fn ap030_prerequisite_observation_is_not_full_production_admission() {
+        use crate::sim::arena_fixture::{clear_ground_ini,rival_arena};
+        let rules=RuleSet::from_ini(&clear_ground_ini(
+            "[BuildingTypes]\n0=LAB\n[LAB]\nStrength=500\n[VehicleTypes]\n0=PRODUCT\n[PRODUCT]\nStrength=100\nTechLevel=1\nCost=1000\nPrerequisite=LAB\n"
+        )).expect("synthetic prerequisites");
+        let mut sim=rival_arena(&rules,0xA31);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        let product=sim.interner.intern("PRODUCT");
+        {
+            let obs=Observation::new(&sim,owner);
+            let mut query=Query::new(&obs,&rules,QueryBudget::new(32));
+            let q=query.prerequisites(product).value.expect("quote");
+            assert_eq!(q.ordinary.condition(),Condition::Missing);
+            assert_eq!(q.ordinary.branches[0].clauses[0].providers.len(),1);
+        }
+        sim.spawn_object("LAB","Americans",10,10,255,&rules).expect("lab");
+        let obs=Observation::new(&sim,owner);
+        let mut query=Query::new(&obs,&rules,QueryBudget::new(32));
+        let q=query.prerequisites(product).value.expect("quote");
+        assert_eq!(q.ordinary.condition(),Condition::Met);
+        // A lab without a factory is not a delivery admission.
+        assert!(q.build.producer.is_none());
+        assert_eq!(Query::new(&obs,&rules,QueryBudget::new(3)).prerequisites(product).coverage,
+            Coverage::BudgetExhausted);
+    }
+
+    #[test]
+    fn ap030_visible_capture_base_cash_and_budget() {
+        use crate::sim::arena_fixture::{clear_ground_ini,rival_arena};
+        let rules=RuleSet::from_ini(&clear_ground_ini(
+            "[BuildingTypes]\n0=OIL\n[OIL]\nStrength=500\nCapturable=yes\nProduceCashStartup=1000\nProduceCashAmount=100\nProduceCashDelay=100\n"
+        )).expect("synthetic oil rules");
+        let mut sim=rival_arena(&rules,0xA30);
+        let owner=sim.interner.intern("Americans");
+        let passive=sim.interner.intern("Neutral");
+        let mut house=crate::sim::house_state::HouseState::new(passive,0,None,false,0,10);
+        house.set_multiplay_passive_for_test(true);
+        sim.houses.register(house);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let oil=sim.spawn_object("OIL","Neutral",10,10,255,&rules).expect("oil");
+        let enemy_oil=sim.spawn_object("OIL","Russians",20,20,255,&rules).expect("enemy oil");
+        sim.fog=crate::sim::vision::FogState::new(32,32);
+        {
+            let obs=Observation::new(&sim,owner);
+            let mut query=Query::new(&obs,&rules,QueryBudget::new(8));
+            assert_eq!(query.capture_income(oil).coverage,Coverage::Unknown);
+        }
+        sim.fog.mark_visible_for_owner(owner,10,10);
+        sim.fog.mark_visible_for_owner(owner,20,20);
+        let obs=Observation::new(&sim,owner);
+        let mut query=Query::new(&obs,&rules,QueryBudget::new(8));
+        let neutral=query.capture_income(oil).value.expect("visible oil");
+        assert_eq!(neutral.base_terms.startup,Some(1000));
+        assert_eq!(neutral.phase,CapturePhase::RearmedByCapture);
+        assert_eq!(neutral.base_terms.periodic,Periodic::Known{
+            amount:100,period:99,first:TickRange::exact(99)});
+        let enemy=query.capture_income(enemy_oil).value.expect("visible enemy oil");
+        assert_eq!(enemy.base_terms.startup,Some(0));
+        assert_eq!(enemy.base_terms.periodic,Periodic::Unknown);
+        assert_eq!(query.capture_income(oil).coverage,Coverage::BudgetExhausted);
     }
 
     #[test]

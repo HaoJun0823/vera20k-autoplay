@@ -32,8 +32,6 @@
 //! and the meter is a ring of samples keyed by the frame they were taken at,
 //! so the same replay gives the same rate.
 
-use std::collections::VecDeque;
-
 use crate::rules::object_type::{FactoryType, ObjectCategory, ObjectType};
 use crate::rules::ruleset::RuleSet;
 use crate::sim::control::observation::Observation;
@@ -53,66 +51,22 @@ const FRAMES_PER_MINUTE: u64 = 900;
 /// that a rate is current, far enough that the ring stays short.
 const SAMPLE_FRAMES: u64 = 45;
 
-/// The shortest window the meter will extrapolate from: ten seconds. Under it
-/// one deposit — or no deposit — is the entire sample, and a rate read off
-/// that swings by thousands.
+/// The shortest window the meter will extrapolate from.
 const MIN_WINDOW_FRAMES: u64 = 150;
-
-/// How much history the meter keeps: one minute. A rate older than that is a
-/// rate from a base that no longer stands.
 const WINDOW_FRAMES: u64 = FRAMES_PER_MINUTE;
 
-/// The house's income, measured rather than modelled.
-///
-/// A model would need the distance from the base to the ore, the harvester's
-/// speed and how long a bay takes to unload — every one of them map- and
-/// type-specific, and the answer is wrong in exactly the cases that matter (a
-/// field that is running out, a bay that is too far away, a harvester that was
-/// killed). The house's own books are simpler and always right: what it has
-/// earned is the wallet plus everything `Spend_Money` has taken out of it.
+/// The original native cadence, with the generic L0 income meter kept in
+/// the caller's brain. No new central income sampler or owner.
 pub(super) struct IncomeMeter {
-    /// `(frame, earned)` samples, oldest first.
-    samples: VecDeque<(u64, i32)>,
+    inner: vera20k_skylyn_core::knowledge::economy::IncomeMeter,
 }
-
 impl IncomeMeter {
     pub(super) fn new() -> Self {
-        Self {
-            samples: VecDeque::new(),
-        }
+        Self { inner:vera20k_skylyn_core::knowledge::economy::IncomeMeter::new(
+            SAMPLE_FRAMES,WINDOW_FRAMES,MIN_WINDOW_FRAMES) }
     }
-
-    /// Take a sample of `earned` at `frame`, if the last one is old enough.
-    pub(super) fn sample(&mut self, frame: u64, earned: i32) {
-        if self
-            .samples
-            .back()
-            .is_some_and(|(at, _)| frame.wrapping_sub(*at) < SAMPLE_FRAMES)
-        {
-            return;
-        }
-        self.samples.push_back((frame, earned));
-        while self.samples.len() > 2
-            && frame.wrapping_sub(self.samples.front().map_or(0, |(at, _)| *at)) > WINDOW_FRAMES
-        {
-            self.samples.pop_front();
-        }
-    }
-
-    /// Credits per minute over the window the meter holds, or `None` before
-    /// the window is long enough to extrapolate from.
-    pub(super) fn per_minute(&self) -> Option<i32> {
-        let (first_frame, first_earned) = *self.samples.front()?;
-        let (last_frame, last_earned) = *self.samples.back()?;
-        let frames = last_frame.wrapping_sub(first_frame);
-        if frames < MIN_WINDOW_FRAMES {
-            return None;
-        }
-        let earned = i64::from(last_earned.wrapping_sub(first_earned));
-        let window = i64::try_from(frames).unwrap_or(i64::MAX);
-        let minute = i64::try_from(FRAMES_PER_MINUTE).unwrap_or(i64::MAX);
-        i32::try_from(earned * minute / window).ok()
-    }
+    pub(super) fn sample(&mut self,frame:u64,earned:i32) {self.inner.sample(frame,earned);}
+    pub(super) fn per_minute(&self)->Option<i32> {self.inner.per(FRAMES_PER_MINUTE)}
 }
 
 // The portable wallet is the same per-think value; no second cash owner.

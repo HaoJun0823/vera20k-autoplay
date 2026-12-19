@@ -4110,6 +4110,23 @@ impl<'a> Observation<'a> {
         }else{scan()}
     }
 
+    /// Resolve an exact registry key for L0 acquisition quotes. Different
+    /// object categories may share an INI name.
+    pub(crate) fn object_type_in_category<'r>(&self,rules:&'r RuleSet,
+        type_id:InternedId,category:ObjectCategory)->Option<&'r ObjectType>{
+        self.sim.interner().object_type_in_category(type_id,category,rules)
+    }
+
+    /// Current seat's prerequisite atom, using the same original rule
+    /// evaluator as production. No other house's tracking or world pointer
+    /// is exposed, and this is not a full CanBuild answer.
+    pub(crate) fn prerequisite_entry_met(&self,rules:&RuleSet,
+        entry:crate::rules::prerequisite::Prerequisite)->Option<bool>{
+        let house=self.sim.houses().get(&self.house)?;
+        Some(crate::sim::production::prerequisite_on_map(
+            self.sim.entities(),self.sim.interner(),rules,house,entry))
+    }
+
     /// The same producer search that begins native production.
     pub(crate) fn has_producer(&self, rules: &RuleSet, object: &ObjectType) -> bool {
         self.current_producer(rules,object).is_some()

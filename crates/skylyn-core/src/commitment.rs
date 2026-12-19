@@ -17,17 +17,8 @@ impl IncomePrize {
         if self.passive_owner { self.startup.max(0) } else { 0 }
     }
     pub fn value(self, horizon: u64, travel: u64) -> i32 {
-        if travel >= horizon {return 0;}
-        let held = horizon - travel;
-        let recurring = if self.interval > 0 {
-            i64::from(self.recurring.max(0)).saturating_mul(
-                i64::try_from(held / self.interval).unwrap_or(i64::MAX))
-        } else { 0 };
-        let cash = i64::from(self.startup_credit());
-        // Relative counterfactual only, not spendable cash. Require evidence
-        // of a competitor, not merely the existence of an enemy house.
-        let denial = if self.competitive { cash } else { 0 };
-        cash.saturating_add(denial).saturating_add(recurring).clamp(0, 6000) as i32
+        crate::knowledge::economy::legacy_prize(self.startup,self.recurring,self.interval,
+            self.passive_owner,self.competitive,horizon,travel)
     }
 }
 

@@ -197,12 +197,12 @@ fn support_suffices(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     let supplied=|index:i32|rules.type_array_at(ObjectCategory::Building,index)
         .is_some_and(|p|p.id==facility.id || obs.type_id(&p.id)
             .is_some_and(|id|brain.census.type_count(id)>0));
-    ty.prerequisite.iter().all(|req|match *req {
-        Prerequisite::Building(index)=>supplied(index),
-        Prerequisite::Group(group)=>rules.prerequisite_list(group).iter()
-            .any(|r|matches!(r,Prerequisite::Building(i) if supplied(*i))),
-        Prerequisite::GenericGroup(_)=>false,
-    })
+    vera20k_skylyn_core::knowledge::requirements::all_clauses(
+        ty.prerequisite.iter().map(|req|match *req{
+            Prerequisite::Building(_)=>std::slice::from_ref(req),
+            Prerequisite::Group(group)=>rules.prerequisite_list(group),
+            Prerequisite::GenericGroup(_)=>&[],
+        }),|req|match *req{Prerequisite::Building(i)=>supplied(i),_=>false})
 }
 
 /// Candidate facility has a real legal building line and at least one
