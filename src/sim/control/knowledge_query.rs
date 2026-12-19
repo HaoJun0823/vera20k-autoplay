@@ -522,12 +522,23 @@ impl<'a, 'world> Query<'a, 'world> {
     /// Static multipliers use the native armor/projectile evaluator. Complex
     /// deployment, naval, gunner, passenger and special modes remain partial.
     pub fn prospective_fire(&mut self, type_id:InternedId, target:u64)->Answer<Fire> {
+        self.prospective_fire_impl(type_id,None,target)
+    }
+    /// Exact category-aware quote used by L1's substitute registry.
+    pub fn prospective_fire_for(&mut self,provider:Provider,target:u64)->Answer<Fire> {
+        self.prospective_fire_impl(provider.type_id,Some(provider.category),target)
+    }
+    fn prospective_fire_impl(&mut self,type_id:InternedId,category:Option<ObjectCategory>,target:u64)->Answer<Fire> {
         let e=Evidence::Model;
         if !self.budget.take(2){return self.answer(e,Coverage::BudgetExhausted,None);}
         let Some(contact)=self.obs.current_contact(self.rules,target)else{return self.answer(e,Coverage::Unknown,None);};
         if contact.own||!self.obs.is_hostile(target){return self.answer(e,Coverage::Unknown,None);}
-        let (Some(ty),Some(victim))=(self.obs.object_type(self.rules,type_id),
-            self.obs.object_type(self.rules,contact.type_id))else{return self.answer(e,Coverage::Unknown,None);};
+        let ty=match category{
+            Some(category)=>self.obs.object_type_in_category(self.rules,type_id,category),
+            None=>self.obs.object_type(self.rules,type_id)
+        };
+        let (Some(ty),Some(victim))=(ty,self.obs.object_type(self.rules,contact.type_id))
+            else{return self.answer(e,Coverage::Unknown,None);};
         let airborne=victim.category==ObjectCategory::Aircraft||victim.balloon_hover
             ||(victim.jumpjet&&!self.obs.is_deployed(target));
         let mut choices=Vec::new();

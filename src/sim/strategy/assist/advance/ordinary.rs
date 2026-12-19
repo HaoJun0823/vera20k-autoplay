@@ -2490,3 +2490,24 @@ mod p33_front_retry_tests{
         assert!(!nearby_probe_limit(false,&attempts,(100,100)));
     }
 }
+
+/// L1 sees only a positive, recent AP026/028 no-effect witness. A pair's
+/// retry cooldown is not a general license to buy siege or attack unseen
+/// structures. Require two independent still-owned witnesses and unchanged
+/// visible HP; no new per-frame effect collector.
+pub(in crate::sim::strategy::assist) fn strategic_stalemate(director:&Director,
+    rules:&RuleSet,obs:&Observation<'_>)->Option<u64>{
+    let now=obs.tick();
+    let mut counts=std::collections::BTreeMap::<u64,usize>::new();
+    for (&(actor,target),&(until,hp)) in director.effect_retry.iter().take(128){
+        if now>=until||hp<=0||!obs.owns_object(actor)||obs.owned_by_hand(actor)
+            ||!obs.intelligence_contact(rules,target)
+            ||obs.health(target).is_none_or(|current|current<hp)
+            ||!obs.entity_type(rules,target).is_some_and(|t|t.category==ObjectCategory::Building){
+            continue;
+        }
+        *counts.entry(target).or_default()+=1;
+    }
+    counts.into_iter().filter(|(_,n)|*n>=2)
+        .max_by_key(|(target,n)|(*n,std::cmp::Reverse(*target))).map(|(target,_)|target)
+}

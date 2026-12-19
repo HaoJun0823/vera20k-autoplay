@@ -357,11 +357,22 @@ pub(super) fn bridge_score(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_
 /// a concrete opportunity, after critical vehicle needs and line commitments.
 pub(super) fn raid_purchase<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>,free:i32)
     ->Option<(&'r ObjectType,InternedId)> {
+    raid_purchase_inner(brain,rules,obs,free,None)
+}
+
+/// L1 can request the same proven specialist opportunity for one exact
+/// observed economic target rather than buying for an unrelated miner.
+pub(super) fn raid_purchase_for<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>,free:i32,
+    target:u64)->Option<(&'r ObjectType,InternedId)> {
+    raid_purchase_inner(brain,rules,obs,free,Some(target))
+}
+fn raid_purchase_inner<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>,free:i32,
+    exact:Option<u64>)->Option<(&'r ObjectType,InternedId)> {
     if !core_safe(brain)||!chain(brain)||screen(brain,rules,obs,0)<2
         ||brain.census.units.iter().any(|u|obs.entity_type(rules,u.entity_id)
             .is_some_and(|ty|Pilot::of(rules,ty)==Pilot::Parasite)) {return None;}
     let floor=super::economy::line_vehicle_floor(rules,obs).unwrap_or(700);
-    let targets:Vec<_>=obs.visible_enemy_entities().filter(|e|obs.is_hostile(e.entity_id)
+    let targets:Vec<_>=obs.visible_enemy_entities().filter(|e|exact.is_none_or(|id|id==e.entity_id)&&obs.is_hostile(e.entity_id)
         &&!obs.visible_enemy_invulnerable(e.entity_id)&&!obs.has_parasite(e.entity_id)
         &&obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category==ObjectCategory::Vehicle&&ty.resource_gatherer)
         &&brain.census.home_cells.iter().any(|cell|cell_distance(*cell,e.cell)<=36)).collect();
@@ -384,4 +395,20 @@ pub(super) fn raid_purchase<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observ
                 factory.factory_type()==Some(crate::rules::object_type::FactoryType::UnitType))
             &&super::orders::building_perimeter_reachable(rules,obs,ty.movement_zone,e.cell,site.entity_id))))
         .min_by_key(|(ty,id)|(obs.cost_of(rules,ty),*id))
+}
+
+/// A positive currently usable raid witness, including an existing exact
+/// assignment. Reuse L4/legacy safety and compatibility rules, not a second
+/// approximation. L2 will later reserve the actual eligible member.
+pub(super) fn raid_stock_for(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,target:u64)->usize{
+    let Some(cell)=obs.observed_object_cell(target)else{return 0;};
+    if !obs.intelligence_contact(rules,target){return 0;}
+    let Some(victim)=obs.entity_type(rules,target)else{return 0;};
+    brain.census.units.iter().filter(|u|u.controllable()&&!u.in_service()&&u.health_permille>=600
+        &&brain.tracked.tasks.get(u.entity_id).is_none_or(|job|
+            job.kind==JobKind::EconomicRaid&&job.target==Some(target))
+        &&cell_distance(u.cell,cell)<=24).take(64).filter(|u|
+            obs.entity_type(rules,u.entity_id).is_some_and(|ty|
+                pressure_gate(brain,rules,obs,u,ty,victim,cell)
+                    &&eligible_target(rules,obs,u,ty,target,victim,cell))).count()
 }

@@ -369,6 +369,7 @@ pub(super) mod squads;
 pub(super) mod safety;
 pub(super) mod strategy;
 mod strategic_board;
+mod mandates;
 pub(super) mod tactics;
 pub(super) mod tasks;
 mod task_receipt;
@@ -1545,6 +1546,9 @@ impl Brain for AssistBrain {
             // boundary, before any producer spends or reserves money.
             budget.free=budget.free.max(budget.without_reserve(obs.credits()).free.min(price));
         }
+        // L1 publishes its durable explicit decisions before L2 coordinates
+        // production. AP032 will bind native queue/admission/effect receipts.
+        mandates::observe(self,rules,obs,signals,&sightings,budget.free);
         // One line every forty seconds (600 frames at 15 a second), the same
         // cadence the board and the yard deploy log on: "the AI builds nothing"
         // has to be answerable from the log the client already writes.

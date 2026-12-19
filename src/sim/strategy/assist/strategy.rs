@@ -208,6 +208,7 @@ impl Signals {
 /// integer observations; this adds no RNG draws or new command types.
 #[derive(Debug, Default)]
 pub(super) struct Director {
+    pub(super) l1:super::mandates::State,
     objective: Objective,
     started_at: u64,
     initialized: bool,

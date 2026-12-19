@@ -1,0 +1,475 @@
+//! AP031 L1: select demand-relative objectives, publish/revise their AP029
+//! mandates, and explicitly limit product substitutions and purchase tranches.
+//! No host objects, jobs, native commands, queue, stock or wallet owner.
+use std::collections::{BTreeMap,BTreeSet};
+use crate::{ActorId,Tick,contracts::{DecisionRef,DemandRef},
+    demand::{DecisionCause,Error,Mandates,Purpose,PurchaseAllowance,Requirement},
+    knowledge::economy::MoneyRange};
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+pub enum Capability {
+    YardMaker,PowerPlant,Refinery,Harvester,InfantryFactory,VehicleFactory,
+    Screen,AntiAir,Scout,Engineer,LineCombat,Siege,Raider,Naval,Technology,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+pub enum Area { Home,Delivery,Target(ActorId),Field,Support{target:ActorId,step:u64} }
+#[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+pub struct NeedKey { pub capability:Capability,pub area:Area }
+
+/// Stable logical goal identities, independent of revision or chosen product.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+pub enum Goal {
+    Foundation(Capability),Defense,AirDefense,Reserve,Survey,
+    Capture(ActorId),Contest(ActorId),SurveyAsset(ActorId),Intercept(ActorId),Raid(ActorId),Breach(ActorId),Attack(ActorId),
+    Muster,Rebuild,Expansion,Technology{target:ActorId,step:u64},
+}
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+pub struct Scope { pub production:bool,pub forces:bool,pub abilities:bool }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Need {
+    pub goal:Goal,pub key:NeedKey,pub purpose:Purpose,pub threshold:u32,
+    /// Maximum new approvals in one explicit L1 review, not total army size.
+    pub max_new:u32,pub priority:u16,pub window:Option<Tick>,
+    pub requires_forces:bool,
+}
+impl Need {
+    fn permitted(self,s:Scope)->bool {
+        (s.production||s.forces)&&(!self.requires_forces||s.forces)
+    }
+}
+
+/// L0/host candidate qualification. Only Ready alternatives can grant a
+/// purchase. Missing prerequisites require review, not an automatic build.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Readiness { Ready,Prerequisites,Unavailable,Unknown }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Product<K> {
+    pub key:K,pub price:u64,pub base_ticks:Option<Tick>,
+    /// Demand-relative quality, not global unit strength.
+    pub suitability:u64,pub readiness:Readiness,
+}
+#[derive(Debug,Clone)]
+pub struct Proposal<K> {
+    pub need:Need,
+    /// Coarse L1 inventory evidence, NOT L2 allocated or delivered supply.
+    pub stock_hint:u32,
+    /// Candidate set for this exact goal. Never treated as native admission.
+    pub products:Vec<Product<K>>,
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum AssetKind { Income,ImmediateCapability,NeededService,Recovery }
+#[derive(Debug,Clone,Copy)]
+pub struct Asset {
+    pub target:ActorId,pub kind:AssetKind,
+    /// Own conditional net receipts minus estimated investment; never wallet.
+    pub own_net:Option<MoneyRange>,
+    /// Independently estimated prevention of rival receipts, if supported.
+    pub denial:Option<MoneyRange>,
+    pub distance:u32,pub entry_candidate:bool,pub risk_known_acceptable:bool,
+    /// Current hostile pressure, not merely absence of route evidence.
+    pub contestable:bool,
+}
+impl Asset {
+    fn rank(self,recovery:bool)->Option<(u8,i64,std::cmp::Reverse<u32>,std::cmp::Reverse<ActorId>)> {
+        let relative=self.own_net.and_then(|own| {
+            self.denial.map_or(Some(own),|denied|own.checked_add(denied))
+        });
+        let gain=relative.map_or(0,|r|r.low());
+        // Treat a plausible rival startup as an urgency preference, not
+        // certain denial, expected value, or extra wallet credits.
+        let urgency=self.denial.map_or(0,|r|r.high().saturating_sub(r.low()).max(0)/2);
+        let preference=gain.saturating_add(urgency);
+        // A real cash advantage precedes a service with no immediate use.
+        // A recovery asset can outrank it when a prerequisite chain failed.
+        let class=match self.kind {
+            AssetKind::Recovery if recovery=>4,
+            AssetKind::Income if relative.is_some_and(|r|r.low()>0)=>3,
+            AssetKind::ImmediateCapability=>2,
+            AssetKind::NeededService=>1,
+            _=>return None,
+        };
+        Some((class,preference,std::cmp::Reverse(self.distance),std::cmp::Reverse(self.target)))
+    }
+}
+
+#[derive(Debug,Clone,Copy,Default)]
+pub struct Facts {
+    pub scope:Scope,pub field_only:bool,pub opening:bool,pub emergency:bool,
+    pub recovery:bool,pub alternate_income:bool,pub yard:bool,pub yard_maker:bool,
+    pub power_short:bool,pub power_plants:u32,pub refineries:u32,pub active_miners:u32,
+    pub mining_capacity:Option<u32>,pub refinery_capacity:Option<u32>,
+    pub mining_stalled:bool,pub income_strained:bool,
+    pub infantry_factory:bool,pub vehicle_factory:bool,
+    pub home_raiders:u32,pub air_threats:u32,pub economy_stable:bool,
+    pub survey_needed:bool,pub expand:bool,pub rebuild_force:bool,
+    pub preferred_asset:Option<ActorId>,
+    pub offensive_target:Option<ActorId>,pub offensive_size:u32,
+    pub breach_target:Option<ActorId>,pub raid_target:Option<ActorId>,pub intercept_target:Option<ActorId>,
+}
+fn need(goal:Goal,capability:Capability,area:Area,purpose:Purpose,threshold:u32,
+        max_new:u32,priority:u16,window:Option<Tick>,requires_forces:bool)->Need {
+    Need{goal,key:NeedKey{capability,area},purpose,threshold,max_new,priority,window,requires_forces}
+}
+fn foundation(c:Capability,threshold:u32,priority:u16)->Need {
+    need(Goal::Foundation(c),c,Area::Home,Purpose::Economy,threshold,threshold.min(2),priority,None,false)
+}
+
+/// Demand thresholds rather than a perpetual production loop. Recovery and
+/// actual home threats preempt optional capital/force commitments. A missing
+/// ore survey is not an order for unlimited harvesters. Phases and capacities
+/// are policy inputs from the host, not wall-clock or named stock rules.
+pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
+    use Capability as C;
+    let mut goals=Vec::new();
+    if f.scope.production&&!f.field_only {
+        if !f.yard {
+            goals.push(need(Goal::Foundation(C::YardMaker),C::YardMaker,Area::Home,
+                Purpose::Recovery,1,1,120,None,false));
+        } else {
+            if f.power_short {
+                let mut p=foundation(C::PowerPlant,f.power_plants.saturating_add(1),118);
+                p.max_new=1;goals.push(p);
+            }
+            if !f.alternate_income {
+                let bays=if f.economy_stable&&!f.emergency&&!f.mining_stalled {
+                    f.refinery_capacity.unwrap_or(1).clamp(1,2)
+                }else{1};
+                // Threshold persists for the chain, even after the first
+                // facility is delivered.
+                goals.push(foundation(C::Refinery,bays,116));
+                if f.refineries>0 {
+                    let miners=if f.active_miners==0{1}
+                        else if f.mining_stalled||f.emergency {1}
+                        else if f.income_strained||f.economy_stable {
+                            f.mining_capacity.unwrap_or(2).clamp(1,4)
+                        }else{f.mining_capacity.unwrap_or(2).clamp(1,2)};
+                    goals.push(foundation(C::Harvester,miners,114));
+                }
+            }
+            // After income established, explicitly request delivery lines;
+            // a lab, luxury structure or mass infantry is not a baseline.
+            if f.refineries>0||f.alternate_income {
+                goals.push(foundation(C::InfantryFactory,1,106));
+                if !f.opening||f.active_miners>0||f.alternate_income {
+                    goals.push(foundation(C::VehicleFactory,1,103));
+                }
+            }
+        }
+    } else if f.scope.forces&&!f.field_only&&!f.alternate_income&&f.refineries>0 {
+        // Existing workers can remain a coherent economic duty with
+        // production disabled; no purchase allowance can be issued.
+        goals.push(foundation(C::Harvester,1,114));
+    }
+    if (f.scope.forces||f.scope.production)&&(f.emergency||f.home_raiders>0) {
+        let area=if f.scope.forces{Area::Home}else{Area::Delivery};
+        let ground=f.home_raiders.saturating_sub(f.air_threats);
+        if ground>0||f.air_threats==0 {
+            let n=ground.saturating_add(2).clamp(2,8);
+            goals.push(need(Goal::Defense,C::Screen,area,Purpose::Defense,n,n.min(3),119,None,f.scope.forces));
+        }
+        if f.air_threats>0 {
+            let aa=f.air_threats.clamp(1,4);
+            goals.push(need(Goal::AirDefense,C::AntiAir,area,Purpose::Defense,aa,aa.min(2),117,None,f.scope.forces));
+        }
+    }
+    if !f.emergency && f.scope.forces {
+        if let Some(target)=f.intercept_target {
+            // Existing qualified scout/fighter only. Do not order new troops
+            // for a fleeting engineer whose capture window may already close.
+            goals.push(need(Goal::Intercept(target),C::Raider,Area::Target(target),
+                Purpose::Defense,1,0,113,Some(450),true));
+        }
+        if f.survey_needed {
+            goals.push(need(Goal::Survey,C::Scout,Area::Field,Purpose::ImmediateTask,1,1,81,Some(1200),true));
+        }
+        // At most one new capture project; the stock reservation must be
+        // qualified by L2 for THIS target, never a universal engineer quota.
+        let best=assets.iter().copied().filter_map(|a|a.rank(f.recovery).map(|r|(r,a)))
+            .max_by_key(|(r,_)|*r);
+        let preferred=assets.iter().copied().find(|a|Some(a.target)==f.preferred_asset)
+            .and_then(|a|a.rank(f.recovery).map(|r|(r,a)));
+        let selected=match (best,preferred) {
+            (Some((best_rank,best)),Some((old_rank,old))) if best_rank.0==old_rank.0
+                &&best_rank.1.saturating_sub(old_rank.1)<500
+                &&old.distance<=best.distance.saturating_add(8)=>Some(old),
+            (best,_)=>best.map(|(_,a)|a),
+        };
+        if let Some(asset)=selected {
+            if asset.entry_candidate&&asset.risk_known_acceptable {
+                goals.push(need(Goal::Capture(asset.target),C::Engineer,Area::Target(asset.target),
+                    Purpose::AssetControl,1,1,112,Some(1800),true));
+            }else if asset.contestable&&f.economy_stable&&!f.recovery {
+                // The economic prize remains a strategic goal. First request
+                // a bounded escort/control capability, not a doomed engineer.
+                goals.push(need(Goal::Contest(asset.target),C::Screen,Area::Target(asset.target),
+                    Purpose::AssetControl,3,2,111,Some(1800),true));
+            }else{
+                goals.push(need(Goal::SurveyAsset(asset.target),C::Scout,Area::Target(asset.target),
+                    Purpose::AssetControl,1,1,96,Some(1200),true));
+            }
+        }
+        if f.rebuild_force&&f.economy_stable {
+            let n=f.offensive_size.clamp(4,12);
+            goals.push(need(Goal::Rebuild,C::LineCombat,Area::Delivery,
+                Purpose::Recovery,n,3,102,None,false));
+        }
+        if f.field_only {
+            if let Some(target)=f.offensive_target {
+                goals.push(need(Goal::Attack(target),C::LineCombat,Area::Target(target),
+                    Purpose::ImmediateTask,f.offensive_size.clamp(1,16),0,90,Some(2700),true));
+            }
+        }
+        if f.economy_stable&&!f.recovery&&!f.field_only {
+            if let Some(target)=f.breach_target {
+                goals.push(need(Goal::Breach(target),C::Siege,Area::Target(target),
+                    Purpose::ImmediateTask,3,2,95,Some(2700),true));
+            }else if let Some(target)=f.offensive_target {
+                let n=f.offensive_size.clamp(4,16).div_ceil(4)*4;
+                goals.push(need(Goal::Attack(target),C::LineCombat,Area::Target(target),
+                    Purpose::ImmediateTask,n,3,90,Some(2700),true));
+            }else if f.scope.production&&(f.infantry_factory||f.vehicle_factory) {
+                // A concrete group-readiness objective, distinct from a
+                // strategic reserve. L2 must deliver a coherent force.
+                let n=f.offensive_size.clamp(4,16).div_ceil(4)*4;
+                goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
+                    Purpose::ImmediateTask,n,3,87,None,true));
+            }
+            if let Some(target)=f.raid_target {
+                goals.push(need(Goal::Raid(target),C::Raider,Area::Target(target),
+                    Purpose::AssetControl,1,1,88,Some(1200),true));
+            }
+            if f.expand&&f.scope.production {
+                goals.push(need(Goal::Expansion,C::YardMaker,Area::Field,
+                    Purpose::Economy,1,1,85,Some(3600),true));
+            }
+        }
+    }
+    // A distinct strategic reserve is a positive L1 decision, not L2's
+    // habit of filling an idle factory. It can support a production-only
+    // player, but never authorize movement of that player's army.
+    if f.scope.production&&!f.scope.forces&&!f.emergency&&!f.recovery&&!f.rebuild_force&&f.economy_stable
+        &&(f.infantry_factory||f.vehicle_factory)
+        &&f.breach_target.is_none()&&f.offensive_target.is_none() {
+        let n=if f.opening {2}else{4};
+        goals.push(need(Goal::Reserve,C::LineCombat,Area::Delivery,
+            Purpose::StrategicReserve,n,2,72,None,false));
+    }
+    goals.retain(|n|n.permitted(f.scope));
+    goals.sort_by_key(|n|(std::cmp::Reverse(n.priority),n.goal));
+    goals
+}
+
+/// One explicitly approved support step for an existing breach objective.
+/// Host proved only that the immediate step is feasible; L2 must still
+/// validate its actual producer/site. No automatic prerequisite expansion.
+pub fn technology_step(parent:Need,step:u64)->Option<Need>{
+    let Goal::Breach(target)=parent.goal else{return None;};
+    Some(need(Goal::Technology{target,step},Capability::Technology,Area::Support{target,step},
+        Purpose::ImmediateTask,1,1,parent.priority.saturating_add(1),parent.window,true))
+}
+
+/// Exact authorized substitute and its per-product price ceiling.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Substitute<K> { pub product:K,pub max_price:u64 }
+#[derive(Debug,Clone)]
+pub struct Record<K> {
+    pub need:Need,pub decision:Option<DecisionRef>,pub deadline:Option<Tick>,
+    pub allowance:Option<PurchaseAllowance>,pub substitutes:Vec<Substitute<K>>,
+    pub stock_hint:u32,
+    /// Latest L0 candidates are informational; only substitutes grant authority.
+    pub candidates:Vec<Product<K>>,
+    /// If a live decision once granted purchases, silence or completion does
+    /// not renew them. A new explicit review/cause is required.
+    granted:bool,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Change {
+    pub goal:Goal,pub previous:Option<DecisionRef>,pub current:Option<DecisionRef>,
+    pub cause:DecisionCause,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ReviewReason { AllowanceExhausted,Blocked,Deadline,ResourceConflict }
+#[derive(Debug,Clone,Copy)]
+pub struct Review {
+    pub expected:DecisionRef,pub reason:ReviewReason,
+    pub actual_gap:u32,pub pending:u32,pub unallocated:u32,
+}
+
+/// The L1 owner only. Runtime has one of these per strategy/director epoch.
+/// L2 receives &Mandates plus exact product permission; it cannot revise.
+#[derive(Debug)]
+pub struct Council<K> {
+    scope:Scope,mandates:Mandates<NeedKey>,records:BTreeMap<Goal,Record<K>>,
+    // Expired logical goals remain blocked until changed evidence or the
+    // explicit review path. Store their last revision for review binding.
+    expired:BTreeMap<Goal,DecisionRef>,
+}
+impl<K:Copy+Ord> Default for Council<K> {fn default()->Self{Self::new(1024)}}
+impl<K:Copy+Ord> Council<K> {
+    pub fn new(history_capacity:usize)->Self {
+        Self{scope:Scope::default(),mandates:Mandates::new(history_capacity),
+            records:BTreeMap::new(),expired:BTreeMap::new()}
+    }
+    pub fn mandates(&self)->&Mandates<NeedKey>{&self.mandates}
+    pub fn records(&self)->impl Iterator<Item=&Record<K>>+'_ {self.records.values()}
+    pub fn scope(&self)->Scope{self.scope}
+    pub fn demand(&self,now:Tick,goal:Goal)->Option<DemandRef>{
+        let decision=self.records.get(&goal)?.decision?;
+        let d=DemandRef{decision,slot:0};
+        self.mandates.requirement(now,d).map(|_|d)
+    }
+    /// Can this exact L2 escalation be considered? This is not approval.
+    pub fn review_identity(&self,goal:Goal,expected:DecisionRef)->bool{
+        self.records.get(&goal).is_some_and(|r|
+            r.decision==Some(expected)||self.expired.get(&goal)==Some(&expected))
+    }
+    /// An exact authorization check; L2 must ALSO check spatial qualification,
+    /// gap, stock leases, count/cost ceiling, live scope and native admission.
+    pub fn allows_product(&self,now:Tick,d:DemandRef,product:K,price:u64)->bool {
+        if !self.scope.production||d.slot!=0||self.mandates.requirement(now,d)
+            .is_none_or(|r|r.production.is_none()){return false;}
+        self.records.values().any(|r|r.decision==Some(d.decision)
+            && r.substitutes.iter().any(|s|s.product==product&&price<=s.max_price))
+    }
+    fn grant(p:&Proposal<K>,scope:Scope,funds:u64)->(Option<PurchaseAllowance>,Vec<Substitute<K>>) {
+        let qty=p.need.threshold.saturating_sub(p.stock_hint).min(p.need.max_new);
+        if !scope.production||qty==0{return (None,Vec::new());}
+        let mut candidates:Vec<_>=p.products.iter().copied().filter(|v|
+            v.readiness==Readiness::Ready && v.price<=funds
+            &&p.need.window.is_none_or(|t|v.base_ticks.is_some_and(|b|b<t))).collect();
+        candidates.sort_by_key(|v|(std::cmp::Reverse(v.suitability),v.price,v.base_ticks,v.key));
+        let mut chosen=Vec::new();
+        let mut unit_ceiling=0;
+        for c in candidates {
+            if chosen.len()>=3 {break;}
+            if chosen.iter().any(|s:&Substitute<K>|s.product==c.key){continue;}
+            unit_ceiling=unit_ceiling.max(c.price);
+            chosen.push(Substitute{product:c.key,max_price:c.price});
+        }
+        if chosen.is_empty(){return (None,chosen);}
+        let count=if unit_ceiling==0{qty}
+            else{qty.min(u32::try_from(funds/unit_ceiling).unwrap_or(u32::MAX))};
+        if count==0{return (None,Vec::new());}
+        (Some(PurchaseAllowance{quantity:count,total_cost:unit_ceiling*u64::from(count)}),chosen)
+    }
+    fn publish(&mut self,now:Tick,p:&Proposal<K>,previous:Option<DecisionRef>,cause:DecisionCause,
+        allowance:Option<PurchaseAllowance>,substitutes:Vec<Substitute<K>>)->Result<Change,Error>{
+        let deadline=p.need.window.and_then(|w|now.checked_add(w));
+        if p.need.window.is_some()&&deadline.is_none(){return Err(Error::InvalidRequirement);}
+        let req=Requirement{slot:0,key:p.need.key,threshold:p.need.threshold,deadline,
+            purpose:p.need.purpose,production:allowance};
+        let id=if let Some(old)=previous {self.mandates.revise(now,old,cause,&[req])?}
+            else{self.mandates.publish(now,cause,&[req])?};
+        self.expired.remove(&p.need.goal);
+        self.records.insert(p.need.goal,Record{need:p.need,decision:Some(id),deadline,
+            allowance,substitutes,stock_hint:p.stock_hint,candidates:p.products.clone(),granted:allowance.is_some()});
+        Ok(Change{goal:p.need.goal,previous,current:Some(id),cause})
+    }
+    /// Reconcile an entire L1 decision epoch (not sparse updates). The cash
+    /// envelope is an authorization ceiling for new tranches; no wallet is
+    /// held or debited here. Existing live tranches are not renewed by polling,
+    /// fluctuating prices, cash, or an unchanged observed stock count.
+    pub fn reconcile(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
+        funds:u64)->Vec<Change> {
+        self.reconcile_completed(now,scope,proposals,funds,&[])
+    }
+    pub fn reconcile_completed(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
+        mut funds:u64,completed:&[Goal])->Vec<Change>{
+        let previous_scope=self.scope;self.scope=scope;
+        let scope_changed=previous_scope!=scope;
+        let mut changes=Vec::new();
+        let mut multiplicity=BTreeMap::<Goal,usize>::new();
+        for p in proposals{*multiplicity.entry(p.need.goal).or_default()+=1;}
+        let mut rows:Vec<_>=proposals.iter().filter(|p|p.need.threshold>0&&p.need.permitted(scope)
+            &&p.need.window.is_none_or(|w|w>0&&now.checked_add(w).is_some())
+            &&multiplicity.get(&p.need.goal)==Some(&1)).collect();
+        rows.sort_by_key(|p|(std::cmp::Reverse(p.need.priority),p.need.goal));
+        let selected:BTreeSet<_>=rows.iter().map(|p|p.need.goal).collect();
+        let remove:Vec<_>=self.records.keys().copied().filter(|g|!selected.contains(g)).collect();
+        for g in remove {
+            if let Some(old)=self.records.remove(&g) {
+                if let Some(id)=old.decision{
+                    let cause=if !old.need.permitted(scope){DecisionCause::AuthorizationChanged}
+                        else if completed.contains(&g){DecisionCause::GoalSatisfied}else{DecisionCause::ChangedEvidence};
+                    if self.mandates.revoke(now,id,cause).is_ok(){changes.push(Change{goal:g,previous:Some(id),current:None,cause});}
+                }
+            }
+            self.expired.remove(&g);
+        }
+        for p in rows {
+            let g=p.need.goal;
+            let (allowance,subs)=Self::grant(p,scope,funds);
+            let existing=self.records.get(&g);
+            let same=existing.is_some_and(|r|r.need==p.need);
+            let authority_changed=previous_scope.production!=scope.production;
+            let expired=existing.is_some_and(|r|r.deadline.is_some_and(|d|now>=d));
+            if same&&!authority_changed&&expired {
+                let old=self.records.get_mut(&g).expect("record");
+                if let Some(id)=old.decision.take(){
+                    if self.mandates.revoke(now,id,DecisionCause::ChangedEvidence).is_ok(){
+                        self.expired.insert(g,id);
+                        changes.push(Change{goal:g,previous:Some(id),current:None,cause:DecisionCause::ChangedEvidence});
+                    }
+                }
+                old.allowance=None;old.substitutes.clear();old.stock_hint=p.stock_hint;old.candidates=p.products.clone();
+                continue;
+            }
+            // First funded/qualified tranche when an active decision has
+            // never granted one is a positive new L1 choice. A previously
+            // granted (possibly consumed) tranche cannot be silently reset.
+            let first_grant=existing.is_some_and(|r|r.decision.is_some()&&!r.granted&&allowance.is_some());
+            if !same||authority_changed||first_grant {
+                let old=existing.and_then(|r|r.decision);
+                let cause=if scope_changed {DecisionCause::AuthorizationChanged}
+                    else if existing.is_none(){DecisionCause::StrategicChoice}else{DecisionCause::ChangedEvidence};
+                if let Ok(change)=self.publish(now,p,old,cause,allowance,subs) {changes.push(change);}
+            }else if let Some(old)=self.records.get_mut(&g){old.stock_hint=p.stock_hint;old.candidates=p.products.clone();}
+            // Do not confuse an unused authorization with actual cash debt.
+            // Only count still-needed live ceilings against this epoch's
+            // proposal envelope; AP032 reconciles real liabilities separately.
+            if p.stock_hint<p.need.threshold {
+                if let Some(a)=self.records.get(&g).and_then(|r|r.allowance){
+                    funds=funds.saturating_sub(a.total_cost);
+                }
+            }
+        }
+        changes
+    }
+    /// Explicit conditional escalation. L1 must call this after considering
+    /// the changed facts and trade-off; L2's request alone cannot renew it.
+    /// Reject stale revision, known free stock, or gap covered by in-flight
+    /// supply. This does not cancel or transfer any real native purchase.
+    pub fn authorize_review(&mut self,now:Tick,scope:Scope,p:&Proposal<K>,request:Review,
+        funds:u64)->Result<Change,Error>{
+        if scope!=self.scope||!p.need.permitted(scope)||!scope.production
+            ||request.actual_gap<=request.pending||request.unallocated!=0 {
+            return Err(Error::Unauthorized);
+        }
+        let old=self.records.get(&p.need.goal).ok_or(Error::StaleDecision)?;
+        let active=old.decision;
+        if active!=Some(request.expected)&&self.expired.get(&p.need.goal)!=Some(&request.expected){
+            return Err(Error::StaleDecision);
+        }
+        if old.need.key!=p.need.key||old.need.threshold!=p.need.threshold {
+            return Err(Error::InvalidRequirement);
+        }
+        if request.reason==ReviewReason::Deadline&&old.deadline.is_none_or(|d|now<d){
+            return Err(Error::Unauthorized);
+        }
+        let mut proposal=(*p).clone();
+        // Clamp the explicit review to the uncovered, unallocated gap.
+        let uncovered=(request.actual_gap-request.pending).min(proposal.need.threshold);
+        proposal.need.max_new=proposal.need.max_new.min(uncovered);
+        proposal.stock_hint=proposal.need.threshold.saturating_sub(uncovered);
+        let (allowance,subs)=Self::grant(&proposal,scope,funds);
+        if allowance.is_none(){return Err(Error::NoFunds);}
+        // Keep the policy need unchanged, so the next periodic sample cannot
+        // undo the review merely because the temporary tranche was smaller.
+        let mut change=self.publish(now,p,active,DecisionCause::ResourceConflict,allowance,subs)?;
+        change.previous=Some(request.expected);Ok(change)
+    }
+}
+
+#[cfg(test)]
+mod tests;

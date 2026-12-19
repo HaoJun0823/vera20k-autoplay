@@ -1,0 +1,234 @@
+use super::*;
+use crate::{budget::Budget,demand::{DemandBook,Error as DemandError}};
+fn full()->Scope{Scope{production:true,forces:true,abilities:true}}
+fn base()->Facts{Facts{scope:full(),yard:true,refineries:1,active_miners:2,
+    infantry_factory:true,vehicle_factory:true,economy_stable:true,..Facts::default()}}
+fn ready(key:u8,price:u64)->Product<u8>{Product{key,price,base_ticks:Some(120),
+    suitability:100,readiness:Readiness::Ready}}
+fn reserve()->Need{need(Goal::Reserve,Capability::LineCombat,Area::Delivery,
+    Purpose::StrategicReserve,4,2,72,None,false)}
+fn proposal(need:Need,stock_hint:u32,products:Vec<Product<u8>>)->Proposal<u8>{
+    Proposal{need,stock_hint,products}
+}
+fn oil(id:u64,net:i64,entry:bool,safe:bool)->Asset{Asset{target:id,kind:AssetKind::Income,
+    own_net:Some(MoneyRange::exact(net)),denial:None,distance:8,entry_candidate:entry,
+    risk_known_acceptable:safe,contestable:!safe}}
+
+#[test]
+fn first_income_is_a_requirement_not_infinite_building() {
+    let f=Facts{scope:full(),yard:true,opening:true,..Facts::default()};
+    let plans=choose(f,&[]);
+    assert!(plans.iter().any(|n|n.goal==Goal::Foundation(Capability::Refinery)&&n.threshold==1));
+    assert!(!plans.iter().any(|n|matches!(n.goal,Goal::Reserve|Goal::Foundation(Capability::VehicleFactory))));
+    let f=Facts{power_short:true,power_plants:3,..f};
+    assert!(choose(f,&[]).iter().any(|n|n.key.capability==Capability::PowerPlant&&n.threshold==4&&n.max_new==1));
+}
+#[test]
+fn stalled_fleet_does_not_authorize_optional_miners() {
+    let f=Facts{mining_capacity:Some(10),refinery_capacity:Some(3),mining_stalled:true,..base()};
+    let plans=choose(f,&[]);
+    assert_eq!(plans.iter().find(|n|n.key.capability==Capability::Harvester).unwrap().threshold,1);
+    assert_eq!(plans.iter().find(|n|n.key.capability==Capability::Refinery).unwrap().threshold,1);
+}
+#[test]
+fn oil_priority_is_not_service_value_and_contest_is_not_capture() {
+    let hospital=Asset{kind:AssetKind::NeededService,own_net:None,..oil(2,0,true,true)};
+    let plans=choose(base(),&[hospital,oil(1,600,true,true)]);
+    assert!(plans.iter().any(|n|n.goal==Goal::Capture(1)&&n.threshold==1));
+    assert!(!plans.iter().any(|n|n.goal==Goal::Capture(2)));
+    let plans=choose(base(),&[hospital,oil(1,600,true,false)]);
+    assert!(plans.iter().any(|n|n.goal==Goal::Contest(1)&&n.key.capability==Capability::Screen));
+    assert!(!plans.iter().any(|n|n.goal==Goal::Capture(1)));
+    let plans=choose(base(),&[Asset{contestable:false,..oil(1,600,false,false)}]);
+    assert!(plans.iter().any(|n|n.goal==Goal::SurveyAsset(1)));
+}
+#[test]
+fn active_asset_survives_minor_reordering_but_material_gain_can_change_choice() {
+    let f=Facts{preferred_asset:Some(1),..base()};
+    assert!(choose(f,&[oil(1,600,true,true),oil(2,800,true,true)]).iter().any(|n|n.goal==Goal::Capture(1)));
+    assert!(choose(f,&[oil(1,600,true,true),oil(2,1400,true,true)]).iter().any(|n|n.goal==Goal::Capture(2)));
+}
+#[test]
+fn emergency_preempts_contest_siege_reserve_and_expansion() {
+    let f=Facts{emergency:true,home_raiders:3,air_threats:2,breach_target:Some(9),
+        expand:true,raid_target:Some(10),..base()};
+    let plans=choose(f,&[oil(1,1000,true,true)]);
+    assert!(plans.iter().any(|n|n.goal==Goal::Defense&&n.threshold==3));
+    assert!(plans.iter().any(|n|n.goal==Goal::AirDefense&&n.threshold==2));
+    assert!(!plans.iter().any(|n|matches!(n.goal,Goal::Reserve|Goal::Capture(_)|Goal::Breach(_)|Goal::Expansion|Goal::Raid(_))));
+}
+#[test]
+fn partial_scope_uses_same_contract_but_no_unrequested_force_orders() {
+    let f=Facts{scope:Scope{production:true,..Scope::default()},offensive_target:Some(7),
+        survey_needed:true,raid_target:Some(8),..base()};
+    let plans=choose(f,&[oil(1,500,true,true)]);
+    assert!(plans.iter().all(|n|!n.requires_forces));
+    assert!(plans.iter().any(|n|n.goal==Goal::Foundation(Capability::Refinery)));
+    let f=Facts{scope:Scope{forces:true,..Scope::default()},field_only:true,
+        offensive_target:Some(7),offensive_size:5,..Facts::default()};
+    let plans=choose(f,&[]);
+    assert!(plans.iter().any(|n|n.goal==Goal::Attack(7)&&n.max_new==0));
+}
+#[test]
+fn exact_substitute_price_ceiling_and_native_stock_gate_both_required() {
+    let mut c=Council::new(32);
+    let p=proposal(reserve(),0,vec![ready(1,500),ready(2,600),
+        Product{readiness:Readiness::Prerequisites,..ready(3,200)}]);
+    c.reconcile(10,full(),&[p],1000);
+    let d=c.demand(10,Goal::Reserve).unwrap();
+    let req=c.mandates().requirement(10,d).unwrap();
+    assert_eq!(req.production,Some(PurchaseAllowance{quantity:1,total_cost:600}));
+    assert!(c.allows_product(10,d,1,500));
+    assert!(c.allows_product(10,d,2,550));
+    assert!(!c.allows_product(10,d,1,501));
+    assert!(!c.allows_product(10,d,3,200));
+    let mut book=DemandBook::new(32);
+    let mut wallet=Budget{free:1000,committed:0,income:None};
+    let key=req.key;
+    let usable=BTreeSet::from([7]);
+    assert_eq!(book.propose_purchase(10,c.mandates(),d,&usable,key,500,true,&mut wallet),
+        Err(DemandError::UnallocatedSupply));
+    book.reserve_stock(10,c.mandates(),d,7,key,true).unwrap();
+    assert!(book.propose_purchase(10,c.mandates(),d,&usable,key,500,true,&mut wallet).is_ok());
+    assert_eq!(book.propose_purchase(10,c.mandates(),d,&usable,key,500,true,&mut wallet),
+        Err(DemandError::AllowanceExceeded));
+}
+#[test]
+fn needs_not_eligible_for_force_scope_are_revoked_immediately() {
+    let mut c=Council::new(32);
+    let n=choose(base(),&[oil(9,600,true,true)]).into_iter()
+        .find(|n|n.goal==Goal::Capture(9)).unwrap();
+    let p=proposal(n,0,vec![ready(1,500)]);
+    c.reconcile(10,full(),&[p.clone()],1000);
+    let d=c.demand(10,n.goal).unwrap();
+    let changes=c.reconcile(11,Scope{production:true,..Scope::default()},&[p],1000);
+    assert_eq!(changes[0].cause,DecisionCause::AuthorizationChanged);
+    assert!(c.mandates().requirement(11,d).is_none());
+    assert!(!c.allows_product(11,d,1,500));
+}
+#[test]
+fn production_veto_keeps_force_duty_without_purchase_authority() {
+    let mut c=Council::new(32);
+    let n=choose(base(),&[oil(1,900,true,true)]).into_iter().find(|n|n.goal==Goal::Capture(1)).unwrap();
+    let p=proposal(n,0,vec![ready(1,500)]);
+    c.reconcile(10,full(),&[p.clone()],1000);
+    let old=c.demand(10,n.goal).unwrap();
+    c.reconcile(11,Scope{forces:true,..Scope::default()},&[p],1000);
+    let current=c.demand(11,n.goal).unwrap();
+    assert_ne!(current,old);
+    assert!(c.mandates().requirement(11,old).is_none());
+    assert!(c.mandates().requirement(11,current).unwrap().production.is_none());
+}
+#[test]
+fn polls_and_cash_changes_do_not_renew_used_authorization() {
+    let mut c=Council::new(32);
+    let p=proposal(reserve(),0,vec![ready(1,500)]);
+    c.reconcile(0,full(),&[p.clone()],500);
+    let d=c.demand(0,Goal::Reserve).unwrap();
+    assert_eq!(c.mandates().requirement(0,d).unwrap().production.unwrap().quantity,1);
+    assert!(c.reconcile(120,full(),&[p.clone()],5000).is_empty());
+    assert_eq!(c.demand(120,Goal::Reserve),Some(d));
+    let review=Review{expected:d.decision,reason:ReviewReason::AllowanceExhausted,
+        actual_gap:3,pending:1,unallocated:1};
+    assert_eq!(c.authorize_review(121,full(),&p,review,5000),Err(Error::Unauthorized));
+    let review=Review{unallocated:0,..review};
+    let ch=c.authorize_review(121,full(),&p,review,5000).unwrap();
+    assert_eq!(ch.previous,Some(d.decision));
+    let new=c.demand(121,Goal::Reserve).unwrap();
+    assert_ne!(new,d);
+    assert_eq!(c.mandates().requirement(121,new).unwrap().production.unwrap().quantity,2);
+    assert_eq!(c.authorize_review(122,full(),&p,review,5000),Err(Error::StaleDecision));
+}
+#[test]
+fn first_fundable_tranche_is_explicit_change_and_allocation_is_priority_ordered() {
+    let mut c=Council::new(32);
+    let first=proposal(foundation(Capability::Refinery,1,116),0,vec![ready(5,1000)]);
+    let second=proposal(reserve(),0,vec![ready(6,500)]);
+    c.reconcile(0,full(),&[second.clone(),first.clone()],1000);
+    let d=c.demand(0,first.need.goal).unwrap();
+    let r=c.demand(0,Goal::Reserve).unwrap();
+    assert!(c.mandates().requirement(0,d).unwrap().production.is_some());
+    assert!(c.mandates().requirement(0,r).unwrap().production.is_none());
+    let first=Proposal{stock_hint:1,..first};
+    assert_eq!(c.reconcile(120,full(),&[second.clone(),first.clone()],1000).len(),1);
+    let d2=c.demand(120,Goal::Reserve).unwrap();
+    assert_ne!(r,d2);
+    assert!(c.reconcile(240,full(),&[second,first],10000).is_empty());
+}
+#[test]
+fn expiration_revokes_and_no_periodic_retry_without_explicit_review() {
+    let mut c=Council::new(32);
+    let mut n=reserve();n.window=Some(200);
+    let p=proposal(n,0,vec![ready(1,500)]);
+    c.reconcile(10,full(),&[p.clone()],2000);
+    let d=c.demand(10,Goal::Reserve).unwrap();
+    assert_eq!(c.demand(210,Goal::Reserve),None);
+    c.reconcile(210,full(),&[p.clone()],2000);
+    assert!(c.reconcile(330,full(),&[p.clone()],2000).is_empty());
+    let review=Review{expected:d.decision,reason:ReviewReason::Deadline,actual_gap:1,pending:1,unallocated:0};
+    assert_eq!(c.authorize_review(331,full(),&p,review,2000),Err(Error::Unauthorized));
+    let ch=c.authorize_review(331,full(),&p,Review{pending:0,..review},2000).unwrap();
+    assert_eq!(ch.previous,Some(d.decision));
+    assert_ne!(c.demand(331,Goal::Reserve).unwrap().decision.id,d.decision.id);
+}
+#[test]
+fn technology_support_requires_specific_breach_and_candidate() {
+    let n=choose(Facts{breach_target:Some(42),..base()},&[]).into_iter()
+        .find(|n|n.goal==Goal::Breach(42)).unwrap();
+    let tech=technology_step(n,7).unwrap();
+    assert_eq!(tech.goal,Goal::Technology{target:42,step:7});
+    assert_eq!(tech.key.area,Area::Support{target:42,step:7});
+    assert!(technology_step(reserve(),7).is_none());
+    let mut c=Council::new(32);
+    let blocked=proposal(n,0,vec![Product{readiness:Readiness::Prerequisites,..ready(5,1000)}]);
+    c.reconcile(0,full(),&[blocked,proposal(tech,0,vec![ready(9,800)])],2000);
+    let b=c.demand(0,n.goal).unwrap();let t=c.demand(0,tech.goal).unwrap();
+    assert!(!c.allows_product(0,b,5,1000));
+    assert!(c.allows_product(0,t,9,800));
+    assert!(!c.allows_product(0,t,5,800));
+}
+#[test]
+fn observed_capture_completion_revokes_exact_decision() {
+    let mut c=Council::new(32);
+    let n=choose(base(),&[oil(3,900,true,true)]).into_iter().find(|n|n.goal==Goal::Capture(3)).unwrap();
+    c.reconcile(0,full(),&[proposal(n,0,vec![ready(1,500)])],1000);
+    let d=c.demand(0,n.goal).unwrap();
+    let changes=c.reconcile_completed(1,full(),&[],1000,&[n.goal]);
+    assert_eq!(changes[0].cause,DecisionCause::GoalSatisfied);
+    assert!(c.mandates().requirement(1,d).is_none());
+}
+#[test]
+fn ambiguous_goal_is_not_an_extra_grant() {
+    let mut c=Council::new(32);
+    let p=proposal(reserve(),0,vec![ready(1,500)]);
+    assert!(c.reconcile(0,full(),&[p.clone(),p],1000).is_empty());
+    assert!(c.demand(0,Goal::Reserve).is_none());
+}
+
+#[test]
+fn full_autoplay_requests_a_coherent_group_and_does_not_stockpile_as_reserve() {
+    let f=Facts{offensive_size:9,..base()};
+    let rows=choose(f,&[]);
+    assert!(rows.iter().any(|n|n.goal==Goal::Muster&&n.threshold==12&&n.max_new==3));
+    assert!(!rows.iter().any(|n|n.goal==Goal::Reserve));
+    let f=Facts{scope:Scope{production:true,..Scope::default()},..f};
+    let rows=choose(f,&[]);
+    assert!(rows.iter().any(|n|n.goal==Goal::Reserve&&n.purpose==Purpose::StrategicReserve));
+    assert!(!rows.iter().any(|n|n.goal==Goal::Muster));
+}
+#[test]
+fn transient_engineer_intercept_uses_existing_stock_only() {
+    let rows=choose(Facts{scope:full(),opening:true,yard:true,intercept_target:Some(3),..Facts::default()},
+        &[oil(2,500,true,true)]);
+    assert!(rows.iter().any(|n|n.goal==Goal::Intercept(3)&&n.max_new==0));
+    assert!(rows.iter().any(|n|n.goal==Goal::Capture(2)));
+}
+#[test]
+fn pure_air_threat_production_only_requests_aa_delivery_not_ground_spam() {
+    let rows=choose(Facts{scope:Scope{production:true,..Scope::default()},home_raiders:2,
+        air_threats:2,emergency:true,..base()},&[]);
+    let aa=rows.iter().find(|n|n.goal==Goal::AirDefense).unwrap();
+    assert_eq!(aa.key.area,Area::Delivery);
+    assert!(!aa.requires_forces);
+    assert!(!rows.iter().any(|n|n.goal==Goal::Defense));
+}
