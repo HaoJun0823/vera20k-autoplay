@@ -8,7 +8,7 @@ use crate::rules::ruleset::RuleSet;
 use crate::sim::control::knowledge_query::{Provider,Query,QueryBudget,PrerequisiteQuote};
 use crate::sim::control::observation::{EnemyEntity,Observation};
 use crate::sim::production::CanBuild;
-use vera20k_skylyn_core::{decision::{self,Area,Asset,AssetKind,Capability as C,Council,Facts,Goal,Need,Product,Proposal,Readiness,Scope},
+use vera20k_skylyn_core::{contracts::{DecisionRef,DemandRef},decision::{self,Area,Asset,AssetKind,Capability as C,Council,Facts,Goal,Need,Product,Proposal,Readiness,Scope},
     knowledge::{economy::{CaptureScenario,MoneyRange,Periodic,project_capture},requirements::{Acquisition,Condition,Recipe,routes},
         time::TickRange,Coverage}};
 use super::{AssistBrain,advance::cell_distance,build,census::{Slot,Traits},strategy::{Objective,Signals}};
@@ -26,12 +26,26 @@ pub(super) struct State {
     // L2 may submit facts about an exact blocked mandate, but cannot supply
     // a new product, priority, purpose, quantity or purchasing authorization.
     reviews:BTreeMap<Goal,decision::Review>,
+    // L1's exact alternate-primary decision, not a native queue command.
+    producers:BTreeMap<(DecisionRef,Provider),u64>,
+    maintenance:Option<MaintenanceGrant>,
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(super) struct MaintenanceGrant{
+    pub(super) epoch:u64,pub(super) actor:u64,pub(super) max_cost:i32,pub(super) until:u64,pub(super) urgent:bool,
 }
 
 impl State {
     /// AP032 receives only this immutable view. The mutable council remains
     /// within the L1 adapter and Director's strategic review path.
     pub(super) fn council(&self)->&Council<Provider>{&self.council}
+    pub(super) fn approved_producer(&self,demand:DemandRef,product:Provider)->Option<u64>{
+        self.producers.get(&(demand.decision,product)).copied()
+    }
+    pub(super) fn maintenance(&self,now:u64)->Option<MaintenanceGrant>{
+        self.maintenance.filter(|g|now<g.until)
+    }
     pub(super) fn request_review(&mut self,goal:Goal,request:decision::Review)->bool{
         if !self.council.review_identity(goal,request.expected)
             ||(!self.reviews.contains_key(&goal)&&self.reviews.len()>=16){return false;}
@@ -61,7 +75,7 @@ fn basic_combat(ty:&ObjectType,tr:Traits)->bool{
         &&!tr.carries&&!ty.naval&&!flying(ty)&&!tr.harvester&&!tr.yard_maker
         &&!tr.scout&&matches!(ty.category,ObjectCategory::Infantry|ObjectCategory::Vehicle)
 }
-fn fits(rules:&RuleSet,ty:&ObjectType,tr:Traits,c:C)->bool{
+pub(super) fn fits(rules:&RuleSet,ty:&ObjectType,tr:Traits,c:C)->bool{
     match c {
         C::YardMaker=>tr.yard_maker,
         C::PowerPlant=>ty.category==ObjectCategory::Building&&ty.power>0,
@@ -98,7 +112,7 @@ fn stock_hint(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,need:Need)-
             Area::Target(target)=>obs.current_contact(rules,target).is_some_and(|e|
                 cell_distance(u.cell,e.cell)<=24),
             Area::Delivery=>obs.attack_target(u.entity_id).is_none() && !brain.joint_ops.reserves(u.entity_id),
-            Area::Support{..}=>false,
+            Area::Support{..}|Area::Infrastructure{..}=>false,
             _=>true,
         }
     }))
@@ -269,7 +283,7 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
 /// selected; a native No on the final product is never treated as admission.
 /// Unknown nested, override or negative conditions leave the product blocked.
 fn support(rules:&RuleSet,obs:&Observation<'_>,p:&Proposal<Provider>,funds:u64)->Option<Proposal<Provider>>{
-    if !matches!(p.need.goal,Goal::Breach(_))||p.stock_hint>=p.need.threshold
+    if !matches!(p.need.goal,Goal::Breach(_)|Goal::Foundation(_))||p.stock_hint>=p.need.threshold
         ||p.products.iter().any(|x|x.readiness==Readiness::Ready){return None;}
     let mut q=Query::new(obs,rules,QueryBudget::new(128));
     for root in p.products.iter().filter(|x|x.readiness==Readiness::Prerequisites).take(2){
@@ -303,11 +317,43 @@ fn support(rules:&RuleSet,obs:&Observation<'_>,p:&Proposal<Provider>,funds:u64)-
         let Some(real)=q.prerequisites_for(step).value else{continue;};
         let product=read_product(step,1,&real);
         if product.readiness!=Readiness::Ready{continue;}
-        let opaque=(u64::from(step.category as u8)<<32)|u64::from(step.type_id.index());
-        let need=decision::technology_step(p.need,opaque)?;
+        let opaque=super::supply::provider_step(step);
+        let need=decision::technology_step(p.need,opaque)
+            .or_else(||decision::infrastructure_step(p.need,opaque))?;
         return Some(Proposal{need,stock_hint:0,products:vec![product]});
     }
     None
+}
+
+// Maintenance has its own exact L1 permission: one potentially costly
+// native wrench per review epoch, never a phantom purchased actor. Actual
+// remaining repair debt is included by native plan::budget next think.
+fn maintenance_grant(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    scope:Scope,emergency:bool,stable:bool,free:i32)->Option<MaintenanceGrant>{
+    if !scope.production||(!emergency&&!stable)||free<=0{return None;}
+    let now=obs.tick();
+    let ceiling=if emergency{free.min(900)}else{free.min(350)};
+    let mut candidates=Vec::new();
+    for e in obs.own_entities(){
+        let id=e.entity_id;
+        if obs.owned_by_hand(id)||brain.repairing.get(&id).is_some_and(|&until|now<until){continue;}
+        let Some(ty)=obs.object_type(rules,e.type_id)else{continue;};
+        if ty.category!=ObjectCategory::Building||!ty.repairable||ty.can_be_occupied{continue;}
+        let core=ty.build_const_eligible()||ty.factory_type().is_some()||ty.resource_destination||ty.power>0;
+        if !core||ty.strength<=0{continue;}
+        let hp=i64::from(e.health.max(0))*1000/i64::from(ty.strength);
+        let targeted=brain.board.core_targeted(id);
+        let threshold=if emergency&&targeted{950}else{850};
+        if hp>=threshold{continue;}
+        if emergency&&!targeted{continue;}
+        let Some((false,cost))=obs.own_repair_quote(rules,id)else{continue;};
+        if cost<0||cost>ceiling{continue;}
+        candidates.push((!targeted,!ty.build_const_eligible(),hp,id,cost));
+    }
+    let (_,_,_,actor,max_cost)=candidates.into_iter().min()?;
+    let grant=MaintenanceGrant{epoch:now,actor,max_cost,until:now.saturating_add(REVIEW_TICKS),urgent:emergency&&brain.board.core_targeted(actor)};
+    log::info!("auto play: ap032_l1_maintenance tick={now} actor={actor} max_cost={max_cost}");
+    Some(grant)
 }
 
 pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
@@ -374,9 +420,9 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             .or_else(||super::siege_counter::local_obstruction(brain,rules,obs).map(|(e,_)|e.entity_id))
     }else{None};
     let power_plants=count(brain.census.units.iter().filter(|u|u.slot==Slot::Building&&obs.owns_object(u.entity_id)
-        &&obs.object_type(rules,u.type_id).is_some_and(|t|t.power>0)).count());
+        &&obs.observed_object_cell(u.entity_id).is_some()&&obs.object_type(rules,u.type_id).is_some_and(|t|t.power>0)).count());
     let factory=|kind|brain.census.units.iter().any(|u|u.slot==Slot::Building&&obs.owns_object(u.entity_id)
-        &&obs.object_type(rules,u.type_id).is_some_and(|t|t.factory_type()==Some(kind)&&!t.naval));
+        &&obs.observed_object_cell(u.entity_id).is_some()&&obs.object_type(rules,u.type_id).is_some_and(|t|t.factory_type()==Some(kind)&&!t.naval));
     let raid_target=if scope.forces&&economy_stable&&signals.harvesters>=2&&signals.fighters>=4{
         raid.map(|r|r.1).filter(|&id|!obs.has_parasite(id))
     }else{None};
@@ -391,7 +437,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let facts=Facts{scope,field_only:signals.field_without_builder,opening:brain.director.establishing_income()
         ||(!brain.opening_enemy_developed&&now<1800),emergency,recovery,
         alternate_income:signals.alternate_income,yard:signals.yards>0,yard_maker:signals.yard_makers>0,
-        power_short:obs.power_balance()<0,power_plants,refineries:count(signals.refineries),
+        power_short:(power_plants==0&&signals.yards>0)||super::plan::power_short(rules,obs,&brain.census),power_plants,refineries:count(signals.refineries),
         active_miners:count(signals.harvesters),mining_capacity:brain.census.ore_targets.map(|t|count(t.harvesters)),
         refinery_capacity:brain.census.ore_targets.map(|t|count(t.refineries)),
         mining_stalled:!super::advantage::optional_miner_allowed(brain),
@@ -405,6 +451,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let assets=if scope.forces&&!emergency{assets(brain,rules,obs,visible,&catalog,recovery)}else{Vec::new()};
     let goals=decision::choose(facts,&assets);
     let mut proposals=Vec::new();
+    let mut support_steps=Vec::new();
     let funds=u64::try_from(free.max(0)).unwrap_or(0);
     for need in goals{
         let p=if let Goal::Intercept(id)=need.goal{
@@ -435,11 +482,40 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 else{Vec::new()}}
         };
         if scope.production {
-            if let Some(tech)=support(rules,obs,&p,funds){proposals.push(tech);}
+            if let Some(tech)=support(rules,obs,&p,funds){support_steps.push(tech);}
         }
         proposals.push(p);
     }
-    let mut changes=brain.director.l1.council.reconcile_completed(now,scope,&proposals,funds,&complete);
+    // A prerequisite already demanded as foundation infrastructure is not
+    // a second purchase project. Deduplicate exact steps across objectives
+    // before allocating budget / AP029 exclusive stock.
+    support_steps.sort_by_key(|p|(Reverse(p.need.priority),p.need.goal));
+    for step in support_steps {
+        let Some(product)=step.products.first().map(|c|c.key)else{continue;};
+        if obs.in_production(rules,product.type_id)||obs.own_entities().any(|e|
+            e.type_id==product.type_id&&e.health>0&&obs.object_type(rules,e.type_id)
+                .is_some_and(|ty|ty.category==product.category)){continue;}
+        if proposals.iter().any(|p|p.need.goal!=step.need.goal&&p.stock_hint<p.need.threshold
+            &&p.products.iter().any(|c|c.key==product&&c.readiness==Readiness::Ready)){
+            continue;
+        }
+        proposals.push(step);
+    }
+    // Normal current producer or explicit alternate approved by L1. A
+    // native-ready product on the wrong island is not a ready delivery.
+    let mut producer_rows=BTreeMap::new();
+    for proposal in &mut proposals{
+        for product in &mut proposal.products{
+            if product.readiness!=Readiness::Ready{continue;}
+            if let Some(actor)=super::supply::strategic_producer(brain,rules,obs,proposal.need,product.key,visible){
+                producer_rows.insert((proposal.need.goal,product.key),actor);
+            }else{
+                product.readiness=Readiness::Unavailable;
+            }
+        }
+    }
+    let usage=brain.procurement.authorization_usage();
+    let mut changes=brain.director.l1.council.reconcile_with_usage(now,scope,&proposals,funds,&complete,&usage);
     let mut requests=std::mem::take(&mut brain.director.l1.reviews);
     let mut priorities:Vec<_>=proposals.iter().collect();
     priorities.sort_by_key(|p|(Reverse(p.need.priority),p.need.goal));
@@ -449,9 +525,15 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         // other currently needed tranches within the authorization envelope;
         // actual cash/debt remains owned by native L2 and its shared Budget.
         let other=brain.director.l1.council.records().filter(|r|r.need.goal!=p.need.goal
-            &&r.stock_hint<r.need.threshold).filter_map(|r|r.allowance)
-            .fold(0u64,|sum,a|sum.saturating_add(a.total_cost));
-        match brain.director.l1.council.authorize_review(now,scope,p,request,funds.saturating_sub(other)){
+            &&r.stock_hint<r.need.threshold)
+            .fold(0u64,|sum,r|sum.saturating_add(decision::remaining_ceiling(r,&usage)));
+        let renewed=if request.reason==decision::ReviewReason::Deadline
+            &&(request.unallocated>0||request.pending>0||p.need.max_new==0){
+            brain.director.l1.council.renew_duty(now,scope,p,request)
+        }else{
+            brain.director.l1.council.authorize_review(now,scope,p,request,funds.saturating_sub(other))
+        };
+        match renewed{
             Ok(change)=>changes.push(change),
             Err(reason)=>log::info!("auto play: ap031_l1_review tick={now} goal={:?} request={:?} rejected={reason:?}",p.need.goal,request.reason),
         }
@@ -459,8 +541,26 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     for (goal,request) in requests {
         log::info!("auto play: ap031_l1_review tick={now} goal={goal:?} request={:?} rejected=no_live_objective",request.reason);
     }
+    // Approval is tied to the resulting exact revision and allowed product.
+    // A changed/cleared route is not itself a new purchase authorization.
+    let mut approvals=BTreeMap::new();
+    for r in brain.director.l1.council.records(){
+        let Some(id)=r.decision else{continue;};
+        for p in &r.substitutes{
+            if let Some(&actor)=producer_rows.get(&(r.need.goal,p.product)){
+                approvals.insert((id,p.product),actor);
+            }
+        }
+    }
+    for (&(id,p),&producer) in &approvals{
+        if brain.director.l1.producers.get(&(id,p))!=Some(&producer){
+            log::info!("auto play: ap032_l1_producer tick={now} decision={}:{} product={:?} producer={producer}",id.id.0,id.revision,p);
+        }
+    }
+    brain.director.l1.producers=approvals;
+    brain.director.l1.maintenance=maintenance_grant(brain,rules,obs,scope,emergency,economy_stable,free);
     for change in changes {
-        let record=brain.director.l1.council.records().find(|r|r.need.goal==change.goal);
+        let record=brain.director.l1.council.records().find(|r|r.need.goal==change.goal&&r.decision==change.current);
         let detail=record.map(|r|serde_json::json!({
             "need":format!("{:?}",r.need.key),"threshold":r.need.threshold,"purpose":format!("{:?}",r.need.purpose),
             "priority":r.need.priority,"deadline":r.deadline,"stock_hint":r.stock_hint,
@@ -478,7 +578,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }
     if now%600<REVIEW_TICKS {
         let council=brain.director.l1.council();
-        log::info!("auto play: ap031_l1_epoch tick={now} scope={scope:?} objective={objective:?} free={funds} goals={} assets={} breach={breach:?} stalled={} proposal_only=true",
+        log::info!("auto play: ap031_l1_epoch tick={now} scope={scope:?} objective={objective:?} free={funds} goals={} assets={} breach={breach:?} stalled={} procurement_authority=true",
             council.records().count(),assets.len(),facts.mining_stalled);
     }
 }

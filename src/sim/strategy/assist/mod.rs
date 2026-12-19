@@ -370,6 +370,8 @@ pub(super) mod safety;
 pub(super) mod strategy;
 mod strategic_board;
 mod mandates;
+mod procurement;
+mod supply;
 pub(super) mod tactics;
 pub(super) mod tasks;
 mod task_receipt;
@@ -457,6 +459,7 @@ pub struct AssistBrain {
     pub(super) safety: safety::Director,
     factory_delivery: factory_handoff::Director,
     pub(super) regional_production:regional_production::Director,
+    procurement:procurement::State,
     /// The army's teams: what each unit is for, and what it is held to. The
     /// layer between "push there" and "walk here" — rebuilt from the ledger on
     /// its own term, so a dead unit simply is not in the next count.
@@ -913,6 +916,7 @@ impl AssistBrain {
             safety: safety::Director::default(),
             factory_delivery: factory_handoff::Director::default(),
             regional_production:regional_production::Director::default(),
+            procurement:procurement::State::default(),
             squads: squads::Squads::new(),
             director: strategy::Director::default(),
             mobilization: mobilization::Mobilization::default(),
@@ -1253,6 +1257,7 @@ impl AssistBrain {
     }
 
     fn release_actor_to_player(&mut self, actor: u64) {
+        self.procurement.release_actor(self.last_tick,actor);
         self.garrison_managed.retain(|id,(building,_,_)|*id!=actor&&*building!=actor);
         self.continuity.release(actor);
         self.operations.release_actor(actor);
@@ -1366,7 +1371,6 @@ impl Brain for AssistBrain {
             self.continuity.retain(|id|census.unit(id).is_some_and(|u|u.controllable()));
         }
         safety::observe_controllers(self,rules,obs);
-        composition::observe_engineer_purchase(self,rules,obs);
         orders::observe_capture_receipts(self,rules,obs);
         safety::observe_specialist_routes(self,rules,obs);
         safety::refresh_air_batteries(self,rules,obs);
@@ -1424,7 +1428,6 @@ impl Brain for AssistBrain {
         let asset_review=advanced::observe_asset_defence(self,rules,obs,&sightings);
         readiness::refresh(self,rules,obs);
         super_ops::prepare_muster(self,rules,obs);
-        regional_production::observe_deliveries(self,rules,obs);
         // What each unit is *for*, before anything decides what it does: the
         // membership is rebuilt on its own term, not every frame.
         let opponents: BTreeSet<_> = sightings.iter()
@@ -1526,8 +1529,10 @@ impl Brain for AssistBrain {
         if !obs.forces_enabled() {advance::ordinary::observe(self,rules,obs);}
         // What the wallet can still spend, and what the house earns: the two
         // numbers every step below is gated on, so they are read once.
-        let mut budget = plan::budget(rules, obs, &self.census, self.income.per_minute());
-        let initial_free = budget.free;
+        let budget = plan::budget(rules, obs, &self.census, self.income.per_minute())
+            .without_reserve(obs.credits());
+        // Native queue and repair debts remain in committed; old implicit
+        // vehicle/yard saving floors are no longer allowed to own the wallet.
         if commitment_enabled() && obs.tick()%600==0 {
             let cash_assets=obs.own_entities().filter(|e|obs.object_type(rules,e.type_id)
                 .is_some_and(|ty|ty.produce_cash_amount>0)).count();
@@ -1537,17 +1542,8 @@ impl Brain for AssistBrain {
                 obs.tick(),obs.credits(),budget.free,budget.committed,budget.income,
                 cash_assets,self.census.harvesters,self.census.refineries,self.census.lines);
         }
-        if self.director.emergency_spending(obs) {
-            budget = budget.without_reserve(obs.credits());
-        } else if let Some(price)=composition::basic_miner_floor(self,rules,obs)
-            .or_else(||composition::core_armour_floor(self,rules,obs))
-            .or_else(||self.mobilization.floor()) {
-            // Release a basic purchase floor only at the original wallet
-            // boundary, before any producer spends or reserves money.
-            budget.free=budget.free.max(budget.without_reserve(obs.credits()).free.min(price));
-        }
-        // L1 publishes its durable explicit decisions before L2 coordinates
-        // production. AP032 will bind native queue/admission/effect receipts.
+        // L1 is now the live procurement authority. The L2 ledger owns
+        // actual inventory allocations and correlates exact native effects.
         mandates::observe(self,rules,obs,signals,&sightings,budget.free);
         // One line every forty seconds (600 frames at 15 a second), the same
         // cadence the board and the yard deploy log on: "the AI builds nothing"
@@ -1759,7 +1755,6 @@ impl Brain for AssistBrain {
         // that order has been tuned against winning fixed-seed replays.
         // The fifth key only changes actor eligibility, never these switches.
         performance.stamp(1);
-        let mut remaining=budget;
         if obs.production_enabled() || obs.forces_enabled() {
             naval::observe(self,rules,obs);
         }
@@ -1774,51 +1769,22 @@ impl Brain for AssistBrain {
                 let target=composition::cross_region_target(self,rules,obs);
                 self.operations.reconcile_cross(target,obs.tick());
             }
-            expand::deploy_yard_maker(self, rules, obs, out);
-            build::spend(self, rules, obs, &budget, out);
-            // The yard's new QueueProduction is already a commitment this
-            // frame. Give the independent factory lines the remaining budget.
-            let yard_cost = plan::proposed_cost(rules,obs,out);
-            let line_input=budget.after_commitment(yard_cost);
-            remaining=composition::fill_lines(self,rules,obs,&line_input,out);
-            if opportunity_enabled()&&obs.tick()%300==0 {
-                let infantry=self.census.line(crate::sim::production::ProductionCategory::Infantry);
-                let vehicle=self.census.line(crate::sim::production::ProductionCategory::Vehicle);
-                log::info!("auto play: skylyn_opportunity_budget tick={} cash={} committed={} input_free={} remaining_free={} yards={} bays={} miners={} infantry_busy={} vehicle_busy={} forces={} core_risk={} optional_miner={}",
-                    obs.tick(),obs.credits(),remaining.committed,line_input.free,remaining.free,
-                    self.census.yards,self.census.refineries,self.census.harvesters,
-                    infantry.busy(),vehicle.busy(),obs.forces_enabled(),self.board.core_at_risk(),
-                    advantage::optional_miner_allowed(self));
-            }
-            if obs.tick() % 600 == 0 {
-                if let Some(survey)=self.ore_scan.as_ref() {
-                    log::info!("auto play: v57_income_state tick={} miners={} bays={} target_miners={} target_bays={} ore={} income={} cash={} income_bank={}",
-                        obs.tick(),self.census.harvesters,self.census.refineries,survey.targets.harvesters,
-                        survey.targets.refineries,survey.stock,budget.income.unwrap_or(-1),obs.credits(),
-                        self.income_bank.active(obs.tick()).is_some());
-                }
-                log::info!("auto play: v56_quality_budget tick={} research_bank={} unit_bank={}",
-                    obs.tick(),self.yard_reserve,self.quality_reserve);
-                let proposed=plan::proposed_cost(rules,obs,out);
-                log::info!("auto play: economy_budget tick={} cash={} spent={} committed={} bank={} proposed={} rest={}",
-                    obs.tick(),obs.credits(),obs.spent_credits(),budget.committed,self.yard_reserve,
-                    proposed,false);
-                // Receipt of actual phase budgets, not a second strategy pass.
-                // The after-lines values precede the independent repair pass.
-                log::info!("auto play: ap020_budget_ledger tick={} cash={} committed={} initial_free={} effective_free={} pre_lines_proposed={} line_input_free={} line_input_committed={} remaining_free={} remaining_committed={} after_lines_proposed={} yard_reserve={} quality_reserve={}",
-                    obs.tick(),obs.credits(),budget.committed,initial_free,budget.free,
-                    yard_cost,line_input.free,line_input.committed,remaining.free,remaining.committed,
-                    proposed,self.yard_reserve,self.quality_reserve);
-            }
+            expand::deploy_yard_maker(self,rules,obs,out);
+            build::finish_paid(self,rules,obs,out);
+        }
+        // Existing holding banks are retired from the active wallet path.
+        // A demand-derived saving hold lives only within this L2 review.
+        self.yard_reserve=0;
+        self.quality_reserve=0;
+        let remaining=procurement::run(self,rules,obs,&sightings,budget,out);
+        if obs.tick()%600==0 {
+            log::info!("auto play: ap032_budget_ledger tick={} cash={} debt={} input_free={} output_free={} output_committed={} proposed={}",
+                obs.tick(),obs.credits(),budget.committed,budget.free,remaining.free,remaining.committed,
+                plan::proposed_cost(rules,obs,out));
         }
         performance.stamp(2);
         if obs.forces_enabled() {
             orders::managed(self, rules, obs, obs.tick(), out);
-        }
-        if obs.production_enabled() && !obs.has_pending_production_commands() {
-            // The returned producer budget already accounts for its debt
-            // and holds. Do not re-open the original wallet for repairs.
-            orders::repairs(self, rules, obs, &remaining, out);
         }
         if obs.forces_enabled() {
             dodge::evacuate_superweapons(self,rules,obs,out);
@@ -2004,9 +1970,9 @@ impl Brain for AssistBrain {
             }
             _=>true
         });
-        // Output routing is a native primary selection for a newly queued
-        // mobile product. Never change a line that already owns a product.
-        regional_production::route_queues(self,rules,obs,out);
+        // L2 only switches an idle line after a specific L1 producer
+        // authorization, then waits for observed selection before purchase.
+        // The old optional after-queue routing owner is not invoked.
         // Last assistant-only gate, including direct asks and attachments.
         factory_handoff::filter(self, obs.tick(), out);
         fortifications::filter(self,obs,out);
@@ -2151,7 +2117,8 @@ impl Brain for AssistBrain {
             self.squads.report_selection(obs.tick());
             advance::ordinary::report_distance(self,obs.tick());
         }
-        // L2 receipt accounting happens in orders_admitted, below.
+        procurement::filter_output(self,obs,out);
+        // L2 receipt accounting happens in callbacks, below.
         if let Some(nanos)=performance.finish(){
             self.performance.record(obs,nanos,self.census.units.len(),self.census.enemies.len(),
                 out.orders.len(),out.intents.len());
@@ -2173,17 +2140,7 @@ impl Brain for AssistBrain {
         // refusal/rollback conversion. Other consumers keep their old behavior
         // until their own persistent operation contracts are migrated.
         for receipt in receipts {
-            if let Intent::QueueProduction { type_id } = &receipt.intent {
-                regional_production::settle_admission(self, *type_id, receipt.tick, receipt.status);
-                // Cooldown used to be silent. Only roll back the matching
-                // unsubmitted engineer proposal, not a native purchase.
-                if matches!(receipt.status, AdmissionStatus::Deferred(
-                    crate::sim::control::intent::AdmissionDelay::Cooldown))
-                    && self.engineers.refuse_proposal(*type_id, receipt.tick)
-                {
-                    self.tracked.settle_capture_proposal(false);
-                }
-            }
+            self.procurement.intent_receipt(receipt);
             if let Intent::PlaceBuilding { type_id, cell } = &receipt.intent
                 && let Some(job) = self.site_jobs.get_mut(type_id)
             {
@@ -2192,7 +2149,8 @@ impl Brain for AssistBrain {
         }
         dispatch_legacy_intent_receipts(
             self,
-            receipts.iter().filter(|receipt| !matches!(receipt.intent, Intent::PlaceBuilding { .. })),
+            receipts.iter().filter(|receipt| !matches!(receipt.intent,
+                Intent::PlaceBuilding { .. } | Intent::QueueProduction { .. })) ,
         );
     }
 
@@ -2236,19 +2194,12 @@ impl Brain for AssistBrain {
 
     fn intents_refused(&mut self, refused: &[crate::sim::control::intent::Intent]) {
         for intent in refused {
-            if let crate::sim::control::intent::Intent::QueueProduction{type_id}=intent{
-                if self.engineers.refuse_proposal(*type_id,self.last_tick){
-                    self.tracked.settle_capture_proposal(false);
-                    log::info!("auto play: stable_u19_engineer_refused tick={} type={type_id}",self.last_tick);
-                }
-                regional_production::discard_proposal(self,*type_id,self.last_tick);
+            if matches!(intent,crate::sim::control::intent::Intent::QueueProduction{..}){
+                self.procurement.intent_receipt(&IntentReceipt{tick:self.last_tick,intent:intent.clone(),
+                    status:AdmissionStatus::Refused(AdmissionRefusal::ControlGate)});
+                continue;
             }
             match intent {
-                crate::sim::control::intent::Intent::QueueProduction { type_id }
-                    if self.wall_build.as_ref().is_some_and(|wall| wall.type_id == *type_id) =>
-                {
-                    self.wall_build = None;
-                }
                 crate::sim::control::intent::Intent::PlaceBuilding { type_id, cell } => {
                     if let Some(job) = self.site_jobs.get_mut(type_id) {
                         // Compatibility for direct users of the historical callback.
@@ -2285,13 +2236,11 @@ impl Brain for AssistBrain {
     fn native_admissions(&mut self, receipts: &[crate::sim::command_feedback::Admission]) {
         use crate::sim::command::Command;
         for receipt in receipts {
-            self.operations.admitted(receipt);
-            self.projects.admitted(receipt);
+            self.procurement.admitted(receipt);
             let attempt = receipt.attempt;
             match receipt.command {
                 Command::DeployMcv { entity_id } => self.tracked.tasks.bind_yard_attempt(entity_id, attempt),
                 Command::UndeployBuilding { entity_id } => asset_recovery::bind_pack_attempt(self, entity_id, attempt),
-                Command::QueueProduction { type_id } => regional_production::bind_attempt(self, type_id, attempt),
                 Command::PlaceReadyBuilding { type_id, rx, ry } => {
                     if let Some(job) = self.site_jobs.get_mut(&type_id) { job.bind_attempt((rx,ry), attempt); }
                 }
@@ -2303,10 +2252,10 @@ impl Brain for AssistBrain {
     fn native_executions(&mut self, receipts: &[crate::sim::command_feedback::Execution]) {
         use crate::sim::command::Command;
         for receipt in receipts {
-            self.operations.executed(receipt);
-            self.projects.executed(receipt);
+            if let Some(actor)=self.procurement.executed(receipt){
+                self.repairing.remove(&actor);
+            }
             match receipt.command {
-                Command::QueueProduction { .. } => regional_production::native_execution(self, receipt),
                 Command::PlaceReadyBuilding { type_id, .. } => {
                     if let Some(job) = self.site_jobs.get_mut(&type_id) { job.native_execution(receipt); }
                 }
@@ -2330,6 +2279,7 @@ impl Brain for AssistBrain {
     }
 
     fn work_scope_changed(&mut self, production: bool, forces: bool, _abilities: bool) {
+        self.procurement.scope_changed(self.last_tick);
         if !forces{self.continuity.clear();}
         self.operations.scope_changed(self.last_tick,production,forces);
         if advantage_enabled() && !forces {

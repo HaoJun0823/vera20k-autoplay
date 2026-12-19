@@ -252,6 +252,10 @@ impl<K: Copy + Ord> DemandBook<K> {
     }
 
     pub fn history(&self) -> &History<Event<K>> { &self.history }
+    pub fn stock_leases(&self) -> impl Iterator<Item = StockLease> + '_ { self.stock.values().copied() }
+    pub fn approved_usage(&self, demand: DemandRef) -> (u32,u64) {
+        self.approved.get(&demand).copied().unwrap_or_default()
+    }
     pub fn stock_lease(&self, actor: ActorId) -> Option<StockLease> { self.stock.get(&actor).copied() }
     pub fn stock_owner(&self, actor: ActorId) -> Option<DemandRef> { self.stock_lease(actor).map(|l| l.demand) }
     pub fn purchase(&self, id: PurchaseId) -> Option<Purchase<K>> { self.purchases.get(&id).copied() }

@@ -8,6 +8,7 @@ pub mod autonomy;
 pub mod budget;
 pub mod demand;
 pub mod decision;
+pub mod procurement;
 pub mod evidence;
 pub mod knowledge;
 pub mod history;

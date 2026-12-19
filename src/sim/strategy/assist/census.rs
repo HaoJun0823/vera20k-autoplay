@@ -1010,21 +1010,25 @@ impl Census {
 
             self.counts[slot.index()] += 1;
             *self.by_type.entry(entity.type_id).or_insert(0) += 1;
-            if traits.harvester {
+            // The native house list also includes limbo factory products.
+            // Keep their diagnostic rows/by-type counts, but never make
+            // (0,0) an invented base anchor, bay or working harvester.
+            let present=entity.health>0&&obs.observed_object_cell(entity.entity_id).is_some();
+            if present&&traits.harvester {
                 self.harvesters += 1;
             }
-            if traits.refinery {
+            if present&&traits.refinery {
                 self.refineries += 1;
                 self.refinery_cells.push(entity.cell);
             }
-            if traits.yard {
+            if present&&traits.yard {
                 self.yards += 1;
                 self.yard_cells.push(entity.cell);
             }
-            if traits.yard_maker {
+            if present&&traits.yard_maker {
                 self.yard_makers += 1;
             }
-            if ty.category == ObjectCategory::Building {
+            if present&&ty.category == ObjectCategory::Building {
                 self.home_cells.push(entity.cell);
                 if strike {self.own_strike_sites+=1;}
                 self.base_cell.get_or_insert(entity.cell);
@@ -1127,7 +1131,8 @@ impl Census {
         // can take the anchor away from it. A house that has lost that yard
         // anchors on the next one, which is the first of what is left.
         if let Some(cell) = self.units.iter().find(|u|
-            u.traits.yard && obs.object_type(rules,u.type_id).is_some_and(|ty|
+            u.traits.yard && obs.observed_object_cell(u.entity_id).is_some()
+                && obs.object_type(rules,u.type_id).is_some_and(|ty|
                 !super::build::foreign_yard(rules,obs,ty))).map(|u|u.cell)
             .or_else(||self.yard_cells.first().copied())
         {

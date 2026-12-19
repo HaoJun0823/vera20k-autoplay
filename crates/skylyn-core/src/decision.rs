@@ -12,7 +12,7 @@ pub enum Capability {
     Screen,AntiAir,Scout,Engineer,LineCombat,Siege,Raider,Naval,Technology,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
-pub enum Area { Home,Delivery,Target(ActorId),Field,Support{target:ActorId,step:u64} }
+pub enum Area { Home,Delivery,Target(ActorId),Field,Support{target:ActorId,step:u64},Infrastructure{capability:Capability,step:u64} }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub struct NeedKey { pub capability:Capability,pub area:Area }
 
@@ -22,6 +22,7 @@ pub enum Goal {
     Foundation(Capability),Defense,AirDefense,Reserve,Survey,
     Capture(ActorId),Contest(ActorId),SurveyAsset(ActorId),Intercept(ActorId),Raid(ActorId),Breach(ActorId),Attack(ActorId),
     Muster,Rebuild,Expansion,Technology{target:ActorId,step:u64},
+    Infrastructure{capability:Capability,step:u64},
 }
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
 pub struct Scope { pub production:bool,pub forces:bool,pub abilities:bool }
@@ -269,6 +270,15 @@ pub fn technology_step(parent:Need,step:u64)->Option<Need>{
         Purpose::ImmediateTask,1,1,parent.priority.saturating_add(1),parent.window,true))
 }
 
+/// An explicit L1 support step for a blocked critical foundation. It
+/// is a distinct requirement, not authority for L2 to recursively buy tech.
+pub fn infrastructure_step(parent:Need,step:u64)->Option<Need>{
+    let Goal::Foundation(capability)=parent.goal else{return None;};
+    Some(need(Goal::Infrastructure{capability,step},Capability::Technology,
+        Area::Infrastructure{capability,step},Purpose::Economy,1,1,
+        parent.priority.saturating_add(1),None,false))
+}
+
 /// Exact authorized substitute and its per-product price ceiling.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Substitute<K> { pub product:K,pub max_price:u64 }
@@ -318,6 +328,10 @@ impl<K:Copy+Ord> Council<K> {
         let decision=self.records.get(&goal)?.decision?;
         let d=DemandRef{decision,slot:0};
         self.mandates.requirement(now,d).map(|_|d)
+    }
+    /// Last exact L1 identity for a live or expired-but-still-selected goal.
+    pub fn review_reference(&self,goal:Goal)->Option<DecisionRef>{
+        self.records.get(&goal)?.decision.or_else(||self.expired.get(&goal).copied())
     }
     /// Can this exact L2 escalation be considered? This is not approval.
     pub fn review_identity(&self,goal:Goal,expected:DecisionRef)->bool{
@@ -375,7 +389,13 @@ impl<K:Copy+Ord> Council<K> {
         self.reconcile_completed(now,scope,proposals,funds,&[])
     }
     pub fn reconcile_completed(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
-        mut funds:u64,completed:&[Goal])->Vec<Change>{
+        funds:u64,completed:&[Goal])->Vec<Change>{
+        self.reconcile_with_usage(now,scope,proposals,funds,completed,&BTreeMap::new())
+    }
+    /// Actual approvals already consumed by L2 do not hold back the same
+    /// money a second time: native debt is already in the host wallet quote.
+    pub fn reconcile_with_usage(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
+        mut funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>)->Vec<Change>{
         let previous_scope=self.scope;self.scope=scope;
         let scope_changed=previous_scope!=scope;
         let mut changes=Vec::new();
@@ -429,13 +449,37 @@ impl<K:Copy+Ord> Council<K> {
             // Only count still-needed live ceilings against this epoch's
             // proposal envelope; AP032 reconciles real liabilities separately.
             if p.stock_hint<p.need.threshold {
-                if let Some(a)=self.records.get(&g).and_then(|r|r.allowance){
-                    funds=funds.saturating_sub(a.total_cost);
+                if let Some(r)=self.records.get(&g){
+                    funds=funds.saturating_sub(remaining_ceiling(r,usage));
                 }
             }
         }
         changes
     }
+    /// An expired use-duty still desired by L1 may be renewed for known
+    /// stock or outstanding delivery without a new purchase tranche. A
+    /// separate later review is needed for an uncovered acquisition gap.
+    pub fn renew_duty(&mut self,now:Tick,scope:Scope,p:&Proposal<K>,request:Review)
+        ->Result<Change,Error>{
+        if scope!=self.scope||!p.need.permitted(scope)||request.reason!=ReviewReason::Deadline{
+            return Err(Error::Unauthorized);
+        }
+        let old=self.records.get(&p.need.goal).ok_or(Error::StaleDecision)?;
+        if !self.review_identity(p.need.goal,request.expected){return Err(Error::StaleDecision);}
+        if old.need.key!=p.need.key||old.need.threshold!=p.need.threshold{
+            return Err(Error::InvalidRequirement);
+        }
+        if old.deadline.is_none_or(|d|now<d)
+            ||(request.unallocated==0&&request.pending==0&&p.need.max_new!=0){
+            return Err(Error::Unauthorized);
+        }
+        let active=old.decision;
+        let mut change=self.publish(now,p,active,DecisionCause::ChangedEvidence,None,Vec::new())?;
+        if let Some(r)=self.records.get_mut(&p.need.goal){r.granted=true;}
+        change.previous=Some(request.expected);
+        Ok(change)
+    }
+
     /// Explicit conditional escalation. L1 must call this after considering
     /// the changed facts and trade-off; L2's request alone cannot renew it.
     /// Reject stale revision, known free stock, or gap covered by in-flight
@@ -469,6 +513,14 @@ impl<K:Copy+Ord> Council<K> {
         let mut change=self.publish(now,p,active,DecisionCause::ResourceConflict,allowance,subs)?;
         change.previous=Some(request.expected);Ok(change)
     }
+}
+
+/// Remaining authorization reservation, not real native debt. Use only
+/// immutable actual approval counts/costs supplied by the L2 ledger.
+pub fn remaining_ceiling<K>(r:&Record<K>,usage:&BTreeMap<DecisionRef,(u32,u64)>)->u64{
+    let Some(a)=r.allowance else{return 0;};
+    let (n,c)=r.decision.and_then(|d|usage.get(&d).copied()).unwrap_or_default();
+    if n>=a.quantity{0}else{a.total_cost.saturating_sub(c)}
 }
 
 #[cfg(test)]

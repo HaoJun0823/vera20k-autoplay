@@ -402,13 +402,22 @@ fn raid_purchase_inner<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation
 /// approximation. L2 will later reserve the actual eligible member.
 pub(super) fn raid_stock_for(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,target:u64)->usize{
     let Some(cell)=obs.observed_object_cell(target)else{return 0;};
-    if !obs.intelligence_contact(rules,target){return 0;}
-    let Some(victim)=obs.entity_type(rules,target)else{return 0;};
     brain.census.units.iter().filter(|u|u.controllable()&&!u.in_service()&&u.health_permille>=600
+        &&cell_distance(u.cell,cell)<=24).take(64)
+        .filter(|u|raid_actor_eligible(brain,rules,obs,u,target)).count()
+}
+
+/// Exact per-actor witness shared by L1 inventory and L2 allocation.
+pub(super) fn raid_actor_eligible(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    u:&Unit,target:u64)->bool{
+    let Some(cell)=obs.observed_object_cell(target)else{return false;};
+    if !obs.intelligence_contact(rules,target){return false;}
+    let Some(victim)=obs.entity_type(rules,target)else{return false;};
+    u.controllable()&&!u.in_service()&&u.health_permille>=600
         &&brain.tracked.tasks.get(u.entity_id).is_none_or(|job|
             job.kind==JobKind::EconomicRaid&&job.target==Some(target))
-        &&cell_distance(u.cell,cell)<=24).take(64).filter(|u|
-            obs.entity_type(rules,u.entity_id).is_some_and(|ty|
-                pressure_gate(brain,rules,obs,u,ty,victim,cell)
-                    &&eligible_target(rules,obs,u,ty,target,victim,cell))).count()
+        &&cell_distance(u.cell,cell)<=24
+        &&obs.entity_type(rules,u.entity_id).is_some_and(|ty|
+            pressure_gate(brain,rules,obs,u,ty,victim,cell)
+                &&eligible_target(rules,obs,u,ty,target,victim,cell))
 }

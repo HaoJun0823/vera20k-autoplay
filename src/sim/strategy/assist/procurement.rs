@@ -1,0 +1,701 @@
+//! AP032 live L2: one inventory ledger, one approval wallet, exact native
+//! receipts. L1 owns mandates and exceptional routing, L3 still owns native
+//! tasks until AP033. The engine owns queues, payment, delivery and commands.
+use std::{cmp::Reverse,collections::{BTreeMap,BTreeSet}};
+use crate::rules::{object_type::ObjectCategory,ruleset::RuleSet};
+use crate::sim::{command::Command,command_feedback::{Admission,Execution,ExecutionStatus},
+    control::{brain::Outbox,intent::{AdmissionStatus,Intent,IntentReceipt},knowledge_query::Provider,
+        observation::{EnemyEntity,Observation}},intern::InternedId,
+    production::{CanBuild,ProductionCategory,category_for_object}};
+use vera20k_skylyn_core::{budget::Budget,contracts::{DecisionRef,DemandRef,PurchaseId},
+    decision::{self,Goal,NeedKey,Record,Readiness,Review,ReviewReason},
+    demand::{self,Attempt,StockRelease},procurement::{Broker,Delivery,Effect,Quote}};
+use super::{AssistBrain,build,mandates::MaintenanceGrant,supply};
+
+const PERIOD:u64=30;
+const REVIEW_DELAY:u64=180;
+const ADMISSION_TIMEOUT:u64=900;
+const PRIMARY_TERM:u64=300;
+const EXIT_GRACE:u64=90;
+const MAX_STOCK_SCAN:usize=4096;
+const LINES:[ProductionCategory;6]=[ProductionCategory::Building,ProductionCategory::Defense,
+    ProductionCategory::Infantry,ProductionCategory::Vehicle,ProductionCategory::Aircraft,ProductionCategory::Ship];
+
+type Ledger=Broker<NeedKey,Provider,ProductionCategory>;
+#[derive(Debug,Clone,Copy)]
+struct Switch {
+    demand:DemandRef,product:Provider,producer:u64,at:u64,
+}
+#[derive(Debug,Clone,Copy)]
+struct Arrival{key:NeedKey,product:Provider,at:u64}
+#[derive(Debug,Default)]
+pub(super) struct State{
+    ledger:Ledger,
+    owner:Option<InternedId>,
+    last:Option<u64>,
+    decisions:Vec<DemandRef>,
+    dirty:bool,
+    review_after:BTreeMap<Goal,(DecisionRef,u64)>,
+    primary_pending:BTreeMap<ProductionCategory,Switch>,
+    primary_next:BTreeMap<ProductionCategory,u64>,
+    arrivals:BTreeMap<u64,Arrival>,
+    repair_used:Option<u64>,
+    repair_proposal:Option<(u64,u64)>, // frame, exact actor
+    repair_attempt:Option<(Attempt,u64)>,
+    history_cursor:u64,
+    warned_mod:bool,
+}
+
+impl State{
+    pub(super) fn authorization_usage(&self)->BTreeMap<DecisionRef,(u32,u64)>{
+        self.decisions.iter().map(|d|(d.decision,self.ledger.book().approved_usage(*d))).collect()
+    }
+    /// AP033 consumes this immutable allocation view; lease is never a
+    /// permission to send an autonomous native order by itself.
+    pub(super) fn stock_owner(&self,actor:u64)->Option<DemandRef>{self.ledger.book().stock_owner(actor)}
+    pub(super) fn release_actor(&mut self,now:u64,actor:u64){
+        if let Some(lease)=self.ledger.book().stock_lease(actor){
+            self.ledger.release_stock(now,lease,StockRelease::ScopeReleased);
+            self.dirty=true;
+        }
+    }
+    pub(super) fn scope_changed(&mut self,now:u64){
+        let leases:Vec<_>=self.ledger.book().stock_leases().collect();
+        for lease in leases{self.ledger.release_stock(now,lease,StockRelease::ScopeReleased);}
+        self.primary_pending.clear();self.primary_next.clear();self.dirty=true;
+        // Keep a submitted maintenance token for exact late feedback.
+        // Accepted native production is not a cancellable L2 reservation.
+    }
+    fn proposal_for(&self,now:u64,type_id:InternedId)->Option<PurchaseId>{
+        let mut matching=self.ledger.tickets().filter(|t|t.proposed_at==now
+            &&t.quote.product.type_id==type_id&&t.attempt.is_none());
+        let id=matching.next()?.id;
+        matching.next().is_none().then_some(id)
+    }
+    pub(super) fn intent_receipt(&mut self,r:&IntentReceipt){
+        let Intent::QueueProduction{type_id}=r.intent else{return;};
+        if r.status!=AdmissionStatus::Queued{
+            if let Some(id)=self.proposal_for(r.tick,type_id){
+                let _=self.ledger.refuse_proposal(r.tick,id);
+                self.dirty=true;
+                log::info!("auto play: ap032_queue_refused tick={} purchase={} status={:?}",r.tick,id.0,r.status);
+            }
+        }
+        // Queued is only a board receipt. Wait for exact native attempt.
+    }
+    pub(super) fn admitted(&mut self,r:&Admission){
+        if self.owner!=Some(r.attempt.owner){return;}
+        let a=Attempt{id:r.attempt.id.0,issued_at:r.attempt.issued_at};
+        if let Command::ToggleRepair{entity_id}=r.command{
+            if self.repair_proposal==Some((a.issued_at,entity_id)){
+                self.repair_attempt=Some((a,entity_id));
+                log::info!("auto play: ap032_maintenance_admitted tick={} actor={entity_id} attempt={}",a.issued_at,a.id);
+            }
+            return;
+        }
+        let Command::QueueProduction{type_id}=r.command else{return;};
+        let Some(id)=self.proposal_for(r.attempt.issued_at,type_id)else{return;};
+        if let Err(err)=self.ledger.admit(r.attempt.issued_at,id,a){
+            log::warn!("auto play: ap032_admission_mismatch purchase={} attempt={} error={err:?}",id.0,a.id);
+        }else{
+            log::info!("auto play: ap032_purchase_admitted tick={} purchase={} attempt={}",a.issued_at,id.0,a.id);
+        }
+        self.dirty=true;
+    }
+    pub(super) fn executed(&mut self,r:&Execution)->Option<u64>{
+        if self.owner!=Some(r.attempt.owner){return None;}
+        let a=Attempt{id:r.attempt.id.0,issued_at:r.attempt.issued_at};
+        if let Command::ToggleRepair{entity_id}=r.command{
+            if self.repair_attempt!=Some((a,entity_id)){return None;}
+            self.repair_attempt=None;self.repair_proposal=None;
+            log::info!("auto play: ap032_maintenance_execution tick={} actor={entity_id} status={:?}",r.tick,r.status);
+            return (r.status==ExecutionStatus::Refused).then_some(entity_id);
+        }
+        let Command::QueueProduction{type_id}=r.command else{return None;};
+        let id=self.ledger.attempt_ticket(a)?;
+        if !self.ledger.ticket(id).is_some_and(|t|t.quote.product.type_id==type_id){return None;}
+        let effect=if r.status==ExecutionStatus::Applied{Effect::Applied(r.product)}else{Effect::Refused};
+        match self.ledger.execute(r.tick,a,effect){
+            Ok(_)=>log::info!("auto play: ap032_purchase_execution tick={} purchase={} attempt={} effect={effect:?}",r.tick,id.0,a.id),
+            Err(err)=>log::warn!("auto play: ap032_execution_mismatch tick={} purchase={} error={err:?}",r.tick,id.0),
+        }
+        self.dirty=true;
+        None
+    }
+    fn observe(&mut self,rules:&RuleSet,obs:&Observation<'_>){
+        let now=obs.tick();
+        if self.owner.is_some_and(|old|old!=obs.house()){
+            log::warn!("auto play: ap032 organization seat changed; dropping old attribution");
+            *self=Self::default();
+        }
+        self.owner=Some(obs.house());
+        self.arrivals.retain(|actor,a|obs.owns_object(*actor)&&!obs.owned_by_hand(*actor)
+            &&obs.observed_object_cell(*actor).is_some()
+            &&(now.saturating_sub(a.at)<EXIT_GRACE||obs.own_factory_handoff(rules,*actor).is_some()));
+        let before=self.ledger.tickets().count();
+        self.ledger.expire_receipts(now,PERIOD,ADMISSION_TIMEOUT);
+        if self.ledger.tickets().count()!=before{self.dirty=true;}
+        let tickets:Vec<_>=self.ledger.tickets().collect();
+        for t in tickets{
+            let Some(actor)=t.product_actor else{continue;};
+            let still_held=LINES.iter().any(|&line|obs.factory_line(line)
+                .is_some_and(|f|f.product_entity==Some(actor)&&f.product==Some(t.quote.product.type_id)));
+            let delivery=if still_held&&obs.owns_object(actor){Delivery::Held}
+                else if obs.owns_object(actor)&&obs.observed_object_cell(actor).is_some()
+                    &&obs.entity_type(rules,actor).is_some_and(|ty|
+                        ty.category==t.quote.product.category
+                        &&obs.own_entities().any(|e|e.entity_id==actor&&e.type_id==t.quote.product.type_id)){
+                    Delivery::Present
+                }else{Delivery::Unknown};
+            let prior=self.ledger.book().purchase(t.id);
+            match self.ledger.observe_delivery(now,t.id,actor,delivery){
+                Ok(true)=>{
+                    if delivery==Delivery::Present&&t.quote.product.category!=ObjectCategory::Building
+                        &&let Some(p)=prior{
+                        self.arrivals.insert(actor,Arrival{key:p.key,product:t.quote.product,at:now});
+                    }
+                    self.dirty=true;
+                    log::info!("auto play: ap032_purchase_terminal tick={now} purchase={} actor={actor} effect={delivery:?}",t.id.0);
+                }
+                Ok(false)=>{},
+                Err(err)=>log::warn!("auto play: ap032_delivery_mismatch tick={now} purchase={} error={err:?}",t.id.0),
+            }
+        }
+        let mut primary_updated=false;
+        self.primary_pending.retain(|line,s|{
+            let selected=supply::exact_type(rules,obs,s.product)
+                .and_then(|ty|obs.current_producer(rules,ty))==Some(s.producer);
+            if selected||now.saturating_sub(s.at)>=120||!obs.production_enabled()
+                ||!supply::idle_line(obs,*line)||!obs.owns_object(s.producer){
+                log::info!("auto play: ap032_primary_result tick={now} decision={}:{} producer={} selected={selected}",
+                    s.demand.decision.id.0,s.demand.decision.revision,s.producer);
+                primary_updated=true;false
+            }else{true}
+        });
+        self.dirty|=primary_updated;
+        self.primary_next.retain(|_,until|now<*until);
+    }
+
+    fn trace(&mut self,now:u64){
+        let history=self.ledger.book().history();
+        if self.history_cursor==history.sequence(){return;}
+        if self.history_cursor<history.discarded(){
+            log::warn!("auto play: ap032_ledger_gap tick={now} after={} discarded={}",self.history_cursor,history.discarded());
+        }
+        for row in history.entries().filter(|e|e.sequence>self.history_cursor){
+            // Bounded structured lineage, independent of L3 task traces.
+            let detail=match row.event{
+                demand::Event::StockReserved(l)=>serde_json::json!({
+                    "kind":"stock_reserved","actor":l.actor,"lease":l.id,
+                    "demand":[l.demand.decision.id.0,u64::from(l.demand.decision.revision),u64::from(l.demand.slot)]}),
+                demand::Event::StockReleased{lease:l,reason}=>serde_json::json!({
+                    "kind":"stock_released","actor":l.actor,"lease":l.id,"reason":format!("{reason:?}"),
+                    "demand":[l.demand.decision.id.0,u64::from(l.demand.decision.revision),u64::from(l.demand.slot)]}),
+                demand::Event::Proposed(p)=>purchase_event("proposed",p,None),
+                demand::Event::Admitted(p)=>purchase_event("admitted",p,None),
+                demand::Event::Executing(p)=>purchase_event("executing",p,None),
+                demand::Event::Transferred{purchase:p,from}=>purchase_event("transferred",p,
+                    Some(serde_json::json!({"from":[from.decision.id.0,u64::from(from.decision.revision),u64::from(from.slot)]}))),
+                demand::Event::Ended{purchase:p,outcome}=>purchase_event("ended",p,
+                    Some(serde_json::json!({"outcome":format!("{outcome:?}")}))),
+            };
+            log::info!("auto play: ap032_l2_ledger {}",serde_json::json!({
+                "tick":row.tick,"house":self.owner.map(|id|id.index()),"seq":row.sequence,"event":detail}));
+        }
+        self.history_cursor=history.sequence();
+    }
+}
+fn purchase_event(kind:&str,p:demand::Purchase<NeedKey>,extra:Option<serde_json::Value>)->serde_json::Value{
+    serde_json::json!({"kind":kind,"purchase":p.id.0,
+        "origin":[p.origin.decision.id.0,u64::from(p.origin.decision.revision),u64::from(p.origin.slot)],
+        "beneficiary":[p.beneficiary.decision.id.0,u64::from(p.beneficiary.decision.revision),u64::from(p.beneficiary.slot)],
+        "need":format!("{:?}",p.key),"cost":p.quoted_cost,"state":format!("{:?}",p.state),"detail":extra})
+}
+
+struct Row{
+    demand:DemandRef,record:Record<Provider>,usable:BTreeSet<u64>,external:u32,
+}
+impl Row{
+    fn goal(&self)->Goal{self.record.need.goal}
+    fn key(&self)->NeedKey{self.record.need.key}
+    fn priority(&self)->u16{self.record.need.priority}
+}
+
+/// Identity-bearing native work that predates AP032, came from the player,
+/// or lacked an exact queue receipt. Assign its optimistic contribution to
+/// one matching demand only, without creating a purchase/stock receipt.
+fn external_pending(state:&State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    visible:&[EnemyEntity],rows:&mut [Row]){
+    let council=brain.director.l1.council();let now=obs.tick();
+    let mut assigned=BTreeSet::new();
+    // Recently placed exact products may be under native door/radio
+    // handoff. They aren't usable stock yet; avoid buying a second one
+    // simply because the existing factory must finish its exit.
+    for (&actor,a) in &state.arrivals{
+        if state.ledger.book().stock_owner(actor).is_some()||!assigned.insert(actor){continue;}
+        let Some(at)=obs.observed_object_cell(actor)else{continue;};
+        let Some(ty)=supply::exact_type(rules,obs,a.product)else{continue;};
+        for row in rows.iter_mut(){
+            if row.key()!=a.key||!supply::product_matches(rules,obs,row.record.need,a.product,&row.record.candidates)
+                ||!supply::route_from(brain,rules,obs,ty,row.record.need,at){continue;}
+            let Ok(p)=state.ledger.book().progress(now,council.mandates(),row.demand,&row.usable)else{continue;};
+            if p.procurement_gap()<=row.external{continue;}
+            row.external=row.external.saturating_add(1);break;
+        }
+    }
+    for line in LINES{
+        let Some(f)=obs.factory_line(line)else{continue;};
+        let (Some(id),Some(actor))=(f.product,f.product_entity)else{continue;};
+        if state.ledger.product_pending(actor)||!obs.owns_object(actor)||f.suspended
+            ||!assigned.insert(actor){continue;}
+        let p=Provider{category:line.object_category(),type_id:id};
+        let Some(ty)=supply::exact_type(rules,obs,p)else{continue;};
+        let Some(producer)=obs.current_producer(rules,ty)else{continue;};
+        for row in rows.iter_mut(){
+            let Ok(progress)=state.ledger.book().progress(now,council.mandates(),row.demand,&row.usable)
+                else{continue;};
+            if progress.procurement_gap()<=row.external
+                ||!supply::product_matches(rules,obs,row.record.need,p,&row.record.candidates)
+                ||!supply::producer_appropriate(brain,rules,obs,row.record.need,ty,producer,visible){continue;}
+            row.external=row.external.saturating_add(1);
+            break;
+        }
+    }
+    // Native rule-authored FreeUnit creates a distinct future unit, not the
+    // refinery actor itself. Count at most one *conditional* miner per
+    // unfinished native refinery; never claim it as actual delivered stock.
+    let free_miner=|id:InternedId|obs.object_type(rules,id).is_some_and(|ty|
+        ty.category==ObjectCategory::Building&&ty.resource_destination
+        &&rules.building_free_unit(&ty.id).and_then(|name|rules.object(name))
+            .is_some_and(|child|child.resource_gatherer||child.harvester));
+    let mut parents=BTreeSet::new();
+    for line in [ProductionCategory::Building,ProductionCategory::Defense]{
+        if let Some(f)=obs.factory_line(line){
+            if let (Some(actor),Some(id))=(f.product_entity,f.product)
+                &&!f.suspended&&obs.owns_object(actor)&&free_miner(id){parents.insert(actor);}
+        }
+    }
+    for e in obs.own_entities(){
+        if free_miner(e.type_id)&&obs.building_under_construction(e.entity_id)
+            &&obs.observed_object_cell(e.entity_id).is_some(){parents.insert(e.entity_id);}
+    }
+    for row in rows.iter_mut().filter(|r|r.goal()==Goal::Foundation(decision::Capability::Harvester)){
+        if let Ok(p)=state.ledger.book().progress(now,council.mandates(),row.demand,&row.usable){
+            row.external=row.external.saturating_add((parents.len().min(u32::MAX as usize) as u32)
+                .min(p.procurement_gap().saturating_sub(row.external)));
+        }
+    }
+}
+
+fn enqueue_review(state:&mut State,brain:&mut AssistBrain,now:u64,row:&Row,progress:demand::Progress,reason:ReviewReason){
+    let expected=row.demand.decision;
+    if state.review_after.get(&row.goal()).is_some_and(|&(id,until)|id==expected&&now<until){return;}
+    let review=Review{expected,reason,actual_gap:progress.actual_gap(),
+        pending:progress.pending.saturating_add(row.external),unallocated:progress.unallocated};
+    if brain.director.l1.request_review(row.goal(),review){
+        state.review_after.insert(row.goal(),(expected,now.saturating_add(REVIEW_DELAY)));
+        log::info!("auto play: ap032_l2_review tick={now} goal={:?} reason={reason:?} decision={}:{} gap={} pending={}",
+            row.goal(),expected.id.0,expected.revision,review.actual_gap,review.pending);
+    }
+}
+
+fn request(state:&mut State,brain:&mut AssistBrain,now:u64,row:&Row,progress:demand::Progress,reason:ReviewReason){
+    if row.record.need.max_new==0||progress.actual_gap()<=progress.pending.saturating_add(row.external)
+        ||progress.unallocated!=0{return;}
+    enqueue_review(state,brain,now,row,progress,reason);
+}
+
+/// Capture fresh host-qualified stock, then reconcile all leases before
+/// approving anything. An old valid lease is never stolen merely because a
+/// second requirement ranks higher on this pass.
+fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    visible:&[EnemyEntity],complete:bool)->Vec<Row>{
+    let now=obs.tick();let council=brain.director.l1.council();
+    state.ledger.reconcile_mandates(now,council.mandates());
+    let mut rows:Vec<_>=council.records().filter_map(|record|{
+        let demand=council.demand(now,record.need.goal)?;
+        let usable=brain.census.units.iter().take(MAX_STOCK_SCAN).filter(|u|
+            supply::stock_qualified(brain,rules,obs,record.need,u,visible)).map(|u|u.entity_id).collect();
+        Some(Row{demand,record:record.clone(),usable,external:0})
+    }).collect();
+    rows.sort_by_key(|r|(Reverse(r.priority()),r.goal()));
+    let leases:Vec<_>=state.ledger.book().stock_leases().collect();
+    for lease in leases{
+        if !rows.iter().any(|r|r.demand==lease.demand&&r.usable.contains(&lease.actor)){
+            // Truncated census is not proof a lease vanished. Directly
+            // verify its existing actor before releasing it.
+            if !complete&&rows.iter().any(|r|r.demand==lease.demand&&brain.census.unit(lease.actor)
+                .is_some_and(|u|supply::stock_qualified(brain,rules,obs,r.record.need,u,visible))){continue;}
+            state.ledger.release_stock(now,lease,StockRelease::NoLongerUsable);
+        }
+    }
+    if !complete{return rows;}
+    for row in &rows{
+        let Ok(mut progress)=state.ledger.book().progress(now,council.mandates(),row.demand,&row.usable)else{continue;};
+        // Stable ascending actor identity. Existing valid leases remain
+        // assigned unless their exact demand no longer needs the surplus.
+        if progress.surplus()>0{
+            let surplus=progress.surplus() as usize;
+            let excess:Vec<_>=state.ledger.book().stock_leases().filter(|l|l.demand==row.demand)
+                .collect();
+            for lease in excess.into_iter().rev().take(surplus){
+                state.ledger.release_stock(now,lease,StockRelease::Reassigned);
+            }
+            progress=state.ledger.book().progress(now,council.mandates(),row.demand,&row.usable).unwrap_or(progress);
+        }
+        let mut missing=progress.actual_gap();
+        for &actor in &row.usable{
+            if missing==0{break;}
+            if state.ledger.book().stock_owner(actor).is_some(){continue;}
+            if state.ledger.reserve_stock(now,council.mandates(),row.demand,actor,row.key(),true).is_ok(){
+                missing-=1;
+            }
+        }
+    }
+    // Superseded executing stock may cover the same exact new demand key;
+    // never take from a still-live predecessor or re-charge its purchase.
+    let tickets:Vec<_>=state.ledger.tickets().collect();
+    for t in tickets{
+        let Some(p)=state.ledger.book().purchase(t.id)else{continue;};
+        if p.state==demand::PurchaseState::Proposed||council.mandates().requirement(now,p.beneficiary).is_some()
+            ||t.product_actor.is_none(){continue;}
+        let Some(ty)=supply::exact_type(rules,obs,t.quote.product)else{continue;};
+        let Some(producer)=obs.current_producer(rules,ty)else{continue;};
+        for row in &rows{
+            if row.key()!=p.key||!supply::product_matches(rules,obs,row.record.need,t.quote.product,&row.record.candidates)
+                ||!supply::producer_appropriate(brain,rules,obs,row.record.need,ty,producer,visible){continue;}
+            if state.ledger.transfer(now,council.mandates(),t.id,row.demand,&row.usable,
+                obs.production_enabled()||obs.forces_enabled()).is_ok(){break;}
+        }
+    }
+    external_pending(state,brain,rules,obs,visible,&mut rows);
+    rows
+}
+
+fn line_available(state:&State,obs:&Observation<'_>,line:ProductionCategory)->bool{
+    supply::idle_line(obs,line)&&!state.ledger.line_pending(line)&&!state.primary_pending.contains_key(&line)
+}
+
+/// L1 decided on this precise alternate producer. Request only the native
+/// selector; buy after observing its actual selection at a later epoch.
+fn switch_primary(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    out:&mut Outbox,row:&Row,product:Provider,line:ProductionCategory,current:u64,visible:&[EnemyEntity])->bool{
+    let Some(wanted)=brain.director.l1.approved_producer(row.demand,product)else{return false;};
+    if wanted==current||!line_available(state,obs,line)||state.primary_next.contains_key(&line)||obs.has_pending_primary_commands()
+        ||obs.has_pending_production_commands()||!obs.can_switch_own_primary(rules,wanted){return false;}
+    let Some(ty)=supply::exact_type(rules,obs,product)else{return false;};
+    if !super::regional_production::options(brain,rules,obs,ty).contains(&wanted)
+        ||!supply::producer_appropriate(brain,rules,obs,row.record.need,ty,wanted,visible){return false;}
+    if state.primary_pending.values().any(|s|s.at==obs.tick()){return false;}
+    state.primary_pending.insert(line,Switch{demand:row.demand,product,producer:wanted,at:obs.tick()});
+    state.primary_next.insert(line,obs.tick().saturating_add(PRIMARY_TERM));
+    out.command(Command::TogglePrimaryFactory{entity_id:wanted});
+    log::info!("auto play: ap032_primary_request tick={} goal={:?} decision={}:{} line={line:?} old={current} new={wanted}",
+        obs.tick(),row.goal(),row.demand.decision.id.0,row.demand.decision.revision);
+    true
+}
+
+fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    visible:&[EnemyEntity],rows:&[Row],budget:&mut Budget,out:&mut Outbox){
+    let now=obs.tick();
+    for row in rows{
+        let progress={
+            let c=brain.director.l1.council();
+            let Ok(p)=state.ledger.book().progress(now,c.mandates(),row.demand,&row.usable)else{continue;};p
+        };
+        if progress.procurement_gap()<=row.external||progress.unallocated!=0||row.record.need.max_new==0{continue;}
+        let mut made=false;let mut busy=false;let mut switched=false;let mut route_blocked=false;
+        let mut no_cash=false;let mut exhausted=false;let mut wait=false;
+        let (approved_n,approved_cost)=state.ledger.book().approved_usage(row.demand);
+        for sub in &row.record.substitutes{
+            let Some(ty)=supply::exact_type(rules,obs,sub.product)else{continue;};
+            let line=category_for_object(ty);
+            if !line_available(state,obs,line)||super::plan::line_proposed(rules,obs,out,line){
+                busy=true;continue;
+            }
+            let price=obs.cost_of(rules,ty);
+            let Ok(price_u)=u64::try_from(price)else{continue;};
+            if !brain.director.l1.council().allows_product(now,row.demand,sub.product,price_u){continue;}
+            if row.record.allowance.is_none_or(|a|approved_n>=a.quantity
+                ||approved_cost.saturating_add(price_u)>a.total_cost){exhausted=true;continue;}
+            if price>budget.free{no_cash=true;continue;}
+            // Exact native readiness again, not the AP031 quote from a
+            // prior tick. In particular a captured/removed prerequisite
+            // and a producer's loss invalidate the purchase.
+            if obs.can_build(rules,ty,true)!=CanBuild::Yes
+                ||!super::composition::air_stock_allows(rules,obs,ty){continue;}
+            if obs.in_production(rules,sub.product.type_id)
+                ||obs.intent_on_cooldown(&Intent::QueueProduction{type_id:sub.product.type_id}){
+                wait=true;continue;
+            }
+            if row.record.deadline.is_some_and(|end|
+                now.saturating_add(obs.base_build_ticks(rules,ty).max(0) as u64)>=end){continue;}
+            let Some(producer)=obs.current_producer(rules,ty)else{continue;};
+            if !supply::producer_appropriate(brain,rules,obs,row.record.need,ty,producer,visible){
+                if switch_primary(state,brain,rules,obs,out,row,sub.product,line,producer,visible){
+                    switched=true;break;
+                }
+                route_blocked=true;continue;
+            }
+            if ty.category==ObjectCategory::Building{
+                if !build::available_structure(brain,rules,obs,ty,sub.product.type_id){continue;}
+                let mut focus=None;
+                if !build::preflight_site(brain,rules,obs,ty,sub.product.type_id,&mut focus){
+                    route_blocked=true;continue;
+                }
+            }
+            let quote=Quote{product:sub.product,line,producer,cost:price};
+            let result=state.ledger.propose(now,brain.director.l1.council().mandates(),row.demand,
+                &row.usable,row.key(),quote,obs.production_enabled(),row.external,budget);
+            match result{
+                Ok(id)=>{
+                    out.intent(Intent::QueueProduction{type_id:sub.product.type_id});
+                    log::info!("auto play: ap032_queue_proposed tick={now} goal={:?} decision={}:{} purchase={} product={} line={line:?} producer={producer} price={price} free={} actual={} pending={} external={}",
+                        row.goal(),row.demand.decision.id.0,row.demand.decision.revision,id.0,ty.id,budget.free,
+                        progress.usable,progress.pending,row.external);
+                    log::info!("auto play: ap032_native_quote {}",serde_json::json!({
+                        "tick":now,"house":obs.house().index(),"purchase":id.0,
+                        "decision":[row.demand.decision.id.0,u64::from(row.demand.decision.revision)],
+                        "slot":row.demand.slot,"type_id":sub.product.type_id.index(),
+                        "category":format!("{:?}",sub.product.category),"line":format!("{line:?}"),
+                        "producer":producer,"cost":price}));
+                    made=true;break; // at most one new purchase per requirement per review
+                }
+                Err(demand::Error::AllowanceExceeded)=>exhausted=true,
+                Err(demand::Error::NoFunds)=>no_cash=true,
+                Err(demand::Error::NotNeeded|demand::Error::UnallocatedSupply)=>break,
+                Err(_)=>{},
+            }
+        }
+        if made||switched{continue;}
+        if exhausted||row.record.allowance.is_none(){
+            request(state,brain,now,row,progress,if exhausted{ReviewReason::AllowanceExhausted}else{ReviewReason::Blocked});
+        }else if route_blocked{
+            request(state,brain,now,row,progress,ReviewReason::ResourceConflict);
+        }else if !busy&&!no_cash&&!wait{
+            request(state,brain,now,row,progress,ReviewReason::Blocked);
+        }
+        // A saving hold derives ONLY from an explicit high-priority L1
+        // requirement and its currently Ready quote. Never make a virtual
+        // army reserve. If the producer/route isn't viable, do not freeze
+        // all other spending for an imaginary product.
+        if row.priority()>=110&&(no_cash||row.record.allowance.is_none()||exhausted){
+            let saving=row.record.candidates.iter().filter(|c|c.readiness==Readiness::Ready)
+                .filter_map(|c|{
+                    let ty=supply::exact_type(rules,obs,c.key)?;
+                    let producer=obs.current_producer(rules,ty)?;
+                    if obs.can_build(rules,ty,true)!=CanBuild::Yes||!supply::producer_appropriate(brain,rules,obs,
+                        row.record.need,ty,producer,visible){return None;}
+                    Some(obs.cost_of(rules,ty).max(0))
+                }).min().unwrap_or(0).min(budget.free.max(0));
+            if saving>0{*budget=budget.reserving(saving);}
+        }
+    }
+}
+
+fn review_expired(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity]){
+    let now=obs.tick();
+    let rows:Vec<_>=brain.director.l1.council().records().filter_map(|r|{
+        if r.deadline.is_none_or(|until|now<until){return None;}
+        let expected=brain.director.l1.council().review_reference(r.need.goal)?;
+        Some((expected,r.clone()))
+    }).collect();
+    for (expected,r) in rows{
+        // Known free/pending supply or a use-only goal asks L1 for renewal
+        // without a production allowance; AP033 owns actual task renewal.
+        let unallocated=brain.census.units.iter().filter(|u|state.ledger.book().stock_owner(u.entity_id).is_none()
+            &&supply::stock_qualified(brain,rules,obs,r.need,u,visible)).take(r.need.threshold as usize).count() as u32;
+        let pending=state.ledger.book().outstanding().filter(|p|p.key==r.need.key)
+            .count().min(u32::MAX as usize) as u32;
+        let row=Row{demand:DemandRef{decision:expected,slot:0},record:r,usable:BTreeSet::new(),external:0};
+        let progress=demand::Progress{threshold:row.record.need.threshold,usable:0,unallocated,pending};
+        if unallocated>0||pending>0||row.record.need.max_new==0{
+            enqueue_review(state,brain,now,&row,progress,ReviewReason::Deadline);
+        }else if obs.production_enabled(){
+            request(state,brain,now,&row,progress,ReviewReason::Deadline);
+        }
+    }
+}
+
+fn maintenance(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,budget:&mut Budget,out:&mut Outbox){
+    if !obs.production_enabled()||obs.has_pending_production_commands(){return;}
+    let Some(g @ MaintenanceGrant{epoch,actor,max_cost,..})=brain.director.l1.maintenance(obs.tick())else{return;};
+    if state.repair_used==Some(epoch)||state.repair_proposal.is_some()
+        ||!obs.owns_object(actor)||obs.owned_by_hand(actor){return;}
+    let Some((false,price))=obs.own_repair_quote(rules,actor)else{return;};
+    if price>max_cost||!budget.try_commit(price){return;}
+    state.repair_used=Some(epoch);
+    state.repair_proposal=Some((obs.tick(),actor));
+    brain.repairing.insert(actor,obs.tick().saturating_add(900));
+    out.command(Command::ToggleRepair{entity_id:actor});
+    log::info!("auto play: ap032_maintenance_request tick={} grant={} actor={actor} quote={price} limit={} free={}",
+        obs.tick(),g.epoch,g.max_cost,budget.free);
+}
+
+pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    visible:&[EnemyEntity],mut budget:Budget,out:&mut Outbox)->Budget{
+    let mut state=std::mem::take(&mut brain.procurement);
+    let now=obs.tick();
+    // A direct command refused before admission has no attempt token.
+    // Only clear the matching local cooldown, never toggle native state.
+    if let Some((at,actor))=state.repair_proposal{
+        let ttl=if state.repair_attempt.is_some(){ADMISSION_TIMEOUT}else{PERIOD};
+        if now.saturating_sub(at)>=ttl{
+            if obs.own_repair_quote(rules,actor).is_some_and(|(active,_)|!active)
+                &&brain.repairing.get(&actor)==Some(&at.saturating_add(900)){
+                brain.repairing.remove(&actor);
+            }
+            state.repair_proposal=None;state.repair_attempt=None;
+        }
+    }
+    state.observe(rules,obs);
+    let ids:Vec<_>=brain.director.l1.council().records().filter_map(|r|
+        brain.director.l1.council().demand(now,r.need.goal)).collect();
+    let changed=ids!=state.decisions;
+    if changed||state.dirty||state.last.is_none_or(|at|now.saturating_sub(at)>=PERIOD){
+        state.last=Some(now);state.dirty=false;state.decisions=ids;
+        state.review_after.retain(|goal,_|brain.director.l1.council().review_reference(*goal).is_some());
+        let complete=brain.census.units.len()<=MAX_STOCK_SCAN;
+        let rows=allocate(&mut state,brain,rules,obs,visible,complete);
+        if brain.director.l1.maintenance(now).is_some_and(|g|g.urgent){
+            maintenance(&mut state,brain,rules,obs,&mut budget,out);
+        }
+        // The upstream exact queue->product receipt explicitly excludes
+        // per-factory MOD queues. Do not create unattributable new work.
+        if rules.general.per_factory_queues{
+            if !state.warned_mod&&obs.production_enabled(){
+                log::warn!("auto play: ap032 unsupported_per_factory_queue tick={now}; new procurement withheld");
+                state.warned_mod=true;
+            }
+        }else if complete&&obs.production_enabled()&&!obs.has_pending_production_commands()
+            &&!obs.has_pending_primary_commands(){
+            procure(&mut state,brain,rules,obs,visible,&rows,&mut budget,out);
+        }
+        if complete&&(obs.production_enabled()||obs.forces_enabled()){
+            review_expired(&mut state,brain,rules,obs,visible);
+        }
+        maintenance(&mut state,brain,rules,obs,&mut budget,out);
+        if now%600<PERIOD||changed{
+            log::info!("auto play: ap032_epoch tick={now} demands={} stock={} tickets={} free={} debt={} complete={complete}",
+                rows.len(),state.ledger.book().stock_leases().count(),state.ledger.tickets().count(),budget.free,budget.committed);
+        }
+    }
+    state.trace(now);
+    brain.procurement=state;
+    budget
+}
+
+/// Last assistant-only fail-closed guard. A leftover legacy producer or
+/// direct queue command cannot escape L1 authorization. The player's own
+/// board/command sources are not filtered here. Paid placement is not a
+/// purchase; independent native admission still owns it.
+pub(super) fn filter_output(brain:&mut AssistBrain,obs:&Observation<'_>,out:&mut Outbox){
+    let now=obs.tick();let state=&mut brain.procurement;
+    let l1=&brain.director.l1;
+    let council=l1.council();
+    let mut accepted=BTreeSet::new();
+    out.intents.retain(|i|match *i{
+        Intent::QueueProduction{type_id}=>{
+            let id=state.proposal_for(now,type_id);
+            let legal=obs.production_enabled()&&id.is_some_and(|id|{
+                let Some(t)=state.ledger.ticket(id)else{return false;};
+                let Some(p)=state.ledger.book().purchase(id)else{return false;};
+                p.state==demand::PurchaseState::Proposed&&u64::try_from(t.quote.cost).ok().is_some_and(|cost|
+                    council.allows_product(now,p.origin,t.quote.product,cost))&&accepted.insert(id)
+            });
+            if !legal{log::warn!("auto play: ap032_legacy_queue_blocked tick={now} product={type_id}");}
+            legal
+        }
+        Intent::CancelProduction{..}|Intent::SuspendProduction{..}=>false,
+        Intent::PlaceBuilding{type_id,..}=>obs.production_enabled()
+            &&obs.ready_buildings().any(|p|p.type_id==type_id),
+        Intent::TakeProduct{category}=>obs.production_enabled()&&obs.finished_product(category).is_some(),
+        _=>true,
+    });
+    // A removed proposal is explicitly refused, not left to age out.
+    let lost:Vec<_>=state.ledger.tickets().filter(|t|t.proposed_at==now&&t.attempt.is_none()&&!accepted.contains(&t.id))
+        .map(|t|t.id).collect();
+    for id in lost{let _=state.ledger.refuse_proposal(now,id);state.dirty=true;}
+    out.primary_for_queue.clear();
+    let mut primary_seen=BTreeSet::new();let mut repair_seen=false;
+    out.commands.retain(|cmd|match *cmd{
+        Command::QueueProduction{..}|Command::CancelProductionByType{..}|Command::SuspendProduction{..}
+        |Command::QueueProductionAtFactory{..}|Command::CancelProductionAtFactory{..}|Command::SuspendProductionAtFactory{..}
+        |Command::CameoAtFactory{..}|Command::CycleProducerFocus{..}
+        |Command::PlaceReadyBuilding{..}|Command::PlaceProducedMobile{..}=>false,
+        Command::TogglePrimaryFactory{entity_id}=>obs.production_enabled()
+            &&state.primary_pending.values().any(|s|s.at==now&&s.producer==entity_id
+                &&council.mandates().requirement(now,s.demand).is_some()
+                &&l1.approved_producer(s.demand,s.product)==Some(entity_id))
+            &&primary_seen.insert(entity_id),
+        Command::ToggleRepair{entity_id}=>if !repair_seen&&obs.production_enabled()
+            &&state.repair_proposal==Some((now,entity_id))
+            &&l1.maintenance(now).is_some_and(|g|g.actor==entity_id){
+                repair_seen=true;true
+            }else{false},
+        _=>true,
+    });
+    state.trace(now);
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+mod tests {
+    use super::*;
+    use crate::sim::{arena_fixture::{clear_ground_ini,rival_arena},
+        command_feedback::{Attempt as NativeAttempt,AttemptId}};
+    use vera20k_skylyn_core::decision::{Area,Capability};
+    use vera20k_skylyn_core::demand::{DecisionCause,Mandates,PurchaseAllowance,Purpose,Requirement};
+
+    #[test]
+    fn ap032_native_queue_receipts_do_not_imply_delivery() {
+        let owner=InternedId::from_index(1);
+        let product=Provider{category:ObjectCategory::Vehicle,type_id:InternedId::from_index(7)};
+        let key=NeedKey{capability:Capability::LineCombat,area:Area::Delivery};
+        let mut mandates=Mandates::new(16);
+        let decision=mandates.publish(0,DecisionCause::StrategicChoice,&[Requirement{
+            slot:0,key,threshold:2,deadline:None,purpose:Purpose::StrategicReserve,
+            production:Some(PurchaseAllowance{quantity:2,total_cost:1000})}]).unwrap();
+        let demand=DemandRef{decision,slot:0};
+        let mut state=State{owner:Some(owner),..State::default()};
+        let mut budget=Budget{free:1000,committed:0,income:None};
+        state.ledger.reserve_stock(0,&mandates,demand,8,key,true).unwrap();
+        let id=state.ledger.propose(10,&mandates,demand,&BTreeSet::from([8]),key,
+            Quote{product,line:ProductionCategory::Vehicle,producer:5,cost:500},
+            true,0,&mut budget).unwrap();
+        let command=Command::QueueProduction{type_id:product.type_id};
+        state.intent_receipt(&IntentReceipt{tick:10,intent:Intent::QueueProduction{
+            type_id:product.type_id},status:AdmissionStatus::Queued});
+        assert_eq!(state.ledger.book().purchase(id).unwrap().state,demand::PurchaseState::Proposed);
+        let attempt=NativeAttempt{id:AttemptId(1),owner,issued_at:9,authority:0};
+        state.admitted(&Admission{attempt,command:command.clone()});
+        assert_eq!(state.ledger.book().purchase(id).unwrap().state,demand::PurchaseState::Proposed);
+        let attempt=NativeAttempt{issued_at:10,..attempt};
+        state.admitted(&Admission{attempt,command:command.clone()});
+        let _=state.executed(&Execution{attempt,tick:11,command,status:ExecutionStatus::Applied,product:Some(99)});
+        assert!(state.ledger.product_pending(99));
+        assert!(state.stock_owner(99).is_none());
+        state.scope_changed(12);
+        assert!(state.stock_owner(8).is_none());
+        assert!(state.ledger.product_pending(99));
+    }
+
+    #[test]
+    fn ap032_unapproved_assistant_native_expense_cannot_escape() {
+        let rules=RuleSet::from_ini(&clear_ground_ini(
+            "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=300\nSpeed=5\n"
+        )).expect("synthetic rules");
+        let mut sim=rival_arena(&rules,0xA32);
+        sim.intern_rule_type_ids(&rules);sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        let ty=sim.interner.intern("TANK");
+        let obs=Observation::new(&sim,owner).with_work_scope(true,true,true);
+        let mut brain=AssistBrain::new(0xA32);
+        let mut out=Outbox::default();
+        out.intent(Intent::QueueProduction{type_id:ty});
+        out.command(Command::QueueProduction{type_id:ty});
+        out.command(Command::ToggleRepair{entity_id:5});
+        filter_output(&mut brain,&obs,&mut out);
+        assert!(out.intents.is_empty());
+        assert!(out.commands.is_empty());
+    }
+}

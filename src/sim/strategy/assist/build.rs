@@ -501,6 +501,93 @@ fn settling_core<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>)
     None
 }
 
+/// AP032: service previously paid native products independently of new
+/// purchase authority. No queue requests are created here. A stalled old
+/// wall recommendation cannot cancel a paid product without L1 authorization
+/// (the final procurement guard also rejects such cancellation).
+pub(super) fn finish_paid(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox){
+    if !obs.production_enabled(){return;}
+    observe_wall_build(brain,obs);
+    observe_grid(brain,rules,obs);
+    place_finished(brain,rules,obs,out);
+    if let Some(job)=generator_placement(rules,obs,out){
+        brain.grid_settle=Some(job);
+        log::info!("auto play: ap032_grid_placement tick={} type={} cell={:?}",obs.tick(),job.type_id,job.cell);
+    }
+}
+
+/// The same bounded native footprint/exit/safety preflight used by the old
+/// construction planner, with no money or strategic policy effects.
+pub(super) fn preflight_site(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    ty:&ObjectType,type_id:InternedId,focused:&mut Option<(u16,u16)>)->bool{
+    if !ty.wall {
+        if brain.site_preflight_after.get(&type_id)
+            .is_some_and(|&at| obs.tick() < at)
+        {
+            return false;
+        }
+        let space = super::terrain::Space::read(
+            obs, rules, &brain.census.home_cells, brain.census.base_cell,
+        );
+        let mut placement = Placement::new(obs, rules)
+            .reserving(wall_ring(rules, obs))
+            .infrastructure_layout(brain.census.refineries>=2&&brain.census.harvesters>=3);
+        let service=service_structure(ty).then(||
+            super::site_risk::YardSurvey::read(rules,obs,ty,None));
+        let safe_yards=service.as_ref().map_or_else(Vec::new,|risk|safe_service_yards(brain,risk));
+        *focused=if protected_core_structure(rules,ty){None}else{
+            (*focused).filter(|anchor|service.is_none() || safe_yards.contains(anchor))
+        };
+        if let Some(anchor) = *focused {
+            placement = placement.preferring(anchor);
+        }
+        if let Some((home, threat)) = observed_defense_front(
+            brain, rules, obs, type_id, *focused,
+        ) {
+            placement = placement.defending_front(home, threat);
+        }
+        // An Enslaves= refinery must be close enough to a legally observed
+        // seam for its spawned workers to collect. General structures keep
+        // the ordinary safe layout; this is not a hardcoded Yuri type name.
+        if obs.object_type(rules, type_id).is_some_and(|ty|
+            ty.resource_destination && ty.enslaves.is_some())
+            && let Some(survey) = brain.ore_scan.as_ref()
+        {
+            placement = placement.serving_known_ore(
+                survey.patches.iter().map(|p| (p.cell, p.stock)),
+                rules.general.slave_miner_slave_scan / 256,
+            );
+        }
+        let core=protected_core_structure(rules,ty)
+            .then(||super::site_risk::YardSurvey::read(rules,obs,ty,None));
+        placement=placement.exit_scan_from(brain.site_exit_page.get(&type_id).copied().unwrap_or(0));
+        let site=placement.cell_for_where(type_id,0,|cell|
+            space.ground_at(cell).buildable()
+                && core.as_ref().is_none_or(|risk|core_plot(brain.census.base_cell,cell)
+                    && risk.settled_site(&brain.census,None,cell,4))
+                && service.as_ref().is_none_or(|risk|service_plot(&brain.census,cell,&safe_yards)
+                    && risk.settled_site(&brain.census,None,cell,4)));
+        if site.is_none() {
+            if let Some(next)=placement.next_exit_scan(){
+                brain.site_exit_page.insert(type_id,next);
+                log::info!("auto play: ap020r5f_site_page tick={} type={} next={next} paid=false",
+                    obs.tick(),ty.id);
+            }else{brain.site_exit_page.remove(&type_id);}
+            brain.site_preflight_after.insert(
+                type_id, obs.tick().saturating_add(SITE_PREFLIGHT_RETRY_FRAMES),
+            );
+            log::warn!(
+                "auto play: ap020_build_blocked no legal site for {}; deferring purchase, not wasting completed production",
+                ty.id
+            );
+            return false;
+        }
+        brain.site_preflight_after.remove(&type_id);
+        brain.site_exit_page.remove(&type_id);
+    }
+    true
+}
+
 /// One frame's base spending: take what is finished out of the yard and start
 /// the next structure. The production lines are
 /// [`super::composition::fill_lines`]' job.
@@ -2094,76 +2181,12 @@ pub(super) fn build_next<'r>(
         && budget.free.saturating_sub(price)<harvester_reserve(rules,obs,&brain.census) {
         return;
     }
-    // Prevent the worst placement deadlock before paying for a building.
-    // A waiting build cannot be replaced by another of the same category:
-    // unlike a retry, this guard is checked once *before* the queue starts.
-    if !ty.wall {
-        if brain.site_preflight_after.get(&type_id)
-            .is_some_and(|&at| obs.tick() < at)
-        {
-            return;
-        }
-        let space = super::terrain::Space::read(
-            obs, rules, &brain.census.home_cells, brain.census.base_cell,
-        );
-        let mut placement = Placement::new(obs, rules)
-            .reserving(wall_ring(rules, obs))
-            .infrastructure_layout(brain.census.refineries>=2&&brain.census.harvesters>=3);
-        let service=service_structure(ty).then(||
-            super::site_risk::YardSurvey::read(rules,obs,ty,None));
-        let safe_yards=service.as_ref().map_or_else(Vec::new,|risk|safe_service_yards(brain,risk));
-        focused=if protected_core_structure(rules,ty){None}else{
-            focused.filter(|anchor|service.is_none() || safe_yards.contains(anchor))
-        };
-        if let Some(anchor) = focused {
-            placement = placement.preferring(anchor);
-        }
-        if let Some((home, threat)) = observed_defense_front(
-            brain, rules, obs, type_id, focused,
-        ) {
-            placement = placement.defending_front(home, threat);
-        }
-        // An Enslaves= refinery must be close enough to a legally observed
-        // seam for its spawned workers to collect. General structures keep
-        // the ordinary safe layout; this is not a hardcoded Yuri type name.
-        if obs.object_type(rules, type_id).is_some_and(|ty|
-            ty.resource_destination && ty.enslaves.is_some())
-            && let Some(survey) = brain.ore_scan.as_ref()
-        {
-            placement = placement.serving_known_ore(
-                survey.patches.iter().map(|p| (p.cell, p.stock)),
-                rules.general.slave_miner_slave_scan / 256,
-            );
-        }
-        let core=protected_core_structure(rules,ty)
-            .then(||super::site_risk::YardSurvey::read(rules,obs,ty,None));
-        placement=placement.exit_scan_from(brain.site_exit_page.get(&type_id).copied().unwrap_or(0));
-        let site=placement.cell_for_where(type_id,0,|cell|
-            space.ground_at(cell).buildable()
-                && core.as_ref().is_none_or(|risk|core_plot(brain.census.base_cell,cell)
-                    && risk.settled_site(&brain.census,None,cell,4))
-                && service.as_ref().is_none_or(|risk|service_plot(&brain.census,cell,&safe_yards)
-                    && risk.settled_site(&brain.census,None,cell,4)));
-        if site.is_none() {
-            if let Some(next)=placement.next_exit_scan(){
-                brain.site_exit_page.insert(type_id,next);
-                log::info!("auto play: ap020r5f_site_page tick={} type={} next={next} paid=false",
-                    obs.tick(),ty.id);
-            }else{brain.site_exit_page.remove(&type_id);}
-            brain.site_preflight_after.insert(
-                type_id, obs.tick().saturating_add(SITE_PREFLIGHT_RETRY_FRAMES),
-            );
-            brain.plan_hold=None;
-            brain.yard_reserve=0;
-            brain.research_bank.interrupt(obs.tick());
-            log::warn!(
-                "auto play: ap020_build_blocked no legal site for {}; deferring purchase, not wasting completed production",
-                ty.id
-            );
-            return;
-        }
-        brain.site_preflight_after.remove(&type_id);
-        brain.site_exit_page.remove(&type_id);
+    // Shared native placement proof (no acquisition authority).
+    if !preflight_site(brain,rules,obs,ty,type_id,&mut focused){
+        brain.plan_hold=None;
+        brain.yard_reserve=0;
+        brain.research_bank.interrupt(obs.tick());
+        return;
     }
     // Info, not debug: one line per structure is a handful a match, and it is
     // the only record of *why* the yard started what it did — the opening's

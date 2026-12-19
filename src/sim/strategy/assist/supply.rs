@@ -1,0 +1,174 @@
+//! AP032 host-side supply qualification, shared by L1's exceptional delivery
+//! choices and L2's current allocation. No spending, ownership or queue.
+use crate::rules::{object_type::{ObjectCategory,ObjectType},locomotor_type::MovementZone,ruleset::RuleSet};
+use crate::sim::{control::{knowledge_query::Provider,observation::{EnemyEntity,Observation}},
+    production::{ProductionCategory,category_for_object}};
+use vera20k_skylyn_core::decision::{Area,Capability as C,Goal,Need};
+use super::{AssistBrain,advance::cell_distance,census::{Slot,Traits,Unit},tasks::JobKind};
+
+type Cell=(u16,u16);
+pub(super) fn provider_step(p:Provider)->u64{
+    (u64::from(p.category as u8)<<32)|u64::from(p.type_id.index())
+}
+fn home(brain:&AssistBrain)->Option<Cell>{brain.census.rally.or(brain.census.base_cell)}
+
+/// The current queue command contains only a name handle. Reject a registry
+/// collision where the exact approved category cannot survive translation.
+pub(super) fn exact_type<'r>(rules:&'r RuleSet,obs:&Observation<'_>,p:Provider)->Option<&'r ObjectType>{
+    let ty=obs.object_type_in_category(rules,p.type_id,p.category)?;
+    (obs.object_type(rules,p.type_id)?.category==p.category).then_some(ty)
+}
+pub(super) fn idle_line(obs:&Observation<'_>,line:ProductionCategory)->bool{
+    obs.factory_line(line).is_none_or(|f|f.product.is_none()&&f.product_entity.is_none()
+        &&!f.suspended&&f.queued==0)
+}
+pub(super) fn route_from(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType,
+    need:Need,from:Cell)->bool{
+    if ty.category==ObjectCategory::Building{return true;}
+    let zone=ty.movement_zone;
+    if let Area::Target(target)=need.key.area{
+        let Some(contact)=obs.current_contact(rules,target)else{return false;};
+        if contact.own{return false;}
+        let Some(victim)=obs.object_type(rules,contact.type_id)else{return false;};
+        if matches!(need.goal,Goal::Capture(_))&&(!victim.capturable
+            ||(!obs.visible_passive_structure(target)&&!obs.is_hostile(target))){return false;}
+        if zone==MovementZone::Fly{return true;}
+        if !obs.has_zone_grid(){return false;}
+        if victim.category==ObjectCategory::Building {
+            super::orders::building_perimeter_reachable(rules,obs,zone,from,target)
+        }else{
+            obs.can_reach(zone,from,contact.cell)
+                ||super::orders::building_approachable(obs,zone,from,contact.cell)
+        }
+    }else if ty.naval||zone==MovementZone::Fly{
+        // Regional naval goals need a target/water component separately.
+        !ty.naval||matches!(need.key.capability,C::Naval)
+    }else{
+        if let Some(at)=home(brain){
+            (cell_distance(from,at)<=4&&obs.is_ground_walkable(from.0,from.1))
+                ||(obs.has_zone_grid()&&super::orders::building_approachable(obs,zone,from,at))
+        }else{
+            // A field/yard-loss force may lack a base anchor. Native own
+            // on-map stock is still evidence, never a fictitious base.
+            matches!(need.key.capability,C::YardMaker|C::Scout|C::LineCombat)
+        }
+    }
+}
+fn target_combat_compatible(rules:&RuleSet,obs:&Observation<'_>,need:Need,u:&Unit)->bool{
+    match need.goal{
+        Goal::Attack(id)|Goal::Breach(id)=>obs.current_contact(rules,id).is_some_and(|c|
+            !c.own&&obs.is_hostile(id)&&obs.can_hurt(rules,u.entity_id,id)),
+        _=>true,
+    }
+}
+fn matching_task(brain:&AssistBrain,need:Need,u:&Unit)->Option<bool>{
+    brain.tracked.tasks.get(u.entity_id).map(|job|match need.goal{
+        Goal::Capture(id)=>job.kind==JobKind::Engineer&&job.target==Some(id),
+        Goal::Raid(id)|Goal::Intercept(id)=>job.kind==JobKind::EconomicRaid&&job.target==Some(id),
+        Goal::Foundation(C::YardMaker)=>job.kind==JobKind::Yard,
+        // A dedicated expansion maker is allowed to finish its existing
+        // work, but not to be bought again as an unrelated attacker.
+        Goal::Expansion=>job.kind==JobKind::Yard,
+        _=>false,
+    })
+}
+
+/// On-map currently qualified, distinguish exclusive native work from
+/// unrelated idle stock. An exact matching existing task is evidence for the
+/// *same* goal only. No movement orders are authorized by this predicate.
+pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    need:Need,u:&Unit,visible:&[EnemyEntity])->bool{
+    if !obs.owns_object(u.entity_id)||obs.observed_object_cell(u.entity_id).is_none()
+        ||obs.health(u.entity_id).is_none_or(|hp|hp<=0){return false;}
+    let Some(ty)=obs.object_type(rules,u.type_id)else{return false;};
+    if let Area::Support{step,..}|Area::Infrastructure{step,..}=need.key.area{
+        return u.slot==Slot::Building&&provider_step(Provider{category:ty.category,type_id:u.type_id})==step;
+    }
+    if let Goal::Raid(id)|Goal::Intercept(id)=need.goal{
+        return obs.forces_enabled()&&super::advantage::raid_actor_eligible(brain,rules,obs,u,id);
+    }
+    if !super::mandates::fits(rules,ty,u.traits,need.key.capability){return false;}
+    if u.slot==Slot::Building{
+        // A standing commissioned/constructing footprint is actual
+        // infrastructure. Native CanBuild remains the operational gate.
+        return true;
+    }
+    if !u.controllable()||obs.owned_by_hand(u.entity_id)||u.health_permille<400
+        ||brain.census.factory_handoffs.contains_key(&u.entity_id){return false;}
+    let task=matching_task(brain,need,u);
+    if task==Some(false)||brain.joint_ops.reserves(u.entity_id){return false;}
+    if task!=Some(true)&&(u.in_service()||brain.census.exclusive.contains(&u.entity_id)){return false;}
+    if let Some(current)=obs.attack_target(u.entity_id){
+        if matches!(need.key.capability,C::LineCombat|C::Siege|C::Screen|C::AntiAir)
+            &&!matches!(need.goal,Goal::Defense|Goal::AirDefense|Goal::Muster|Goal::Rebuild)
+            &&!matches!(need.key.area,Area::Target(id) if id==current){return false;}
+    }
+    if matches!(need.goal,Goal::Defense|Goal::AirDefense)
+        &&!brain.census.home_cells.iter().any(|&at|cell_distance(at,u.cell)<=18){return false;}
+    if !route_from(brain,rules,obs,ty,need,u.cell)||!target_combat_compatible(rules,obs,need,u){return false;}
+    if let Goal::Capture(id)=need.goal{
+        // Existing endangered engineers are an L3 recovery problem, not
+        // a pretext to send more. Independent purchase qualification also
+        // checks the current site and exact producer-to-site route.
+        if visible.len()>512{return false;}
+        let Some(site)=obs.current_contact(rules,id)else{return false;};
+        if !super::site_risk::capture_site_safe(&brain.census,rules,obs,id,visible)
+            ||super::site_risk::engineer_route_risk(rules,obs,ty,visible,u.cell,site.cell)>2{return false;}
+    }
+    true
+}
+
+/// Product capability for an already held external item or an authorized
+/// exact quote. Complex raid abilities require the specialist L1 candidate,
+/// not a generic direct-fire guess.
+pub(super) fn product_matches(rules:&RuleSet,obs:&Observation<'_>,need:Need,p:Provider,
+    candidates:&[vera20k_skylyn_core::decision::Product<Provider>])->bool{
+    let Some(ty)=exact_type(rules,obs,p)else{return false;};
+    if let Area::Support{step,..}|Area::Infrastructure{step,..}=need.key.area{return provider_step(p)==step;}
+    if matches!(need.key.capability,C::Raider)||matches!(need.goal,Goal::Attack(_)|Goal::Breach(_)|Goal::Contest(_)|Goal::Defense|Goal::AirDefense){
+        // L1 queried these candidates against its local target context.
+        return candidates.iter().any(|c|c.key==p);
+    }
+    super::mandates::fits(rules,ty,Traits::of(rules,ty),need.key.capability)
+}
+
+/// Validate an exact current/alternate producer for the selected L1 goal.
+/// Never substitute a factory across a disconnected island. This is a route
+/// witness, not a path ETA or a native admission.
+pub(super) fn producer_appropriate(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    need:Need,ty:&ObjectType,producer:u64,visible:&[EnemyEntity])->bool{
+    if !obs.owns_object(producer)||obs.owned_by_hand(producer)
+        ||obs.observed_object_cell(producer).is_none(){return false;}
+    if ty.category==ObjectCategory::Building{return true;}
+    if let Goal::Capture(id)=need.goal{
+        if visible.len()>512||!super::site_risk::capture_site_safe(&brain.census,rules,obs,id,visible){return false;}
+        let Some(site)=obs.current_contact(rules,id)else{return false;};
+        if !obs.object_type(rules,site.type_id).is_some_and(|t|t.capturable)
+            ||(!obs.visible_passive_structure(id)&&!obs.is_hostile(id)){return false;}
+        return super::regional_production::ground_route(rules,obs,ty,producer,site.cell,Some(id),visible,true);
+    }
+    let exits=super::orders::building_perimeter(rules,obs,producer);
+    if ty.movement_zone==MovementZone::Fly{
+        return obs.observed_object_cell(producer).is_some_and(|at|route_from(brain,rules,obs,ty,need,at));
+    }
+    exits.into_iter().any(|from|route_from(brain,rules,obs,ty,need,from))
+}
+
+/// L1 owns non-standard primary routing. Ordinary current reachable producer
+/// is enough; only an inaccessible current exit can justify an alternate.
+/// Observe current holder before switching; no paid line is disturbed.
+pub(super) fn strategic_producer(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    need:Need,p:Provider,visible:&[EnemyEntity])->Option<u64>{
+    let ty=exact_type(rules,obs,p)?;
+    let current=obs.current_producer(rules,ty)?;
+    if producer_appropriate(brain,rules,obs,need,ty,current,visible){return Some(current);}
+    if !matches!(category_for_object(ty),ProductionCategory::Infantry|ProductionCategory::Vehicle|ProductionCategory::Ship)
+        ||!idle_line(obs,category_for_object(ty)){return None;}
+    super::regional_production::options(brain,rules,obs,ty).into_iter().filter(|&other|other!=current)
+        .filter(|&other|producer_appropriate(brain,rules,obs,need,ty,other,visible))
+        .min_by_key(|&other|{
+            let at=obs.observed_object_cell(other);
+            let target=match need.key.area{Area::Target(id)=>obs.current_contact(rules,id).map(|c|c.cell),_=>home(brain)};
+            (at.zip(target).map_or(i32::MAX,|(a,b)|cell_distance(a,b)),other)
+        })
+}

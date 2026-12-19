@@ -232,3 +232,55 @@ fn pure_air_threat_production_only_requests_aa_delivery_not_ground_spam() {
     assert!(!aa.requires_forces);
     assert!(!rows.iter().any(|n|n.goal==Goal::Defense));
 }
+
+#[test]
+fn ap032_consumed_ceiling_releases_priority_envelope() {
+    let mut c=Council::new(32);
+    let high=proposal(foundation(Capability::Refinery,1,116),0,vec![ready(5,1000)]);
+    let low=proposal(reserve(),0,vec![ready(6,500)]);
+    let proposals=[high.clone(),low.clone()];
+    c.reconcile(0,full(),&proposals,1000);
+    let d=c.demand(0,high.need.goal).unwrap();
+    let r=c.demand(0,low.need.goal).unwrap();
+    assert!(c.mandates().requirement(0,r).unwrap().production.is_none());
+    let usage=BTreeMap::from([(d.decision,(1,1000))]);
+    c.reconcile_with_usage(120,full(),&proposals,1000,&[],&usage);
+    assert_eq!(c.demand(120,high.need.goal),Some(d));
+    let new=c.demand(120,low.need.goal).unwrap();
+    assert_ne!(r,new);
+    assert!(c.mandates().requirement(120,new).unwrap().production.is_some());
+}
+
+#[test]
+fn ap032_expired_duty_renewal_is_not_new_purchase_authority() {
+    let mut c=Council::new(32);
+    let mut n=reserve();n.window=Some(200);
+    let p=proposal(n,0,vec![ready(1,500)]);
+    c.reconcile(10,full(),&[p.clone()],2000);
+    let d=c.demand(10,n.goal).unwrap();
+    c.reconcile(210,full(),&[p.clone()],2000);
+    let review=Review{expected:d.decision,reason:ReviewReason::Deadline,
+        actual_gap:2,pending:1,unallocated:1};
+    let ch=c.renew_duty(211,full(),&p,review).unwrap();
+    assert_eq!(ch.previous,Some(d.decision));
+    let new=c.demand(211,n.goal).unwrap();
+    assert!(!c.allows_product(211,new,1,500));
+    assert!(c.reconcile(330,full(),&[p],10000).is_empty());
+    assert!(!c.allows_product(330,new,1,500));
+}
+
+#[test]
+fn ap032_critical_foundation_support_is_exact_and_production_scoped() {
+    let p=foundation(Capability::Refinery,1,116);
+    let support=infrastructure_step(p,7).unwrap();
+    assert_eq!(support.goal,Goal::Infrastructure{capability:Capability::Refinery,step:7});
+    assert_eq!(support.key.area,Area::Infrastructure{capability:Capability::Refinery,step:7});
+    assert!(!support.requires_forces);
+    assert!(infrastructure_step(reserve(),7).is_none());
+    let mut c=Council::new(32);
+    let scope=Scope{production:true,..Scope::default()};
+    c.reconcile(0,scope,&[proposal(support,0,vec![ready(9,500)])],1000);
+    let d=c.demand(0,support.goal).unwrap();
+    assert!(c.allows_product(0,d,9,500));
+    assert!(!c.allows_product(0,d,7,500));
+}
