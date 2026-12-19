@@ -90,6 +90,34 @@ pub fn fire_error_in_range(
     answer(world, rules, firer, target, true)
 }
 
+/// Read-only native selection for the policy observation adapter. The caller
+/// must establish visibility and authority before calling this query.
+pub(crate) fn selected_weapon<'r>(world:&Simulation,rules:&'r RuleSet,
+    firer:u64,target:u64)->Option<&'r crate::rules::weapon_type::WeaponType> {
+    let e=world.entities().get(firer)?;
+    let ty=world.interner().object_type(e.type_ref(),rules)?;
+    let facts=combat_weapon::attacker_facts(e,world.entities().mission(firer).unwrap_or_default(),ty);
+    let cells=world.resolved_terrain().map(NativeCellQuery::isolated);
+    let (index,weapon)=combat_weapon::select_weapon_against_in_query(rules,e,ty,&facts,
+        Some(&TargetKind::Entity(target)),world.entities(),&world.terrain_objects,
+        world.overlay_grid(),world.session.binary_frame(),world.interner(),
+        cells.as_ref(),Some(&world.house_alliances))?;
+    // The legacy Engage query tries all slots. Check the selected slot here
+    // so an alternate, currently unusable gun cannot supply the forecast.
+    let code=FireSubject {
+        occupancy:&world.substrate.occupancy,entities:&world.substrate.entities,
+        spawn_managers:&world.substrate.spawn_managers,bombs:&world.bombs,
+        voxel_anims:&world.substrate.voxel_anims,interner:&world.interner,
+        terrain_objects:&world.terrain_objects,session:&world.session,
+        alliances:&world.house_alliances,active_wave_links:&world.active_wave_links,
+        houses:&world.houses,terrain:world.resolved_terrain(),overlays:world.overlay_grid(),
+        power_states:&world.power_states,rules,fog:Some(world.fog.fire_view(&world.house_alliances)),
+        firer:e,obj:ty,target:Some(TargetKind::Entity(target)),weapon_index:index,
+    }.fire_error(true);
+    if matches!(code,FireError::Illegal|FireError::Cant|FireError::Range){return None;}
+    Some(weapon?.weapon)
+}
+
 fn answer(
     world: &Simulation,
     rules: &RuleSet,

@@ -414,3 +414,19 @@ class Ap026Diagnostics(unittest.TestCase):
         self.assertIs(row["skylyn_commitment_observed"],True)
         self.assertEqual(row["ap026_combat_no_net_effect"],1)
         self.assertIsNone(b.skylyn_diagnostics(log+"auto play: skylyn_commitment_policy tick=600 enabled=false\n")["skylyn_commitment_observed"])
+
+class Ap027Diagnostics(unittest.TestCase):
+    def test_ap027_own_policy_and_events(self):
+        log=("auto play: skylyn_revision tick=0 candidate=AP-027 parent=AP-026 contract=3\n"
+             "auto play: skylyn_policy tick=0 strategic_projects=true\n"
+             "auto play: skylyn_advantage_policy tick=0 enabled=true\n"
+             "auto play: skylyn_opportunity_policy tick=0 enabled=true\n"
+             "auto play: skylyn_commitment_policy tick=0 enabled=true\n"
+             "auto play: skylyn_combat_value_policy tick=0 enabled=true\n"
+             "auto play: ap027_manifest_return tick=200 carrier=2 target=3\n")
+        row=b.skylyn_diagnostics(log)
+        self.assertEqual(row["skylyn_candidate"],"AP-027")
+        self.assertIs(row["skylyn_commitment_observed"],True)
+        self.assertIs(row["skylyn_combat_value_observed"],True)
+        self.assertEqual(row["ap027_manifest_return"],1)
+        self.assertIsNone(b.skylyn_diagnostics(log+"auto play: skylyn_combat_value_policy tick=600 enabled=false\n")["skylyn_combat_value_observed"])

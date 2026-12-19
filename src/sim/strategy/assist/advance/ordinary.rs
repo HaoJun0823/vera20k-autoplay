@@ -371,12 +371,49 @@ fn use_front_distance(mode:Option<bool>,pool:usize,options:usize)->bool {
         && options>=FRONT_DISTANCE_MIN_OPTIONS
 }
 
+/// Native contact watch independent of any strategic Job. A GI that starts
+/// shooting while guarding or temporarily Engaging still has an effect clock.
+#[derive(Clone,Copy,Debug,Default)]
+struct NativeEffect {
+    target:u64,
+    window:vera20k_skylyn_core::commitment::EffectWindow,
+    rearm:Option<i32>,
+    ammo:Option<i32>,
+    failed:bool,
+}
+impl NativeEffect {
+    fn sample(&mut self,now:u64,target:u64,hp:i32,rearm:Option<i32>,ammo:Option<i32>) {
+        if self.target!=target {*self=Self{target,..Self::default()};}
+        let cycle=rearm.zip(self.rearm).is_some_and(|(a,b)|a>b)
+            ||ammo.zip(self.ammo).is_some_and(|(a,b)|a>=0&&b>=0&&a<b);
+        self.failed=self.window.observe(now,Some(hp),true,cycle)
+            ==vera20k_skylyn_core::commitment::CombatEffect::NoNetEffect;
+        self.rearm=rearm;self.ammo=ammo;
+    }
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn ap027_native_local_effect_without_job(){
+    let mut watch=NativeEffect::default();
+    for t in (0..=450).step_by(15) {
+        watch.sample(t,7,500,Some(t as i32),None);
+    }
+    assert!(watch.failed);
+    watch.sample(465,8,500,Some(465),None);
+    assert!(!watch.failed);
+    watch.sample(900,8,500,Some(900),None);
+    assert!(!watch.failed);
+}
+
 #[derive(Debug,Default)]
 pub(in crate::sim::strategy::assist) struct Director {
     roster:BTreeSet<u64>,
     jobs:BTreeMap<u64,Job>,
     retry:BTreeMap<(u64,u64),u64>,
     effect_retry:BTreeMap<(u64,u64),(u64,i32)>,
+    pressure:BTreeMap<u64,vera20k_skylyn_core::combat_value::Pressure>,
+    native_effect:BTreeMap<u64,NativeEffect>,
     returning:BTreeMap<u64,((u16,u16),u64)>,
     focus:Option<u64>,
     groups:BTreeMap<u64,Front>,
@@ -466,6 +503,7 @@ pub(in crate::sim::strategy::assist) fn forget_actor(brain:&mut AssistBrain,acto
         | brain.ordinary.deliveries.remove(&actor).is_some();
     brain.ordinary.retry.retain(|(id,_),_|*id!=actor);
     brain.ordinary.effect_retry.retain(|(id,_),_|*id!=actor);
+    brain.ordinary.native_effect.remove(&actor);
     if had {brain.ordinary.last_plan=None;}
 }
 
@@ -683,6 +721,7 @@ pub(in crate::sim::strategy::assist) fn observe(
         let roster=&brain.ordinary.roster;
         let now=obs.tick();
         brain.ordinary.retry.retain(|(id,_),until|roster.contains(id) && now<*until);
+        brain.ordinary.native_effect.retain(|id,_|roster.contains(id));
         brain.ordinary.effect_retry.retain(|(id,target),(until,hp)|{
             if !roster.contains(id) || now>=*until{return false;}
             // Reinforcements or a changed repair balance may have made
@@ -694,6 +733,8 @@ pub(in crate::sim::strategy::assist) fn observe(
     }
     if brain.ordinary.roster.is_empty() {
         brain.ordinary.reserve_loans.clear();
+        brain.ordinary.pressure.clear();
+        brain.ordinary.native_effect.clear();
         brain.ordinary.focus=None;
         brain.ordinary.groups.clear();
         brain.ordinary.fronts.clear();
@@ -723,7 +764,9 @@ fn blocked(brain:&AssistBrain,now:u64,actor:u64,target:u64)->bool {
 
 fn effect_blocked(brain:&AssistBrain,now:u64,actor:u64,target:u64)->bool {
     super::super::commitment_enabled()
-        && brain.ordinary.effect_retry.get(&(actor,target)).is_some_and(|(until,_)|now<*until)
+        && (brain.ordinary.effect_retry.get(&(actor,target)).is_some_and(|(until,_)|now<*until)
+            ||super::super::combat_value_enabled() && brain.ordinary.pressure.get(&target)
+                .is_some_and(|p|now<p.retry_until))
 }
 
 fn route_possible(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool {
@@ -1511,6 +1554,34 @@ pub(in crate::sim::strategy::assist) fn run(
             brain.siege_reach=Some(reach);
         }
     }
+    // One observation of each target per review, shared by all ordinary
+    // actors. Independent selected ready weapons only; no credit for intent,
+    // alternate slots or a garrison's hypothetical simultaneous ports.
+    let value_policy=super::super::combat_value_enabled();
+    if value_policy && now%REVIEW==0 {
+        use vera20k_skylyn_core::combat_value::Fire;
+        let mut current:BTreeMap<u64,(Fire,u32)>=BTreeMap::new();
+        for u in &units {
+            let Some(target)=obs.attack_target(u.entity_id).filter(|id|by_id.contains_key(id))else{continue;};
+            let f=super::super::combat_value::ready_fire(rules,obs,u.entity_id,target);
+            if f.per90==0 {continue;}
+            let entry=current.entry(target).or_default();
+            entry.0=entry.0.plus(f);entry.1=entry.1.saturating_add(1);
+        }
+        brain.ordinary.pressure.retain(|id,p|by_id.contains_key(id)
+            && (current.contains_key(id)||now<p.retry_until||now<p.trial_until));
+        for &id in brain.ordinary.pressure.keys() {
+            current.entry(id).or_default();
+        }
+        for (id,(f,n)) in current {
+            if let Some(hp)=obs.health(id) {
+                brain.ordinary.pressure.entry(id).or_default().sample(now,hp.max(0) as u64*1000,f,n);
+            }
+        }
+    }
+    let mut allocated: BTreeMap<u64,vera20k_skylyn_core::combat_value::Fire>=
+        if value_policy {brain.ordinary.pressure.iter().map(|(&id,p)|(id,p.fire)).collect()}
+        else {BTreeMap::new()};
     let screen_candidates=if offensive_allowed(brain){
         screen_assignments(brain,rules,obs,out,&units,&by_id)
     }else{BTreeMap::new()};
@@ -1523,13 +1594,22 @@ pub(in crate::sim::strategy::assist) fn run(
         // every actor after a full budget can evade all progress clocks.
         let capacity_full=issued>=super::ADVANCE_ORDERS_PER_FRAME;
         let id=u.entity_id;
+        if value_policy {
+            let current=obs.attack_target(id).and_then(|t|by_id.get(&t).copied())
+                .filter(|e|obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category==ObjectCategory::Building)
+                    &&ready(rules,obs,u,*e));
+            if let Some(e)=current && let Some(hp)=obs.health(e.entity_id) {
+                brain.ordinary.native_effect.entry(id).or_default().sample(now,e.entity_id,hp,
+                    obs.own_rearm_start(id),obs.own_ammo(id));
+            }else{brain.ordinary.native_effect.remove(&id);}
+        }
         // Observe our own progress even when a higher-priority tactical
         // proposal temporarily owns this frame. Skipping the whole actor
         // previously froze both Job and no-start clocks indefinitely.
         if let Some(mut job)=brain.ordinary.jobs.get(&id).copied()
             && let Some(e)=by_id.get(&job.target).copied()
             && let Some(hp)=obs.health(job.target) {
-            if super::super::commitment_enabled() {
+            if super::super::commitment_enabled() && !value_policy {
                 let building=obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category==ObjectCategory::Building);
                 job.effect_sample(now,Some(hp),building && obs.attack_target(id)==Some(e.entity_id)
                     && ready(rules,obs,u,e),obs.own_rearm_start(id),obs.own_ammo(id));
@@ -1565,22 +1645,64 @@ pub(in crate::sim::strategy::assist) fn run(
         // Release a failed offensive effect only when the actor owns this
         // review and the opponent is not an immediate home/self threat.
         // An emergency order or real defensive engagement remains eligible.
+        let failed_target=if value_policy {
+            brain.ordinary.native_effect.get(&id).filter(|w|w.failed).map(|w|w.target)
+        }else{brain.ordinary.jobs.get(&id).filter(|job|job.no_net_effect).map(|job|job.target)};
         if super::super::commitment_enabled()
-            && let Some(job)=brain.ordinary.jobs.get(&id).copied()
-            && job.no_net_effect
-            && let Some(e)=by_id.get(&job.target).copied()
-            && obs.attack_target(id)==Some(job.target)
+            && let Some(target)=failed_target
+            && let Some(e)=by_id.get(&target).copied()
+            && obs.attack_target(id)==Some(target)
             && !home_threat(brain,rules,obs,e)
             && obs.attack_target(e.entity_id)!=Some(id)
             && u.health_permille>=600
         {
-            retire_stalled_job(brain,now,id,job);
-            // This is an effect-only cooldown; do not stack the old
-            // movement-stall retry on top of the newer evidence contract.
-            brain.ordinary.retry.remove(&(id,job.target));
-            brain.ordinary.effect_retry.insert((id,job.target),
-                (now.saturating_add(450),obs.health(job.target).unwrap_or(job.best_hp)));
-            log::info!("auto play: ap026_combat_no_net_effect tick={now} actor={id} target={} hp={:?} action=replan",job.target,obs.health(job.target));
+            let mut bounded_trial=false;
+            if value_policy {
+                use vera20k_skylyn_core::combat_value::Fire;
+                let p=brain.ordinary.pressure.get(&target).copied().unwrap_or_default();
+                bounded_trial=now<p.trial_until;
+                if !bounded_trial && p.stalled() && !p.trial_used {
+                    // Extra guns must already be in reach, ordinary-owned,
+                    // and pass the same trade gate as a local Engage.
+                    let (extra,n)=units.iter().filter(|ally|ally.entity_id!=id
+                        &&obs.attack_target(ally.entity_id)!=Some(target)
+                        && obs.attack_target(ally.entity_id).is_none()
+                        && !out.ordered_this_frame(ally.entity_id)
+                        && !brain.ordinary.returning.contains_key(&ally.entity_id)
+                        && super::super::mission::ordinary_ready(brain,obs,ally.entity_id,ally.cell)
+                        && !effect_blocked(brain,now,ally.entity_id,target)
+                        && ready(rules,obs,ally,e)
+                        && route_ok(brain,rules,obs,ally,e))
+                        .fold((Fire::default(),0u32),|(sum,n),ally|{
+                            let f=super::super::combat_value::ready_fire(rules,obs,ally.entity_id,target);
+                            (sum.plus(f),n.saturating_add(u32::from(f.per90>0)))
+                        });
+                    if p.can_trial(extra,n) {
+                        let p=brain.ordinary.pressure.entry(target).or_default();
+                        p.trial_used=true;p.trial_until=now.saturating_add(180);
+                        bounded_trial=true;
+                        log::info!("auto play: ap027_pressure_trial tick={now} target={} added={n} per90={} recovery90={}",target,extra.per90,p.recovery90());
+                    }
+                }
+                if !bounded_trial && p.stalled(){
+                    brain.ordinary.pressure.entry(target).or_default().retry_until=now.saturating_add(450);
+                    log::info!("auto play: ap027_pressure_release tick={now} target={} guns={} per90={} recovery90={}",target,p.contributors,p.fire.per90,p.recovery90());
+                }
+            }
+            if !bounded_trial {
+                if let Some(job)=brain.ordinary.jobs.get(&id).copied().filter(|j|j.target==target) {
+                    retire_stalled_job(brain,now,id,job);
+                }else{
+                    // A local Engage must not erase an unrelated front job.
+                    release_primary(brain,id,target);
+                }
+                brain.ordinary.native_effect.remove(&id);
+                // Effect-only cooldown; avoid stacking a movement retry.
+                brain.ordinary.retry.remove(&(id,target));
+                brain.ordinary.effect_retry.insert((id,target),
+                    (now.saturating_add(450),obs.health(target).unwrap_or(0)));
+                log::info!("auto play: ap026_combat_no_net_effect tick={now} actor={id} target={target} hp={:?} action=replan",obs.health(target));
+            }
         }
         let native=obs.attack_target(id).and_then(|t|by_id.get(&t).copied())
             .filter(|e|*admission.entry(e.entity_id).or_insert_with(||allowed(brain,rules,obs,*e)));
@@ -1630,9 +1752,19 @@ pub(in crate::sim::strategy::assist) fn run(
                 && tactics::finish_window(rules,obs,id,e.entity_id,u.cell,&visible);
             if !normal && !finish {continue;}
             let (slow,volleys)=tactics::local_fire_rank(rules,obs,id,e.entity_id);
-            local_shots.push(((!aims,!finish,!better,slow,
+            let (not_trial,overallocated,selected_ticks)=if value_policy {
+                let f=super::super::combat_value::ready_fire(rules,obs,id,e.entity_id);
+                let hp=obs.health(e.entity_id).unwrap_or(0).max(0) as u64*1000;
+                let mut p=brain.ordinary.pressure.get(&e.entity_id).copied().unwrap_or_default();
+                p.fire=allocated.get(&e.entity_id).copied().unwrap_or_default();
+                let own=if obs.attack_target(id)==Some(e.entity_id){f}else{Default::default()};
+                (now>=p.trial_until||f.per90==0,
+                    p.overallocated(hp,own),
+                    if f.per90>0{hp.saturating_mul(90).div_ceil(f.per90)}else{u64::MAX})
+            }else{(true,false,0)};
+            local_shots.push(((!aims,!finish,!better,not_trial,overallocated,slow,
                 !super::super::convergence::mobile_threat(rules,obs,&e),
-                volleys,cell_distance(u.cell,e.cell),e.entity_id),e));
+                selected_ticks,volleys,cell_distance(u.cell,e.cell),e.entity_id),e));
         }
         local_shots.sort_unstable_by_key(|(rank,_)|*rank);
         if let Some((rank,e))=local_shots.first().copied() {
@@ -1655,6 +1787,13 @@ pub(in crate::sim::strategy::assist) fn run(
                 if emergency||finish {brain.ordinary.returning.remove(&id);}
                 if better {
                     log::debug!("auto play: ap015_ready_upgrade tick={now} actor={id} old={:?} new={} owner=ordinary-front",native.map(|v|v.entity_id),e.entity_id);
+                }
+                // Proposals reserve only a forecast for this frame. Next
+                // review reconstructs it from real native attack targets.
+                if value_policy {
+                    let f=super::super::combat_value::ready_fire(rules,obs,id,e.entity_id);
+                    let entry=allocated.entry(e.entity_id).or_default();
+                    *entry=entry.plus(f);
                 }
                 // Temporary Engage does not overwrite the strategic Job.
                 issued+=1;

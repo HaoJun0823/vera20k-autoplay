@@ -58,6 +58,16 @@ class TestReview(unittest.TestCase):
         self.assertFalse(assess(log,plan,0)["eligible_for_review"])
         self.assertTrue(assess(log+flag,plan,0)["eligible_for_review"])
         self.assertFalse(assess(log+flag+flag.replace("true","false"),plan,0)["eligible_for_review"])
+    def test_ap027_requires_own_receipt_and_respects_parent(self):
+        plan=dict(PLAN,candidate="AP-027",environment=dict(PLAN["environment"],AUTOPLAY_SKYLYN_AP026="1",AUTOPLAY_SKYLYN_AP027="1"))
+        log=LOG.replace("candidate=AP-025 parent=AP-024 contract=1","candidate=AP-027 parent=AP-026 contract=3")
+        parent="auto play: skylyn_commitment_policy tick=600 enabled=true\n"
+        flag="auto play: skylyn_combat_value_policy tick=600 enabled=true\n"
+        self.assertFalse(assess(log+parent,plan,0)["eligible_for_review"])
+        self.assertTrue(assess(log+parent+flag,plan,0)["eligible_for_review"])
+        self.assertFalse(assess(log+parent+flag+flag.replace("true","false"),plan,0)["eligible_for_review"])
+        control=dict(plan,environment=dict(plan["environment"],AUTOPLAY_SKYLYN_AP026="0"))
+        self.assertTrue(assess(log+parent.replace("true","false")+flag.replace("true","false"),control,0)["eligible_for_review"])
     def test_other_policy(self):
         self.assertFalse(assess(LOG.replace("barracks_first=false","barracks_first=true"),PLAN,0)["eligible_for_review"])
 

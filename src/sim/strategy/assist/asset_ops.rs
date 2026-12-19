@@ -163,7 +163,7 @@ pub(super) fn capture_priority(rules:&RuleSet,obs:&Observation<'_>,
     if super::commitment_enabled() && !obs.is_cell_visible(target.cell.0,target.cell.1) {
         return i32::MIN/2;
     }
-    let Some(ty)=obs.object_type(rules,target.type_id) else {return i32::MIN;};
+    let Some(ty)=obs.object_type(rules,target.type_id) else {return i32::MIN/2;};
     let strategic=value_of(rules,ty);
     let value=strategic.map_or(10,Value::score);
     let public=orders::strategic_public_asset(ty);
@@ -191,7 +191,7 @@ pub(super) fn capture_priority(rules:&RuleSet,obs:&Observation<'_>,
         return 8000i32.saturating_add(cash_value.saturating_mul(5))
             .saturating_add(if short_income {3000}else{0})
             .saturating_add(if hostile {1500}else{0})
-            .saturating_sub(capture_travel_penalty(strategic,distance));
+            .saturating_sub(capture_travel_penalty(strategic,distance)).min(i32::MAX/4);
     }
     let foreign_yard=ty.build_const_eligible() && super::build::foreign_yard(rules,obs,ty);
     // Capturing denies the enemy the same facility as destroying it, but
@@ -343,7 +343,7 @@ impl Director {
                     .then_some(site.value.score()))?;
             let e=EnemyEntity{entity_id:*id,type_id:site.type_id,cell:site.cell};
             let score=capture_priority(rules,obs,&e,from,false)
-                +priority*50-distance/24;
+                .saturating_add(priority.saturating_mul(50)).saturating_sub(distance/24);
             Some((std::cmp::Reverse(score),*id,site.cell))
         }).collect();
         ranked.sort_unstable();

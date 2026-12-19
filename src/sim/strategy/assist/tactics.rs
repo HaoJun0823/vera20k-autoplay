@@ -366,12 +366,27 @@ pub(super) fn uca_enabled() -> bool {
     super::uca_enabled()
 }
 
+/// AP027 actual native-selected ordinary weapon, otherwise the prior
+/// conservative capability envelope. A selected slot is evidence only for
+/// this observed target and range, never a general chassis attack power.
+fn local_selected_estimate(rules:&RuleSet,obs:&Observation<'_>,actor:u64,target:u64)
+    ->crate::rules::combat_capability::FireEstimate {
+    if super::combat_value_enabled() {
+        if let Some(f)=obs.selected_direct_fire(rules,actor,target) {
+            let mut result=crate::rules::combat_capability::FireEstimate::default();
+            result.add(crate::rules::combat_capability::WeaponMatch::Direct(f));
+            return result;
+        }
+    }
+    obs.fire_estimate(rules,actor,target)
+}
+
 /// Called for already screened local candidates. Preserve the original
 /// shots-to-finish ordering except for a known, very slow direct attack.
 /// The penalty does not turn unknown/special effects into a weak attack.
 pub(super) fn local_fire_rank(rules:&RuleSet,obs:&Observation<'_>,actor:u64,target:u64)->(u8,u32) {
     let Some(hp)=obs.health(target) else{return (0,u32::MAX);};
-    let fire=obs.fire_estimate(rules,actor,target);
+    let fire=local_selected_estimate(rules,obs,actor,target);
     let slow=uca_enabled() && assess(true,fire,hp)==Assessment::Slow;
     (u8::from(slow),fire.shots_to_finish(hp))
 }
@@ -383,13 +398,14 @@ pub(super) fn weak_native_shot(rules:&RuleSet,obs:&Observation<'_>,actor:u64,tar
     if !uca_enabled() || !obs.forces_enabled() || !obs.owns_object(actor)
         || obs.owned_by_hand(actor) || obs.attack_target(actor)!=Some(target)
         || !obs.visible_enemy_contains(target) {return None;}
-    let fire=DirectShot::from_estimate(obs.fire_estimate(rules,actor,target),obs.health(target)?)?;
+    let fire=DirectShot::from_estimate(local_selected_estimate(rules,obs,actor,target),obs.health(target)?)?;
     if !fire.slow() || !obs.intelligence_contact(rules,target)
         || obs.visible_enemy_invulnerable(target) || obs.out_of_ammo(actor)
         || obs.visible_liberation_target(target).is_some()
         || obs.own_destination_object(actor).is_some_and(|id|id!=target)
         || obs.engage(rules,actor,target)!=Engage::Ready
-        || !unambiguous_live_weapon(rules,obs,actor)
+        || !(unambiguous_live_weapon(rules,obs,actor) || super::combat_value_enabled()
+            &&obs.selected_direct_fire(rules,actor,target).is_some())
         || obs.attack_target(target).is_some_and(|id|obs.owns_object(id))
         || actor_control_reach(rules,obs,target).is_some()
         || obs.entity_type(rules,target).is_some_and(|ty|
@@ -428,7 +444,7 @@ pub(super) fn better_ready_contact(rules:&RuleSet,obs:&Observation<'_>,actor:u64
         && obs.engage(rules,actor,target)==Engage::Ready
         && obs.can_contribute_attack(rules,actor,target)
         && obs.health(target).and_then(|hp|
-            DirectShot::from_estimate(obs.fire_estimate(rules,actor,target),hp))
+            DirectShot::from_estimate(local_selected_estimate(rules,obs,actor,target),hp))
             .is_some_and(|new|new.decisively_improves(old))
 }
 

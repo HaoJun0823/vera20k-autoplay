@@ -1326,22 +1326,43 @@ pub(super) fn refresh_matchup(survey:&mut MatchupSurvey,brain:&AssistBrain,
         // Each body contributes at most one stock unit per row. Different
         // rows are evaluated separately and are NOT summed into a claim
         // that one multipurpose body can fight on every front at once.
-        let mut covered=brain.census.units.iter().filter(|u|
+        let available=||brain.census.units.iter().filter(|u|
             brain.census.available(u)&&u.health_permille>=500
                 &&!brain.census.detached.contains(&u.entity_id)
                 &&!brain.tracked.held(now,u.entity_id)
                 &&!u.traits.irreplaceable&&!u.traits.suicide
                 &&!obs.own_warp_in_progress(u.entity_id)
-                &&!obs.own_repair_service(rules,u.entity_id))
-            .filter(|u|matchup_live_quality(rules,obs,u,enemy,c)>0)
-            .take(need).count();
-        for line in [ProductionCategory::Infantry,ProductionCategory::Vehicle,ProductionCategory::Aircraft]{
-            if brain.census.line(line).product.or(brain.census.line(line).ready)
-                .and_then(|id|obs.object_type(rules,id))
-                .is_some_and(|ty|!ty.naval&&matchup_fresh_quality(rules,ty,enemy,c)>0){
-                covered=covered.saturating_add(1);
+                &&!obs.own_repair_service(rules,u.entity_id));
+        let pending=[ProductionCategory::Infantry,ProductionCategory::Vehicle,ProductionCategory::Aircraft];
+        let covered=if super::combat_value_enabled(){
+            use vera20k_skylyn_core::combat_value::coverage_milli;
+            let mut references:Vec<_>=infantry.iter().chain(&vehicles).chain(&aircraft)
+                .map(|(ty,_,_)|matchup_fresh_quality(rules,ty,enemy,c)).filter(|q|*q>0).collect();
+            references.sort_unstable();
+            let reference=references.get(references.len()/2).copied().unwrap_or(0);
+            if reference==0{available().filter(|u|matchup_live_quality(rules,obs,u,enemy,c)>0).take(need).count()}else{
+                let live=available().fold(0u64,|sum,u|
+                    sum.saturating_add(coverage_milli(matchup_live_quality(rules,obs,u,enemy,c),
+                        reference,i32::from(u.health_permille))));
+                let queued=pending.into_iter().filter_map(|line|brain.census.line(line).product
+                    .or(brain.census.line(line).ready).and_then(|id|obs.object_type(rules,id)))
+                    .filter(|ty|!ty.naval).fold(0u64,|sum,ty|sum.saturating_add(
+                        coverage_milli(matchup_fresh_quality(rules,ty,enemy,c),reference,500)));
+                if now%600==0 {log::debug!("auto play: ap027_counter_coverage tick={now} target={} kind={:?} reference={reference} live={live} queued={queued} need={need}",c.enemy.entity_id,c.kind);}
+                ((live.saturating_add(queued)/1000) as usize).min(need)
             }
-        }
+        }else{
+            let mut covered=available().filter(|u|matchup_live_quality(rules,obs,u,enemy,c)>0)
+                .take(need).count();
+            for line in pending {
+                if brain.census.line(line).product.or(brain.census.line(line).ready)
+                    .and_then(|id|obs.object_type(rules,id))
+                    .is_some_and(|ty|!ty.naval&&matchup_fresh_quality(rules,ty,enemy,c)>0){
+                    covered=covered.saturating_add(1);
+                }
+            }
+            covered
+        };
         survey.gaps.push(MatchupGap{contact:c,need,covered});
     }
     let wanted=if infantry.is_empty()||vehicles.is_empty(){

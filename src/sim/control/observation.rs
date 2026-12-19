@@ -1550,6 +1550,38 @@ impl<'a> Observation<'a> {
             crate::sim::combat::combat_weapon::occupied_reach_cells(ty,rules))
     }
 
+    /// Selected ordinary weapon, guarded by current observed contact. Not a
+    /// shot receipt or a replacement for native Engage/admission.
+    pub(crate) fn selected_direct_fire(&self,rules:&RuleSet,actor:u64,target:u64)
+        ->Option<crate::rules::combat_capability::DirectFire> {
+        if !(self.owns_object(actor)||self.visible_enemy_contains(actor))
+            || !(self.owns_object(target)||self.visible_enemy_contains(target))
+            || self.current_contact(rules,actor).is_none()
+            || self.current_contact(rules,target).is_none()
+            || self.visible_enemy_invulnerable(target) {return None;}
+        let firer=self.entity_type(rules,actor)?;
+        // The selected direct weapon is not the total output of a carrier,
+        // bunker, naval/spawn/sacrifice or other dedicated specialist.
+        if !self.owns_object(actor)||firer.open_topped||firer.bunker||firer.can_occupy_fire
+            ||firer.naval||firer.spawns.is_some()||firer.c4||firer.explodes{return None;}
+        let ty=self.entity_type(rules,target)?;
+        if ty.underwater{return None;}
+        let airborne=ty.category==crate::rules::object_type::ObjectCategory::Aircraft
+            ||ty.balloon_hover||(ty.jumpjet&&!self.is_deployed(target));
+        let weapon=crate::sim::combat::fire_error_world::selected_weapon(self.sim,rules,actor,target)?;
+        match self.cached_weapon_match(rules,weapon,ty,airborne) {
+            WeaponMatch::Direct(f)=>Some(f),_=>None,
+        }
+    }
+
+    /// Only own occupants, and only in a known owned/passive structure.
+    pub(crate) fn own_occupants(&self,building:u64)->Vec<u64> {
+        if !self.owns_object(building)&&!self.visible_passive_structure(building){return Vec::new();}
+        self.sim.entities().get(building).map_or_else(Vec::new,|e|
+            e.passenger_role().occupants().ids().iter().copied()
+                .filter(|id|self.owns_object(*id)).collect())
+    }
+
     /// Broad authored firing reach and mind-control reach of the live weapon
     /// records. These are conservative geometry, not target admission.
     pub(crate) fn observed_weapon_ranges(&self,rules:&RuleSet,actor:u64)->(i32,Option<i32>) {

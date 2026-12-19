@@ -1962,6 +1962,8 @@ fn local_deployment_support(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'
 }
 fn exposed_billet(at:(u16,u16),rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity])->bool {
     visible.iter().any(|e|cell_distance(e.cell,at)<=12
+        || (super::combat_value_enabled() && cell_distance(e.cell,at)<=
+            obs.observed_weapon_ranges(rules,e.entity_id).0.saturating_add(4))
         || (cell_distance(e.cell,at)<=18
             && obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category==ObjectCategory::Building)))
 }
@@ -2003,7 +2005,11 @@ pub(super) fn garrison_recruitment_site(brain:&AssistBrain,rules:&RuleSet,
     let reserve=defence_mobile_reserve(brain,mobile,visible.len());
     let mut candidates:Vec<_>=obs.occupiable_buildings(rules).filter(|b|
         obs.is_cell_visible(b.cell.0,b.cell.1)
-            && billet_commitment_ready(brain,rules,obs,b.building_id,b.cell,&visible)
+            && (if super::combat_value_enabled() && exposed_billet(b.cell,rules,obs,&visible) {
+                super::combat_value::billet(rules,obs,b.building_id,b.cell,soldier,false,
+                    (cell_distance(home,b.cell).max(0) as u64).saturating_mul(12),&visible)
+                    ==vera20k_skylyn_core::combat_value::Verdict::Useful
+            }else{billet_commitment_ready(brain,rules,obs,b.building_id,b.cell,&visible)})
             && (obs.owns_object(b.building_id) || neutral.contains(&b.building_id))
             && obs.entity_type(rules,b.building_id).is_some_and(|ty|
                 obs.health(b.building_id).is_some_and(|hp|
@@ -2066,6 +2072,59 @@ pub(super) fn garrison_recruitment_site(brain:&AssistBrain,rules:&RuleSet,
 /// structure answers that request nowhere (`radio::receive`'s
 /// `building_dock_now`), so a rifleman sent with it walks to the wall and
 /// stands there — the garrison that never garrisons.
+/// Quiet redeployment is a separate native Unload, not a synthetic eject.
+/// Do not override manually installed passengers, or eject into an active fight.
+fn review_garrison_release(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    out:&mut Outbox) {
+    let now=obs.tick();
+    let known:BTreeMap<_,_>=obs.own_entities().filter(|e|obs.passengers(e.entity_id)>0
+        &&obs.object_type(rules,e.type_id).is_some_and(|ty|ty.can_be_occupied))
+        .map(|e|(e.entity_id,e)).collect();
+    let occupants:BTreeMap<_,_>=known.keys().map(|&id|(id,obs.own_occupants(id))).collect();
+    brain.garrison_managed.retain(|actor,(id,at,installed)| {
+        if !obs.owns_object(*actor)||obs.health(*actor).is_none(){return false;}
+        if occupants.get(id).is_some_and(|members|members.contains(actor)) {
+            if !*installed{*installed=true;*at=now;}
+            true
+        }else{!*installed&&now.saturating_sub(*at)<1200}
+    });
+    brain.garrison_release_after.retain(|_,until|now<*until);
+    if !obs.forces_enabled()||now%60!=0{return;}
+    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let assets:Vec<_>=obs.own_entities().filter(|e|obs.object_type(rules,e.type_id).is_some_and(|ty|
+        strategic_public_asset(ty)||ty.resource_destination||ty.construction_yard)).map(|e|e.cell).collect();
+    let ore=ore_garrison_buckets(&brain.ore_known);
+    for (&id,site) in &known {
+        let Some(members)=occupants.get(&id)else{continue;};
+        if !site.orderable||members.is_empty()||members.len()!=obs.passengers(id)
+            ||brain.garrison_release_after.contains_key(&id)||ordered_this_frame(out,id)
+            ||brain.tracked.held(now,id)||obs.owned_by_hand(id)
+            ||site.mission.known()==Some(MissionType::Unload)
+            ||members.iter().any(|m|brain.tracked.held(now,*m)||obs.owned_by_hand(*m)
+                ||!brain.garrison_managed.get(m).is_some_and(|&(b,at,installed)|
+                    installed&&b==id&&now.saturating_sub(at)>=900))
+            ||exposed_billet(site.cell,rules,obs,&visible){continue;}
+        let Some(ty)=obs.object_type(rules,site.type_id)else{continue;};
+        let worn=i64::from(site.health)*100<i64::from(ty.strength.max(1))*40;
+        let useful=within(assets.iter().copied(),site.cell,10)
+            ||ore_garrison_score(&ore,site.cell)>=ORE_GARRISON_MIN_CELLS
+            ||brain.census.base_cell.is_some_and(|home|cell_distance(home,site.cell)<=HOME_REACH_CELLS);
+        if !worn&&useful{continue;}
+        // Require a visibly quiet exit neighborhood. Native chooses the
+        // actual perimeter cells; no unload through a guessed footprint.
+        let posts=ferry_posts(obs,site.cell,&[2,3,4]);
+        if posts.iter().filter(|p|obs.is_cell_visible(p.0,p.1)
+            &&obs.is_ground_walkable(p.0,p.1)).count()<members.len()
+            ||visible.iter().any(|e|cell_distance(e.cell,site.cell)<=20){continue;}
+        if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,TrackedKind::Enter,
+            None,Some(site.cell),Goal::Unload) {
+            brain.garrison_release_after.insert(id,now.saturating_add(900));
+            log::info!("auto play: ap027_garrison_release tick={now} building={id} occupants={} worn={worn}",members.len());
+            break;
+        }
+    }
+}
+
 pub(super) fn garrison(
     brain: &mut AssistBrain,
     rules: &RuleSet,
@@ -2076,6 +2135,7 @@ pub(super) fn garrison(
     // Building entry planning is strategic; the accepted native Capture
     // advances between scans, and final safety still reviews every frame.
     if tick%15!=0 {return;}
+    if super::combat_value_enabled(){review_garrison_release(brain,rules,obs,out);}
     if !brain.census.units.iter().any(|unit| unit.traits.occupier && unit.controllable()) {
         return;
     }
@@ -2257,7 +2317,8 @@ pub(super) fn garrison(
     // The policy cap is not a native occupant. Only seats consumed by
     // accepted proposals during this pass increment the assignment count.
     let room_at_start=room_left.clone();
-    let commitment_sites:BTreeSet<_>=if super::commitment_enabled(){
+    let mut value_rejection_samples=0usize;
+    let commitment_sites:BTreeSet<_>=if super::commitment_enabled()&&!super::combat_value_enabled(){
         billets.iter().filter(|b|billet_commitment_ready(brain,rules,obs,b.building_id,b.cell,&visible))
             .map(|b|b.building_id).collect()
     }else{BTreeSet::new()};
@@ -2356,7 +2417,20 @@ pub(super) fn garrison(
                     MAP_GARRISON_REACH_CELLS * MAP_GARRISON_REACH_CELLS
                 } else { HOME_REACH_CELLS.pow(2) }))
             .filter(|billet|room_left.get(&billet.building_id).copied().unwrap_or(0)>0)
-            .filter(|billet|!super::commitment_enabled() || commitment_sites.contains(&billet.building_id))
+             .filter(|billet| {
+                if !super::combat_value_enabled(){
+                    return !super::commitment_enabled()||commitment_sites.contains(&billet.building_id);
+                }
+                if !exposed_billet(billet.cell,rules,obs,&visible){return true;}
+                let Some(ty)=obs.object_type(rules,unit.type_id)else{return false;};
+                let v=super::combat_value::billet(rules,obs,billet.building_id,billet.cell,ty,
+                    obs.own_elite(unit.entity_id),(cell_distance(unit.cell,billet.cell).max(0) as u64).saturating_mul(12),&visible);
+                if v!=vera20k_skylyn_core::combat_value::Verdict::Useful && tick%150==0 && value_rejection_samples<6 {
+                    value_rejection_samples+=1;
+                    log::info!("auto play: ap027_garrison_rejected tick={tick} actor={} building={} verdict={v:?}",unit.entity_id,billet.building_id);
+                }
+                v==vera20k_skylyn_core::combat_value::Verdict::Useful
+            })
             .filter(|billet|!regional || (reach>0
                 && (ore_cover_cache.get(&(billet.building_id,reach)).is_some_and(|(count,_)|*count>=4)
                     || tactical_cover.contains(&(billet.building_id,unit.type_id))
@@ -5700,8 +5774,24 @@ pub(super) fn specialist_transports(
         let support=if super::commitment_enabled() && !plan.capture && !plan.departed{
             local_deployment_support(brain,rules,obs,plan.drop,&visible,&exclude,Some(plan.target))
         }else{0};
-        let manifest_ready=!super::commitment_enabled() || plan.departed
-            || vera20k_skylyn_core::commitment::combat_departure_ready(plan.capture,actual,support);
+        let unfolding=brain.census.unit(carrier).is_some_and(|u|u.mission.known()==Some(MissionType::Unload));
+        let actual_value=if super::combat_value_enabled()&&!plan.capture&&!plan.returning&&!unfolding
+            && actual>0 {
+            let ids:Vec<_>=plan.passengers.iter().filter(|p|obs.inside_transport(p.actor)==Some(carrier))
+                .map(|p|p.actor).collect();
+            Some(super::combat_value::manifest(brain,rules,obs,&ids,plan.target,plan.drop,&visible))
+        }else{None};
+        let manifest_ready=if super::combat_value_enabled()&&!plan.capture&&!plan.returning&&!unfolding{
+            actual_value==Some(vera20k_skylyn_core::combat_value::Verdict::Useful)
+        }else{!super::commitment_enabled() || plan.departed
+            || vera20k_skylyn_core::commitment::combat_departure_ready(plan.capture,actual,support)};
+        // An actual cargo is never discarded. Once underway, a deteriorating
+        // landing is converted into the existing safe-return mission.
+        if super::combat_value_enabled() && plan.departed && !plan.returning
+            && !plan.capture && actual>0 && !unfolding && !manifest_ready {
+            plan.returning=true;
+            log::info!("auto play: ap027_manifest_return tick={now} carrier={carrier} target={} actual={actual} verdict={actual_value:?}",plan.target);
+        }
         if target_invalid || !safe_drop || now>=plan.until || stalled {
             if !loaded {
                 plan.returning=true;
@@ -5738,7 +5828,9 @@ pub(super) fn specialist_transports(
         if !plan.departed && plan.passengers.iter().all(|p|p.boarded) {
             if !manifest_ready {
                 plan.returning=true;
-                log::info!("auto play: ap026_manifest_rejected tick={now} carrier={carrier} actual={actual} support={support} target={}",plan.target);
+                if super::combat_value_enabled()&&!plan.capture {
+                    log::info!("auto play: ap027_manifest_rejected tick={now} carrier={carrier} actual={actual} target={} verdict={actual_value:?}",plan.target);
+                }else{log::info!("auto play: ap026_manifest_rejected tick={now} carrier={carrier} actual={actual} support={support} target={}",plan.target);}
             }
             plan.departed=true;
         }
@@ -5947,7 +6039,15 @@ pub(super) fn specialist_transports(
                 if reserved>boat.passengers {continue;}
                 let mut cohort=vec![FerryPassenger{actor:u.entity_id,boarded:false,landed_at:None,handoff_at:None,landing_confirmed:false,last_cell:u.cell,refusals:0}];
                 if !capture {
-                    for other in &passengers {
+                    let mut companions:Vec<_>=passengers.iter().collect();
+                    if super::combat_value_enabled(){
+                        if super::combat_value::passenger_value(rules,obs,u.entity_id,site,drop)==0{continue;}
+                        companions.retain(|other|super::combat_value::passenger_value(rules,obs,other.entity_id,site,drop)>0);
+                        companions.sort_by_cached_key(|other|(
+                            std::cmp::Reverse(super::combat_value::passenger_value(rules,obs,other.entity_id,site,drop)),
+                            cell_distance(other.cell,origin),other.entity_id));
+                    }
+                    for other in companions {
                         if other.entity_id==u.entity_id || !ferry_passenger_for(brain,rules,obs,other,site,false)
                         {continue;}
                         let Some(kind)=obs.entity_type(rules,other.entity_id) else{continue;};
@@ -5967,7 +6067,14 @@ pub(super) fn specialist_transports(
                             && cell_distance(ally.cell,drop)<=12
                             && !cohort.iter().any(|p|p.actor==ally.entity_id)
                             && obs.can_contribute_attack(rules,ally.entity_id,site.entity_id));
-                    if super::commitment_enabled() {
+                    if super::combat_value_enabled() {
+                        let ids:Vec<_>=cohort.iter().map(|p|p.actor).collect();
+                        let v=super::combat_value::manifest(brain,rules,obs,&ids,site.entity_id,drop,&visible);
+                        if v!=vera20k_skylyn_core::combat_value::Verdict::Useful {
+                            if now%300==0{log::info!("auto play: ap027_manifest_rejected tick={now} carrier={id} target={} planned={} verdict={v:?}",site.entity_id,ids.len());}
+                            continue;
+                        }
+                    } else if super::commitment_enabled() {
                         let exclude:BTreeSet<_>=cohort.iter().map(|p|p.actor).collect();
                         let support=local_deployment_support(brain,rules,obs,drop,&visible,&exclude,Some(site.entity_id));
                         if !vera20k_skylyn_core::commitment::combat_departure_ready(false,cohort.len(),support){continue;}

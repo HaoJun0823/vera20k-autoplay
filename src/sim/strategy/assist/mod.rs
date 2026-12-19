@@ -157,6 +157,12 @@ pub(super) fn commitment_enabled() -> bool {
     *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_SKYLYN_AP026").ok().as_deref()))
 }
 
+/// AP027 requires the AP026 commitment contract.
+pub(super) fn combat_value_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    commitment_enabled() && *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_SKYLYN_AP027").ok().as_deref()))
+}
+
 /// AP-025 opportunity policy, reversible independently of earlier candidates.
 pub(super) fn opportunity_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -315,6 +321,7 @@ pub(super) mod avoidance;
 pub(super) mod build;
 pub(super) mod campaign;
 mod convergence;
+mod combat_value;
 pub(super) mod census;
 pub(super) mod composition;
 pub(super) mod combinations;
@@ -729,6 +736,9 @@ pub struct AssistBrain {
     pub(super) next_spy_purchase: u64,
     /// Local emergency unloading is a cooldown, not a permanent garrison ban.
     pub(super) garrison_release_after: BTreeMap<u64, u64>,
+    // actor -> (building, admission/observed installation tick, installed).
+    // Only our admitted automatic entry can authorize later quiet release.
+    pub(super) garrison_managed: BTreeMap<u64,(u64,u64,bool)>,
     pub(super) next_garrison_purchase_scan:u64,
     pub(super) combat_feedback:composition::CombatFeedback,
     pub(super) asset_defense_builds:BTreeMap<InternedId,u64>,
@@ -997,6 +1007,7 @@ impl AssistBrain {
             advantage: advantage::Advantage::default(),
             next_spy_purchase: 0,
             garrison_release_after: BTreeMap::new(),
+            garrison_managed: BTreeMap::new(),
             next_garrison_purchase_scan:0,
             combat_feedback:composition::CombatFeedback::default(),
             asset_defense_builds:BTreeMap::new(),
@@ -1230,6 +1241,7 @@ impl AssistBrain {
     }
 
     fn release_actor_to_player(&mut self, actor: u64) {
+        self.garrison_managed.retain(|id,(building,_,_)|*id!=actor&&*building!=actor);
         self.continuity.release(actor);
         self.operations.release_actor(actor);
         self.advantage.release_actor(actor);
@@ -2084,8 +2096,9 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-026 parent=AP-025 contract=2",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-027 parent=AP-026 contract=3",obs.tick());
             log::info!("auto play: skylyn_commitment_policy tick={} enabled={}",obs.tick(),commitment_enabled());
+            log::info!("auto play: skylyn_combat_value_policy tick={} enabled={}",obs.tick(),combat_value_enabled());
             log::info!("auto play: skylyn_policy tick={} strategic_projects={}",obs.tick(),strategic_projects_enabled());
             log::info!("auto play: skylyn_advantage_policy tick={} enabled={}",obs.tick(),advantage_enabled());
             log::info!("auto play: skylyn_opportunity_policy tick={} enabled={}",obs.tick(),opportunity_enabled());
@@ -2397,6 +2410,11 @@ impl Brain for AssistBrain {
                 let now=self.last_tick;
                 orders::settle_spy_proposal(self,now,actor,target,true);
                 self.asset_ops.settle_proposal(now,actor,target,true);
+                if combat_value_enabled()&&self.tracked.tasks.get(actor).is_some_and(|job|
+                    job.kind==tasks::JobKind::Garrison&&job.target==Some(target)){
+                    let entry=self.garrison_managed.entry(actor).or_insert((target,now,false));
+                    if entry.0!=target{*entry=(target,now,false);}
+                }
                 if self.capturable_last.contains_key(&target)
                     &&self.tracked.tasks.get(actor).is_some_and(|job|
                         job.kind==tasks::JobKind::Engineer&&job.target==Some(target)){

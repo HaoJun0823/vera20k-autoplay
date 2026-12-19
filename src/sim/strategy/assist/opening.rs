@@ -71,7 +71,7 @@ pub(super) fn interest<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation
                 ||(super::commitment_enabled()&&ty.produce_cash_startup>0));
             let evidence=if income{OpeningEvidence::VisibleIncome}else{OpeningEvidence::VisibleUtility};
             let rank=(if income{0}else{1},
-                if super::commitment_enabled(){-asset_ops::capture_priority(rules,obs,&site,from,true)}
+                if super::commitment_enabled(){asset_ops::capture_priority(rules,obs,&site,from,true).saturating_neg()}
                 else{cell_distance(from,site.cell)},obs.cost_of(rules,engineer),site.entity_id,type_id);
             if best.as_ref().is_none_or(|(old,_)|rank<*old){
                 best=Some((rank,Interest{engineer,type_id,evidence,target:Some(site)}));

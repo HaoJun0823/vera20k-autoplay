@@ -5,6 +5,7 @@
 
 pub mod contracts;
 pub mod commitment;
+pub mod combat_value;
 pub mod advantage;
 pub mod opportunity;
 pub mod cognition;
