@@ -11,3 +11,6 @@
 20930,core_alarm,Carville.mmx,cuba,yuri,lost,58254,1017,0,53149,36000,历史30720附近反复报警；检查威胁证据和保护任务持续性
 20345,cross_region,Tsunami.mmx,libya,greatbritain,timeout,200000,1099,1,,24000,跨海/隔区病例；看初期是否建立可达目标，必要时按事件延长，非24k就可证明跨域问题
 20419,win_control,Arena.mmx,france,france,won,94236,5181,5,,24000,Arena 历史胜局；不同阵营组合，仅作保护性对照
+380085953,ap028_supplied_replay,HillBtwn.MAP,libya,russia,lost,21336,,,,12000,早期失败；矿车原生状态、对油井的争取、前线集结和损失
+380400312,ap028_supplied_replay,HillBtwn.MAP,libya,germany,unconfirmed,,,,,12000,录像无终局；开局时机、步兵群与反步兵配比、前线集中
+380151718,ap028_supplied_replay,HillBtwn.MAP,libya,america,won,50451,,,,12000,胜局对照；避免改变既有优势；重点看早期工厂、矿车和V3

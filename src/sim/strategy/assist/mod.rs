@@ -163,6 +163,13 @@ pub(super) fn combat_value_enabled() -> bool {
     commitment_enabled() && *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_SKYLYN_AP027").ok().as_deref()))
 }
 
+/// AP028 replaces the old opening, mine supervision and combat allocation
+/// policies. Disable this flag to run the frozen AP027 control paths.
+pub(super) fn tempo_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    combat_value_enabled() && *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_SKYLYN_AP028").ok().as_deref()))
+}
+
 /// AP-025 opportunity policy, reversible independently of earlier candidates.
 pub(super) fn opportunity_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -752,6 +759,7 @@ pub struct AssistBrain {
     pub(super) ore_scan: Option<ore::Survey>,
     /// Last seen ore density per cell. Updates only on currently visible
     /// cells, so depleted/growing ore behind fog is not omniscient knowledge.
+    opening_enemy_developed: bool,
     ore_known: BTreeMap<(u16, u16), u8>,
     /// Surveyed ore accessible from our economy, not raw enemy-base ore.
     pub(super) expansion_ore:BTreeMap<(u16,u16),u8>,
@@ -1015,6 +1023,7 @@ impl AssistBrain {
             combat_board_after: 0,
             siege_toggle_after: BTreeMap::new(),
             ore_scan: None,
+            opening_enemy_developed:false,
             ore_known: BTreeMap::new(),
             expansion_ore:BTreeMap::new(),
             expansion_bank:economy::InvestmentBank::default(),
@@ -1402,6 +1411,11 @@ impl Brain for AssistBrain {
             self.finish_specialist_job(obs.tick(),end);
         }
         orders::observe_campaign_repairs(self,rules,obs);
+        if tempo_enabled()&&!self.opening_enemy_developed {
+            self.opening_enemy_developed=sightings.iter().any(|e|obs.object_type(rules,e.type_id)
+                .is_some_and(|ty|ty.category==crate::rules::object_type::ObjectCategory::Vehicle
+                    &&!ty.resource_gatherer&&orders::is_combat_unit(rules,ty)));
+        }
         recon::Director::observe(self,rules,obs,&sightings);
         let asset_review=advanced::observe_asset_defence(self,rules,obs,&sightings);
         readiness::refresh(self,rules,obs);
@@ -1875,6 +1889,8 @@ impl Brain for AssistBrain {
             advance::local_contacts(self,rules,obs,out);
             orders::naval_operations(self,rules,obs,out);
             if advantage_enabled()&&!opportunity_enabled() { advantage::raids(self,rules,obs,out); }
+            advance::fire_support::review_native(self,rules,obs,out);
+            recon::Director::raid(self,rules,obs,out);
             micro::run(self, rules, obs, out);
             avoidance::run(self, rules, obs, out);
             // A capture can borrow one spare defender, without overruling
@@ -2096,8 +2112,9 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-027 parent=AP-026 contract=3",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-028 parent=AP-027 contract=4",obs.tick());
             log::info!("auto play: skylyn_commitment_policy tick={} enabled={}",obs.tick(),commitment_enabled());
+            log::info!("auto play: skylyn_tempo_policy tick={} enabled={}",obs.tick(),tempo_enabled());
             log::info!("auto play: skylyn_combat_value_policy tick={} enabled={}",obs.tick(),combat_value_enabled());
             log::info!("auto play: skylyn_policy tick={} strategic_projects={}",obs.tick(),strategic_projects_enabled());
             log::info!("auto play: skylyn_advantage_policy tick={} enabled={}",obs.tick(),advantage_enabled());

@@ -462,7 +462,7 @@ impl CaptureRisk {
                 && obs.engage(rules,enemy.entity_id,actor)==Engage::Ready {
                 risk.present_fire=true;
             }
-            let gun=Envelope{at:enemy.cell,reach:reach+1};
+            let gun=Envelope{at:enemy.cell,reach:reach+if super::tempo_enabled()&&!fixed{0}else{1}};
             if fixed {risk.hard.push(gun);}else{risk.mobile.push(gun);}
         }
         risk
@@ -599,8 +599,13 @@ pub(super) fn observe_specialist_routes(brain:&mut AssistBrain,rules:&RuleSet,ob
             .max(tactics::actor_control_reach(rules,obs,e.entity_id).unwrap_or(0));
         (reach>0).then_some((e.cell,reach.saturating_add(2)))
     }).collect();
-    brain.safety.failed_legs.retain(|(_,cell),f|{
+    brain.safety.failed_legs.retain(|(spy,cell),f|{
         let observed=obs.is_cell_visible(cell.0,cell.1);
+        // AP028: old untyped danger circles are not permanent engineer
+        // prohibitions. With renewed vision the actor-specific route gate
+        // owns the current decision; dark memories expire after a finite
+        // review window, not as a claim that darkness is safe.
+        if super::tempo_enabled()&&!*spy&&(observed||now.saturating_sub(f.at)>=900){return false;}
         let threatened=threats.iter().any(|(at,reach)|
             distance(*at,*cell)<=reach.saturating_add(f.reach));
         if !observed||threatened{f.clear_since=None;return true;}
@@ -2237,18 +2242,33 @@ fn review_isolated(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                 && !tactics::finish_window(rules,obs,id,target,unit.cell,&visible));
         let next_duel=next.is_some_and(losing);
         let native_duel=(tick%15==id%15 || next_duel) && native.is_some_and(losing);
-        let next_bad=next_duel || next.is_some_and(|g|unreachable_attack(rules,obs,unit,g));
-        let native_bad=native_duel || native.is_some_and(|g|unreachable_attack(rules,obs,unit,g));
+        let regional=|g:Goal|super::tempo_enabled()&&match g {
+            Goal::Attack{target}=>super::combat_value::risky_attack(brain,rules,obs,unit,target),
+            Goal::AttackMove{cell}=>super::combat_value::regional_danger(brain,rules,obs,id,unit.cell,
+                if distance(cell,unit.cell)<=18{approach_post(unit.cell,cell,tactics::actor_reach(rules,obs,id).max(1))}
+                else{unit.cell}),
+            _=>false,
+        };
+        let support_bad=|g:Goal|super::tempo_enabled()
+            &&super::advance::fire_support::support_reach(rules,obs,unit)>=7
+            &&match g{Goal::AttackMove{..}=>true,Goal::Attack{target}=>obs.engage(rules,id,target)!=Engage::Ready,_=>false};
+        let next_regional=next.is_some_and(regional);
+        let native_regional=(tick%15==id%15||next_regional)&&native.is_some_and(regional);
+        let next_bad=next_duel || next_regional ||next.is_some_and(support_bad)
+            || next.is_some_and(|g|unreachable_attack(rules,obs,unit,g));
+        let native_bad=native_duel || native_regional ||native.is_some_and(support_bad)
+            || native.is_some_and(|g|unreachable_attack(rules,obs,unit,g));
         // A new sound order may replace a bad native pursuit. A bad new
         // duel alone must not trigger extraction from an otherwise good job.
         if native_bad && next.is_some_and(|g|!unreachable_attack(rules,obs,unit,g))
-            && !next_duel {continue;}
+            && !next_duel && !next_regional && !next.is_some_and(support_bad) {continue;}
         let mut overmatched=native_duel && native.is_some_and(|g|matches!(g,Goal::Attack{target}
             if obs.observed_object_cell(target).is_some_and(|at|
                 distance(at,unit.cell)<=tactics::actual_threat_reach(rules,obs,target,id)+2)));
+        overmatched|=native_regional;
         let protected=matches!(next.or(native),Some(Goal::Attack{target})
             if super::super_ops::protected_commitment(brain,obs,id,target));
-        if !protected&&tick%15==id%15&&next.or(native).is_some_and(attack) {
+        if !super::tempo_enabled()&&!protected&&tick%15==id%15&&next.or(native).is_some_and(attack) {
             let threats:Vec<_>=visible.iter().filter(|e|
                 obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category!=ObjectCategory::Building)
                 && obs.can_hurt(rules,e.entity_id,id)
@@ -2271,6 +2291,10 @@ fn review_isolated(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             if let Some(g)=next.filter(|g|Some(*g)!=native){
                 brain.tracked.discard_unsubmitted(tick,id,g);
             }
+            if next_regional&&brain.safety.blocked_at.get(&id).is_none_or(|at|tick.saturating_sub(*at)>=90){
+                brain.safety.blocked_at.insert(id,tick);
+                log::info!("auto play: ap028_region_veto tick={tick} actor={id} next=true native=false");
+            }
             replacements.insert(id,None);
             continue;
         }
@@ -2285,6 +2309,9 @@ fn review_isolated(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         } else if native_bad {Some(Goal::Stop)} else {None};
         if brain.safety.blocked_at.get(&id).is_none_or(|at|tick.saturating_sub(*at)>=90) {
             brain.safety.blocked_at.insert(id,tick);
+            if next_regional||native_regional {
+                log::info!("auto play: ap028_region_veto tick={tick} actor={id} next={next_regional} native={native_regional}");
+            }
             log::info!("auto play: v57_local_veto tick={tick} actor={id} unreachable={} isolated={overmatched}",next_bad||native_bad);
         }
         replacements.insert(id,replacement.filter(|g|Some(*g)!=native

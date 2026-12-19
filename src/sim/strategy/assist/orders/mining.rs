@@ -9,6 +9,7 @@ type Cell = (u16,u16);
 
 #[derive(Debug, Default)]
 pub(in crate::sim::strategy::assist) struct Director {
+    native_watch: BTreeMap<u64,vera20k_skylyn_core::tempo::MinerWatch>,
     journeys: BTreeMap<u64,(Cell,Cell,u64)>,
     fields: BTreeMap<u64,Cell>,
     idle_since: BTreeMap<u64,(Cell,u64)>,
@@ -176,7 +177,9 @@ fn miner_standby_post(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         && obs.is_ground_walkable(p.0,p.1)
         && !(obs.is_cell_visible(p.0,p.1) && super::super::ore::at(rules,obs,p))
         && !brain.ore_known.contains_key(&p)
-        && mining_leg_safe(brain,obs,zone,from,p,guns);
+        && (if super::super::tempo_enabled()&&obs.entity_type(rules,id).is_some_and(|t|t.enslaves.is_none()){
+            obs.can_reach(zone,from,p)&&super::super::safety::safe_leg(guns,from,p,true)
+        }else{mining_leg_safe(brain,obs,zone,from,p,guns)});
     if let Some(p)=brain.mining.standby.get(&id).copied().filter(|p|valid(*p)) {return Some(p);}
     let mut best=None;
     for at in brain.census.refinery_cells.iter().copied().chain(brain.census.base_cell) {
@@ -267,6 +270,9 @@ pub(in crate::sim::strategy::assist) fn harvester_safety(
         }
         if !visible.iter().any(|(enemy_id,enemy_cell)| {
             miner_in_danger(rules, obs, *enemy_id, *enemy_cell, id, unit.cell)
+                && (!super::super::tempo_enabled() || !ore_truck(rules,obs,unit)
+                    || obs.attack_target(*enemy_id)==Some(id)
+                    ||obs.engage(rules,*enemy_id,id)==crate::sim::control::observation::Engage::Ready)
         }) { continue; }
         if ore_truck(rules,obs,unit) && visible.iter().any(|(enemy,at)|
             miner_in_danger(rules,obs,*enemy,*at,id,unit.cell)
@@ -278,7 +284,11 @@ pub(in crate::sim::strategy::assist) fn harvester_safety(
         let enemy_cells: Vec<_> = visible.iter().map(|(_,cell)| *cell).collect();
         let seen:Vec<_>=obs.visible_enemy_entities().collect();
         let guns=super::super::safety::envelopes(rules,obs,id,&seen,true);
-        let Some(post)=miner_standby_post(brain,rules,obs,id,unit.cell,ty.movement_zone,&guns)
+        let local=if super::super::tempo_enabled()&&ore_truck(rules,obs,unit){
+            super::super::safety::local_reset_post(rules,obs,unit,&seen,
+                brain.census.rally.or(brain.census.base_cell).unwrap_or(unit.cell))
+        }else{None};
+        let Some(post)=local.or_else(||miner_standby_post(brain,rules,obs,id,unit.cell,ty.movement_zone,&guns))
             .or_else(||safe_miner_post(obs,ty.movement_zone,unit.cell,
                 &brain.census.refinery_cells,&enemy_cells).filter(|post|
                     mining_leg_safe(brain,obs,ty.movement_zone,unit.cell,*post,&guns)))
@@ -381,10 +391,73 @@ impl MineSample {
     }
 }
 
+/// Native Harvest owns scanning, extraction, return and docking. Only a
+/// bounded recovery request or a real local evacuation may interrupt it.
+fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox){
+    use vera20k_skylyn_core::tempo::MinerWatch;
+    let now=obs.tick();
+    let units:Vec<_>=brain.census.units.iter().copied()
+        .filter(|u|ore_truck(rules,obs,u)&&u.controllable()).collect();
+    let live:BTreeSet<_>=units.iter().map(|u|u.entity_id).collect();
+    brain.mining.native_watch.retain(|id,_|live.contains(id));
+    brain.mining.fields.retain(|id,_|live.contains(id));
+    if brain.census.refinery_cells.is_empty(){return;}
+    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    for u in units {
+        let id=u.entity_id;
+        let Some(cargo)=obs.miner_cargo_bales(id)else{continue;};
+        let native=u.mission.known()==Some(MissionType::Harvest);
+        let phase=obs.own_miner_phase(id).unwrap_or(255);
+        let watch=brain.mining.native_watch.entry(id)
+            .or_insert_with(||MinerWatch::new(now,u.cell,cargo,phase));
+        watch.observe(now,u.cell,cargo,phase);
+        let due=watch.due(now,native);
+        if now%600==0 {
+            log::info!("auto play: ap028_miner_observation tick={now} actor={id} phase={phase} cargo={cargo} native={native} retry_due={due} cell={:?}",u.cell);
+        }
+        if native {
+            let field=obs.destination(id).unwrap_or(u.cell);
+            if phase<=1&&brain.ore_known.contains_key(&field){brain.mining.fields.insert(id,field);}
+            brain.mining.standby.remove(&id);
+        }
+        if !due || u.in_service() || obs.is_deployed(id) || out.ordered_this_frame(id)
+            || matches!(u.mission.known(),Some(MissionType::Enter|MissionType::Unload))
+            || brain.miner_avoid_until.get(&id).is_some_and(|&until|now<until)
+            || brain.avoid_retreat_until.get(&id).is_some_and(|&until|now<until)
+            || !super::super::mission::owner_ready(brain,obs,id,u.cell){continue;}
+        let guns=super::super::safety::envelopes(rules,obs,id,&visible,true);
+        // Do not send a recovering truck through live compatible fire.
+        // Old raid memory is advisory here, not an arbitrary district ban.
+        let safe=|at:Cell|obs.is_ground_walkable(at.0,at.1)
+            &&super::super::orders::reachable(rules,obs,id,at)
+            &&super::super::safety::safe_leg(&guns,u.cell,at,false);
+        let target=if cargo>0 && obs.miner_cargo_full(id)==Some(true) && safe(u.cell){
+            Some(u.cell)
+        }else{
+            brain.ore_known.range((u.cell.0.saturating_sub(40),0)..=(u.cell.0.saturating_add(40),u16::MAX))
+                .map(|(&at,_)|at).filter(|&at|
+                cell_distance(u.cell,at)<=40&&obs.is_cell_visible(at.0,at.1)
+                &&super::super::ore::at(rules,obs,at)&&safe(at))
+                .min_by_key(|&at|(cell_distance(u.cell,at),at))
+                .or_else(||safe(u.cell).then_some(u.cell))
+        };
+        let Some(at)=target else{continue;};
+        if let Some(watch)=brain.mining.native_watch.get_mut(&id){watch.attempted(now);}
+        brain.tracked.void(id,TrackedKind::Harvest);
+        if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+            TrackedKind::Harvest,None,Some(at),Goal::Harvest{cell:at}){
+            brain.mining.clear_journey(id);
+            if brain.ore_known.contains_key(&at){brain.mining.fields.insert(id,at);}
+            log::info!("auto play: ap028_miner_resume tick={now} actor={id} phase={phase} cargo={cargo} native={native} cell={at:?}");
+        }
+    }
+}
+
 pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:&RuleSet,
     obs:&Observation<'_>,out:&mut Outbox) {
     let now=obs.tick();
     if now%15!=0{return;}
+    if super::super::tempo_enabled(){native_harvesters(brain,rules,obs,out);return;}
     brain.mining.rejected.retain(|_,(_,until)|now<*until);
     let units:Vec<_>=brain.census.units.iter().copied()
         .filter(|u|ore_truck(rules,obs,u) && u.controllable()).collect();

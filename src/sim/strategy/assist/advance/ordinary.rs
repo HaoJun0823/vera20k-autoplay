@@ -790,6 +790,7 @@ fn route_possible(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit
 
 fn route_ok(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool {
     route_possible(brain,rules,obs,u,e)
+        && (!super::super::tempo_enabled()||!super::super::combat_value::risky_attack(brain,rules,obs,u,e.entity_id))
         && (!tactics::unfavourable_direct_trade(rules,obs,u.entity_id,e.entity_id)
             || tactics::supported_direct_trade(&brain.census,rules,obs,u.entity_id,e.entity_id,u.cell))
 }
@@ -957,11 +958,16 @@ fn make_front(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                 brain.census.rally.or(brain.census.base_cell).unwrap_or(lead.cell))
         })?;
     let (local,count)=assembled(members,rally);
-    let still_fighting=old.is_some_and(|f|f.advancing)
+    let still_fighting=!super::super::tempo_enabled()&&old.is_some_and(|f|f.advancing)
         &&members.iter().any(|u|obs.attack_target(u.entity_id)==Some(e.entity_id)
             &&ready(rules,obs,u,e)&&route_ok(brain,rules,obs,u,e));
-    let advancing=still_fighting||enough&&(old.is_some_and(|f|f.advancing)
-        ||sufficient(local,count,required,minimum));
+    let advancing=if super::super::tempo_enabled(){
+        let (lead_points,lead_count)=assembled(members,lead.cell);
+        enough&&(vera20k_skylyn_core::tempo::cohort_ready(members.len(),count,minimum,local,required)
+            ||old.is_some_and(|f|f.advancing)&&vera20k_skylyn_core::tempo::cohort_ready(
+                members.len(),lead_count,minimum,lead_points,required))
+    }else{still_fighting||enough&&(old.is_some_and(|f|f.advancing)
+        ||sufficient(local,count,required,minimum))};
     // The native route and actual member movement—not a newly picked
     // rally coordinate—are evidence that assembly is improving. Otherwise
     // an unreachable/unstable rally can restart STALL on every PLAN tick.
@@ -1052,7 +1058,7 @@ fn plan_fronts(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     let mut attempted=Vec::new();
     let mut receipt=FrontProbeSample::default();
     let profile=doctrine::theater_profile(obs.is_campaign(),brain.census.enemy_houses);
-    let new_quota=profile.new_front_quota();
+    let new_quota=if super::super::tempo_enabled(){if pool.len()>=18{1}else{0}}else{profile.new_front_quota()};
     let mut new_fronts=0usize;
     // Existing fronts are reviewed before new ones. A first-reviewed front
     // must not borrow the viable roster of another not-yet-reviewed front.
@@ -1119,11 +1125,13 @@ fn plan_fronts(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         let required=squads::required_front_points(&brain.census,rules,obs,e.cell);
         // Reserve a modest margin before splitting surplus strength. The
         // actual launch floor stays the common outguns() threshold.
-        let allocation_goal=required.saturating_add(required/5);
+        let allocation_goal=required.saturating_add(if super::super::tempo_enabled(){required/2}else{required/5});
         // Keep a small coherent minimum when the army can afford it;
         // a tiny starting army may still execute its one viable objective.
-        let minimum=old.map_or(if groups.is_empty(){pool.len().min(3)}else{3},
-            |f|f.minimum).max(1);
+        let minimum=if super::super::tempo_enabled()&&!home_threat(brain,rules,obs,e){
+            // Don't launch the lone new tank just because it is all we have.
+            if pool.len()<4{4}else{pool.len().min(6)}
+        }else{old.map_or(if groups.is_empty(){pool.len().min(3)}else{3},|f|f.minimum).max(1)};
         let mut members=Vec::new();
         let mut strength=0i32;
         for u in candidates {
@@ -1192,7 +1200,9 @@ fn plan_fronts(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             front.best_assembled=local;
             front.progress=now;
         }
-        if sufficient(local,count,front.required,front.minimum) {
+        if (if super::super::tempo_enabled(){vera20k_skylyn_core::tempo::cohort_ready(
+            members.len(),count,front.minimum,local,front.required)}
+            else{sufficient(local,count,front.required,front.minimum)}) {
             front.advancing=true;
         }
     }
@@ -1495,6 +1505,13 @@ pub(in crate::sim::strategy::assist) fn run(
             .or_else(||groups.keys().copied().filter(|id|by_id.contains_key(id)).min_by_key(|id|
                 (!brain.asset_ops.clearance_gun(*id),*id)));
         brain.ordinary.deliveries.retain(|id,(target,_)|fronts.get(id).copied()!=Some(*target));
+        if super::super::tempo_enabled()&&(changed||now%600==0){
+            for (&target,front) in &groups {
+                let members:Vec<_>=units.iter().filter(|u|fronts.get(&u.entity_id)==Some(&target)).collect();
+                let (local,count)=assembled(&members,front.rally);
+                log::info!("auto play: ap028_cohort tick={now} target={target} allocated={} assembled={count} points={local} required={} minimum={} advancing={}",members.len(),front.required,front.minimum,front.advancing);
+            }
+        }
         brain.ordinary.fronts=fronts;
         brain.ordinary.groups=groups;
         // Retargeted fronts must not keep phantom jobs from a previous

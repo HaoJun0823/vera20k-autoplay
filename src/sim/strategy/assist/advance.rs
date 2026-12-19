@@ -3542,7 +3542,7 @@ pub(super) fn weapon_burst(rules: &RuleSet, ty: &ObjectType, deployed: bool) -> 
 }
 
 /// The weapon `ty` fires, in the slot it would fire it from.
-fn weapon_of<'r>(
+pub(super) fn weapon_of<'r>(
     rules: &'r RuleSet,
     ty: &ObjectType,
     deployed: bool,

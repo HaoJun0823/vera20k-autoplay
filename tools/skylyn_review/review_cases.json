@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source": "Verified AP022 120-log audit; exact seeds cross-checked against v41 dev manifest, historical profile not independently pinned",
+  "source": "Verified AP022 120-log audit; exact seeds cross-checked against v41 dev manifest, historical profile not independently pinned; AP028 adds three supplied replay cases (seeds/terminal snapshots verified; command source and candidate not independently proven)",
   "source_head": "deba49cf56e331b8f012960c86539d642d02708f",
   "historical_run_id": "de711f3901784b17bf494200f3b7438c",
   "base_candidate": "AP-024",
@@ -181,6 +181,48 @@
       "historical_restore_open_tick": null,
       "suggested_probe_ticks": 24000,
       "question": "Arena 历史胜局；不同阵营组合，仅作保护性对照"
+    },
+    {
+      "seed": 380085953,
+      "group": "ap028_supplied_replay",
+      "map": "HillBtwn.MAP",
+      "local": "libya",
+      "opponent": "russia",
+      "historical_outcome": "lost",
+      "historical_terminal_tick": 21336,
+      "historical_last_credits": null,
+      "historical_last_yards": null,
+      "historical_restore_open_tick": null,
+      "suggested_probe_ticks": 12000,
+      "question": "早期失败；矿车原生状态、对油井的争取、前线集结和损失"
+    },
+    {
+      "seed": 380400312,
+      "group": "ap028_supplied_replay",
+      "map": "HillBtwn.MAP",
+      "local": "libya",
+      "opponent": "germany",
+      "historical_outcome": "unconfirmed",
+      "historical_terminal_tick": null,
+      "historical_last_credits": null,
+      "historical_last_yards": null,
+      "historical_restore_open_tick": null,
+      "suggested_probe_ticks": 12000,
+      "question": "录像无终局；开局时机、步兵群与反步兵配比、前线集中"
+    },
+    {
+      "seed": 380151718,
+      "group": "ap028_supplied_replay",
+      "map": "HillBtwn.MAP",
+      "local": "libya",
+      "opponent": "america",
+      "historical_outcome": "won",
+      "historical_terminal_tick": 50451,
+      "historical_last_credits": null,
+      "historical_last_yards": null,
+      "historical_restore_open_tick": null,
+      "suggested_probe_ticks": 12000,
+      "question": "胜局对照；避免改变既有优势；重点看早期工厂、矿车和V3"
     }
   ]
 }

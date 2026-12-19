@@ -158,6 +158,32 @@ fn capture_travel_penalty(value:Option<Value>,distance:i32)->i32 {
         .saturating_add(d.saturating_sub(40).saturating_mul(far))
 }
 
+/// Capture value depends on *usable* rule-defined benefits, not the mere
+/// presence of a capturable structure. The native startup cash is liquid;
+/// paradrops are a delayed recurring reinforcement, not fictitious money.
+pub(super) fn immediate_public(rules:&RuleSet,ty:&ObjectType)->bool {
+    ty.produce_cash_startup>0 || ty.produce_cash_amount>0 || paradrop_asset(rules,ty)
+}
+fn paradrop_asset(rules:&RuleSet,ty:&ObjectType)->bool {
+    use crate::rules::superweapon_type::SuperWeaponKind;
+    [ty.super_weapon.as_ref(),ty.super_weapon2.as_ref()].into_iter().flatten()
+        .any(|name|rules.super_weapon(name).is_some_and(|sw|
+            matches!(sw.kind,SuperWeaponKind::ParaDrop|SuperWeaponKind::AmerParaDrop)))
+}
+fn service_needed(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType)->bool {
+    if !(ty.hospital||ty.unit_repair)||immediate_public(rules,ty){return true;}
+    let owned=obs.own_entities().any(|e|obs.object_type(rules,e.type_id).is_some_and(|t|
+        (ty.hospital&&t.hospital)||(ty.unit_repair&&t.unit_repair)));
+    let damaged=obs.own_entities().any(|e|obs.object_type(rules,e.type_id).is_some_and(|t|
+        ((ty.hospital&&t.category==ObjectCategory::Infantry)
+            ||(ty.unit_repair&&t.category==ObjectCategory::Vehicle))
+        &&obs.health(e.entity_id).is_some_and(|hp|hp>0&&hp.saturating_mul(4)<t.strength.saturating_mul(3))));
+    vera20k_skylyn_core::tempo::public_service_needed(false,true,owned,damaged)
+}
+pub(super) fn worthwhile_public(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType)->bool{
+    !super::tempo_enabled()||!orders::strategic_public_asset(ty)||service_needed(rules,obs,ty)
+}
+
 pub(super) fn capture_priority(rules:&RuleSet,obs:&Observation<'_>,
     target:&EnemyEntity,from:(u16,u16),short_income:bool)->i32 {
     if super::commitment_enabled() && !obs.is_cell_visible(target.cell.0,target.cell.1) {
@@ -169,6 +195,12 @@ pub(super) fn capture_priority(rules:&RuleSet,obs:&Observation<'_>,
     let public=orders::strategic_public_asset(ty);
     let hostile=obs.is_hostile(target.entity_id);
     let distance=super::advance::cell_distance(from,target.cell);
+    if super::tempo_enabled() && !hostile && public {
+        if !service_needed(rules,obs,ty){return -20_000;}
+        if paradrop_asset(rules,ty)&&ty.produce_cash_startup<=0&&ty.produce_cash_amount<=0 {
+            return 11_000-distance.saturating_mul(130);
+        }
+    }
     let income=ty.produce_cash_amount>0 || ty.resource_destination;
     let recurring=if ty.produce_cash_amount>0 {
         (i64::from(ty.produce_cash_amount)*900/i64::from(ty.produce_cash_delay.max(1)))
@@ -218,6 +250,8 @@ pub(super) fn capture_opportunity(brain:&AssistBrain,rules:&RuleSet,
     // own this decision. A fixed two-idle-guard quota cannot override a
     // safe legal opportunity merely because a remote home raid exists.
     obs.is_cell_visible(target.cell.0,target.cell.1)
+        && (obs.is_hostile(target.entity_id)
+            || obs.object_type(rules,target.type_id).is_some_and(|ty|worthwhile_public(rules,obs,ty)))
         && super::site_risk::capture_site_safe(&brain.census,rules,obs,target.entity_id,visible)
 }
 
@@ -236,11 +270,12 @@ pub(super) fn initial_public_post(
         if !entry.initially_passive || obs.is_cell_revealed(site.cell.0,site.cell.1)
             || super::advance::cell_distance(from,site.cell)>max_trip {continue;}
         let Some(ty)=obs.object_type(rules,site.type_id) else{continue;};
-        if !orders::strategic_public_asset(ty) || ty.can_be_occupied {continue;}
+        if !orders::strategic_public_asset(ty) || ty.can_be_occupied || !worthwhile_public(rules,obs,ty) {continue;}
         let (w,h)=ty.foundation.dimensions();
         let w=i32::from(w.max(1));
         let h=i32::from(h.max(1));
-        let value=if super::commitment_enabled() && ty.produce_cash_startup>0 {
+        let value=if super::tempo_enabled() && immediate_public(rules,ty) {30+ty.produce_cash_startup.clamp(0,2000)/100}
+        else if super::commitment_enabled() && ty.produce_cash_startup>0 {
             // Initial map prior is only a survey preference, not a present
             // ownership claim or assumed startup payment.
             9+ty.produce_cash_startup.min(1500)/100
@@ -415,6 +450,7 @@ impl Director {
         for prize in obs.visible_map_structures().filter(|e|
             obs.object_type(rules,e.type_id).is_some_and(|ty|
                 ty.capturable && !ty.can_be_occupied && !ty.bridge_repair_hut
+                    && (obs.is_hostile(e.entity_id)||worthwhile_public(rules,obs,ty))
                     && !obs.owns_object(e.entity_id)
                     && (value_of(rules,ty).is_some_and(|value|value!=Value::Utility
                         ||census.near_controllable_combat(e.cell,24)
@@ -440,6 +476,11 @@ impl Director {
             let Some(value) = value_of(rules, ty) else { continue };
             visible.insert(target.entity_id);
             let hostile = obs.is_hostile(target.entity_id);
+            if super::tempo_enabled()&&!hostile&&!worthwhile_public(rules,obs,ty)
+                &&!native_claims.contains_key(&target.entity_id) {
+                self.sites.remove(&target.entity_id);
+                continue;
+            }
             let liquid_income=ty.produce_cash_amount>0
                 ||(ty.produce_cash_startup>0 && obs.visible_passive_structure(target.entity_id));
             let site = self.sites.entry(target.entity_id).or_insert(Site {

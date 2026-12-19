@@ -69,19 +69,24 @@ def assess(text, plan, exit_code, wall_limit=False, launch_error=None):
     for key, pat in [
         ("AUTOPLAY_SKYLYN_AP023", r"auto play: skylyn_policy tick=\d+ strategic_projects=(true|false)\b"),
         ("AUTOPLAY_SKYLYN_AP024", r"auto play: skylyn_advantage_policy tick=\d+ enabled=(true|false)\b"),
+        ("AUTOPLAY_SKYLYN_AP028", r"auto play: skylyn_tempo_policy tick=\d+ enabled=(true|false)\b"),
         ("AUTOPLAY_SKYLYN_AP027", r"auto play: skylyn_combat_value_policy tick=\d+ enabled=(true|false)\b"),
         ("AUTOPLAY_SKYLYN_AP026", r"auto play: skylyn_commitment_policy tick=\d+ enabled=(true|false)\b"),
         ("AUTOPLAY_SKYLYN_AP025", r"auto play: skylyn_opportunity_policy tick=\d+ enabled=(true|false)\b"),
         ("AUTOPLAY_BARRACKS_FIRST", r"auto play: ap020_revision [^\n]*\bbarracks_first=(true|false)\b"),
     ]:
-        if key == "AUTOPLAY_SKYLYN_AP027" and plan["candidate"] != "AP-027":
+        if key == "AUTOPLAY_SKYLYN_AP028" and plan["candidate"] != "AP-028":
             continue
-        if key == "AUTOPLAY_SKYLYN_AP026" and plan["candidate"] not in ("AP-026", "AP-027"):
+        if key == "AUTOPLAY_SKYLYN_AP027" and plan["candidate"] not in ("AP-027", "AP-028"):
+            continue
+        if key == "AUTOPLAY_SKYLYN_AP026" and plan["candidate"] not in ("AP-026", "AP-027", "AP-028"):
             continue
         if key == "AUTOPLAY_SKYLYN_AP025" and plan["candidate"] == "AP-024":
             continue
         values = set(re.findall(pat, text))
         enabled = expected.get(key) == "1" and (key != "AUTOPLAY_SKYLYN_AP027" or expected.get("AUTOPLAY_SKYLYN_AP026") != "0")
+        if key == "AUTOPLAY_SKYLYN_AP028":
+            enabled = enabled and expected.get("AUTOPLAY_SKYLYN_AP027") != "0" and expected.get("AUTOPLAY_SKYLYN_AP026") != "0"
         flag_checks[key] = expected.get(key) in ("0", "1") and values == {"true" if enabled else "false"}
     ends = END.findall(text)
     terminal_tick = int(ends[0][1]) if len(ends) == 1 else None
@@ -132,10 +137,11 @@ def main(argv=None):
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--ra2-dir", type=Path)
     parser.add_argument("--profile", choices=["default", "original"], help="explicitly choose profile; default is not historical identity")
-    parser.add_argument("--candidate", default="AP-027")
+    parser.add_argument("--candidate", default="AP-028")
     parser.add_argument("--ticks", type=int, help="short review cap; omitting uses per-case suggestion")
     parser.add_argument("--progress", type=int, default=300)
     parser.add_argument("--barracks-first", choices=["0", "1"], default="0")
+    parser.add_argument("--ap028", choices=["0", "1"], default="1")
     parser.add_argument("--ap027", choices=["0", "1"], default="1")
     parser.add_argument("--ap026", choices=["0", "1"], default="1")
     parser.add_argument("--ap025", choices=["0", "1"], default="1")
@@ -165,11 +171,15 @@ def main(argv=None):
     binary, ra2 = a.binary.resolve(), a.ra2_dir.resolve()
     env = {**os.environ, "RUST_LOG": "info", "AUTOPLAY_SKYLYN_AP023": "1",
            "AUTOPLAY_SKYLYN_AP025": a.ap025, "AUTOPLAY_SKYLYN_AP024": a.ap024, "AUTOPLAY_BARRACKS_FIRST": a.barracks_first}
-    if a.candidate == "AP-027":
+    if a.candidate == "AP-028":
+        env["AUTOPLAY_SKYLYN_AP028"] = a.ap028
+    else:
+        env.pop("AUTOPLAY_SKYLYN_AP028", None)
+    if a.candidate in ("AP-027", "AP-028"):
         env["AUTOPLAY_SKYLYN_AP027"] = a.ap027
     else:
         env.pop("AUTOPLAY_SKYLYN_AP027", None)
-    if a.candidate in ("AP-026", "AP-027"):
+    if a.candidate in ("AP-026", "AP-027", "AP-028"):
         env["AUTOPLAY_SKYLYN_AP026"] = a.ap026
     else:
         env.pop("AUTOPLAY_SKYLYN_AP026", None)

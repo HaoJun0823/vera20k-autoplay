@@ -1466,6 +1466,21 @@ impl<'a> Observation<'a> {
             .and_then(|entity| entity.passenger_role().inside_transport_id())
     }
 
+    /// Rule-defined construction time before house/factory modifiers.
+    pub(crate) fn base_build_ticks(&self,rules:&RuleSet,ty:&ObjectType)->i32{
+        crate::sim::production::type_build_time(ty,rules,self.sim.production().live_rules())
+    }
+
+    /// Own native Harvest cursor only; other mission cursors use different
+    /// vocabularies and must not be interpreted as miner state.
+    pub(crate) fn own_miner_phase(&self,id:u64)->Option<u8>{
+        if !self.owns_object(id){return None;}
+        let e=self.sim.entities().get(id)?;
+        let mission=self.em(e);
+        if mission.current().known()!=Some(crate::sim::mission::MissionType::Harvest){return None;}
+        e.miner_state(self.sim.miner(id),mission).map(|state|state.cursor() as u8)
+    }
+
     /// The bales in a harvester's hold.
     ///
     /// A harvester that is filling its hold changes this every frame; one that

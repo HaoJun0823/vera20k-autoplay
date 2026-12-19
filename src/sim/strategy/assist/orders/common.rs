@@ -74,6 +74,14 @@ pub(in crate::sim::strategy::assist) fn admits(
     unit: u64,
     goal: &Goal,
 ) -> bool {
+    if super::super::tempo_enabled() && rear_support_actor(rules,obs,unit) {
+        match *goal {
+            Goal::AttackMove{..}=>return false,
+            Goal::Attack{target} if obs.engage(rules,unit,target)
+                !=crate::sim::control::observation::Engage::Ready=>return false,
+            _=>{}
+        }
+    }
     match *goal {
         Goal::Attack { target } => {
             if obs.can_disarm_own_bomb(rules,unit,target){return true;}
@@ -400,6 +408,18 @@ pub(in crate::sim::strategy::assist) fn reachable(
         return true;
     }
     obs.can_reach(ty.movement_zone, from, cell)
+}
+
+/// Rule capability, not a retail name. Excludes transports and specialists
+/// whose weapon has an entirely different mission owner.
+pub(in crate::sim::strategy::assist) fn rear_support_actor(rules:&RuleSet,obs:&Observation<'_>,actor:u64)->bool {
+    let Some(ty)=obs.entity_type(rules,actor)else{return false;};
+    if ty.category!=crate::rules::object_type::ObjectCategory::Vehicle||ty.naval||ty.jumpjet||ty.balloon_hover{return false;}
+    let tr=super::super::census::Traits::of(rules,ty);
+    tr.combat&&!tr.suicide&&!tr.irreplaceable&&!tr.carries&&!tr.harvester&&!tr.yard_maker
+        &&(if ty.gunner{obs.active_gunner_weapon(rules,actor).filter(|w|!w.never_use&&w.damage>0&&!w.suicide)}
+            else{super::super::advance::weapon_of(rules,ty,obs.is_deployed(actor))})
+            .is_some_and(|w|super::super::siege_counter::max_range_cells(w)>=7)
 }
 
 /// The cell a goal names, for the bounds check: one per goal, because every

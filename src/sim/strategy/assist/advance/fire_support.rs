@@ -110,6 +110,10 @@ fn support_post(
     // the artillery should *follow*, not camp far behind the map's front.
     let minimum = minimum_fire_distance(rules, obs, unit);
     let screen_distance = cell_distance(screen.cell, objective);
+    let guns=if super::super::tempo_enabled(){
+        super::super::safety::envelopes(rules,obs,unit.entity_id,
+            &obs.visible_enemies_in_box(unit.cell,32),true)
+    }else{Vec::new()};
     for depth in [4, 6, 2, 8] {
         for shift in [0, -2, 2, -4, 4] {
             let Some(post) = behind(screen.cell, objective, depth, shift) else { continue; };
@@ -120,6 +124,8 @@ fn support_post(
             // of camping a few cells beyond the weapon's maximum reach.
             if (screen_distance <= reach + 3 && distance > reach + 5)
                 || distance <= minimum
+                || (super::super::tempo_enabled()&&
+                    !super::super::safety::safe_leg(&guns,unit.cell,post,true))
                 || !obs.is_ground_walkable(post.0, post.1)
                 || !super::super::orders::reachable(rules, obs, unit.entity_id, post)
                 || super::super::tactics::unsafe_post(rules, obs, unit.entity_id, post)
@@ -143,6 +149,8 @@ fn pick_visible_target(
             && cell_distance(enemy.cell, objective) <= 16
             && cell_distance(enemy.cell, screen.cell) <= 22
             && cell_distance(unit.cell, enemy.cell) <= reach + 5
+            && (!super::super::tempo_enabled()
+                ||super::super::safety::firing_here(rules,obs,unit,enemy.entity_id))
             && obs.can_hurt(rules, unit.entity_id, enemy.entity_id)
             && super::super::tactics::actual_threat_reach(
                 rules, obs, unit.entity_id, enemy.entity_id) >= MIN_REAR_REACH
@@ -172,6 +180,47 @@ fn pick_visible_target(
 /// Keep supported artillery out of the ordinary frontal AttackMove loop even
 /// when an existing native Attack needs no new order. Returned IDs are *only*
 /// those with a visible/frontline-backed artillery role this frame.
+/// Unlike a front's screen assignment, this review covers every controlled
+/// support hull, including guns whose screen died or that have no objective.
+pub(in crate::sim::strategy::assist) fn review_native(brain:&mut AssistBrain,rules:&RuleSet,
+    obs:&Observation<'_>,out:&mut Outbox){
+    if !super::super::tempo_enabled(){return;}
+    use crate::sim::mission::MissionType;
+    use super::super::{orders,tracked::TrackedKind,safety,combat_value};
+    let now=obs.tick();
+    let guns:Vec<_>=brain.census.units.iter().copied().filter(|u|support_reach(rules,obs,u)>=MIN_REAR_REACH
+        &&now%15==u.entity_id%15).collect();
+    for u in guns {
+        let id=u.entity_id;
+        if out.ordered_this_frame(id)||brain.tracked.tasks.get(id).is_some(){continue;}
+        let target=obs.attack_target(id);
+        let chasing=u.mission.known()==Some(MissionType::Attack)
+            &&target.is_some_and(|t|obs.engage(rules,id,t)!=crate::sim::control::observation::Engage::Ready);
+        let marching=u.mission.known()==Some(MissionType::AttackMove);
+        let visible=obs.visible_enemies_in_box(u.cell,20);
+        let exposed=target.is_some_and(|t|combat_value::risky_attack(brain,rules,obs,&u,t))
+            ||visible.iter().any(|e|obs.can_hurt(rules,e.entity_id,id)
+                &&obs.engage(rules,e.entity_id,id)==crate::sim::control::observation::Engage::Ready);
+        if !chasing&&!marching&&!exposed{continue;}
+        let goal=if exposed{
+            safety::local_reset_post(rules,obs,&u,&visible,
+                brain.census.rally.or(brain.census.base_cell).unwrap_or(u.cell))
+                .filter(|&cell|cell_distance(cell,u.cell)>2)
+                .map_or(Goal::Stop,|cell|Goal::Move{cell})
+        }else{Goal::Stop};
+        if let Some(t)=target{brain.tracked.retire_primary(id,Goal::Attack{target:t});}
+        if marching&&let Some(cell)=obs.destination(id){
+            brain.tracked.retire_primary(id,Goal::AttackMove{cell});
+        }
+        if orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+            if exposed{TrackedKind::Avoid}else{TrackedKind::Move},None,
+            match goal{Goal::Move{cell}=>Some(cell),_=>None},goal){
+            if exposed{brain.tracked.forget_primary(id);}
+            log::info!("auto play: ap028_support_reset tick={now} actor={id} exposed={exposed}");
+        }
+    }
+}
+
 pub(in crate::sim::strategy::assist) fn push(
     brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation<'_>,
     out: &mut Outbox, fighters: &[&Unit], objective: (u16,u16),
@@ -256,7 +305,30 @@ fn push_impl(
             continue;
         }
         let Some(screen) = forward_screen(unit, objective, &frontliners)
-        else { continue; };
+        else {
+            if super::super::tempo_enabled(){
+                held.insert(unit.entity_id);
+                let id=unit.entity_id;
+                let shooting=obs.attack_target(id).is_some_and(|target|
+                    super::super::safety::firing_here(rules,obs,unit,target)
+                    &&!super::super::combat_value::risky_attack(brain,rules,obs,unit,target));
+                if !shooting&&!out.ordered_this_frame(id)&&issued<MAX_SUPPORT_ORDERS
+                    &&(obs.destination(id).is_some()||obs.attack_target(id).is_some()){
+                    let local=obs.visible_enemies_in_box(unit.cell,18);
+                    let goal=super::super::safety::local_reset_post(rules,obs,unit,&local,
+                        brain.census.rally.or(brain.census.base_cell).unwrap_or(unit.cell))
+                        .filter(|&post|cell_distance(post,unit.cell)>2)
+                        .map_or(Goal::Stop,|cell|Goal::Move{cell});
+                    if super::super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+                        super::super::tracked::TrackedKind::Move,None,
+                        match goal{Goal::Move{cell}=>Some(cell),_=>None},goal){
+                        issued+=1;
+                        log::info!("auto play: ap028_support_reset tick={} actor={id}",obs.tick());
+                    }
+                }
+            }
+            continue;
+        };
         held.insert(unit.entity_id);
         // A useful native firing cycle in this same local operation need
         // not be interrupted just because a different screen is nearer.
@@ -302,7 +374,7 @@ fn push_impl(
                 && super::super::orders::issue_tracked(
                     &mut brain.tracked, brain.trace, out, rules, obs,
                     unit.entity_id, super::super::tracked::TrackedKind::Engage,
-                    None, None, Goal::Guard,
+                    None, None, if super::super::tempo_enabled(){Goal::Stop}else{Goal::Guard},
                 ) { issued += 1; }
             continue;
         };
@@ -314,7 +386,7 @@ fn push_impl(
                 && super::super::orders::issue_tracked(
                     &mut brain.tracked, brain.trace, out, rules, obs,
                     unit.entity_id, super::super::tracked::TrackedKind::Engage,
-                    None, None, Goal::Guard,
+                    None, None, if super::super::tempo_enabled(){Goal::Stop}else{Goal::Guard},
                 ) { issued += 1; }
         } else if obs.destination(unit.entity_id) != Some(post)
             && super::super::orders::issue_tracked(

@@ -1,5 +1,5 @@
 {
-  "candidate": "AP-027",
+  "candidate": "AP-028",
   "expected_test_names": [
     "ap003_only_screen_requests_the_engineer_handoff",
     "ap003_visible_garrison_without_authored_gun_blocks_capture",
@@ -242,6 +242,10 @@
     "ap026_aba_without_motion_does_not_replace",
     "ap027_damage_not_headcount",
     "ap027_recovery_trial_is_bounded_and_gap_resets",
-    "ap027_coverage_is_quality_and_health_weighted"
+    "ap027_coverage_is_quality_and_health_weighted",
+    "ap028_opening_has_expiry_and_evidence",
+    "ap028_miner_native_watch_is_not_a_destination_clock",
+    "ap028_cohort_and_local_exchange",
+    "ap028_public_service_and_live_capture_window"
   ]
 }

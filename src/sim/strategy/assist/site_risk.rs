@@ -74,7 +74,7 @@ fn prospective_envelopes(rules:&RuleSet,obs:&Observation<'_>,victim:&ObjectType,
     };
     let reach=reach_against(rules,obs,e,victim);
     ((control>0).then_some(Envelope{at:e.cell,reach:control.saturating_add(1)}),
-     (reach>0).then_some(Envelope{at:e.cell,reach:reach.saturating_add(1)}),
+     (reach>0).then_some(Envelope{at:e.cell,reach:reach.saturating_add(if super::tempo_enabled()&&victim.engineer&&!fixed{0}else{1})}),
      victim.engineer&&!fixed)
 }
 
@@ -261,10 +261,24 @@ pub(super) fn mobile_capture_fire_blockers(rules:&RuleSet,obs:&Observation<'_>,
         .collect()
 }
 
+fn liquid_window(rules:&RuleSet,obs:&Observation<'_>,target:u64,cell:Cell,
+    ty:&ObjectType,visible:&[EnemyEntity])->bool {
+    if !super::tempo_enabled()||obs.is_hostile(target)
+        ||!super::asset_ops::immediate_public(rules,ty){return false;}
+    let blockers=mobile_capture_fire_blockers(rules,obs,target,cell,visible);
+    // One mobile opponent engaged elsewhere is a time window, not a
+    // permanent exclusion district. Multiple guns or direct attack still
+    // require clearance. The engineer's real path is checked separately.
+    let engaged=blockers.iter().all(|e|
+        obs.attack_target(e.entity_id).is_some_and(|id|id!=target&&obs.owns_object(id)
+            &&obs.entity_type(rules,id).is_some_and(|t|!t.engineer)));
+    vera20k_skylyn_core::tempo::capture_window(true,false,blockers.len(),engaged)
+}
 pub(super) fn capture_direct_safe(rules:&RuleSet,obs:&Observation<'_>,target:u64,cell:Cell,visible:&[EnemyEntity])->bool {
     let Some(ty)=prize_type(rules,obs,target) else {return true;};
     fixed_capture_blockers(rules,obs,target,cell,visible).is_empty()
-        && !pressure(&threats(rules,obs,ty,Some(target),visible),cell).0
+        && (!pressure(&threats(rules,obs,ty,Some(target),visible),cell).0
+            ||liquid_window(rules,obs,target,cell,ty,visible))
 }
 
 pub(super) fn capture_site_safe(census:&Census,rules:&RuleSet,obs:&Observation<'_>,target:u64,visible:&[EnemyEntity])->bool {
@@ -278,7 +292,8 @@ pub(super) fn capture_site_safe(census:&Census,rules:&RuleSet,obs:&Observation<'
     // are checked independently. Enemy-owned and ordinary military prizes
     // keep their existing graded support requirement.
     let neutral_public=!obs.is_hostile(target) && super::orders::strategic_public_asset(ty);
-    !hard && (neutral_public || soft==0 || acceptable(false,soft,supports(census,cell)))
+    (!hard||liquid_window(rules,obs,target,cell,ty,visible))
+        && (neutral_public || soft==0 || acceptable(false,soft,supports(census,cell)))
 }
 
 /// A last check on a durable expansion appointment as well as fresh orders.

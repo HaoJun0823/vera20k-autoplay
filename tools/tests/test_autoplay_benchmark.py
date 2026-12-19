@@ -430,3 +430,16 @@ class Ap027Diagnostics(unittest.TestCase):
         self.assertIs(row["skylyn_combat_value_observed"],True)
         self.assertEqual(row["ap027_manifest_return"],1)
         self.assertIsNone(b.skylyn_diagnostics(log+"auto play: skylyn_combat_value_policy tick=600 enabled=false\n")["skylyn_combat_value_observed"])
+
+class Ap028Diagnostics(unittest.TestCase):
+    def test_ap028_requires_unmixed_policy_and_preserves_parent(self):
+        log=("auto play: skylyn_revision tick=0 candidate=AP-028 parent=AP-027 contract=4\n"
+             "auto play: skylyn_combat_value_policy tick=0 enabled=true\n"
+             "auto play: skylyn_tempo_policy tick=0 enabled=true\n"
+             "auto play: ap028_miner_resume tick=900 actor=2\n")
+        row=b.skylyn_diagnostics(log)
+        self.assertEqual(row["skylyn_candidate"], "AP-028")
+        self.assertIs(row["skylyn_combat_value_observed"], True)
+        self.assertIs(row["skylyn_tempo_observed"], True)
+        self.assertEqual(row["ap028_miner_resume"],1)
+        self.assertIsNone(b.skylyn_diagnostics(log+"auto play: skylyn_tempo_policy tick=600 enabled=false\n")["skylyn_tempo_observed"])

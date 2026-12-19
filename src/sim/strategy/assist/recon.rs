@@ -149,6 +149,10 @@ fn eligible(obs: &Observation<'_>, zone: MovementZone, from: (u16,u16),
 pub(super) struct Director {
     sites: BTreeMap<u64, Site>,
     missions: BTreeMap<u64, Assignment>,
+    // A short infantry-contact lease belongs to reconnaissance, not the
+    // conventional army or a second independent attack planner.
+    raids:BTreeMap<u64,(u64,u64)>,
+    raid_retry:BTreeMap<u64,u64>,
     blocked: BTreeMap<(u16,u16),u64>,
     observed_at: Option<u64>,
     next_assign: u64,
@@ -206,10 +210,10 @@ impl Director {
         self.missions.get(&id).map(|m|m.destination)
     }
     pub(super) fn sweeping(&self,id:u64)->bool {
-        self.missions.contains_key(&id)
+        self.missions.contains_key(&id)||self.raids.contains_key(&id)
     }
     pub(super) fn actors(&self)->impl Iterator<Item=u64>+'_ {
-        self.missions.keys().copied()
+        self.missions.keys().chain(self.raids.keys()).copied()
     }
 
     /// Coordinates and timestamp only. Never ask about the hidden entity's
@@ -231,6 +235,9 @@ impl Director {
     }
 
     fn release(&mut self,id:u64,tracked:&mut Tracker,failed:bool,now:u64) {
+        if let Some((target,_))=self.raids.remove(&id){
+            tracked.retire_primary(id,Goal::Attack{target});
+        }
         let Some(a)=self.missions.remove(&id) else{return;};
         if tracked.primary_goal(id)==Some(Goal::Move{cell:a.destination}) {
             tracked.forget_primary(id);
@@ -486,6 +493,76 @@ impl Director {
     /// Sole recon movement issuer. Run after conventional allocation, so
     /// actual combat is not starved to satisfy a scout quota. Readiness
     /// projects every active reservation into the shared census.
+    /// Use a dog for its native anti-infantry capability after gaining
+    /// information. Do not trade an isolated scout into a defended cluster.
+    /// Shared safety still has final refusal; no hidden target lookup.
+    pub(super) fn raid(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox){
+        if !super::tempo_enabled()||obs.tick()%15!=0{return;}
+        use crate::sim::control::observation::Engage;
+        let now=obs.tick();
+        brain.recon.raid_retry.retain(|_,end|now<*end);
+        let dogs:Vec<_>=brain.census.units.iter().copied().filter(|u|
+            u.traits.scout&&u.controllable()&&!u.in_service()
+            &&!obs.is_deployed(u.entity_id)).collect();
+        let live:BTreeSet<_>=dogs.iter().map(|u|u.entity_id).collect();
+        let revoked:Vec<_>=brain.recon.raids.keys().filter(|id|!live.contains(id)).copied().collect();
+        for id in revoked{brain.recon.release(id,&mut brain.tracked,false,now);}
+        for u in dogs {
+            let id=u.entity_id;
+            let previous=brain.recon.raids.get(&id).copied();
+            if out.ordered_this_frame(id)||brain.tracked.tasks.get(id).is_some()
+                ||(!brain.census.available(&u)&&!brain.recon.sweeping(id)){continue;}
+            let visible=obs.visible_enemies_in_box(u.cell,12);
+            let eligible=|e:&EnemyEntity|{
+                if !obs.object_type(rules,e.type_id).is_some_and(|t|t.category==ObjectCategory::Infantry)
+                    ||!obs.can_engage(rules,id,e.entity_id)||!obs.can_hurt(rules,id,e.entity_id)
+                    ||obs.visible_enemy_invulnerable(e.entity_id){return false;}
+                let reach=super::tactics::actor_reach(rules,obs,id).max(1);
+                let ready=obs.engage(rules,id,e.entity_id)==Engage::Ready;
+                if cell_distance(u.cell,e.cell)>reach+5
+                    ||!ready&&(!super::orders::reachable(rules,obs,id,e.cell)
+                        ||obs.attack_target(e.entity_id)==Some(id)&&cell_distance(u.cell,e.cell)>reach+2)
+                {return false;}
+                let others:Vec<_>=visible.iter().copied().filter(|other|other.entity_id!=e.entity_id).collect();
+                let guns=super::safety::envelopes(rules,obs,id,&others,true);
+                super::safety::safe_leg(&guns,u.cell,if ready{u.cell}else{e.cell},false)
+            };
+            if let Some((target,end))=previous {
+                if now<end&&u.health_permille>=500&&visible.iter().any(|e|e.entity_id==target&&eligible(e)){
+                    if obs.attack_target(id)==Some(target){continue;}
+                    if super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+                        TrackedKind::Attack,Some(target),None,Goal::Attack{target}){continue;}
+                }
+                brain.recon.release(id,&mut brain.tracked,false,now);
+                brain.recon.raid_retry.insert(id,now.saturating_add(180));
+                if obs.attack_target(id)==Some(target){
+                    let goal=super::safety::local_reset_post(rules,obs,&u,&visible,
+                        brain.census.rally.or(brain.census.base_cell).unwrap_or(u.cell))
+                        .filter(|&cell|cell_distance(cell,u.cell)>1).map_or(Goal::Stop,|cell|Goal::Move{cell});
+                    let _=super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+                        TrackedKind::Move,None,match goal{Goal::Move{cell}=>Some(cell),_=>None},goal);
+                }
+                log::info!("auto play: ap028_dog_release tick={now} actor={id} target={target}");
+                continue;
+            }
+            if u.health_permille<700||brain.recon.raid_retry.contains_key(&id){continue;}
+            let target=visible.iter().filter(|e|eligible(e)).min_by_key(|e|(
+                !obs.entity_type(rules,e.entity_id).is_some_and(|t|t.engineer),
+                obs.engage(rules,id,e.entity_id)!=Engage::Ready,
+                cell_distance(u.cell,e.cell),e.entity_id));
+            let Some(e)=target else{continue;};
+            let target=e.entity_id;
+            brain.recon.release(id,&mut brain.tracked,false,now);
+            if super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+                TrackedKind::Attack,Some(target),Some(e.cell),Goal::Attack{target}){
+                brain.recon.raids.insert(id,(target,now.saturating_add(240)));
+                brain.census.unavailable.insert(id);
+                brain.census.exclusive.insert(id);
+                log::info!("auto play: ap028_dog_contact tick={now} actor={id} target={target}");
+            }
+        }
+    }
+
     pub(super) fn dispatch(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         out:&mut Outbox) {
         let now=obs.tick();

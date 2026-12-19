@@ -475,6 +475,21 @@ pub(super) fn fill_lines(
     // A concrete neutral-asset opportunity gets its exact engineer before
     // ordinary composition or a speculative counter. The budget has already
     // protected essential building/last-miner commitments.
+    // One fast scout buys information before speculative tech; one cheap
+    // line infantry buys screening. The actual engineering opportunity
+    // retains the next cycle. Do not spend construction/last-miner debt.
+    if early_portfolio(brain,rules,obs)&&!hard_emergency
+        &&!brain.census.line(ProductionCategory::Infantry).busy()
+        &&!super::plan::line_proposed(rules,obs,out,ProductionCategory::Infantry)
+        &&!air_claimed.contains(&ProductionCategory::Infantry)
+        &&!brain.census.units.iter().any(|u|u.traits.scout&&!u.hand)
+    {
+        let quote=opening_infantry(brain,rules,obs,budget.free).filter(|(ty,_)|census::Traits::of(rules,ty).scout);
+        if queue_unit(rules,obs,&mut budget,out,quote){
+            air_claimed.push(ProductionCategory::Infantry);
+            log::info!("auto play: ap028_opening_scout tick={}",obs.tick());
+        }
+    }
     let mut capture_target=None;
     // A paid, safe strategic capture is a way to acquire capital equipment
     // and permanent income for much less than building a new one. Once
@@ -605,7 +620,8 @@ pub(super) fn fill_lines(
         // V53 recovery: never freeze every production line for a speculative
         // expensive counter. Buy it when affordable from the shared ledger.
         let price=obs.cost_of(rules,ty);
-        if price<=budget.free && queue_unit(rules,obs,&mut budget,out,Some((ty,id))) {
+        if !(category==ProductionCategory::Infantry&&early_portfolio(brain,rules,obs))
+            && price<=budget.free && queue_unit(rules,obs,&mut budget,out,Some((ty,id))) {
             counter_line=Some(category);
             vehicle_claimed |= category==ProductionCategory::Vehicle;
             log::info!("auto play: counter_committed tick={} type={} price={}",
@@ -694,7 +710,8 @@ pub(super) fn fill_lines(
         brain.investment.matchup.next_review=obs.tick().saturating_add(MATCHUP_TERM);
         if let Some((category,ty,id,kind))=matchup_purchase(brain,rules,obs,out,
             &budget,vehicle_claimed,capture_claimed,infantry_ceiling,vehicle_floor){
-            if queue_unit(rules,obs,&mut budget,out,Some((ty,id))){
+            if !(category==ProductionCategory::Infantry&&early_portfolio(brain,rules,obs))
+                &&queue_unit(rules,obs,&mut budget,out,Some((ty,id))){
                 counter_line=Some(category);
                 vehicle_claimed|=category==ProductionCategory::Vehicle;
                 brain.investment.matchup.next_proposal=obs.tick().saturating_add(MATCHUP_TERM);
@@ -1799,6 +1816,8 @@ fn engineering_demand<'r>(brain:&mut AssistBrain,rules:&'r RuleSet,
         if repair {
             if !super::orders::campaign_repair_needed(brain,rules,obs,&site,&visible) {continue;}
         } else {
+            if !obs.object_type(rules,site.type_id).is_some_and(|ty|
+                super::asset_ops::worthwhile_public(rules,obs,ty)){continue;}
             if !brain.asset_ops.purchase_ready(id)
                 || !super::asset_ops::capture_opportunity(brain,rules,obs,&site,&visible)
             {
@@ -2722,6 +2741,30 @@ fn v66_feedback_needs_repeat_evidence_and_discounts_damage() {
 }
 
 /// What one idle line starts next.
+/// Opening evidence is actual observed opposition. Unknown armour is
+/// not proof of a tank rush, and a visible transport is not an army.
+fn early_portfolio(brain:&AssistBrain,_rules:&RuleSet,obs:&Observation<'_>)->bool {
+    super::tempo_enabled() && !brain.board.core_at_risk()
+        && vera20k_skylyn_core::tempo::opening(obs.tick(),brain.opening_enemy_developed)
+}
+fn opening_infantry<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>,free:i32)
+    ->Option<(&'r ObjectType,InternedId)> {
+    let scouts=brain.census.units.iter().filter(|u|u.traits.scout&&!u.hand).count();
+    build::class_types(rules,obs,ObjectCategory::Infantry).filter_map(|(ty,id)|{
+        let traits=census::Traits::of(rules,ty);
+        let price=obs.cost_of(rules,ty);
+        if price<=0||price>free||!traits.combat||!traits.armed||traits.irreplaceable
+            ||traits.captures||traits.suicide||traits.aircraft
+            ||obs.can_build(rules,ty,true)!=CanBuild::Yes||!obs.has_producer(rules,ty){return None;}
+        let soft=(0..ty.weapon_record_count()).filter_map(|slot|rules.weapon(ty.weapon_at(slot)?))
+            .map(|w|weapon_output(rules,w,false,&["none","flak","plate"])).max().unwrap_or(0);
+        if traits.scout && scouts>=1{return None;}
+        let score=vera20k_skylyn_core::tempo::infantry_value(price,obs.base_build_ticks(rules,ty),soft,ty.strength);
+        if !traits.scout&&score==0{return None;}
+        let role=if scouts==0&&traits.scout{2}else if !traits.scout{1}else{0};
+        Some(((role,score,std::cmp::Reverse(price),std::cmp::Reverse(id)),(ty,id)))
+    }).max_by_key(|(key,_)|*key).map(|(_,choice)|choice)
+}
 fn product_for<'r>(
     brain: &mut AssistBrain,
     rules: &'r RuleSet,
@@ -2731,6 +2774,9 @@ fn product_for<'r>(
     infantry_short: bool,
     vehicle_floor: i32,
 ) -> Option<(&'r ObjectType, InternedId)> {
+    if category==ProductionCategory::Infantry && early_portfolio(brain,rules,obs) {
+        return opening_infantry(brain,rules,obs,budget.free);
+    }
     // The house's own choice first: `HouseClass::Suggest_New_Object
     // 0x004FBD80` is where the native team data reaches production, and a team
     // that asks for an engineer or a spy is answered here — no ranking over
@@ -4209,6 +4255,10 @@ fn fighter<'r>(
     naval: Option<bool>,
     infantry_short: bool,
 ) -> Option<(&'r ObjectType, InternedId)> {
+    if category==ObjectCategory::Infantry&&early_portfolio(brain,rules,obs)
+        &&!brain.director.under_attack_now(){
+        return opening_infantry(brain,rules,obs,budget.free);
+    }
     let can_field_advanced = matches!(category, ObjectCategory::Vehicle | ObjectCategory::Infantry)
         && brain.census.refineries >= 1
         && brain.census.harvesters >= 1
@@ -4524,6 +4574,11 @@ pub(super) fn queue_unit(
     let cost = obs.cost_of(rules, ty);
     if !budget.try_commit(cost) {
         return false;
+    }
+    if super::tempo_enabled()&&obs.tick()<vera20k_skylyn_core::tempo::OPENING_TICKS
+        &&ty.category==ObjectCategory::Infantry {
+        log::info!("auto play: ap028_opening_infantry tick={} type={} price={} base_ticks={}",
+            obs.tick(),ty.id,cost,obs.base_build_ticks(rules,ty));
     }
     log::debug!(
         "auto play: unit {} at {} (credits remaining {})",

@@ -88,6 +88,57 @@ fn exposure(rules:&RuleSet,obs:&Observation<'_>,victim:&ObjectType,
     sum
 }
 
+/// Evaluate the likely firing post, not the attack target's armour in
+/// isolation. E.g. a harmless barracks can be inside a dozen infantry guns.
+pub(super) fn regional_danger(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    actor:u64,from:(u16,u16),post:(u16,u16))->bool {
+    let Some(victim)=obs.entity_type(rules,actor)else{return false;};
+    if victim.category!=ObjectCategory::Vehicle&&victim.category!=ObjectCategory::Infantry{return false;}
+    let visible=obs.visible_enemies_in_box(post,20);
+    let mut incoming=Fire::default();
+    let mut shooters=Vec::new();
+    for e in visible.iter().take(96) {
+        let fire=exposure(rules,obs,victim,post,std::slice::from_ref(e));
+        if fire.per90>0||fire.volley>0||fire.unknown {
+            incoming=incoming.plus(fire);shooters.push(*e);
+        }
+    }
+    let own_hp=hp(obs,actor);
+    if !vera20k_skylyn_core::tempo::regional_risk(own_hp,incoming.volley,
+        incoming.per90,incoming.unknown,0,shooters.len()){return false;}
+    if incoming.volley.max(incoming.per90)>=own_hp{return true;}
+    // Allies must already be present within real support range of the actor
+    // AND the projected exchange. Credit one weapon per friendly actor.
+    let mut support=0u64;
+    for ally in brain.census.units.iter().filter(|u|u.traits.combat&&u.controllable()
+        &&!u.in_service()&&u.health_permille>=400&&cell_distance(u.cell,from)<=8
+        &&cell_distance(u.cell,post)<=12).take(48) {
+        let best=shooters.iter().filter_map(|e|{
+            let aid=ally.entity_id;
+            if !obs.can_hurt(rules,aid,e.entity_id)||obs.out_of_ammo(aid){return None;}
+            let fire=obs.selected_direct_fire(rules,aid,e.entity_id)?;
+            in_reach(fire,cell_distance(ally.cell,e.cell),2).then_some(fire.output90_milli)
+        }).max().unwrap_or(0);
+        support=support.saturating_add(best);
+    }
+    vera20k_skylyn_core::tempo::regional_risk(own_hp,incoming.volley,
+        incoming.per90,incoming.unknown,support,shooters.len())
+}
+
+pub(super) fn risky_attack(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    unit:&super::census::Unit,target:u64)->bool {
+    let Some(at)=obs.observed_object_cell(target)else{return false;};
+    let ready=obs.engage(rules,unit.entity_id,target)==Engage::Ready;
+    // Remote orders get a fresh assessment as the formation approaches.
+    // Do not deny strategic gathering based on today's distant snapshot.
+    if !ready&&cell_distance(unit.cell,at)>18{
+        return regional_danger(brain,rules,obs,unit.entity_id,unit.cell,unit.cell);
+    }
+    let post=if ready{unit.cell}else{super::safety::approach_post(unit.cell,at,
+        super::tactics::actual_threat_reach(rules,obs,unit.entity_id,target).max(1))};
+    regional_danger(brain,rules,obs,unit.entity_id,unit.cell,post)
+}
+
 /// Garrison ports rotate: do not pretend that each installed infantry fires
 /// simultaneously. Credit the mean port rate, multiplied by native authored
 /// occupied damage/ROF factors, with a conservative one-port volley.
