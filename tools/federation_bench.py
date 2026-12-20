@@ -434,6 +434,17 @@ def collect_transport_smoke(path):
                 native_gameplay=False, performance_comparison=False)
 
 
+IDENTITY_CASES = ("missing_proxy", "commit_and_fence", "reject_and_reuse", "binding_collision")
+
+
+def collect_identity_smoke(path):
+    rows = table(path/"identity-smoke.csv")
+    if rows != [{"scenario":case,"pass":"true"} for case in IDENTITY_CASES]:
+        raise ValueError("missing, failed or duplicate identity case")
+    return dict(scope="identity_contract_only", cases=list(IDENTITY_CASES),
+                native_proxy_creation=False, gameplay_routing=False)
+
+
 def collect_native_probe(path, grid):
     """Validate the disposable lifecycle receipt, not gameplay migration."""
     cols, rows, size = grid
@@ -697,8 +708,9 @@ def main():
             border = collect_border_smoke(out/"control", grid, a.computers, a.ticks, reports)
             migration = collect_migration_smoke(out/"control")
             transport = collect_transport_smoke(out/"control")
+            identity = collect_identity_smoke(out/"control")
             summary = dict(**metadata, control_smoke_passed=True, economy_projection_passed=True,
-                           viewport_projection_passed=True, border_exchange_validated=True, regions=reports, economy=economy, live_view=viewport, border=border, migration_mock=migration, migration_transport=transport)
+                           viewport_projection_passed=True, border_exchange_validated=True, regions=reports, economy=economy, live_view=viewport, border=border, migration_mock=migration, migration_transport=transport, identity_contract=identity)
             (out/"control-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
             print(json.dumps(summary,indent=2))
             return

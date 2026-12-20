@@ -287,6 +287,12 @@ impl LiveFederation {
             native_house: metadata[seat.region].1.houses[seat.local_slot].clone(),
             seat,
         }).collect();
+        // Startup-only validation of the real home roster. No foreign
+        // proxy House is provisioned by today's independent skirmishes.
+        if let Err(error)=crate::identity::HouseBindings::new(grid,&players,&[]) {
+            cancel(tasks);
+            return Err(format!("invalid federation home bindings: {error:?}"));
+        }
         let mut economy = Book::new(counts.iter().map(|&n| n+1).collect());
         for (region, (_, _, reader, _)) in metadata.iter().enumerate() {
             let result = reader.latest().ok_or_else(|| "missing boot economy sample".to_string())
