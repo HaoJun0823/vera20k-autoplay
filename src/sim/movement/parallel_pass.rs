@@ -43,7 +43,7 @@ use crate::sim::movement::track_fresh_dispatch::{
 use crate::sim::movement::track_process::{TrackFamily, TrackPayment, TrackProcess};
 use crate::sim::occupancy::{
     CellListInsertion, HiddenOccupationGrid, OccupancyGrid, RawCellKey, RawCellOccupationGrid,
-    VEHICLE_OCCUPATION_BIT, infantry_raw_occupation_mask,
+    VEHICLE_OCCUPATION_BIT, infantry_raw_occupation_mask, raw_walk_head_blocked, raw_vehicle_claim_blocked,
 };
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::pathfinding::PathGrid;
@@ -557,10 +557,43 @@ impl MovementScratch {
         claimed_vehicle_cells.clear();
         #[cfg(feature = "region-authority")]
         let mut crossings = Vec::new();
+        #[cfg(feature = "region-authority")]
+        let mut claims = Vec::new();
+        #[cfg(feature = "region-authority")]
+        macro_rules! flush_claims {
+            () => {
+                commit_region_claim_run(
+                    &mut claims, pages, candidates, deferred, entities, occupancy,
+                    hidden_occupation, raw_cell_occupation, path_batch, locomotor_rests,
+                    claimed_vehicle_cells, resolved_terrain, overlay_grid, ares_form,
+                    binary_frame, &mut crossings,
+                )
+            };
+        }
         for (page_idx, page) in pages.iter().enumerate() {
             *locomotor_rests += u64::from(page.rests);
             let base = page_idx * WIDTH;
             for &action in &page.actions {
+                #[cfg(feature = "region-authority")]
+                if raw_cell_occupation.region_claims_enabled() {
+                    if let Action::Ordered(offset, ordered_idx) = action {
+                        let idx = base + usize::from(offset);
+                        let ordered_pos = usize::from(ordered_idx);
+                        let (slot, update) = &page.ordered[ordered_pos];
+                        if entities.get_at_slot(*slot, candidates[idx].id).is_some()
+                            && let Some(claim) = region_claim_message(update, claimed_vehicle_cells, ares_form)
+                        {
+                            occupancy.commit_region_crossings(&mut crossings);
+                            claims.push((idx, page_idx, ordered_pos, claim));
+                            continue;
+                        }
+                    }
+                    // No action may observe early raw marks or reorder
+                    // the rejected-candidate list, including Deferred/Wait.
+                    if !matches!(action, Action::NotAdmitted(_)) {
+                        flush_claims!();
+                    }
+                }
                 // No callback, claim, path installation or local update may
                 // observe a half-published list migration.
                 #[cfg(feature = "region-authority")]
@@ -669,6 +702,8 @@ impl MovementScratch {
                             update,
                             #[cfg(feature = "region-authority")]
                             &mut crossings,
+                            #[cfg(feature = "region-authority")]
+                            false,
                         ) {
                             candidate.outcome = Motion::Skipped;
                             deferred.push(idx);
@@ -677,6 +712,8 @@ impl MovementScratch {
                 }
             }
         }
+        #[cfg(feature = "region-authority")]
+        flush_claims!();
         #[cfg(feature = "region-authority")]
         occupancy.commit_region_crossings(&mut crossings);
         if let Some(writes) = local {
@@ -2794,12 +2831,14 @@ fn raw_mark_track_on_entity(
     layer: MovementLayer,
     put: bool,
     ares_form: bool,
+    publish_raw: bool,
 ) {
     let on_deck = layer == MovementLayer::Bridge;
     if put {
         if ares_form {
             entity.mark_ares_alt_occupation(on_deck);
         }
+        if !publish_raw { return; }
         if on_deck {
             raw_cell_occupation.mark_deck(at.0, at.1, VEHICLE_OCCUPATION_BIT);
         } else {
@@ -2812,6 +2851,7 @@ fn raw_mark_track_on_entity(
         deck |= last;
         ground |= !last;
     }
+    if !publish_raw { return; }
     if deck {
         raw_cell_occupation.clear_deck(at.0, at.1, VEHICLE_OCCUPATION_BIT);
     }
@@ -2898,6 +2938,88 @@ fn install_batched_route(
     }
 }
 
+#[cfg(feature = "region-authority")]
+fn region_claim_message(
+    update: &PureMove,
+    claimed: &LookupSet<(u16, u16)>,
+    ares_form: bool,
+) -> Option<crate::sim::occupancy::RegionClaim> {
+    use crate::sim::occupancy::RegionClaim;
+    let real_plane = |(_, layer): ((u16, u16), MovementLayer)| {
+        matches!(layer, MovementLayer::Ground | MovementLayer::Bridge)
+    };
+    match update {
+        &PureMove::WalkFreshAccept {
+            clear_cell, clear_layer, clear_mask, head_cell, head_layer, subcell_mask,
+            owner, install_batched_path: false, ..
+        } if real_plane((clear_cell, clear_layer)) && real_plane((head_cell, head_layer)) => {
+            Some(RegionClaim::Infantry {
+                clear: (clear_cell, clear_layer), clear_mask,
+                head: (head_cell, head_layer), head_mask: subcell_mask, owner,
+                blocked: claimed.contains(&head_cell),
+            })
+        }
+        PureMove::Track { step, start: Some(start) }
+            if start.latch != Some(false) && !start.install_batched_path
+                && [Some(start.claim_plane), start.handoff_plane, start.corner_cell,
+                    step.unmark_start, step.unmark_handoff].into_iter().flatten().all(real_plane) =>
+        {
+            Some(RegionClaim::Vehicle {
+                claim: start.claim_plane, handoff: start.handoff_plane, corner: start.corner_cell,
+                unmark_start: step.unmark_start, unmark_handoff: step.unmark_handoff, ares_form,
+                blocked: [Some(start.claim_plane), start.handoff_plane, start.corner_cell]
+                    .into_iter().flatten().any(|(at, _)| claimed.contains(&at)),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "region-authority")]
+#[allow(clippy::too_many_arguments)]
+fn commit_region_claim_run(
+    pending: &mut Vec<(usize, usize, usize, crate::sim::occupancy::RegionClaim)>,
+    pages: &[stream::Page],
+    candidates: &mut [MoveCandidate],
+    deferred: &mut Vec<usize>,
+    entities: &mut EntityStore,
+    occupancy: &mut OccupancyGrid,
+    hidden_occupation: &HiddenOccupationGrid,
+    raw_cell_occupation: &mut RawCellOccupationGrid,
+    path_batch: &mut Option<PathBatch>,
+    locomotor_rests: &mut u64,
+    claimed_vehicle_cells: &mut LookupSet<(u16, u16)>,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    overlay_grid: Option<&OverlayGrid>,
+    ares_form: bool,
+    binary_frame: u32,
+    crossings: &mut Vec<crate::sim::occupancy::RegionCrossing>,
+) {
+    if pending.is_empty() { return; }
+    // Small runs retain the original serial admission and entity edits.
+    let answers = if pending.len() >= 64 {
+        let requests: Vec<_> = pending.iter().map(|entry| entry.3).collect();
+        raw_cell_occupation.commit_region_claims(&requests)
+    } else {
+        raw_cell_occupation.note_region_claim_serial_run(pending.len());
+        None
+    };
+    for (i, (idx, page, ordered, _)) in pending.drain(..).enumerate() {
+        let candidate = &mut candidates[idx];
+        let (slot, update) = &pages[page].ordered[ordered];
+        let accepted = answers.as_ref().is_none_or(|answers| answers[i]);
+        if !accepted || !apply_pure_one(
+            entities, occupancy, hidden_occupation, raw_cell_occupation, path_batch,
+            locomotor_rests, claimed_vehicle_cells, resolved_terrain, overlay_grid,
+            ares_form, binary_frame, candidate.id, *slot, update, crossings,
+            answers.is_some(),
+        ) {
+            candidate.outcome = Motion::Skipped;
+            deferred.push(idx);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_pure_one(
     entities: &mut EntityStore,
@@ -2916,7 +3038,11 @@ fn apply_pure_one(
     update: &PureMove,
     #[cfg(feature = "region-authority")]
     crossings: &mut Vec<crate::sim::occupancy::RegionCrossing>,
+    #[cfg(feature = "region-authority")]
+    preclaimed: bool,
 ) -> bool {
+    #[cfg(not(feature = "region-authority"))]
+    let preclaimed = false;
     let cell_unhidden = |cell: (u16, u16)| {
         hidden_occupation.entry_count() == 0 || hidden_occupation.count(cell.0, cell.1) == 0
     };
@@ -3134,34 +3260,34 @@ fn apply_pure_one(
             owner,
             install_batched_path,
         } => {
-            let head_key = RawCellKey::Real(head_cell.0, head_cell.1);
-            let (live_bits, live_owner) = raw_cell_occupation.occupant_at(head_key, head_layer);
-            let live_ground = if head_layer == MovementLayer::Bridge {
-                raw_cell_occupation.bits_at(head_key, MovementLayer::Ground)
-            } else {
-                live_bits
-            };
-            if live_bits & (subcell_mask | VEHICLE_OCCUPATION_BIT) != 0
-                || live_ground & INFANTRY_OCCUPATION_OBJECT_BIT != 0
-                || live_owner.is_some_and(|existing| existing != owner)
-                || claimed_vehicle_cells.contains(&head_cell)
-            {
-                return false;
+            if !preclaimed {
+                let head_key = RawCellKey::Real(head_cell.0, head_cell.1);
+                let (live_bits, live_owner) = raw_cell_occupation.occupant_at(head_key, head_layer);
+                let live_ground = if head_layer == MovementLayer::Bridge {
+                    raw_cell_occupation.bits_at(head_key, MovementLayer::Ground)
+                } else {
+                    live_bits
+                };
+                if raw_walk_head_blocked(live_bits, live_ground, live_owner, subcell_mask, owner)
+                    || claimed_vehicle_cells.contains(&head_cell)
+                {
+                    return false;
+                }
+                raw_cell_occupation.write_occupant(
+                    RawCellKey::Real(clear_cell.0, clear_cell.1),
+                    clear_layer,
+                    clear_mask,
+                    Some(owner),
+                    false,
+                );
+                raw_cell_occupation.write_occupant(
+                    head_key,
+                    head_layer,
+                    subcell_mask,
+                    Some(owner),
+                    true,
+                );
             }
-            raw_cell_occupation.write_occupant(
-                RawCellKey::Real(clear_cell.0, clear_cell.1),
-                clear_layer,
-                clear_mask,
-                Some(owner),
-                false,
-            );
-            raw_cell_occupation.write_occupant(
-                head_key,
-                head_layer,
-                subcell_mask,
-                Some(owner),
-                true,
-            );
             entities.edit_movement(slot, id, true, |entity, mut hot| {
                 let status = hot.status();
                 if install_batched_path {
@@ -3381,7 +3507,7 @@ fn apply_pure_one(
         }
         PureMove::Track { step, start } => {
             if let Some(start) = start {
-                if !verify_turn_complete_empty(occupancy, entities, slot, id, start.latch) {
+                if !preclaimed && !verify_turn_complete_empty(occupancy, entities, slot, id, start.latch) {
                     return false;
                 }
                 let cells = [
@@ -3389,11 +3515,11 @@ fn apply_pure_one(
                     start.handoff_plane,
                     start.corner_cell,
                 ];
-                if cells.into_iter().flatten().any(|(at, layer)| {
+                if !preclaimed && cells.into_iter().flatten().any(|(at, layer)| {
                     claimed_vehicle_cells.contains(&at)
-                        || raw_cell_occupation.bits_at(RawCellKey::Real(at.0, at.1), layer)
-                            & (VEHICLE_OCCUPATION_BIT | 0x1f)
-                            != 0
+                        || raw_vehicle_claim_blocked(
+                            raw_cell_occupation.bits_at(RawCellKey::Real(at.0, at.1), layer),
+                        )
                 }) {
                     return false;
                 }
@@ -3465,6 +3591,7 @@ fn apply_pure_one(
                                 layer,
                                 true,
                                 ares_form,
+                                !preclaimed,
                             );
                         }
                     }
@@ -3476,6 +3603,7 @@ fn apply_pure_one(
                             layer,
                             false,
                             ares_form,
+                            !preclaimed,
                         );
                         entity.navigation.path_runtime_mut().clear_blockage();
                     }
@@ -3501,6 +3629,7 @@ fn apply_pure_one(
                             layer,
                             false,
                             ares_form,
+                            !preclaimed,
                         );
                     }
                     sub_cell

@@ -21,9 +21,15 @@ mod regions;
 #[cfg(feature = "region-authority")]
 pub use regions::{RegionCrossing, RegionOccupancyStats};
 #[cfg(feature = "region-authority")]
+pub use regions::raw_claims::{RegionClaim, RegionClaimStats};
+#[cfg(feature = "region-authority")]
 use regions::OccupancyCells;
 #[cfg(not(feature = "region-authority"))]
 type OccupancyCells = CellMap<CellOccupancy>;
+#[cfg(feature = "region-authority")]
+type RawOccupationCells = OccupancyCells<RawCellOccupation>;
+#[cfg(not(feature = "region-authority"))]
+type RawOccupationCells = CellMap<RawCellOccupation>;
 
 use std::collections::BTreeSet;
 
@@ -43,6 +49,22 @@ pub const VEHICLE_OCCUPATION_BIT: u8 = 0x20;
 /// Generic ObjectClass occupation bit used by landed AircraftClass objects.
 pub const OBJECT_OCCUPATION_BIT: u8 = 0x40;
 pub const BUILDING_OCCUPATION_BIT: u8 = 0x80;
+
+/// Commit-time raw head test shared by ordered and region-owned admission.
+/// The caller separately checks transient vehicle claim ownership.
+#[inline]
+pub fn raw_walk_head_blocked(
+    bits: u8, ground: u8, retained: Option<InternedId>, subcell_mask: u8, owner: InternedId,
+) -> bool {
+    bits & (subcell_mask | VEHICLE_OCCUPATION_BIT) != 0
+        || ground & OBJECT_OCCUPATION_BIT != 0
+        || retained.is_some_and(|existing| existing != owner)
+}
+
+#[inline]
+pub fn raw_vehicle_claim_blocked(bits: u8) -> bool {
+    bits & (VEHICLE_OCCUPATION_BIT | 0x1f) != 0
+}
 
 /// Object identities on a CellClass ground/deck list. Terrain remains owned
 /// by ProductionState; this view inserts its member between mobile objects
@@ -279,7 +301,10 @@ impl EntryCellTouchLog {
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct RawCellOccupationGrid {
-    cells: CellMap<RawCellOccupation>,
+    cells: RawOccupationCells,
+    #[cfg(feature = "region-authority")]
+    #[serde(skip)]
+    region_claim_stats: RegionClaimStats,
     // The process-global fallback Cell is not Scenario save payload. Map
     // Resize reconstructs it: Cell47BC2D/30 owners=-1,47BD95/9B raw bytes=0.
     #[serde(skip)]
@@ -326,6 +351,36 @@ impl RawCellOccupationGrid {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn enable_region_claims(&mut self, enabled: bool) {
+        self.cells.enable(enabled);
+        self.entry_dirty.mark_all();
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn region_claims_enabled(&self) -> bool { self.cells.enabled() }
+
+    #[cfg(feature = "region-authority")]
+    pub fn region_claim_stats(&self) -> RegionClaimStats {
+        if !self.cells.enabled() { return RegionClaimStats::default(); }
+        let mut stats = self.region_claim_stats;
+        stats.regions = self.cells.region_count();
+        stats.cells = self.cells.len();
+        stats
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn note_region_claim_serial_run(&mut self, len: usize) {
+        self.region_claim_stats.serial_candidates += len as u64;
+    }
+
+    /// Input order is the original movement commit order. Only already
+    /// planned, world-callback-free transactions may be passed here.
+    #[cfg(feature = "region-authority")]
+    pub fn commit_region_claims(&mut self, requests: &[RegionClaim]) -> Option<Vec<bool>> {
+        regions::raw_claims::commit(self, requests)
     }
 
     /// Monotonic counter bumped on every raw occupation mutation.
@@ -1732,6 +1787,8 @@ impl RawCellOccupationGrid {
             writes: _,
             entry_dirty: _,
             counts_infantry,
+            #[cfg(feature = "region-authority")]
+            region_claim_stats: _,
         } = self;
         cells.sync_into(&mut mirror.cells);
         mirror.dummy = dummy.clone();

@@ -41,6 +41,7 @@ pub struct LoadConfig {
     pub region_flights: bool,
     pub region_actors: bool,
     pub region_occupancy: bool,
+    pub region_claims: bool,
 }
 
 fn roster(computers: usize, difficulty: Difficulty) -> Vec<(LaunchCountry, AiDifficulty)> {
@@ -123,6 +124,7 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
     sim.enable_region_flights(config.region_flights);
     sim.enable_region_actors(config.region_actors);
     sim.enable_region_occupancy(config.region_occupancy);
+    sim.enable_region_claims(config.region_claims);
     sim.hash_state_every(NonZeroU64::new(15).expect("constant is nonzero"));
     if config.passive_local {
         sim.make_house_multiplay_passive(local);
@@ -208,6 +210,10 @@ impl super::host::Driver for Engine {
 
     fn occupancy_region_stats(&self) -> vera20k_core::sim::occupancy::RegionOccupancyStats {
         self.runtime.simulation.occupancy().region_stats()
+    }
+
+    fn claim_region_stats(&self) -> vera20k_core::sim::occupancy::RegionClaimStats {
+        self.runtime.simulation.raw_cell_occupation().region_claim_stats()
     }
 
     fn region_stats(&self) -> vera20k_core::sim::projectile::RegionFlightStats {

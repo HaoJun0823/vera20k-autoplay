@@ -1519,3 +1519,78 @@ fn rest_and_idle_steps_leave_only_skips_and_world_visits() {
     assert_eq!(admitted, vec![true, true, true, true, false, false]);
     assert_eq!(deferred, vec![5]);
 }
+
+#[cfg(feature = "region-authority")]
+#[test]
+fn regional_claim_run_replays_entities_in_order() {
+    let rules = RuleSet::from_ini(&clear_ground_ini(
+        "[VehicleTypes]\n0=MTNK\n[InfantryTypes]\n0=E1\n\
+         [MTNK]\nStrength=300\nSpeed=6\n[E1]\nStrength=125\nSpeed=4\n",
+    )).unwrap();
+    let mut sim = crate::sim::arena_fixture::rival_arena_with_size(&rules, 0xA3, 128);
+    let mut candidates = Vec::new();
+    let mut plans = Vec::new();
+    for group in 0..16u16 {
+        let x = if group % 2 == 0 { 10 } else { 74 };
+        let y = 10 + (group / 2) * 3;
+        let t1 = sim.spawn_object("MTNK", "Americans", x, y, 0, &rules).unwrap();
+        let t2 = sim.spawn_object("MTNK", "Americans", x + 2, y, 0, &rules).unwrap();
+        let i1 = sim.spawn_object("E1", "Americans", x + 5, y, 0, &rules).unwrap();
+        let i2 = sim.spawn_object("E1", "Russians", x + 7, y, 0, &rules).unwrap();
+        for id in [t1, t2] {
+            let slot = sim.substrate.entities.get_in_hot_slot(id).unwrap().0;
+            candidates.push(MoveCandidate::new(id, slot, false));
+            plans.push(MovePlan::Pure {
+                slot,
+                update: PureMove::Track {
+                    start: Some(TrackStart {
+                        latch: None, bridge_mismatch: false, drive_straight: true,
+                        accepted_head: DriveCoord::cell(x + 1, y, 0),
+                        accepted_cell: ((x + 1) as i16, y as i16),
+                        claim_plane: ((x + 1, y), MovementLayer::Ground),
+                        handoff_plane: None, corner_cell: None, consumed: 1,
+                        install_batched_path: false,
+                    }),
+                    step: Box::new(TrackStep {
+                        family: TrackFamily::Drive, slope: None,
+                        new_target: Some(NativeF64Bits::ONE), new_applied_bits: None,
+                        new_progress: TrackProgress::for_test(0, 0, false, 0),
+                        new_pos: sim.substrate.entities.get(id).unwrap().position,
+                        new_facing: sim.substrate.entities.body_facing(id).unwrap(),
+                        moved_steps: 0,
+                        unmark_start: None, unmark_handoff: None, crossing: None,
+                    }),
+                },
+            });
+        }
+        for (id, dx, mask) in [(i1, 5, 2), (i2, 7, 4)] {
+            let (slot, entity) = sim.substrate.entities.get_in_hot_slot(id).unwrap();
+            let owner = entity.owner();
+            candidates.push(MoveCandidate::new(id, slot, false));
+            plans.push(MovePlan::Pure {
+                slot,
+                update: PureMove::WalkFreshAccept {
+                    bridge_mismatch: false, clear_cell: (x + dx, y),
+                    clear_layer: MovementLayer::Ground, clear_mask: 1,
+                    head: DriveCoord::cell(x + 6, y, 0),
+                    head_cell: (x + 6, y), head_layer: MovementLayer::Ground,
+                    subcell_mask: mask, owner, install_batched_path: false,
+                },
+            });
+        }
+    }
+    let mut regional = sim.clone();
+    regional.enable_region_claims(true);
+    let mut a = 0;
+    let mut b = 0;
+    let serial = commit(&mut sim, true, &candidates, MovementScratch::pack(&plans), &mut a);
+    let parallel = commit(&mut regional, true, &candidates, MovementScratch::pack(&plans), &mut b);
+    assert_eq!(parallel, serial);
+    assert_eq!(a, b);
+    assert_eq!(regional.substrate.raw_cell_occupation.region_claim_stats().worker_batches, 1);
+    assert_eq!(regional.substrate.raw_cell_occupation, sim.substrate.raw_cell_occupation);
+    assert_eq!(crate::util::save_codec::serialize(&regional.substrate.entities).unwrap(),
+        crate::util::save_codec::serialize(&sim.substrate.entities).unwrap());
+    assert_eq!(crate::util::save_codec::serialize(&regional.substrate.occupancy).unwrap(),
+        crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap());
+}

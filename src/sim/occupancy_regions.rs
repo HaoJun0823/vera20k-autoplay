@@ -6,9 +6,12 @@ use super::{CellListInsertion, CellOccupancy, CellOccupant, CellMap, EntitySlot,
 use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 
+#[path = "occupancy_raw_claims.rs"]
+pub(super) mod raw_claims;
+
 type Cell = (u16, u16);
 type Region = (u16, u16);
-type Page = BTreeMap<Cell, CellOccupancy>;
+type Page<V = CellOccupancy> = BTreeMap<Cell, V>;
 
 fn region((x, y): Cell) -> Region { (x >> 6, y >> 6) }
 
@@ -37,22 +40,26 @@ pub struct RegionCrossing {
 }
 
 #[derive(Clone)]
-pub(super) struct RegionCells {
-    pages: BTreeMap<Region, Page>,
+pub(super) struct RegionCells<V> {
+    pages: BTreeMap<Region, Page<V>>,
     presence: CellMap<()>,
     stats: RegionOccupancyStats,
 }
 
 #[derive(Clone)]
-pub(super) enum OccupancyCells {
-    Dense(CellMap<CellOccupancy>),
-    Regional(RegionCells),
+pub(super) enum OccupancyCells<V = CellOccupancy> {
+    Dense(CellMap<V>),
+    Regional(RegionCells<V>),
 }
 
-impl OccupancyCells {
+impl<V: Clone + Default> OccupancyCells<V> {
     pub(super) fn new() -> Self { Self::Dense(CellMap::new()) }
 
     pub(super) fn enabled(&self) -> bool { matches!(self, Self::Regional(_)) }
+
+    pub(super) fn region_count(&self) -> usize {
+        match self { Self::Dense(_) => 0, Self::Regional(r) => r.pages.len() }
+    }
 
     pub(super) fn enable(&mut self, enabled: bool) {
         if enabled == self.enabled() { return; }
@@ -82,21 +89,21 @@ impl OccupancyCells {
         match self { Self::Dense(d) => d.len(), Self::Regional(r) => r.presence.len() }
     }
 
-    pub(super) fn get(&self, key: &Cell) -> Option<&CellOccupancy> {
+    pub(super) fn get(&self, key: &Cell) -> Option<&V> {
         match self {
             Self::Dense(d) => d.get(key),
             Self::Regional(r) => r.pages.get(&region(*key))?.get(key),
         }
     }
 
-    pub(super) fn get_mut(&mut self, key: &Cell) -> Option<&mut CellOccupancy> {
+    pub(super) fn get_mut(&mut self, key: &Cell) -> Option<&mut V> {
         match self {
             Self::Dense(d) => d.get_mut(key),
             Self::Regional(r) => r.pages.get_mut(&region(*key))?.get_mut(key),
         }
     }
 
-    pub(super) fn get_or_insert_with(&mut self, key: Cell, make: impl FnOnce() -> CellOccupancy) -> &mut CellOccupancy {
+    pub(super) fn get_or_insert_with(&mut self, key: Cell, make: impl FnOnce() -> V) -> &mut V {
         match self {
             Self::Dense(d) => d.get_or_insert_with(key, make),
             Self::Regional(r) => {
@@ -106,7 +113,7 @@ impl OccupancyCells {
         }
     }
 
-    pub(super) fn remove(&mut self, key: &Cell) -> Option<CellOccupancy> {
+    pub(super) fn remove(&mut self, key: &Cell) -> Option<V> {
         match self {
             Self::Dense(d) => d.remove(key),
             Self::Regional(r) => {
@@ -119,7 +126,7 @@ impl OccupancyCells {
         }
     }
 
-    pub(super) fn iter(&self) -> Box<dyn Iterator<Item = (Cell, &CellOccupancy)> + '_> {
+    pub(super) fn iter(&self) -> Box<dyn Iterator<Item = (Cell, &V)> + '_> {
         match self {
             Self::Dense(d) => Box::new(d.iter()),
             Self::Regional(r) => Box::new(r.presence.iter().map(move |(key, _)| {
@@ -128,14 +135,14 @@ impl OccupancyCells {
         }
     }
 
-    pub(super) fn values_mut(&mut self) -> Box<dyn Iterator<Item = &mut CellOccupancy> + '_> {
+    pub(super) fn values_mut(&mut self) -> Box<dyn Iterator<Item = &mut V> + '_> {
         match self {
             Self::Dense(d) => Box::new(d.values_mut()),
             Self::Regional(r) => Box::new(r.pages.values_mut().flat_map(|page| page.values_mut())),
         }
     }
 
-    pub(super) fn for_each_value_mut_transient(&mut self, mut visit: impl FnMut(&mut CellOccupancy)) {
+    pub(super) fn for_each_value_mut_transient(&mut self, mut visit: impl FnMut(&mut V)) {
         match self {
             Self::Dense(d) => d.for_each_value_mut_transient(visit),
             Self::Regional(r) => r.pages.values_mut().for_each(|page| page.values_mut().for_each(&mut visit)),
@@ -146,7 +153,7 @@ impl OccupancyCells {
         match self { Self::Dense(d) => d.dense_filled(), Self::Regional(r) => r.presence.dense_filled() }
     }
 
-    pub(super) fn get_dense_slot(&self, slot: usize) -> Option<&CellOccupancy> {
+    pub(super) fn get_dense_slot(&self, slot: usize) -> Option<&V> {
         match self {
             Self::Dense(d) => d.get_dense_slot(slot),
             Self::Regional(r) => {
@@ -168,6 +175,9 @@ impl OccupancyCells {
         *mirror = Self::Dense(dest);
     }
 
+}
+
+impl OccupancyCells<CellOccupancy> {
     pub(super) fn stats(&self) -> RegionOccupancyStats {
         match self {
             Self::Dense(_) => Default::default(),
@@ -263,13 +273,23 @@ impl OccupancyCells {
     }
 }
 
-impl std::fmt::Debug for OccupancyCells {
+impl<V: Clone + Default> Default for OccupancyCells<V> {
+    fn default() -> Self { Self::new() }
+}
+
+impl<V: Clone + Default + PartialEq> PartialEq for OccupancyCells<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl<V: Clone + Default + std::fmt::Debug> std::fmt::Debug for OccupancyCells<V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map().entries(self.iter()).finish()
     }
 }
 
-impl Serialize for OccupancyCells {
+impl<V: Clone + Default + Serialize> Serialize for OccupancyCells<V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(self.len()))?;
         for (key, value) in self.iter() { map.serialize_entry(&key, value)?; }
@@ -277,7 +297,7 @@ impl Serialize for OccupancyCells {
     }
 }
 
-impl<'de> Deserialize<'de> for OccupancyCells {
+impl<'de, V: Clone + Default + Deserialize<'de>> Deserialize<'de> for OccupancyCells<V> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         CellMap::deserialize(deserializer).map(Self::Dense)
     }

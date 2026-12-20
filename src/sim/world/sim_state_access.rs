@@ -452,6 +452,11 @@ impl Simulation {
         self.substrate.occupancy.enable_regions(enabled);
     }
 
+    #[cfg(feature = "region-authority")]
+    pub fn enable_region_claims(&mut self, enabled: bool) {
+        self.substrate.raw_cell_occupation.enable_region_claims(enabled);
+    }
+
     pub fn enable_region_flights(&mut self, enabled: bool) {
         self.projectiles.enable_region_flights(enabled);
     }
