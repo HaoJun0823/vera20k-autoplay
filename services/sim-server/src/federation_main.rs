@@ -30,13 +30,16 @@ cross-region gameplay or authenticated view. Viewport defaults to whole grid.
 and owner admission, detaches clients, then waits for a bounded paced run.
 Uses a small indexed view by default; --stored-view-smoke selects the old whole-grid view.
 Requires a grid of at least two regions; use --ticks 60 for a short check.
---migration-smoke-only runs the mock state machine without retail assets.
+--migration-smoke-only runs the mock state machine and threaded transport smoke without retail assets.
 --native-transfer-probe loads two disposable owner worlds; freeze/thaw and staged admission (no performance comparison).";
 
 fn run() -> Result<(), String> {
     if std::env::args().skip(1).eq(["--migration-smoke-only".to_string()]) {
         for name in vera20k_authority::migration::run_mock_smoke()? {
             println!("migration_mock_passed {name}");
+        }
+        for name in vera20k_authority::migration_transport::run_transport_smoke()? {
+            println!("migration_transport_passed {name}");
         }
         return Ok(());
     }
@@ -351,6 +354,11 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
     writeln!(migration,"scenario,pass").map_err(|e|e.to_string())?;
     for case in cases { writeln!(migration,"{case},true").map_err(|e|e.to_string())?; }
     migration.flush().map_err(|e|e.to_string())?;
+    let transport_cases=vera20k_authority::migration_transport::run_transport_smoke()?;
+    let mut transport=BufWriter::new(std::fs::File::create(output.join("migration-transport-smoke.csv")).map_err(|e|e.to_string())?);
+    writeln!(transport,"scenario,pass").map_err(|e|e.to_string())?;
+    for case in transport_cases {writeln!(transport,"{case},true").map_err(|e|e.to_string())?;}
+    transport.flush().map_err(|e|e.to_string())?;
     let mut live = LiveFederation::prepare_with_borders(loads, config, grid)?;
     let initial_economy = live.operator_economy()?;
     write_economy(&output.join("economy-start.csv"), &initial_economy).map_err(|e| e.to_string())?;

@@ -420,6 +420,20 @@ def collect_migration_smoke(path):
     return dict(scope="mock_only",cases=list(MIGRATION_CASES),fault_schedule_count=64)
 
 
+TRANSPORT_CASES = ("duplex", "abort_full", "reply_full_and_lost_ack",
+                   "independent_neighbor", "disconnected", "threaded_stall")
+
+
+def collect_transport_smoke(path):
+    """Check executable receipts; not native gameplay or performance data."""
+    rows = table(path/"migration-transport-smoke.csv")
+    if rows != [{"scenario":case,"pass":"true"} for case in TRANSPORT_CASES]:
+        raise ValueError("missing, failed or duplicate migration transport case")
+    return dict(scope="threaded_mock",cases=list(TRANSPORT_CASES),
+                per_lane_capacity=2, fast_pumps_while_peer_paused=128,
+                native_gameplay=False, performance_comparison=False)
+
+
 def collect_native_probe(path, grid):
     """Validate the disposable lifecycle receipt, not gameplay migration."""
     cols, rows, size = grid
@@ -619,8 +633,9 @@ def main():
                                           "Stored" if a.stored_view_smoke else "Indexed")
             border = collect_border_smoke(out/"control", grid, a.computers, a.ticks, reports)
             migration = collect_migration_smoke(out/"control")
+            transport = collect_transport_smoke(out/"control")
             summary = dict(**metadata, control_smoke_passed=True, economy_projection_passed=True,
-                           viewport_projection_passed=True, border_exchange_validated=True, regions=reports, economy=economy, live_view=viewport, border=border, migration_mock=migration)
+                           viewport_projection_passed=True, border_exchange_validated=True, regions=reports, economy=economy, live_view=viewport, border=border, migration_mock=migration, migration_transport=transport)
             (out/"control-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
             print(json.dumps(summary,indent=2))
             return
