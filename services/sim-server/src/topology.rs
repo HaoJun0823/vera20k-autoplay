@@ -98,6 +98,18 @@ impl Grid {
         Some(WorldCell { u: tile.u + (x-y+n) as u32, v: tile.v + (x+y-n-1) as u32 })
     }
 
+    /// Transform a signed native lepton coordinate between region origins.
+    /// Preserve subcell offsets, height and distances exactly. This is only
+    /// coordinate translation, not placement or an assertion that the
+    /// impact is inside the destination's playable diamond.
+    pub fn translate_leptons(self,from:usize,to:usize,[x,y,z]:[i32;3])->Option<[i32;3]>{
+        let a=self.tile(from)?;let b=self.tile(to)?;
+        let du=i64::from(a.u)-i64::from(b.u);
+        let dv=i64::from(a.v)-i64::from(b.v);
+        Some([i32::try_from(i64::from(x)+128*(du+dv)).ok()?,
+            i32::try_from(i64::from(y)+128*(dv-du)).ok()?,z])
+    }
+
     /// Reject lattice holes and native padding, never round into another cell.
     pub fn unproject(self, cell: WorldCell) -> Option<(usize, LocalCell)> {
         let region = self.region_at(cell)?;
@@ -139,6 +151,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lepton_translation_preserves_subcell_height_and_round_trips(){
+        let grid=Grid::new(2,2,32).unwrap();
+        let p=[32*256+17,32*256+201,37];
+        assert_eq!(grid.translate_leptons(0,1,p),Some([p[0]-8192,p[1]+8192,p[2]]));
+        for a in 0..4{for b in 0..4{
+            let q=grid.translate_leptons(a,b,p).unwrap();
+            assert_eq!(grid.translate_leptons(b,a,q),Some(p));
+            let cell=LocalCell{x:(p[0]/256) as u16,y:(p[1]/256) as u16};
+            // If the translated point happens to be in the destination
+            // allocation, both must refer to the same world position.
+            if let(Ok(x),Ok(y))=(u16::try_from(q[0].div_euclid(256)),u16::try_from(q[1].div_euclid(256))){
+                if let Some(world)=grid.project(b,LocalCell{x,y}){
+                    assert_eq!(grid.project(a,cell),Some(world));
+                }
+            }
+        }}
+        assert!(grid.translate_leptons(4,0,p).is_none());
+        assert!(grid.translate_leptons(1,0,[i32::MAX,0,0]).is_none());
     }
 
     #[test]

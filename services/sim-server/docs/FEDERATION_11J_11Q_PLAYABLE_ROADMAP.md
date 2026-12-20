@@ -317,9 +317,12 @@ The point remains regional whole-Simulation parallelism with explicit
 interfaces. Prefer original rule implementations and a strict single
 authority per object. Keep build/runtime overhead opt-in.
 
-Current checkpoint: 11J–11L.1 source increments implemented; see
-[FEDERATION_11L1_TRAVEL_OWNERS.md](FEDERATION_11L1_TRAVEL_OWNERS.md).
-Next safe increment: 11M cross-border combat/target dependency on the same
-strict owner transaction path. The AI journey ingress is not yet called by
-a world planner; retain this as an explicit 11M/11N obligation. Do not
+Current checkpoint: 11J–11M source increments implemented, including the
+11M pursuit/committed contact slice; see
+[FEDERATION_11M_COMBAT_PURSUIT.md](FEDERATION_11M_COMBAT_PURSUIT.md).
+Next safe increment: 11M.1 direct projectile/impact seam semantics on the
+same strict ownership path. An attack pursuit now can lead to native
+combat in the target's region, but firing across two owners, splash and
+shot/transfer races are not complete. AI contact is a limited FFA policy;
+general strategy/global alliances/fog remain 11N obligations. Do not
 revisit full checkpoint rendering as the primary task.

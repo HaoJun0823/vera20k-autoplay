@@ -12,8 +12,10 @@ const MAX_GATES:usize=16;
 const MAX_BLOCKED_RETRIES:usize=3;
 type Gates=BTreeMap<(usize,usize),Vec<GatePair>>;
 
+#[derive(Clone,Copy,Debug)]
+enum Destination { Cell(WorldCell), Region(usize) }
 #[derive(Clone,Debug)]
-pub(super) struct Journey { route:Route,target:WorldCell,gate:Option<GatePair>,deadline:u64,issued:bool,blocked:Vec<GatePair> }
+pub(super) struct Journey { route:Route,target:Destination,gate:Option<GatePair>,deadline:u64,issued:bool,blocked:Vec<GatePair> }
 #[derive(Clone,Copy,Debug)]
 struct Handoff { tx:Transaction,player:usize,pair:GatePair,frozen:Option<Option<Payload>>,admitted:Option<Option<u64>>,retired:bool }
 #[derive(Clone,Copy,Debug)]
@@ -69,7 +71,17 @@ impl Travel{
     pub(super) fn can_route(&self,route:Route,target:WorldCell,grid:Grid)->bool{
         grid.unproject(target).is_some_and(|(dest,_)|next_hop(&self.gates,route.native.region,dest).is_some())
     }
+    pub(super) fn can_reach_region(&self,route:Route,dest:usize)->bool{
+        next_hop(&self.gates,route.native.region,dest).is_some()
+    }
+    pub(super) fn queue_region(&mut self,route:Route,dest:usize,frame:u64)->bool{
+        if route.native.region==dest || !self.can_reach_region(route,dest){return false;}
+        self.queue_destination(route,Destination::Region(dest),frame)
+    }
     pub(super) fn queue(&mut self,route:Route,target:WorldCell,frame:u64)->bool{
+        self.queue_destination(route,Destination::Cell(target),frame)
+    }
+    fn queue_destination(&mut self,route:Route,target:Destination,frame:u64)->bool{
         if self.journeys.len()>=MAX_JOURNEYS||self.active(route.id){return false;}
         self.journeys.insert(route.id,Journey{route,target,gate:None,deadline:frame.saturating_add(DEADLINE),issued:false,blocked:vec![]});true
     }
@@ -83,13 +95,19 @@ impl Travel{
         let mut reserved=BTreeSet::new();
         for j in self.journeys.values(){if let Some(g)=j.gate{reserved.insert(cell_key(g.source));reserved.insert(cell_key(g.destination));}}
         let mut result=Vec::new();
-        let mut expired=Vec::new();
+        let mut expired=Vec::new();let mut complete=Vec::new();
         for (&id,j) in &mut self.journeys{
             if self.handoffs.contains_key(&id){continue;}
             if frame>j.deadline{expired.push(id);continue;}
-            let Some((dest,cell))=grid.unproject(j.target) else{expired.push(id);continue;};
+            let (dest,cell)=match j.target{
+                Destination::Cell(target)=>match grid.unproject(target){Some((dest,cell))=>(dest,Some(cell)),None=>{expired.push(id);continue;}},
+                Destination::Region(dest)=>(dest,None),
+            };
             if dest==j.route.native.region{
-                result.push(Approach{id,route:j.route,cell,issue:!j.issued,final_leg:true});j.issued=true;continue;
+                if let Some(cell)=cell{
+                    result.push(Approach{id,route:j.route,cell,issue:!j.issued,final_leg:true});j.issued=true;
+                }else{complete.push(id);}
+                continue;
             }
             if j.gate.is_none(){
                 let Some(hop)=next_hop(&self.gates,j.route.native.region,dest) else{expired.push(id);continue;};
@@ -103,7 +121,15 @@ impl Travel{
             }
         }
         for id in expired{self.journeys.remove(&id);self.rejected+=1;}
+        for id in complete{self.journeys.remove(&id);}
         result
+    }
+    pub(super) fn gate_cells(&self,region:usize)->Vec<LocalCell>{
+        let mut cells=BTreeSet::new();
+        for (&(from,_),pairs) in &self.gates{
+            if from==region{for pair in pairs{cells.insert((pair.source.local.x,pair.source.local.y));}}
+        }
+        cells.into_iter().map(|(x,y)|LocalCell{x,y}).collect()
     }
     pub(super) fn required_bindings(&self)->BTreeSet<(usize,usize)>{
         self.journeys.values().filter_map(|j|j.gate.map(|g|(g.destination.region,j.route.player))).collect()
