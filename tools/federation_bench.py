@@ -546,6 +546,15 @@ def collect_native_async(path, grid, frame_limit):
     if (v["health"] != a["initial_health"] or v["health"] != b["after_health"]
             or v["facing"] != 64 or v["rank"] != 0):
         raise ValueError("native async narrow snapshot mismatch")
+    routes = table(path/"native-route.csv")
+    if len(routes) != 1:
+        raise ValueError("native handoff requires one global route receipt")
+    route, = routes
+    expected = dict(match_id=1, origin=int(a["region"]), serial=1, player=0,
+                    source_id=v["source_id"], destination_region=int(b["region"]),
+                    destination_id=v["destination_id"], final_epoch=2)
+    if route["scope"] != "disposable" or any(int(route[k]) != value for k,value in expected.items()):
+        raise ValueError("native global identity or epoch mismatch")
     proxies = table(path/"native-proxy-house.csv")
     if len(proxies) != 1:
         raise ValueError("native parking probe requires exactly one proxy receipt")
@@ -562,7 +571,7 @@ def collect_native_async(path, grid, frame_limit):
             or any(proxy[k] != "true" for k in ("wallet_zero","passive","owner_verified","sole_actor"))):
         raise ValueError("native parking proxy binding or wallet receipt invalid")
     return dict(scope="disposable_native_async", lifecycle=lifecycle,
-                transfer=dict(row, **v), parking_proxy=proxy, combat_proxy=False, gameplay_transfer=False,
+                transfer=dict(row, **v), route=route, parking_proxy=proxy, combat_proxy=False, gameplay_transfer=False,
                 performance_comparison=False)
 
 

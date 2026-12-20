@@ -12,6 +12,11 @@ ASYNC = ("scope,source_id,restored_id,destination_id,discarded_id,source_frozen_
          "source_full,destination_full,health,facing,rank,cancelled,committed")
 
 
+ROUTE = "scope,match_id,origin,serial,player,source_id,destination_region,destination_id,final_epoch"
+
+def route_row():
+    return ["disposable",1,0,1,0,123,1,123,2]
+
 PROXY = ("scope,player,source_region,destination_region,source_home,destination_home,proxy_house,country,houses_before,houses_after,wallet_zero,passive,owner_verified,sole_actor")
 
 def proxy_row():
@@ -22,7 +27,7 @@ def row():
 
 
 class NativeAsyncTests(unittest.TestCase):
-    def read(self, rows, limit=256, proxies=None):
+    def read(self, rows, limit=256, proxies=None, routes=None):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)
             native=receipts()
@@ -32,6 +37,7 @@ class NativeAsyncTests(unittest.TestCase):
             write(p/"native-probe.csv",HEADER,native)
             write(p/"native-async.csv",ASYNC,rows)
             write(p/"native-proxy-house.csv",PROXY,[proxy_row()] if proxies is None else proxies)
+            write(p/"native-route.csv",ROUTE,[route_row()] if routes is None else routes)
             return collect_native_async(p,(2,2,250),limit)
 
     def test_valid_cancel_commit_and_progress(self):
@@ -66,3 +72,9 @@ class NativeAsyncTests(unittest.TestCase):
         for rows in ([], [proxy_row(),proxy_row()]):
             with self.assertRaises(ValueError):
                 self.read([row()],proxies=rows)
+
+    def test_route_receipt_must_match_native_commit(self):
+        for i,val in ((0,"live"),(1,2),(2,1),(3,0),(4,1),(5,124),(6,2),(7,124),(8,1)):
+            route=route_row();route[i]=val
+            with self.assertRaises(ValueError):
+                self.read([row()],routes=[route])

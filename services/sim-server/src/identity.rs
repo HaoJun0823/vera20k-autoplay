@@ -27,6 +27,7 @@ pub struct ProxyBinding {
 
 /// Immutable startup binding. Home players retain their original identity.
 /// A local House name/slot never doubles as another global player's proxy.
+#[derive(Clone)]
 pub struct HouseBindings {
     grid: Grid,
     homes: Vec<usize>,
