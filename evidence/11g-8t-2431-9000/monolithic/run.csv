@@ -1,0 +1,2 @@
+mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local
+Parallel,1,7,120,119,9000,46648.870,8790,false,ordinary,false

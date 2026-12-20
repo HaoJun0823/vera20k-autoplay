@@ -1,0 +1,5 @@
+region,reason,frames,tick,objects,total_work_us,max_frame_work_us
+0,Requested,158,158,434,293157,149009
+1,Requested,157,157,433,280442,156149
+2,Requested,157,157,433,277051,150570
+3,Requested,157,157,433,280542,153715

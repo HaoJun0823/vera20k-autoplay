@@ -1,0 +1,51 @@
+
+=== monolithic ===
+  wall elapsed      : 46.649 s
+  frames (total)    : 8790  (requested 9000/region)
+  all_completed     : false
+  worst late P95    : 10.568 ms
+  worst late P99    : 35.413 ms
+  aggregate objects : 2927
+    r0 MatchEnded frames=8790   mean=5.112 p95=10.568 p99=35.413 max=958.595 over22=1.4% objs=2927
+
+=== partition_plain ===
+  wall elapsed      : 12.802 s
+  frames (total)    : 35938  (requested 9000/region)
+  all_completed     : false
+  worst late P95    : 3.272 ms
+  worst late P99    : 5.489 ms
+  aggregate objects : 3142
+    r0 Limit      frames=9000   mean=1.401 p95=3.226 p99=5.489 max=71.259 over22=0.1% objs=789
+    r1 Limit      frames=9000   mean=1.421 p95=3.272 p99=5.311 max=58.376 over22=0.1% objs=790
+    r2 Limit      frames=9000   mean=1.388 p95=3.221 p99=5.196 max=78.029 over22=0.1% objs=776
+    r3 MatchEnded frames=8938   mean=1.436 p95=3.271 p99=5.310 max=86.574 over22=0.2% objs=787
+
+=== joint_idle ===
+  wall elapsed      : 12.823 s
+  frames (total)    : 35938  (requested 9000/region)
+  all_completed     : false
+  worst late P95    : 3.264 ms
+  worst late P99    : 5.610 ms
+  aggregate objects : 3142
+    r0 Limit      frames=9000   mean=1.401 p95=3.184 p99=5.610 max=73.470 over22=0.1% objs=789
+    r1 Limit      frames=9000   mean=1.421 p95=3.188 p99=5.459 max=60.548 over22=0.2% objs=790
+    r2 Limit      frames=9000   mean=1.394 p95=3.264 p99=4.843 max=78.304 over22=0.1% objs=776
+    r3 MatchEnded frames=8938   mean=1.437 p95=3.262 p99=5.433 max=84.702 over22=0.2% objs=787
+
+=== native (monolithic) vs our implementation (joint_idle) ===
+  mono local frames  : 8790 (1 Simulation, 120 seats, 119 AI)
+  joint local frames : 9000 per owner (4 Simulations, 30 seats, 29 AI each)
+  mono wall/own-frame: 5.3070 ms  (46.65s / 8790 frames)
+  joint wall/own-frame: 1.4248 ms  (12.82s / 9000 frames)
+  mono projected 9000 frames: 47.76 s
+  completion speedup (same local frames): 3.725x
+  joint speedup per own-frame: 3.725x
+  mono / joint elapsed ratio (raw, different frames): 3.638x
+  worst late P95 mono/joint: 10.568 / 3.264 ms (joint 0.309x)
+  worst late P99 mono/joint: 35.413 / 5.610 ms (joint 0.158x)
+  aggregate objects mono/joint: 2927 / 3142 (ratio 1.073)
+
+=== joint_idle vs partition_plain (coordinator overhead) ===
+  joint/plain elapsed ratio: 1.002x
+  plain hashes : ['e8b6b4701423e30d', '6116c5d3fc1fae15', '1f8306d8e604cb07', 'e974398163eb76d8']
+  joint hashes : ['e8b6b4701423e30d', '800096bcd6648459', '2afdbed5006a6547', 'c244f000ed11dc8b']

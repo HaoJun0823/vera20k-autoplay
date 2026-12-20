@@ -1,0 +1,5 @@
+leg,match_id,origin,serial,player,epoch,region,native_id,u,v,health,stale_refused
+seed,1,0,1,0,0,0,6585,494,251,300,false
+outbound,1,0,1,0,1,1,6518,505,250,300,true
+inside,1,0,1,0,1,1,6518,506,251,300,false
+return,1,0,1,0,2,0,6759,495,250,300,true
