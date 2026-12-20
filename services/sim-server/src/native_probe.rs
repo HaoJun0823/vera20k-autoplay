@@ -17,6 +17,8 @@ use crate::topology::{Grid, LocalCell, WorldCell};
 use crate::federation::{prepare_with_ready, cancel, finish, validate_grid};
 
 pub mod asynchronous;
+mod proxy;
+use vera20k_core::sim::intern::InternedId;
 
 pub const DEPTH: u32 = 32;
 pub const PROBE_TYPE: &str = "MTNK";
@@ -151,10 +153,10 @@ struct Snapshot {
     rank: u16,
 }
 
-fn snapshot(runtime:&SimRuntime,id:u64)->Result<Snapshot,String> {
+fn snapshot(runtime:&SimRuntime,owner:InternedId,id:u64)->Result<Snapshot,String> {
     let sim=&runtime.simulation;
     let (actor,core)=sim.entities().get_with_core(id).ok_or("probe snapshot missing")?;
-    if sim.resolve(actor.type_ref())!=PROBE_TYPE || sim.session().current_house()!=Some(actor.owner())
+    if sim.resolve(actor.type_ref())!=PROBE_TYPE || actor.owner()!=owner
         || !sim.entities().is_object_alive(id) || core.health().current()<=0
         || sim.object_is_pending_delete(id) {
         return Err("unsupported probe snapshot".into());
@@ -164,16 +166,16 @@ fn snapshot(runtime:&SimRuntime,id:u64)->Result<Snapshot,String> {
     Ok(Snapshot{source_id:id,health:core.health().current(),facing,rank:actor.veterancy.rank()})
 }
 
-fn same_payload(runtime:&SimRuntime,id:u64,wanted:Snapshot)->Result<(),String> {
-    let actual=snapshot(runtime,id)?;
+fn same_payload(runtime:&SimRuntime,owner:InternedId,id:u64,wanted:Snapshot)->Result<(),String> {
+    let actual=snapshot(runtime,owner,id)?;
     if actual.health!=wanted.health || actual.rank!=wanted.rank || actual.facing!=wanted.facing {
         return Err("native snapshot fields changed".into());
     }
     Ok(())
 }
 
-fn held_isolated(runtime:&SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
-    same_payload(runtime,id,wanted)?;
+fn held_isolated(runtime:&SimRuntime,owner:InternedId,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
+    same_payload(runtime,owner,id,wanted)?;
     let sim=&runtime.simulation;
     // is_active() is an *alive* predicate, not on-map execution eligibility.
     if !sim.entities().in_limbo(id) || sim.entities().is_live_on_map(id)
@@ -184,26 +186,26 @@ fn held_isolated(runtime:&SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Res
     Ok(())
 }
 
-fn held(runtime:&SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
-    held_isolated(runtime,gate,id,wanted)?;
+fn held(runtime:&SimRuntime,owner:InternedId,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
+    held_isolated(runtime,owner,gate,id,wanted)?;
     if !accepts(runtime,gate.local) {return Err("held native probe gate unavailable".into());}
     Ok(())
 }
 
-fn freeze(runtime:&mut SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
-    same_payload(runtime,id,wanted)?;
+fn freeze(runtime:&mut SimRuntime,owner:InternedId,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
+    same_payload(runtime,owner,id,wanted)?;
     let result=runtime.simulation.techno_limbo_with_context(id,UninitContext::new(&runtime.resources.rules));
     if result!=ConcealOutcome::Concealed {return Err("native Limbo refused".into());}
-    held(runtime,gate,id,wanted)
+    held(runtime,owner,gate,id,wanted)
 }
 
-fn reveal(runtime:&mut SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
-    held(runtime,gate,id,wanted)?;
+fn reveal(runtime:&mut SimRuntime,owner:InternedId,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
+    held(runtime,owner,gate,id,wanted)?;
     let result=runtime.simulation.reveal_constructed_object_at_height(
         id,gate.local.x,gate.local.y,wanted.facing,0,PlacementEvidence::EvaluateMark,
         &runtime.resources.rules,&mut FrameEffects::default());
     if result!=Some(id) {return Err("native Unlimbo refused same identity".into());}
-    same_payload(runtime,id,wanted)?;
+    same_payload(runtime,owner,id,wanted)?;
     let sim=&runtime.simulation;
     let actor=sim.entities().get(id).ok_or("revealed probe not retained")?;
     if (actor.position.rx(),actor.position.ry())!=(gate.local.x,gate.local.y)
@@ -214,21 +216,21 @@ fn reveal(runtime:&mut SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result
     Ok(())
 }
 
-fn stage(runtime:&mut SimRuntime,gate:Candidate,wanted:Snapshot)->Result<u64,String> {
+fn stage(runtime:&mut SimRuntime,owner:InternedId,gate:Candidate,wanted:Snapshot)->Result<u64,String> {
     if !accepts(runtime,gate.local) {return Err("stage gate unavailable".into());}
     let sim=&mut runtime.simulation;
-    let owner=sim.session().current_house().ok_or("missing diagnostic destination binding")?;
+    if sim.houses().get(&owner).is_none() {return Err("missing diagnostic destination binding".into());}
     let id=sim.construct_object_limbo_at_height(PROBE_TYPE,owner,gate.local.x,gate.local.y,
         wanted.facing,0,&runtime.resources.rules,&mut FrameEffects::default())
         .ok_or("destination held construction failed")?;
-    held(runtime,gate,id,wanted)?;
+    held(runtime,owner,gate,id,wanted)?;
     Ok(id)
 }
 
-fn discard(runtime:&mut SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
+fn discard(runtime:&mut SimRuntime,owner:InternedId,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
     // A never-admitted constructor is safe to discard even if another
     // entity now occupies the proposed entry cell.
-    held_isolated(runtime,gate,id,wanted)?;
+    held_isolated(runtime,owner,gate,id,wanted)?;
     if !runtime.simulation.discard_constructed_limbo(id,&runtime.resources.rules,&mut FrameEffects::default()) {
         return Err("native held constructor discard refused".into());
     }
@@ -339,24 +341,25 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid)->Result<Report,String> {
         let strength=boot.strength;
         Ok((move || {
             let pair=*a_gates.get().ok_or("native probe gate not selected")?;
+            let owner=runtime.simulation.session().current_house().ok_or("missing probe home")?;
             let id=spawn(&mut runtime,pair.source,strength)?;
-            let wanted=snapshot(&runtime,id)?;
+            let wanted=snapshot(&runtime,owner,id)?;
             if wanted.health!=strength || wanted.facing!=64 || wanted.rank!=0 {
                 return Err("probe requires fresh full-health rookie with specified facing".into());
             }
             // Abort rehearsal: freeze, keep the same native ID across a
             // committed frame, and restore it using ordinary Unlimbo.
-            freeze(&mut runtime,pair.source,id,wanted)?;
+            freeze(&mut runtime,owner,pair.source,id,wanted)?;
             advance(&mut runtime)?;
-            held(&runtime,pair.source,id,wanted)?;
+            held(&runtime,owner,pair.source,id,wanted)?;
             let frozen_tick=runtime.simulation.session().tick();
-            reveal(&mut runtime,pair.source,id,wanted)?;
+            reveal(&mut runtime,owner,pair.source,id,wanted)?;
             // Real preparation within the disposable probe. No source
             // actor is on the map while waiting for staging.
-            freeze(&mut runtime,pair.source,id,wanted)?;
+            freeze(&mut runtime,owner,pair.source,id,wanted)?;
             snapshot_tx.send(wanted).map_err(|_|"destination probe unavailable")?;
             ready_rx.recv_timeout(WAIT).map_err(|e|format!("destination staging: {e}"))?;
-            held(&runtime,pair.source,id,wanted)?;
+            held(&runtime,owner,pair.source,id,wanted)?;
             let retired=retire(&mut runtime,pair.source,id,wanted,frozen_tick)?;
             retired_tx.send(Retired{id:retired.id,tick:retired.tick,health:retired.health,
                 snapshot:retired.snapshot,frozen_tick:retired.frozen_tick})
@@ -371,23 +374,24 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid)->Result<Report,String> {
         let strength=boot.strength;
         Ok((move || {
             let pair=*b_gates.get().ok_or("native probe gate not selected")?;
+            let owner=runtime.simulation.session().current_house().ok_or("missing probe home")?;
             let wanted=snapshot_rx.recv_timeout(WAIT).map_err(|e|format!("source snapshot: {e}"))?;
             if wanted.health!=strength || wanted.rank!=0 {return Err("unsupported native snapshot".into());}
             // First reservation is abandoned using the native constructor
             // cancellation path. Then a new local identity is held.
-            let discarded_id=stage(&mut runtime,pair.destination,wanted)?;
-            discard(&mut runtime,pair.destination,discarded_id,wanted)?;
-            let id=stage(&mut runtime,pair.destination,wanted)?;
+            let discarded_id=stage(&mut runtime,owner,pair.destination,wanted)?;
+            discard(&mut runtime,owner,pair.destination,discarded_id,wanted)?;
+            let id=stage(&mut runtime,owner,pair.destination,wanted)?;
             if id==discarded_id {return Err("reused discarded native identity".into());}
             advance(&mut runtime)?;
-            held(&runtime,pair.destination,id,wanted)?;
+            held(&runtime,owner,pair.destination,id,wanted)?;
             let staged_tick=runtime.simulation.session().tick();
             ready_tx.send(()).map_err(|_|"source probe ended before ready")?;
             let retired=retired_rx.recv_timeout(WAIT).map_err(|e|format!("source retirement: {e}"))?;
             if retired.snapshot!=wanted || retired.id!=wanted.source_id {
                 return Err("native retirement receipt does not match staged snapshot".into());
             }
-            reveal(&mut runtime,pair.destination,id,wanted)?;
+            reveal(&mut runtime,owner,pair.destination,id,wanted)?;
             // Verify registration survives an ordinary destination frame.
             advance(&mut runtime)?;
             let sim=&runtime.simulation;
@@ -397,7 +401,7 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid)->Result<Report,String> {
                 || sim.session().current_house()!=Some(actor.owner()) || sim.resolve(actor.type_ref())!=PROBE_TYPE {
                 return Err("destination probe ceased to be active after native frame".into());
             }
-            let after=snapshot(&runtime,id)?;
+            let after=snapshot(&runtime,owner,id)?;
             if after.facing!=wanted.facing || after.rank!=wanted.rank || after.health!=wanted.health {
                 return Err("destination snapshot changed after first active frame".into());
             }

@@ -5,6 +5,7 @@
 //! transactions (cancel then commit). The mock Node remains separate:
 //! its logical seam/cell admission cannot safely admit native actors.
 //! No waits for peer messages inside a native frame loop.
+//! 11F.2: destination uses an isolated, source-attributed parking House.
 
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,12 +125,13 @@ struct DestinationReport {
 fn source_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u64,
     requests:SyncSender<Request>,replies:Receiver<Reply>,progress:&AtomicU64)
     ->Result<SourceReport,String> {
+    let owner=runtime.simulation.session().current_house().ok_or("missing source house")?;
     let id=spawn(runtime,gate,strength)?;
-    let wanted=snapshot(runtime,id)?;
+    let wanted=snapshot(runtime,owner,id)?;
     if wanted.health!=strength || wanted.facing!=64 || wanted.rank!=0 {
         return Err("native async requires full-health rookie facing 64".into());
     }
-    freeze(runtime,gate,id,wanted)?;
+    freeze(runtime,owner,gate,id,wanted)?;
     let frozen_tick=runtime.simulation.session().tick();
     let mut request=Request::Prepare(Offer{sequence:1,snapshot:wanted});
     let mut budget=Budget::new(limit);
@@ -153,14 +155,14 @@ fn source_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u64,
                     request=Request::Abort(o);
                 }
                 (Request::Prepare(o),Reply::Ready(_)) if o.sequence==2=>{
-                    held_isolated(runtime,gate,id,wanted)?;
+                    held_isolated(runtime,owner,gate,id,wanted)?;
                     // Do NOT destroy the source at Ready. The destination
                     // must prove successful native admission first.
                     request=Request::Activate(o);
                 }
                 (Request::Abort(_)|Request::Activate(_)|Request::Finalize(_,_),Reply::Ready(_))=>{},
                 (Request::Activate(o),Reply::Activated(receipt)) if receipt.offer==o=>{
-                    held_isolated(runtime,gate,id,wanted)?;
+                    held_isolated(runtime,owner,gate,id,wanted)?;
                     if receipt.native_id==0 || receipt.staged_tick>=receipt.active_tick {
                         return Err("native async invalid activation receipt".into());
                     }
@@ -176,13 +178,13 @@ fn source_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u64,
                 (Request::Prepare(_)|Request::Activate(_),Reply::Rejected(_))=>{
                     // Only an explicit pre-activation rejection can restore
                     // here; never infer failure from silence/disconnect.
-                    reveal(runtime,gate,id,wanted)?;
+                    reveal(runtime,owner,gate,id,wanted)?;
                     return Err("native async admission rejected; source restored with same ID".into());
                 }
                 (Request::Abort(o),Reply::Cancelled(_)) if o.sequence==1=>{
-                    reveal(runtime,gate,id,wanted)?;
+                    reveal(runtime,owner,gate,id,wanted)?;
                     restored_tick=Some(runtime.simulation.session().tick());
-                    freeze(runtime,gate,id,wanted)?;
+                    freeze(runtime,owner,gate,id,wanted)?;
                     request=Request::Prepare(Offer{sequence:2,snapshot:wanted});
                 }
                 (Request::Finalize(old,tick),Reply::Finalized(receipt,confirmed_tick))
@@ -207,7 +209,7 @@ fn source_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u64,
         // Every loop executes a real ordinary native frame regardless of
         // queue capacity or whether the peer answered. No tick matching.
         budget.step(runtime)?;
-        if !matches!(request,Request::Finalize(_,_)) {held_isolated(runtime,gate,id,wanted)?;}
+        if !matches!(request,Request::Finalize(_,_)) {held_isolated(runtime,owner,gate,id,wanted)?;}
         if matches!(request,Request::Prepare(Offer{sequence:1,..})) {
             first_wait_frames+=1;
             progress.store(first_wait_frames,Ordering::Release);
@@ -215,8 +217,8 @@ fn source_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u64,
     }
 }
 
-fn verify_arrived(runtime:&SimRuntime,id:u64,wanted:Snapshot)->Result<(),String> {
-    same_payload(runtime,id,wanted)?;
+fn verify_arrived(runtime:&SimRuntime,owner:InternedId,id:u64,wanted:Snapshot)->Result<(),String> {
+    same_payload(runtime,owner,id,wanted)?;
     let sim=&runtime.simulation;
     if !sim.entities().is_active(id) || !sim.entities().is_live_on_map(id)
         || !sim.in_logic_vector(id) || sim.object_is_pending_delete(id) {
@@ -225,11 +227,12 @@ fn verify_arrived(runtime:&SimRuntime,id:u64,wanted:Snapshot)->Result<(),String>
     Ok(())
 }
 
-fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u64,
+fn destination_loop(runtime:&mut SimRuntime,proxy:&proxy::ParkingProxy,gate:Candidate,strength:i32,limit:u64,
     requests:Receiver<Request>,replies:SyncSender<Reply>,progress:&AtomicU64)
     ->Result<DestinationReport,String> {
     let mut budget=Budget::new(limit);
     let mut stats=Counters::default();
+    let owner=proxy.id;
     let mut before_poll_frames=0;
     let mut pending:Option<(Offer,u64,u64)>=None; // offer, local id, staged tick
     let mut cancelled:Option<(Offer,u64)>=None;
@@ -238,6 +241,7 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
     let mut rejected:Option<Offer>=None;
     loop {
         budget.check()?;
+        proxy.verify(runtime)?;
         // Deliberate diagnostic stall: destination continues normal native
         // simulation, but postpones polling until source has committed >=3
         // frames. It does not wait on a channel or on another tick.
@@ -262,7 +266,7 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
                     before_poll_frames,stats,receipt,source_retired_tick,finalized_tick});
             }
             budget.step(runtime)?;
-            verify_arrived(runtime,receipt.native_id,receipt.offer.snapshot)?;
+            verify_arrived(runtime,owner,receipt.native_id,receipt.offer.snapshot)?;
             continue;
         }
         for _ in 0..DRAIN_PER_LANE {
@@ -289,7 +293,16 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
                     }
                     Request::Finalize(proof,source_retired_tick)
                         if proof==receipt && source_retired_tick>0=>{
-                        verify_arrived(runtime,receipt.native_id,offer.snapshot)?;
+                        verify_arrived(runtime,owner,receipt.native_id,offer.snapshot)?;
+                        // One terminal audit, not a production frame-wide entity scan.
+                        // The fresh House may own exactly the one admitted actor.
+                        {
+                            let mut owned=runtime.simulation.entities().iter_sorted()
+                                .filter_map(|(id,actor)|(actor.owner()==owner).then_some(id));
+                            if owned.next()!=Some(receipt.native_id) || owned.next().is_some() {
+                                return Err("native parking proxy owns unexpected actors".into());
+                            }
+                        }
                         finalized=Some((receipt,source_retired_tick,runtime.simulation.session().tick()));
                         break;
                     }
@@ -305,9 +318,9 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
                         let expected=if cancelled.is_some(){2}else{1};
                         if o.sequence!=expected {return Err("native async invalid sequence".into());}
                         if !accepts(runtime,gate.local) {rejected=Some(o);break;}
-                        let id=stage(runtime,gate,o.snapshot)?;
+                        let id=stage(runtime,owner,gate,o.snapshot)?;
                         budget.step(runtime)?;
-                        held_isolated(runtime,gate,id,o.snapshot)?;
+                        held_isolated(runtime,owner,gate,id,o.snapshot)?;
                         pending=Some((o,id,runtime.simulation.session().tick()));
                     }
                     let _=transmit(&replies,Reply::Ready(o),&mut stats)?;
@@ -315,7 +328,7 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
                 Request::Abort(o) if o.sequence==1=>{
                     let (old,id,_)=pending.ok_or("abort without staged reservation")?;
                     if old!=o {return Err("native async abort mismatch".into());}
-                    discard(runtime,gate,id,o.snapshot)?;
+                    discard(runtime,owner,gate,id,o.snapshot)?;
                     pending=None;
                     cancelled=Some((o,id));
                     let _=transmit(&replies,Reply::Cancelled(o),&mut stats)?;
@@ -331,17 +344,17 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
                     // Gate can be occupied after staging. Reject safely
                     // before activation, with source still frozen.
                     if !accepts(runtime,gate.local) {
-                        discard(runtime,gate,id,o.snapshot)?;
+                        discard(runtime,owner,gate,id,o.snapshot)?;
                         pending=None;
                         rejected=Some(o);
                         break;
                     }
                     // If native reveal itself fails ambiguously, fail closed
                     // without sending a rejection that could revive the source.
-                    reveal(runtime,gate,id,o.snapshot)?;
+                    reveal(runtime,owner,gate,id,o.snapshot)?;
                     pending=None;
                     budget.step(runtime)?;
-                    verify_arrived(runtime,id,o.snapshot)?;
+                    verify_arrived(runtime,owner,id,o.snapshot)?;
                     let receipt=Receipt{offer:o,native_id:id,staged_tick,
                         active_tick:runtime.simulation.session().tick()};
                     activated=Some(receipt);
@@ -353,8 +366,8 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
         }
         if finalized.is_some() || rejected.is_some() {continue;}
         budget.step(runtime)?;
-        if let Some((o,id,_))=pending {held_isolated(runtime,gate,id,o.snapshot)?;}
-        if let Some(receipt)=activated {verify_arrived(runtime,receipt.native_id,receipt.offer.snapshot)?;}
+        if let Some((o,id,_))=pending {held_isolated(runtime,owner,gate,id,o.snapshot)?;}
+        if let Some(receipt)=activated {verify_arrived(runtime,owner,receipt.native_id,receipt.offer.snapshot)?;}
     }
 }
 
@@ -365,6 +378,9 @@ pub struct AsyncReport {
     pub destination_candidates:usize,
     pub source_owner:String,
     pub destination_owner:String,
+    pub destination_home:String,
+    pub proxy_country:String,
+    pub houses_before:usize,
     pub source_id:u64,
     pub restored_id:u64,
     pub destination_id:u64,
@@ -409,22 +425,40 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid,limit:u64)->Result<AsyncReport,String
         let mut runtime=load_skirmish(&source_load)?;
         let boot=inspect(&runtime,grid,source,destination)?;
         let strength=boot.strength;
+        let profile=proxy::HomeProfile::read(&runtime)?;
         Ok((move || {
             let gate=ag.get().ok_or("native async unselected gate")?.source;
             source_loop(&mut runtime,gate,strength,limit,request_tx,reply_rx,&ap)
-        },boot))
+        },(boot,profile)))
     })?;
+    let (a_boot,profile)=a_boot;
+    if profile.name != a_boot.owner {cancel(vec![a]);return Err("source profile mismatch".into());}
     let bg=gates.clone();
     let b_result=prepare_with_ready(destination,move || {
         let mut runtime=load_skirmish(&destination_load)?;
         let boot=inspect(&runtime,grid,destination,source)?;
         let strength=boot.strength;
+        let proxy=proxy::ParkingProxy::provision(&mut runtime,0,profile)?;
+        let receipt=(proxy.name.clone(),proxy.local_home.clone(),proxy.profile.country.clone(),proxy.houses_before);
         Ok((move || {
             let gate=bg.get().ok_or("native async unselected gate")?.destination;
-            destination_loop(&mut runtime,gate,strength,limit,request_rx,reply_tx,&progress)
-        },boot))
+            destination_loop(&mut runtime,&proxy,gate,strength,limit,request_rx,reply_tx,&progress)
+        },(boot,receipt)))
     });
     let (b,b_boot)=match b_result {Ok(value)=>value,Err(e)=>{cancel(vec![a]);return Err(e);}};
+    let (b_boot,(proxy_name,destination_home,proxy_country,houses_before))=b_boot;
+    // Two-seat diagnostic identity scope only, not the 120-player directory.
+    use crate::federation::{Seat, SeatKind};
+    use crate::identity::{HouseBindings, ProxyBinding};
+    use crate::live::Player;
+    let players=[
+        Player{seat:Seat{global_id:0,region:source,local_slot:0,kind:SeatKind::Local},native_house:a_boot.owner.clone()},
+        Player{seat:Seat{global_id:1,region:destination,local_slot:0,kind:SeatKind::Local},native_house:b_boot.owner.clone()},
+    ];
+    let binding=ProxyBinding{region:destination,player:0,native_house:proxy_name.clone()};
+    if destination_home!=b_boot.owner || HouseBindings::new(grid,&players,&[binding]).is_err() {
+        cancel(vec![a]);cancel(vec![b]);return Err("native diagnostic proxy binding conflict".into());
+    }
     let Some(selected)=pair(grid,&a_boot.candidates,&b_boot.candidates).filter(|_|a_boot.strength==b_boot.strength) else {
         cancel(vec![a]);cancel(vec![b]);return Err("no matching native async gate".into());
     };
@@ -439,7 +473,7 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid,limit:u64)->Result<AsyncReport,String
         return Err("native async receipt or stalled-source progress mismatch".into());
     }
     Ok(AsyncReport{pair:selected,source_candidates:a_boot.candidates.len(),destination_candidates:b_boot.candidates.len(),
-        source_owner:a_boot.owner,destination_owner:b_boot.owner,source_id:ar.snapshot.source_id,
+        source_owner:a_boot.owner,destination_owner:proxy_name,destination_home,proxy_country,houses_before,source_id:ar.snapshot.source_id,
         restored_id:ar.restored_id,destination_id:br.receipt.native_id,discarded_id:br.discarded_id,
         source_frozen_tick:ar.frozen_tick,source_restored_tick:ar.restored_tick,
         source_activation_ack_tick:ar.activation_ack_tick,source_retired_tick:ar.retired_tick,destination_staged_tick:br.receipt.staged_tick,

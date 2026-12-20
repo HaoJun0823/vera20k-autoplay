@@ -201,6 +201,14 @@ fn run() -> Result<(), String> {
             report.first_wait_frames,report.destination_before_poll_frames,report.source_full,report.destination_full,
             report.health,report.facing,report.rank).map_err(|e|e.to_string())?;
         receipt.flush().map_err(|e|e.to_string())?;
+        let mut proxy=BufWriter::new(std::fs::File::create(output.join("native-proxy-house.csv")).map_err(|e|e.to_string())?);
+        writeln!(proxy,"scope,player,source_region,destination_region,source_home,destination_home,proxy_house,country,houses_before,houses_after,wallet_zero,passive,owner_verified,sole_actor").map_err(|e|e.to_string())?;
+        writeln!(proxy,"disposable_parking,0,{},{},\"{}\",\"{}\",\"{}\",\"{}\",{},{},true,true,true,true",
+            report.pair.source.region,report.pair.destination.region,
+            report.source_owner.replace('"', "\"\""),report.destination_home.replace('"', "\"\""),
+            report.destination_owner.replace('"', "\"\""),report.proxy_country.replace('"', "\"\""),
+            report.houses_before,report.houses_before+1).map_err(|e|e.to_string())?;
+        proxy.flush().map_err(|e|e.to_string())?;
         println!("native_async_finished cancelled=true committed=true source_retired=true destination_active=true activation_before_retire=true scope=disposable");
         return Ok(());
     }

@@ -12,25 +12,34 @@ ASYNC = ("scope,source_id,restored_id,destination_id,discarded_id,source_frozen_
          "source_full,destination_full,health,facing,rank,cancelled,committed")
 
 
+PROXY = ("scope,player,source_region,destination_region,source_home,destination_home,proxy_house,country,houses_before,houses_after,wallet_zero,passive,owner_verified,sole_actor")
+
+def proxy_row():
+    return ["disposable_parking",0,0,1,"HouseA","HouseB","VERA_FED_PROXY_0","Americans",32,33,"true","true","true","true"]
+
 def row():
     return ["disposable",123,123,123,122,0,7,9,10,8,12,14,12,15,4,3,2,0,400,64,0,"true","true"]
 
 
 class NativeAsyncTests(unittest.TestCase):
-    def read(self, rows, limit=256):
+    def read(self, rows, limit=256, proxies=None):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)
             native=receipts()
             native[0][12]=10
             native[1][12]=12
+            native[1][10]="VERA_FED_PROXY_0"
             write(p/"native-probe.csv",HEADER,native)
             write(p/"native-async.csv",ASYNC,rows)
+            write(p/"native-proxy-house.csv",PROXY,[proxy_row()] if proxies is None else proxies)
             return collect_native_async(p,(2,2,250),limit)
 
     def test_valid_cancel_commit_and_progress(self):
         result=self.read([row()])
         self.assertFalse(result["gameplay_transfer"])
         self.assertFalse(result["performance_comparison"])
+        self.assertFalse(result["combat_proxy"])
+        self.assertEqual(result["parking_proxy"]["proxy_house"],"VERA_FED_PROXY_0")
         self.assertEqual(result["transfer"]["first_wait_frames"],4)
 
     def test_bad_identity_terminal_or_snapshot(self):
@@ -48,3 +57,12 @@ class NativeAsyncTests(unittest.TestCase):
             self.read([row()],limit=10)
         with self.assertRaises(ValueError):
             self.read([row(),row()])
+
+    def test_proxy_must_be_distinct_verified_and_zero_wallet(self):
+        for idx,val in ((0,"live"),(1,1),(2,1),(3,0),(4,"Other"),(5,"vera_fed_proxy_0"),(6,"HouseB"),(7,""),(9,32),(10,"false"),(11,"false"),(12,"false"),(13,"false")):
+            p=proxy_row();p[idx]=val
+            with self.assertRaises(ValueError):
+                self.read([row()],proxies=[p])
+        for rows in ([], [proxy_row(),proxy_row()]):
+            with self.assertRaises(ValueError):
+                self.read([row()],proxies=rows)
