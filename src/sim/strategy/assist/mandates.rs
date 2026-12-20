@@ -50,6 +50,7 @@ pub(super) struct State {
     plans:BTreeMap<Goal,portfolio_adapter::Plan>,
     tail_hold:u64,
     available_lines:Option<[bool;6]>,
+    field_stock_signal:BTreeSet<u64>,
     front:Option<initiative_adapter::Front>,
     exhausted_front:Option<(u64,u64)>,
     support:BTreeMap<u64,super::front_support::Plan>,
@@ -262,7 +263,7 @@ fn stock_hint(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,need:Need,v
         return u32::from(brain.director.l1.ferry().and_then(|p|
             super::ferry_work::actor_for(p,need.goal).map(|id|super::ferry_work::stock(obs,p,need.goal,id))).unwrap_or(false));
     }
-    if matches!(need.goal,Goal::Capture(_)|Goal::Breach(_)){
+    if matches!(need.goal,Goal::Capture(_)|Goal::Breach(_)|Goal::Garrison(_)){
         return count(brain.census.units.iter().filter(|u|{
             // One explicitly leased engineer may not satisfy two capture
             // stock hints at once. The L2 allocator independently enforces
@@ -861,7 +862,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let emergency=signals.core_at_risk;
     let recovery=!signals.field_without_builder&&(brain.director.recovering_income()||objective==Objective::RecoverYard
         ||brain.director.rebuilding_force());
-    if brain.director.l1.council.scope()!=scope {brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.owned_income_sites=None;
+    if brain.director.l1.council.scope()!=scope {brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.field_stock_signal.clear();brain.director.l1.owned_income_sites=None;
         brain.director.l1.front=None;brain.director.l1.exhausted_front=None;
         brain.director.l1.support.clear();brain.director.l1.income_guards.clear();brain.director.l1.pressure_plans.clear();brain.director.l1.support_purchase_window=None;}
     let lines=[ProductionCategory::Building,ProductionCategory::Defense,ProductionCategory::Infantry,
@@ -870,6 +871,22 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let line_released=now%15==0&&brain.director.l1.available_lines.is_some_and(|old|
         old.iter().zip(lines).any(|(&was,available)|!was&&available));
     if now%15==0{brain.director.l1.available_lines=Some(lines);}
+    // Wake on an actually delivered, usable field actor, not merely a
+    // factory completion or an authorization. This removes a full review
+    // period of avoidable idle time after the native handoff.
+    let field_stock_gained=if scope.forces&&(now%15==0||brain.director.l1.last.is_none()){
+        let current:BTreeSet<_>=brain.census.units.iter().filter(|u|
+            super::regional_advantage::usable(brain,obs,u)&&u.health_permille>=650
+            &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat)))
+            .map(|u|u.entity_id).collect();
+        let gained=current.difference(&brain.director.l1.field_stock_signal).copied().collect::<Vec<_>>();
+        brain.director.l1.field_stock_signal=current;
+        if !gained.is_empty(){
+            log::info!("auto play: ap071_stock_ready {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"actors":&gained}));
+        }
+        !gained.is_empty()
+    }else{false};
     let stamp=(scope,objective,emergency,recovery,brain.census.counts[0],signals.refineries,signals.harvesters);
     // A brief dog sighting or a completed foundation should wake L1 without
     // requiring the next full periodic strategic review. Disappearing
@@ -913,7 +930,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let region_due=brain.director.l1.regional_focus.is_some_and(|(id,until)|now>=until
         ||obs.initial_map_intel().is_some_and(|m|m.buildings.iter().any(|b|b.site.entity_id==id
             &&obs.is_cell_visible(b.site.cell.0,b.site.cell.1))));
-    if !region_due&&!front_expired&&front_changed.is_none()&&!new_asset&&!income_threat_changed&&!pressure_changed&&!asset_satisfied&&!line_released&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
+    if !region_due&&!front_expired&&front_changed.is_none()&&!new_asset&&!income_threat_changed&&!pressure_changed&&!asset_satisfied&&!line_released&&!field_stock_gained&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
         .is_some_and(|at|now>=at&&now-at<REVIEW_TICKS){return;}
     brain.director.l1.last=Some(now);brain.director.l1.signal=Some(stamp);brain.director.l1.task_review_dirty=false;
     let complete:Vec<_>=brain.director.l1.council.records().filter_map(|r|{
@@ -1136,7 +1153,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let reserved_line=count(brain.census.units.iter().filter(line_stock).filter(|u|
         brain.director.l1.income_reserved(u.entity_id)||brain.director.l1.pressure_reserved(u.entity_id)
         ||brain.director.l1.front.as_ref().is_some_and(|p|p.stock.contains(&u.entity_id))
-        ||brain.tasking.goal(u.entity_id).is_some_and(|g|matches!(g,Goal::Defense|Goal::AirDefense|Goal::ProtectIncome(_)|Goal::SupportFront(_)|Goal::Breach(_)|Goal::Attack(_)))).count());
+        ||brain.tasking.goal(u.entity_id).is_some_and(|g|matches!(g,Goal::Defense|Goal::AirDefense|Goal::ProtectIncome(_)|Goal::SupportFront(_)|Goal::Breach(_)|Goal::Attack(_)|Goal::Garrison(_)|Goal::Contest(_)|Goal::Raid(_)|Goal::Intercept(_)))).count());
     let existing_line=existing_total.saturating_sub(reserved_line);
     let existing_support=count(brain.census.units.iter().filter(|u|u.controllable()
         &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::CombatSupport)
@@ -1148,9 +1165,13 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         &&raid.is_none_or(|p|p.product.is_none()){
         initiative_adapter::readiness(brain,rules,obs,signals,visible,&catalog,free,existing_line)
     }else{None};
-    let garrison=if scope.forces&&!emergency&&!recovery{
-        super::field_service::opportunity(brain,rules,obs,visible).filter(|(id,_)|!blocked(Goal::Garrison(*id)))
+    let garrison_quote=if scope.forces&&!emergency&&!recovery{
+        super::field_service::opportunity(brain,rules,obs,visible,
+            scope.production&&economy_stable&&initiative_adapter::witnessed_income(brain,rules,obs,signals))
+            .filter(|(id,_,_)|!blocked(Goal::Garrison(*id)))
     }else{None};
+    let garrison=garrison_quote.map(|(id,n,_)|(id,n));
+    let garrison_purchase=garrison_quote.is_some_and(|(_,_,purchase)|purchase);
     let mut facts=Facts{scope,field_only:signals.field_without_builder,opening:vera20k_skylyn_core::tempo::opening(now,brain.opening_enemy_developed)
             &&harmful==0&&signals.fighters<4&&visible.iter().filter(|e|obs.object_type(rules,e.type_id)
                 .is_some_and(|t|super::orders::is_combat_unit(rules,t))).take(6).count()<6,emergency,recovery,
@@ -1172,7 +1193,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         offensive_preparation:brain.director.l1.front.as_ref().is_some_and(|p|p.preparing()),
         offensive_window:brain.director.l1.front.as_ref().map(|p|p.window.until.saturating_sub(p.window.started).max(1)),
         readiness_size,
-        existing_engineers,existing_scouts,mobile_control:0,bridge_target,existing_line,existing_support,garrison,preferred_asset,
+        existing_engineers,existing_scouts,mobile_control:0,bridge_target,existing_line,existing_support,garrison,garrison_purchase,preferred_asset,
         committed_capture:committed_capture.filter(|(id,_)|!blocked(Goal::Capture(*id))),
         intercept_target:intercept_target.filter(|&id|!blocked(Goal::Intercept(id))),
         breach_target:breach.filter(|&id|!blocked(Goal::Breach(id))),
@@ -1408,6 +1429,23 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 }
             }
             Proposal{need,stock_hint:count(raid_stock),products}
+        }else if let Goal::Garrison(site)=need.goal{
+            let stock_hint=stock_hint(brain,rules,obs,need,visible);
+            let mut products=Vec::new();
+            if scope.production&&need.max_new>0&&stock_hint<need.threshold
+                &&initiative_adapter::witnessed_income(brain,rules,obs,signals){
+                if let Some(at)=obs.observed_object_cell(site){
+                    for r in catalog.iter().filter(|r|fits(rules,r.ty,r.traits,C::Occupier)&&r.price<=funds){
+                        let Some(q)=super::field_service::purchase_cover(brain,rules,obs,r.ty,site,at,visible)else{continue;};
+                        if let Some(p)=native_ready(rules,obs,r.key,q.known_weight.saturating_add(q.density).max(1)){
+                            products.push(p);
+                        }
+                    }
+                    products.sort_by_key(|p|(Reverse(p.suitability),p.price,p.key));
+                    products.truncate(MAX_PRODUCTS);
+                }
+            }
+            Proposal{need,stock_hint,products}
         }else if let Goal::ProtectIncome(site)=need.goal{
             Proposal{need,stock_hint:brain.director.l1.income_guards.get(&site).map_or(0,|s|count(s.len())),products:Vec::new()}
         }else if let Goal::Contest(site)=need.goal{
@@ -1417,6 +1455,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 products(rules,obs,need,facts.opening,&catalog,primary.map(|t|t.1),air.map(|t|t.1))}
                 else{Vec::new()}}
         };
+        if p.need.goal==Goal::Muster{p.stock_hint=facts.existing_line;}
         if matches!(p.need.goal,Goal::Defense|Goal::AirDefense|Goal::Muster|Goal::Rebuild|Goal::Reserve){
             if let Some(report)=brain.director.l1.council.demand(now,p.need.goal)
                 .and_then(|d|brain.procurement.supply_report(p.need.goal)

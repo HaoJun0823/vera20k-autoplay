@@ -288,7 +288,9 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
         &&need.max_new==0&&super::tasking::safe_standby_position(brain,rules,obs,u,visible);
     let local_survey=need.goal==Goal::Survey&&u.traits.scout
         &&super::tasking::safe_standby_position(brain,rules,obs,u,visible);
-    if !(native_mining||survey||local_standby||local_survey||route_from(brain,rules,obs,ty,need,u.cell))
+    let local_field=need.goal==Goal::Muster&&super::regional_advantage::usable(brain,obs,u)
+        &&obs.has_zone_grid()&&obs.is_ground_walkable(u.cell.0,u.cell.1);
+    if !(native_mining||survey||local_standby||local_survey||local_field||route_from(brain,rules,obs,ty,need,u.cell))
         ||!target_combat_compatible(rules,obs,need,u){return false;}
     if let Goal::BridgeRepair(id)=need.goal{
         if !obs.can_take_building(rules,u.entity_id,id)

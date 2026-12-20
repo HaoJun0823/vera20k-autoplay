@@ -19,6 +19,7 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
         let service=u.in_service()||u.traits.harvester&&obs.own_miner_service(rules,id).1;
         let handoff=brain.census.factory_handoffs.contains_key(&id);
         let rotating=brain.tasking.rotating(id);
+        let field_post=brain.tasking.field_post(id);
         let manual=obs.owned_by_hand(id)||u.hand;
         let phase=if u.traits.harvester{obs.own_miner_phase(id)}else{None};
         let idle=obs.forces_enabled()&&u.controllable()&&!manual&&!service&&!handoff&&!rotating
@@ -32,7 +33,8 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
             "goal":duty.map(|(_,s,_)|format!("{:?}",s.goal)),
             "phase":duty.map(|(_,_,p)|format!("{p:?}")),
             "manual":manual,"controllable":u.controllable(),"service":service,"handoff":handoff,
-            "rotating":rotating,"idle_sample":idle,"native_mission":format!("{:?}",u.mission),
+            "rotating":rotating,"idle_sample":idle,"field_post":field_post,
+            "field_distance":field_post.map(|at|super::advance::cell_distance(u.cell,at)),"native_mission":format!("{:?}",u.mission),
             "mining_phase":phase,"destination":dest,"object":object,"target":target,
             "final_proposal":orders.get(&id).map(|g|format!("{g:?}"))})
     }).collect();
@@ -79,7 +81,7 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
     }
     let income_count=income.len();income.truncate(128);
     log::info!("auto play: ap068_snapshot {}",serde_json::json!({
-        "tick":now,"house":obs.house().index(),"version":"AP-069","forces":obs.forces_enabled(),
+        "tick":now,"house":obs.house().index(),"version":"AP-071","forces":obs.forces_enabled(),
         "production":obs.production_enabled(),"credits":obs.credits(),"unit_count":unit_count,
         "actors":actors,"lines":lines,"producer_count":producer_count,"producers":producers,"ready":ready,"income_count":income_count,"income":income,
         "final_intent_count":out.intents.len(),"final_order_count":out.orders.len()}));

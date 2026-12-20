@@ -66,3 +66,8 @@ pub mod engagement;
 pub mod economic_advantage;
 
 pub mod cohort;
+
+pub mod map_advantage;
+
+/// AP071 independent field deployment and observed leg progress.
+pub mod deployment;

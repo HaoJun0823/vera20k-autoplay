@@ -99,6 +99,17 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
         Goal::Contest(_)|Goal::Raid(_)|Goal::Intercept(_)=>(Intent::Force,900),
         Goal::Breach(_)|Goal::Attack(_)|Goal::ScreenBreach(_)=>(Intent::Force,950),
         Goal::SupportFront(_)=>(Intent::Protect,500),
+        Goal::Garrison(site)=>{
+            let at=obs.observed_object_cell(site)?;
+            let producer=obs.current_producer(rules,row.ty)?;
+            let from=obs.observed_object_cell(producer)?;
+            let travel=super::super::action_tools::travel_time(row.ty,from,at)?.latest();
+            ticks=ticks.saturating_add(travel);
+            conditional=true;
+            // Territorial protection is conditional utility, not cash income.
+            // Treat as discretionary so the existing income contingency stays.
+            (Intent::Force,650u64.saturating_add(product.suitability.min(1600)))
+        }
         Goal::Muster|Goal::Rebuild=>(Intent::Force,if facts.rebuild_force{850}else{500}),
         Goal::Expansion=>(Intent::ExpandIncome,300),
         Goal::Reserve=>(Intent::Force,250),
@@ -309,6 +320,15 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
     let (worker_risk,bay_risk,contingency)=income_contingency(brain,rules,obs,facts,catalog,working_income);
     let result=portfolio::select_batch_with_contingency(Situation{free:funds,working_income,core_danger:facts.emergency,measured_rate},
         &projects,portfolio::Commitment{tail:tail_hold,recovery_in_flight},contingency.unwrap_or(0),6);
+    let protected=result.held.saturating_add(contingency.unwrap_or(0));
+    let capital=vera20k_skylyn_core::knowledge::map_advantage::capital(funds,protected,working_income);
+    log::info!("auto play: ap070_capital_review {}",serde_json::json!({
+        "tick":now,"house":obs.house().index(),"free":capital.free,"protected_advisory":capital.protected,
+        "deployable_advisory":capital.deployable,"selected_first_cost":result.first_cost,
+        "unassigned_after_first":capital.deployable.saturating_sub(result.first_cost),
+        "working_income":working_income,"options":projects.len(),"selected":result.indices.len(),
+        "rejected":result.rejected.iter().map(|r|r.map(|v|format!("{v:?}"))).collect::<Vec<_>>()
+    }));
     if worker_risk||bay_risk{log::info!("auto play: ap066_income_contingency {}",serde_json::json!({
         "tick":now,"house":obs.house().index(),"worker_risk":worker_risk,"bay_risk":bay_risk,
         "quote":contingency,"free":funds,"existing_tail":result.held,

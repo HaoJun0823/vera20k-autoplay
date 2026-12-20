@@ -13,7 +13,13 @@ pub fn garrison_ready(installed:usize,staged:usize,room:usize,mobile_after:usize
 /// Additional seats require multiple useful current targets and enough
 /// spare mobile stock. Never force a fourth entrant just for empty capacity.
 pub fn garrison_additions(installed:usize,room:usize,staged:usize,mobile:usize,contacts:usize)->usize{
-    if contacts==0{return 0;}
+    garrison_additions_for_value(installed,room,staged,mobile,contacts,false)
+}
+/// A positive strategic terrain-value quote can establish a quiet cover
+/// position before contact. Do not fabricate a hostile contact to do it.
+pub fn garrison_additions_for_value(installed:usize,room:usize,staged:usize,mobile:usize,
+    contacts:usize,quiet_control:bool)->usize{
+    if contacts==0&&!quiet_control{return 0;}
     let available=staged.min(room).min(mobile.saturating_sub(2));
     let minimum=MIN_GARRISON.saturating_sub(installed);
     if available<minimum{return 0;}
@@ -46,6 +52,10 @@ mod tests{
         assert_eq!(garrison_additions(0,6,2,8,2),0);
         assert_eq!(garrison_additions(3,3,2,6,2),1);
         assert_eq!(garrison_additions(3,3,2,6,0),0);
+        assert_eq!(garrison_additions_for_value(0,6,3,5,0,true),3);
+        assert_eq!(garrison_additions_for_value(0,6,2,5,0,true),0);
+        assert_eq!(garrison_additions_for_value(0,6,3,4,0,true),0);
+        assert_eq!(garrison_additions_for_value(3,6,3,8,0,true),0);
     }
     #[test]fn ap034_ferry_requires_exact_authority_and_actual_manifest(){
         assert!(!ferry_departure(false,3,3,false,4));

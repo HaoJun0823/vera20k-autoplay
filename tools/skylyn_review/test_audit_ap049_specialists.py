@@ -50,6 +50,13 @@ class SpecialistAudit(unittest.TestCase):
         self.assertTrue(analyze([row("garrison", **(data | {"contacts":1}))])["issues"])
         self.assertTrue(analyze([row("garrison", **(data | {"mobile_after":1}))])["issues"])
 
+    def test_ap070_quiet_mineral_cover_needs_real_value_and_reserve(self):
+        row_data = dict(installed=0, required=3, cohort=3, contacts=0, mobile_after=2,
+                        quiet_control=True, quiet_cells=8, quiet_value=400)
+        self.assertFalse(analyze([row("garrison", **row_data)])["issues"])
+        self.assertTrue(analyze([row("garrison", **(row_data | {"quiet_cells": 1}))])["issues"])
+        self.assertTrue(analyze([row("garrison", **(row_data | {"mobile_after": 1}))])["issues"])
+
     def test_transport_and_missing_evidence(self):
         self.assertFalse(analyze([row("transport_recovery", cargo=2, offensive=False, post=[3,4])])["issues"])
         self.assertTrue(analyze([row("transport_recovery", cargo=2, offensive=True, post=[3,4])])["issues"])

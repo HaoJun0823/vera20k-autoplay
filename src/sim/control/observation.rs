@@ -678,6 +678,8 @@ pub(crate) struct InitialMapBuilding {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InitialMapIntel {
     pub(crate) ore: std::collections::BTreeMap<(u16,u16),u8>,
+    /// Authored per-unit resource value from the resolved native rules.
+    pub(crate) ore_unit_value: std::collections::BTreeMap<(u16,u16),u64>,
     pub(crate) buildings: Vec<InitialMapBuilding>,
     pub(crate) walls: BTreeSet<(u16,u16)>,
     pub(crate) topology: vera20k_skylyn_core::knowledge::topology::Map,
@@ -726,6 +728,12 @@ impl InitialMapIntel {
                         .is_some_and(|flags|flags.tiberium))
                     {
                         result.ore.insert((x,y),cell.overlay_data);
+                        if let Some(value)=cell.overlay_id.and_then(|id|
+                            registry.tiberium_type_for_overlay(&rules.tiberium_types,id).ok().flatten())
+                            .and_then(|id|rules.tiberium_types.live(id))
+                            .and_then(|ty|u64::try_from(ty.value).ok()){
+                            result.ore_unit_value.insert((x,y),value);
+                        }
                     }
                 }
             }

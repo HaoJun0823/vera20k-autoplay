@@ -52,7 +52,8 @@ def analyze(lines):
                             or r["purchase"] or not r["threats"] or r["tick"] >= r["until"]):
                         reason = "unsupported_specialist_escort"
                 elif label == "ap049_garrison":
-                    if (r["cohort"] > r["required"] or r["mobile_after"] < 2 or not r["contacts"]
+                    quiet = r.get("quiet_control") is True and (r.get("quiet_cells") or 0) >= 4
+                    if (r["cohort"] > r["required"] or r["mobile_after"] < 2 or (not r["contacts"] and not quiet)
                             or r["required"] + r["installed"] < 3
                             or r["required"] + r["installed"] > 4
                             or (r["required"] + r["installed"] == 4 and (r["contacts"] < 2 or r["mobile_after"] < 3))):

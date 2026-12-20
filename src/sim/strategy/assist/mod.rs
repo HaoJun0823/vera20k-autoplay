@@ -379,6 +379,7 @@ mod asset_intel;
 mod action_tools;
 mod regional_advantage;
 mod regional_knowledge;
+mod map_value;
 mod front_support;
 mod siege_work;
 mod economic_control;
@@ -1158,6 +1159,7 @@ impl AssistBrain {
                             self.ore_known.entry(cell).or_insert(stage);
                         }
                     }
+                    map_value::opening_review(self,rules,obs);
                     log::info!("auto play: v89_map_prior_seed tick={} known_ore={} authored_buildings={} authored_walls={}",
                         obs.tick(),self.ore_known.len(),intel.buildings.len(),intel.walls.len());
                 }
@@ -2118,7 +2120,7 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-069 parent=AP-068 contract=5",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-071 parent=AP-069 contract=5",obs.tick());
             log::info!("auto play: skylyn_commitment_policy tick={} enabled={}",obs.tick(),commitment_enabled());
             log::info!("auto play: skylyn_tempo_policy tick={} enabled={}",obs.tick(),tempo_enabled());
             log::info!("auto play: skylyn_combat_value_policy tick={} enabled={}",obs.tick(),combat_value_enabled());

@@ -753,3 +753,28 @@ fn ap069_expired_deferred_duty_can_renew_without_spending_authority(){
     let next=c.demand(201,n.goal).unwrap();
     assert!(c.allows_product(201,next,1,500));
 }
+
+#[test]
+fn ap071_single_spare_actor_has_a_field_duty_even_during_exact_front(){
+    let f=Facts{scope:full(),economy_stable:true,existing_line:1,offensive_target:Some(943),
+        offensive_size:6,readiness_size:None,..base()};
+    let rows=choose(f,&[]);
+    assert!(rows.iter().any(|n|n.goal==Goal::Attack(943)&&n.threshold==6));
+    assert!(rows.iter().any(|n|n.goal==Goal::Muster&&n.threshold==1&&n.max_new==0));
+    assert!(!choose(Facts{emergency:true,..f},&[]).iter().any(|n|n.goal==Goal::Muster));
+    assert!(!choose(Facts{recovery:true,..f},&[]).iter().any(|n|n.goal==Goal::Muster));
+}
+#[test]
+fn ap071_existing_stock_does_not_use_purchase_cap_as_deployment_cap(){
+    let f=Facts{scope:full(),economy_stable:true,existing_line:23,readiness_size:None,..base()};
+    assert!(choose(f,&[]).iter().any(|n|n.goal==Goal::Muster&&n.threshold==23&&n.max_new==0));
+}
+
+#[test]
+fn ap071_quiet_garrison_purchases_require_exact_native_shortage_witness(){
+    let f=Facts{garrison:Some((33,3)),garrison_purchase:true,..base()};
+    assert!(choose(f,&[]).iter().any(|n|n.goal==Goal::Garrison(33)&&n.max_new==1));
+    assert!(choose(Facts{garrison_purchase:false,..f},&[]).iter().any(|n|n.goal==Goal::Garrison(33)&&n.max_new==0));
+    assert!(choose(Facts{scope:Scope{forces:true,..Scope::default()},..f},&[]).iter()
+        .any(|n|n.goal==Goal::Garrison(33)&&n.max_new==0));
+}

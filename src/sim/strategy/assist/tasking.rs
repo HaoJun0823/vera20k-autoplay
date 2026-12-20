@@ -8,7 +8,7 @@ use vera20k_skylyn_core::{assignment::{Action,Book,Change,Cohort,Local,Method,Ph
     autonomy::{Risk,Step},contracts::{DemandRef,EndReason,TaskId},decision::{Capability,Goal as Strategic},
     execution::{ApproachWatch,FrontEvidence,FrontMethod,FrontPolicy,FrontWatch,Motion,Progress},
     knowledge::{time::TickRange,region::{HealthTrend,Verdict},initiative::{Assembly,AssemblyWatch},formation,
-        cohort as continuity_group,continuity::{PatrolProgress,PatrolStatus},effects::{Activity,Assessment,Policy,Sample,Watch}}};
+        cohort as continuity_group,deployment::{self,Leg,Status as FieldStatus},effects::{Activity,Assessment,Policy,Sample,Watch}}};
 use super::{AssistBrain,advance::cell_distance,census::{Slot,Unit},orders,safety,
     tasks::{JobEnd,JobKind},tracked::TrackedKind};
 type Cell=(u16,u16);
@@ -16,11 +16,10 @@ type WorkStep=Step<Action,Method,Local>;
 const PERIOD:u64=15;
 const LIMIT:usize=128;
 
-/// One local leg of L1's recurring Muster/field-control duty. Coordinates
-/// and movement qualification are host facts; the progress policy is core.
-#[derive(Debug)]
-struct Patrol{post:Cell,members:BTreeSet<u64>,posts:BTreeMap<u64,Cell>,progress:PatrolProgress}
-
+/// One physical leg per delegated field actor; another factory receipt does
+/// not start, reset or complete it.
+#[derive(Debug,Clone,Copy)]
+struct FieldLeg{task:TaskId,post:Cell,started:u64,initial_distance:u32,progress:Leg}
 #[derive(Debug,Default)]
 pub(super) struct State{
     book:Book,house:Option<InternedId>,
@@ -56,7 +55,8 @@ pub(super) struct State{
     approaches:BTreeMap<u64,ApproachWatch>,
     approach_retry:BTreeMap<(u64,u64),(TaskId,u64)>,
     capture_retry:BTreeMap<(u64,u64),u64>,
-    patrol:Option<Patrol>,patrol_recent:BTreeMap<Cell,u64>,patrol_review:u64,
+    field_legs:BTreeMap<u64,FieldLeg>,
+    field_recent:BTreeMap<u64,(Cell,u64)>,field_retry:BTreeMap<u64,u64>,
     shelter_stops:BTreeMap<u64,u64>,shelter_moves:BTreeMap<u64,(Cell,u64)>,
 }
 impl State{
@@ -68,6 +68,11 @@ impl State{
     }
     pub(super) fn matches_lease(&self,lease:vera20k_skylyn_core::demand::StockLease)->bool{
         self.book.get(lease.actor).is_some_and(|d|d.spec.lease==lease)
+    }
+    /// Diagnostic only; not a second lease or a command receipt.
+    pub(super) fn field_post(&self,actor:u64)->Option<Cell>{
+        self.field_legs.get(&actor).filter(|l|self.book.get(actor).is_some_and(|d|
+            d.id==l.task&&d.spec.goal==Strategic::Muster&&d.phase!=Phase::AwaitReview)).map(|l|l.post)
     }
     pub(super) fn goal(&self,actor:u64)->Option<Strategic>{
         self.book.get(actor).map(|d|d.spec.goal)
@@ -149,6 +154,7 @@ impl State{
         self.moves.remove(&actor);self.recovery.remove(&actor);self.survey_failure_at.remove(&actor);self.excluded_post.remove(&actor);
         self.siege_effect.remove(&actor);self.front_moves.remove(&actor);self.front_excluded.remove(&actor);self.approaches.remove(&actor);
         self.capture_retry.retain(|&(a,_),_|a!=actor);
+        self.field_legs.remove(&actor);self.field_recent.remove(&actor);self.field_retry.remove(&actor);
         self.shelter_stops.remove(&actor);self.shelter_moves.remove(&actor);
     }
     pub(super) fn scope_changed(&mut self,now:u64){
@@ -158,7 +164,7 @@ impl State{
         self.returning.clear();self.field_hold.clear();self.coordinated=false;
         self.moves.clear();self.recovery.clear();self.survey_failure_at.clear();self.excluded_post.clear();
         self.fronts.clear();self.assemblies.clear();self.siege_effect.clear();self.front_moves.clear();self.front_excluded.clear();self.trends.clear();self.front_veto.clear();self.local_veto.clear();self.approaches.clear();self.approach_retry.clear();self.capture_retry.clear();
-        self.patrol=None;self.patrol_recent.clear();self.patrol_review=0;self.shelter_stops.clear();self.shelter_moves.clear();
+        self.field_legs.clear();self.field_recent.clear();self.field_retry.clear();self.shelter_stops.clear();self.shelter_moves.clear();
     }
     pub(super) fn receipts(&mut self,now:u64,rows:&[(u64,Goal)],kind:Receipt){
         for &(actor,goal) in rows{
@@ -238,7 +244,7 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
             continuation.insert(next.lease.actor,next.goal);
             if old.spec.lease.demand!=next.lease.demand{
                 let entry=carry.entry(next.lease.demand).or_insert_with(||
-                    (old.spec.lease.demand,if next.goal==Strategic::Muster{next.threshold.min(2)}else{next.threshold},BTreeSet::new()));
+                    (old.spec.lease.demand,next.threshold,BTreeSet::new()));
                 if entry.0==old.spec.lease.demand{entry.2.insert(next.lease.actor);}
             }
         }
@@ -286,6 +292,7 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
                     log::info!("auto play: ap034_duty_transfer tick={now} actor={actor} goal={:?}",spec.goal);
                     continue;
                 }
+                state.field_legs.remove(&actor);state.field_recent.remove(&actor);state.field_retry.remove(&actor);
                 brain.tracked.forget_primary(actor);
                 if matches!(spec.objective(),Some(Local::Survey)){
                     brain.recon.retire_duty(actor,&mut brain.tracked,now);
@@ -307,6 +314,7 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
                 if obs.forces_enabled()&&obs.owns_object(actor)&&!obs.owned_by_hand(actor)
                     &&(matches!(spec.objective(),Some(Local::Capture(_)|Local::Raid(_)|Local::Assault(_)|Local::Contest(_)|Local::Garrison(_)|Local::ProtectIncome(_)|Local::SupportFront(_)))
                         ||matches!(spec.objective(),Some(Local::Survey))
+                        ||spec.goal==Strategic::Muster
                         ||matches!(spec.objective(),Some(Local::FerryPassenger(_)))&&obs.inside_transport(actor).is_none()
                         ||matches!(spec.objective(),Some(Local::FerryCarrier(_)))&&obs.passengers(actor)==0){
                     state.returning.insert(actor,now.saturating_add(360));
@@ -351,15 +359,22 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
         if let Some(r)=recovery.filter(|r|r.task==old){state.recovery.insert(actor,r.rebind(task));}
         if let Some(at)=excluded{state.excluded_post.insert(actor,at);}
         if let Some(at)=front_excluded{state.front_excluded.insert(actor,at);}
+        if let Some(leg)=state.field_legs.get_mut(&actor).filter(|leg|leg.task==old){
+            leg.task=task;
+        }
     }
     let current:BTreeSet<_>=state.book.iter().map(|d|d.spec.lease.demand).collect();
     state.groups.retain(|d,_|current.contains(d));
     state.assembly_posts.retain(|d,_|current.contains(d));
     state.active_pods.retain(|d,_|current.contains(d));
-    if !state.book.iter().any(|d|d.spec.goal==Strategic::Muster){
-        state.patrol=None;state.patrol_review=0;
-    }
-    state.patrol_recent.retain(|_,until|now<*until);
+    let book=&state.book;
+    state.field_legs.retain(|&actor,leg|book.get(actor).is_some_and(|d|
+        d.id==leg.task&&d.spec.goal==Strategic::Muster&&d.phase!=Phase::AwaitReview)
+        &&obs.owns_object(actor)&&!obs.owned_by_hand(actor));
+    state.field_recent.retain(|&actor,(_,until)|now<*until&&book.get(actor)
+        .is_some_and(|d|d.spec.goal==Strategic::Muster));
+    state.field_retry.retain(|&actor,until|now<*until&&book.get(actor)
+        .is_some_and(|d|d.spec.goal==Strategic::Muster));
     state.shelter_moves.retain(|id,(_,until)|now<*until&&obs.owns_object(*id));
     state.shelter_stops.retain(|id,until|now<*until&&obs.owns_object(*id));
     state.fronts.retain(|d,_|current.contains(d));
@@ -1249,129 +1264,156 @@ fn stage_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&m
 
 const FRONT_POLICY:FrontPolicy=FrontPolicy{confirmation:30,idle_limit:180,recovery_limit:600,lost_limit:120};
 
-/// A stock-only field-control leg is not a remote attack. Pick a bounded
-/// shared post from the public map prior/unknown terrain. Every moving
-/// member must have a currently safe native route; no solitary probe.
-fn patrol_posts(_brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,roster:&[Unit],
-    post:Cell,members:&BTreeSet<u64>,visible:&[EnemyEntity])->BTreeMap<u64,Cell>{
-    let mut assigned=BTreeMap::new();
-    let mut taken=BTreeSet::new();
-    for u in roster.iter().filter(|u|members.contains(&u.entity_id)&&cell_distance(u.cell,post)<=26){
-        let mut options=Vec::new();
-        for dy in -4i32..=4{
-            for dx in -4i32..=4{
-                let (Ok(x),Ok(y))=(u16::try_from(i32::from(post.0)+dx),u16::try_from(i32::from(post.1)+dy))
-                    else{continue;};
-                let at=(x,y);
-                if !taken.contains(&at)&&obs.is_cell_in_playfield(x,y)&&obs.is_ground_walkable(x,y){
-                    options.push((cell_distance(post,at),cell_distance(u.cell,at),at));
+/// A field post is a bounded native move, not an attack or capture
+/// authorization. The immutable ore prior and visible contacts supply value;
+/// the actor's current zone and observed risk supply admission.
+fn field_actor(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
+    u:&Unit,visible:&[EnemyEntity],field:&super::regional_advantage::Field){
+    let id=u.entity_id;let now=obs.tick();
+    if out.ordered_this_frame(id)||u.in_service(){return;}
+    if brain.tasking.rotating(id){rotation_step(brain,rules,obs,out,u,visible);return;}
+    let Some(task)=brain.tasking.book.get(id).map(|d|d.id)else{return;};
+    let Some(ty)=obs.object_type(rules,u.type_id)else{return;};
+    if !super::regional_advantage::usable(brain,obs,u)||u.health_permille<650
+        ||obs.is_deployed(id)||super::siege_work::missile_launcher(rules,obs,id)
+        ||visible.len()>512{
+        brain.tasking.field_legs.remove(&id);
+        shelter(brain,rules,obs,out,u,visible,true);return;
+    }
+    // Favorable local shots can exploit a miner immediately, even if this
+    // is the only available combat actor. Never start a remote native chase.
+    if let Some(e)=best_local_fire(brain,rules,obs,u,visible.iter().copied(),None,true,field,visible){
+        brain.tasking.field_legs.remove(&id);
+        if obs.attack_target(id)!=Some(e.entity_id){
+            let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
+                Goal::Attack{target:e.entity_id},step(Action::Attack,Local::LocalFire,Method::Local));
+        }
+        if now%60==0{log::info!("auto play: ap071_field {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"actor":id,"task":task.0,"status":"LocalFire",
+            "target":e.entity_id,"observed":obs.attack_target(id)==Some(e.entity_id)}));}
+        return;
+    }
+    let guns=safety::envelopes(rules,obs,id,visible,true);
+    let safe=|at:Cell|obs.has_zone_grid()&&obs.is_cell_in_playfield(at.0,at.1)
+        &&obs.is_ground_walkable(at.0,at.1)&&obs.can_reach(ty.movement_zone,u.cell,at)
+        &&safety::safe_leg(&guns,u.cell,at,false);
+    if !safety::safe_leg(&guns,u.cell,u.cell,false){
+        brain.tasking.field_legs.remove(&id);
+        shelter(brain,rules,obs,out,u,visible,true);return;
+    }
+    if let Some(mut leg)=brain.tasking.field_legs.remove(&id).filter(|l|l.task==task){
+        let distance=cell_distance(u.cell,leg.post).max(0) as u32;
+        let mut status=leg.progress.observe(now,distance,safe(leg.post));
+        // A valuable occupied post is work, not a reason to wander when a
+        // timer expires. Reconsider it when resources change or a newly
+        // observed economic target creates a better immediate window.
+        if status==FieldStatus::Complete
+            &&super::map_value::mineral_cover_at(brain,rules,obs,leg.post,5).meaningful()
+            &&!visible.iter().any(|e|cell_distance(u.cell,e.cell)<=18
+                &&obs.object_type(rules,e.type_id).is_some_and(|t|t.resource_gatherer)
+                &&attack_ok(brain,rules,obs,u,*e)&&obs.can_contribute_attack(rules,id,e.entity_id)){
+            status=FieldStatus::Hold;
+        }
+        if now%60==0||matches!(status,FieldStatus::Complete|FieldStatus::Blocked){
+            log::info!("auto play: ap071_field {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"actor":id,"task":task.0,"status":format!("{status:?}"),
+                "post":leg.post,"distance":distance,"started":leg.started,"initial_distance":leg.initial_distance,"observed":true}));
+        }
+        match status{
+            FieldStatus::Travel=>{
+                let post=leg.post;
+                brain.tasking.field_legs.insert(id,leg);
+                if obs.destination(id)!=Some(post)||obs.attack_target(id).is_some(){
+                    let _=propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(post),
+                        Goal::Move{cell:post},step(Action::Move,Local::Rally,Method::Local));
                 }
+                return;
             }
-        }
-        options.sort_unstable();
-        let guns=safety::envelopes(rules,obs,u.entity_id,visible,true);
-        if let Some((_,_,at))=options.into_iter().take(24).find(|&(_,_,at)|
-            orders::reachable(rules,obs,u.entity_id,at)&&safety::safe_leg(&guns,u.cell,at,false)){
-            taken.insert(at);assigned.insert(u.entity_id,at);
-        }
-    }
-    assigned
-}
-fn field_patrol(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,units:&[Unit],
-    released:&BTreeSet<u64>,visible:&[EnemyEntity])->BTreeMap<u64,Cell>{
-    let now=obs.tick();
-    let eligible=|u:&Unit|released.contains(&u.entity_id)&&u.controllable()&&!u.in_service()
-        &&u.health_permille>=650&&!brain.census.factory_handoffs.contains_key(&u.entity_id)
-        &&!super::siege_work::missile_launcher(rules,obs,u.entity_id);
-    let roster:Vec<_>=units.iter().copied().filter(eligible).collect();
-    // Keep the exact leg across L1 tranche revisions. Never extend a
-    // stalled journey merely because another purchase is authorized.
-    if let Some(mut patrol)=brain.tasking.patrol.take(){
-        // Reuse the exact assigned cells, never generate a new formation
-        // every sample. Real loss or danger removes only the affected member.
-        let posts:BTreeMap<_,_>=roster.iter().filter_map(|u|{
-            let at=*patrol.posts.get(&u.entity_id)?;
-            (patrol.members.contains(&u.entity_id)&&orders::reachable(rules,obs,u.entity_id,at)
-                &&safety::safe_attack_leg(rules,obs,u,at,visible)).then_some((u.entity_id,at))
-        }).collect();
-        let changed=posts.len()!=patrol.members.len();
-        if changed&&posts.len()>=2{
-            patrol.members=posts.keys().copied().collect();
-            patrol.posts=posts.clone();
-        }
-        let distance=roster.iter().filter_map(|u|posts.get(&u.entity_id).map(|at|
-            u64::try_from(cell_distance(u.cell,*at)).unwrap_or(0))).sum();
-        let arrived=roster.iter().filter(|u|posts.get(&u.entity_id)
-            .is_some_and(|&at|cell_distance(u.cell,at)<=2)).count();
-        let status=patrol.progress.observe(now,posts.len(),arrived,distance,
-            posts.len()>=2);
-        if status==PatrolStatus::Travel{
-            brain.tasking.patrol=Some(patrol);return posts;
-        }
-        log::info!("auto play: ap053_patrol_end {}",serde_json::json!({
-            "tick":now,"house":obs.house().index(),"post":patrol.post,"members":posts.len(),
-            "arrived":arrived,"status":format!("{status:?}")}));
-        brain.tasking.patrol_recent.insert(patrol.post,now.saturating_add(1800));
-        brain.tasking.patrol_review=now;
-    }
-    if now<brain.tasking.patrol_review{return BTreeMap::new();}
-    brain.tasking.patrol_review=now.saturating_add(120);
-    let positions:Vec<_>=roster.iter().map(|u|formation::Position{actor:u.entity_id,cell:u.cell}).collect();
-    let Some(pod)=formation::pods(&positions,8).into_iter().filter(|p|p.members.len()>=2)
-        .max_by_key(|p|(p.members.len(),std::cmp::Reverse(p.anchor)))else{return BTreeMap::new();};
-    let members=pod.members;
-    let fresh=|at:Cell|brain.tasking.patrol_recent.keys().all(|&old|cell_distance(old,at)>5);
-    let quote=|at:Cell|obs.is_cell_in_playfield(at.0,at.1)&&obs.is_ground_walkable(at.0,at.1)
-        &&fresh(at)&&cell_distance(pod.anchor,at)>=5&&cell_distance(pod.anchor,at)<=24
-        &&patrol_posts(brain,rules,obs,&roster,at,&members,visible).len()==members.len();
-    let mut candidates=Vec::new();
-    if let Some(leader)=roster.iter().find(|u|members.contains(&u.entity_id)){
-        if let Some(ty)=obs.object_type(rules,leader.type_id){
-            if let Some((_,post))=super::asset_ops::initial_public_post(rules,obs,pod.anchor,
-                ty.movement_zone,24,|_,at|quote(at)){
-                candidates.push((100i32,post));
-            }
-        }
-    }
-    // Already revealed ground remains strategically useful. Move a local
-    // pod toward a real enemy economic/production contact via safe staging,
-    // not toward the contact blindly or merely because a tile is dark.
-    for e in visible.iter().filter(|e|obs.object_type(rules,e.type_id).is_some_and(|t|
-        t.resource_destination||t.produce_cash_amount>0||t.factory_type().is_some()
-        ||t.engineer)).filter(|e|cell_distance(pod.anchor,e.cell)<=36).take(12){
-        for r in [8i32,12]{
-            for (dx,dy) in [(r,0),(-r,0),(0,r),(0,-r)]{
-                let (Ok(x),Ok(y))=(u16::try_from(i32::from(e.cell.0)+dx),u16::try_from(i32::from(e.cell.1)+dy))
-                    else{continue;};
-                let at=(x,y);
-                if obs.is_cell_in_playfield(x,y)&&fresh(at)&&cell_distance(pod.anchor,at)>=5
-                    &&cell_distance(pod.anchor,at)<=24{
-                    candidates.push((180-cell_distance(pod.anchor,at)*2-r,at));
+            FieldStatus::Hold=>{
+                brain.tasking.field_legs.insert(id,leg);
+                if !safe_field_hold(brain,rules,obs,out,u,visible,true,obs.attack_target(id)){
+                    shelter(brain,rules,obs,out,u,visible,true);
                 }
+                return;
+            }
+            FieldStatus::Complete|FieldStatus::Blocked=>{
+                brain.tasking.field_recent.insert(id,(leg.post,now.saturating_add(600)));
             }
         }
     }
-    // Order inexpensive terrain evidence first, then quote at most eight
-    // real shared routes. Avoid whole-map polling every frame.
-    for r in [8i32,12,16]{
-        for (dx,dy) in [(r,0),(-r,0),(0,r),(0,-r),(r,r),(-r,-r),(r,-r),(-r,r)]{
-            let (Ok(x),Ok(y))=(u16::try_from(i32::from(pod.anchor.0)+dx),
-                u16::try_from(i32::from(pod.anchor.1)+dy))else{continue;};
-            let at=(x,y);
-            if !obs.is_cell_in_playfield(x,y)||!fresh(at)||obs.is_cell_visible(x,y){continue;}
-            let rank=if !obs.is_cell_revealed(x,y){60}else{20};
-            candidates.push((rank-cell_distance(pod.anchor,at),at));
+    if brain.tasking.field_retry.get(&id).is_some_and(|&until|now<until){
+        if !safe_field_hold(brain,rules,obs,out,u,visible,true,obs.attack_target(id)){
+            shelter(brain,rules,obs,out,u,visible,true);
+        }
+        return;
+    }
+    brain.tasking.field_retry.insert(id,now.saturating_add(90));
+    let recent=brain.tasking.field_recent.get(&id).map(|&(at,_)|at);
+    let home=home(brain);
+    let worth=|e:&EnemyEntity|obs.object_type(rules,e.type_id).is_some_and(|t|
+        t.resource_gatherer||t.resource_destination||t.produce_cash_amount>0||t.engineer||t.factory_type().is_some());
+    let mut contacts:Vec<_>=visible.iter().copied().filter(|e|worth(e)&&attack_ok(brain,rules,obs,u,*e)
+        &&obs.can_contribute_attack(rules,id,e.entity_id)&&cell_distance(u.cell,e.cell)<=24).collect();
+    contacts.sort_by_key(|e|(cell_distance(u.cell,e.cell),e.entity_id));contacts.truncate(4);
+    let nodes:BTreeMap<_,_>=super::map_value::field_nodes(brain,rules,obs,u.cell,ty.movement_zone)
+        .into_iter().collect();
+    let mut options:BTreeSet<Cell>=nodes.keys().copied().collect();
+    for e in &contacts{
+        if let Some(at)=super::regional_advantage::staging_post(rules,obs,u,*e,visible,recent){options.insert(at);}
+        if let Some(f)=obs.selected_direct_fire(rules,id,e.entity_id){
+            let at=safety::approach_post(u.cell,e.cell,f.range_cells().max(1));
+            options.insert(at);
         }
     }
-    candidates.sort_by_key(|&(rank,at)|(std::cmp::Reverse(rank),at));
-    let Some((_,post))=candidates.into_iter().take(8).find(|&(_,at)|quote(at))else{return BTreeMap::new();};
-    let posts=patrol_posts(brain,rules,obs,&roster,post,&members,visible);
-    let distance=roster.iter().filter_map(|u|posts.get(&u.entity_id).map(|at|
-        u64::try_from(cell_distance(u.cell,*at)).unwrap_or(0))).sum();
-    log::info!("auto play: ap053_patrol_begin {}",serde_json::json!({
-        "tick":now,"house":obs.house().index(),"post":post,"members":&members}));
-    brain.tasking.patrol=Some(Patrol{post,members,posts:posts.clone(),progress:PatrolProgress::new(now,distance)});
-    posts
+    // Authored public sites and present mineral fields are not hidden enemy
+    // positions. No target command is issued to a remembered site.
+    if let Some((_,at))=super::asset_ops::initial_public_post(rules,obs,u.cell,ty.movement_zone,14,
+        |_,at|safe(at)&&recent.is_none_or(|p|cell_distance(at,p)>4)){options.insert(at);}
+    for r in [6i32,10,14]{
+        for (dx,dy) in [(r,0),(-r,0),(0,r),(0,-r),(r,r),(-r,r),(r,-r),(-r,-r)]{
+            if let (Ok(x),Ok(y))=(u16::try_from(i32::from(u.cell.0)+dx),u16::try_from(i32::from(u.cell.1)+dy)){
+                options.insert((x,y));
+            }
+        }
+    }
+    let mut ranked=Vec::new();
+    for at in options{
+        let distance=cell_distance(u.cell,at);
+        if !(3..=16).contains(&distance)||!obs.is_cell_in_playfield(at.0,at.1)
+            ||!obs.is_ground_walkable(at.0,at.1)||recent.is_some_and(|p|cell_distance(at,p)<=4){continue;}
+        // A post should close a visible economic window, not just be nearby.
+        let economic=contacts.iter().any(|e|cell_distance(at,e.cell)<cell_distance(u.cell,e.cell)
+            &&cell_distance(at,e.cell)<=12);
+        let mineral=super::map_value::mineral_cover_at(brain,rules,obs,at,5).control_value(0)
+            .max(nodes.get(&at).copied().unwrap_or(0));
+        let frontier=!obs.is_cell_visible(at.0,at.1);
+        let forward=home.map_or(0,|p|(cell_distance(p,at)-cell_distance(p,u.cell)).max(0) as u32);
+        let covered=brain.tasking.field_legs.iter().filter(|(other,l)|**other!=id&&cell_distance(l.post,at)<=4).count() as u32;
+        // Don't make unrelated movement look like useful work. On already
+        // revealed empty ground, use a safe hold rather than wandering.
+        if !economic&&mineral==0&&!frontier{continue;}
+        let value=deployment::value(economic,mineral,frontier,forward,distance as u32,covered);
+        if value>0{ranked.push((std::cmp::Reverse(value),at));}
+    }
+    ranked.sort_unstable();
+    let selected=ranked.into_iter().take(12).find(|&(_,at)|safe(at));
+    if let Some((score,at))=selected{
+        if propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(at),
+            Goal::Move{cell:at},step(Action::Move,Local::Rally,Method::Local)){
+            let distance=cell_distance(u.cell,at).max(0) as u32;
+            brain.tasking.field_legs.insert(id,FieldLeg{task,post:at,started:now,initial_distance:distance,
+                progress:Leg::new(now,distance)});
+            log::info!("auto play: ap071_field {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"actor":id,"task":task.0,"status":"Proposed",
+                "post":at,"score":score.0,"started":now,"initial_distance":distance,"distance":distance,"observed":false}));
+            return;
+        }
+    }
+    if now%90==0{log::info!("auto play: ap071_field {}",serde_json::json!({
+        "tick":now,"house":obs.house().index(),"actor":id,"task":task.0,"status":if selected.is_some(){"ProposalDeferred"}else{"NoQualifiedPost"}}));}
+    if !safe_field_hold(brain,rules,obs,out,u,visible,true,obs.attack_target(id)){
+        shelter(brain,rules,obs,out,u,visible,true);
+    }
 }
 
 /// A rotating body retains its exact lease, but contributes neither guns
@@ -1504,12 +1546,11 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
     brain.tasking.assembly_posts.insert(spec.lease.demand,anchor);
     let released=if local==Local::Defense{members.clone()}else{
         let cohort=brain.tasking.groups.entry(spec.lease.demand).or_default();
-        // The purchase target is not the action release threshold: two
-        // actual assembled members may start bounded field work while
-        // later tranches build. Exact attack thresholds are unchanged.
-        let release_threshold=if spec.goal==Strategic::Muster{spec.threshold.min(2)}else{spec.threshold};
+        // Only an exact coordinated operation still has an assembly
+        // threshold. Independent field-control duties run separately.
+        let release_threshold=spec.threshold;
         let prior=cohort.update(release_threshold,&members,&assembled);
-        if matches!(spec.goal,Strategic::Attack(_)|Strategic::Muster)&&prior.len()>=2{
+        if matches!(spec.goal,Strategic::Attack(_))&&prior.len()>=2{
             let witnesses:BTreeSet<_>=prior.intersection(&live_members).copied().collect();
             let beside=units.iter().filter(|u|live_members.contains(&u.entity_id)&&!prior.contains(&u.entity_id)
                 &&continuity_group::supported(u.entity_id,&witnesses,|id|units.iter().any(|v|v.entity_id==id
@@ -1525,9 +1566,6 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
     }
     let previously_released=!released.is_empty();
     let released:BTreeSet<_>=released.intersection(&live_members).copied().collect();
-    let patrol_posts=if spec.goal==Strategic::Muster{
-        field_patrol(brain,rules,obs,units,&released,visible)
-    }else{BTreeMap::new()};
     let target=match local{
         Local::Assault(id)=>visible.iter().find(|e|e.entity_id==id).copied(),
         Local::Contest(prize)=>super::economic_control::contest_defender(brain,rules,obs,prize,visible),
@@ -1880,22 +1918,20 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
         if !released.contains(&id)||local==Local::Rally{
             // Assembly is not a reason to ignore an immediate attacker.
             // Stay in local firing range; never turn this into a remote rush.
-            if let Some(contact)=best_local_fire(brain,rules,obs,u,visible.iter().copied().filter(|e|
-                (obs.can_hurt(rules,e.entity_id,id)&&obs.engage(rules,e.entity_id,id)==Engage::Ready)
-                ||spec.goal==Strategic::Muster&&released.contains(&id)),None,true,region_field,visible){
+            if let Some(contact)=best_local_fire(brain,rules,obs,u,visible.iter().copied(),None,true,region_field,visible){
                 if obs.attack_target(id)!=Some(contact.entity_id){
                     let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(contact.entity_id),Some(contact.cell),
                         Goal::Attack{target:contact.entity_id},step(Action::Attack,Local::LocalFire,Method::Local));
                 }
-            }else if let Some(&at)=patrol_posts.get(&id){
-                if cell_distance(u.cell,at)>1&&obs.destination(id)!=Some(at){
-                    let _=propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(at),
-                        Goal::Move{cell:at},step(Action::Move,Local::Rally,Method::Local));
+            }else if let Some(post)=target.filter(|_|!released.contains(&id)&&u.health_permille>=650)
+                .and_then(|e|super::regional_advantage::staging_post(rules,obs,u,e,visible,None))
+                .filter(|&at|cell_distance(at,anchor)<=8){
+                // Pre-position inside the real assembly region without
+                // launching the exact remote attack or inventing a peer.
+                if obs.destination(id)!=Some(post){
+                    let _=propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(post),
+                        Goal::Move{cell:post},step(Action::Move,Local::Rally,Method::Local));
                 }
-            }else if spec.goal==Strategic::Muster&&released.len()>=2&&released.contains(&id)
-                &&safe_field_hold(brain,rules,obs,out,u,visible,true,None){
-                // No safe next post yet: retain a safe useful field position
-                // rather than force the whole released cohort back to base.
             }else{rally(brain,rules,obs,out,u,anchor,visible);}
             continue;
         }
@@ -2441,7 +2477,7 @@ fn protect_income(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out
 /// installed own occupants are observed, not inferred from commands.
 fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
     spec:Spec,units:&[Unit],target:u64,visible:&[EnemyEntity]){
-    use vera20k_skylyn_core::integration::{garrison_ready,garrison_additions};
+    use vera20k_skylyn_core::integration::{garrison_ready,garrison_additions_for_value};
     let now=obs.tick();
     let Some(b)=obs.occupiable_buildings(rules).find(|b|b.building_id==target
         &&obs.is_cell_visible(b.cell.0,b.cell.1))else{return;};
@@ -2451,9 +2487,10 @@ fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut 
         &&!out.ordered_this_frame(u.entity_id)
         &&!brain.tracked.held(now,u.entity_id)).collect();
     ready.sort_by_key(|u|(cell_distance(u.cell,b.cell),u.entity_id));
-    let mobile_before=brain.census.available_ground_fighters(rules,obs);
+    let mobile_before=super::field_service::mobile_before(brain,rules,obs,&ready);
     let contacts=super::field_service::contacts(rules,obs,&ready,b.cell,visible);
-    let required=garrison_additions(installed,b.room as usize,ready.len(),mobile_before,contacts)
+    let quiet=super::field_service::quiet_value(brain,rules,obs,&ready,b.cell,visible);
+    let required=garrison_additions_for_value(installed,b.room as usize,ready.len(),mobile_before,contacts,quiet.is_some())
         .min(spec.threshold as usize);
     if required==0{return;}
     ready.truncate(required);
@@ -2478,7 +2515,7 @@ fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut 
     }
     log::info!("auto play: ap049_garrison {}",serde_json::json!({
         "tick":now,"house":obs.house().index(),"site":target,"installed":installed,
-        "required":required,"cohort":cohort.len(),"contacts":contacts,"mobile_after":mobile
+        "required":required,"cohort":cohort.len(),"contacts":contacts,"quiet_control":quiet.is_some(),"quiet_cells":quiet.map(|q|q.cells),"quiet_value":quiet.map(|q|q.known_weight),"mobile_after":mobile
     }));
     if cohort.len()==required{
         out.require_garrison_cohort(target,cohort);
@@ -2605,6 +2642,8 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,vis
                     shelter(brain,rules,obs,out,&u,visible,true);
                 }
             }
+            Some(Local::Rally) if spec.goal==Strategic::Muster=>
+                field_actor(brain,rules,obs,out,&u,visible,&region_field),
             Some(Local::Assault(_)|Local::Contest(_)|Local::Rally|Local::Defense|Local::Garrison(_)|Local::Screen(_)|Local::SupportFront(_))=>{
                 groups.entry(spec.lease.demand).or_insert_with(||(spec,Vec::new())).1.push(u);
             }

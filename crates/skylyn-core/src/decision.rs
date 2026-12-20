@@ -21,8 +21,8 @@ pub struct NeedKey { pub capability:Capability,pub area:Area }
 pub enum Goal {
     Foundation(Capability),Defense,AirDefense,Reserve,Survey,
     Capture(ActorId),Contest(ActorId),SurveyAsset(ActorId),Intercept(ActorId),Raid(ActorId),Breach(ActorId),Attack(ActorId),
-    /// Recurring field readiness: assemble physical stock, then bounded
-    /// safe local patrol. Purchasing and exact remote attacks stay separate.
+    /// Recurring field control: independent safe legs for actual stock.
+    /// Purchasing and exact remote attacks stay separate.
     Muster,Rebuild,Expansion,Technology{target:ActorId,step:u64},
     Infrastructure{capability:Capability,step:u64},
     EngineerStandby,BridgeRepair(ActorId),MobileStandby,Garrison(ActorId),ScreenBreach(ActorId),ProtectIncome(ActorId),SupportFront(ActorId),FerryPassenger(ActorId),FerryCarrier(ActorId),
@@ -128,6 +128,9 @@ pub struct Facts {
     pub survey_needed:bool,pub expand:bool,pub rebuild_force:bool,
     pub existing_engineers:u32,pub existing_scouts:u32,pub mobile_control:u32,pub bridge_target:Option<ActorId>,
     pub existing_line:u32,pub existing_support:u32,pub garrison:Option<(ActorId,u32)>,
+    /// A native producer and a real missing-seat investment, not generic
+    /// permission to buy just because the economy is working.
+    pub garrison_purchase:bool,
     pub preferred_asset:Option<ActorId>,
     pub committed_capture:Option<(ActorId,u32)>,pub committed_contest:Option<(ActorId,u32)>,
     pub offensive_target:Option<ActorId>,pub offensive_size:u32,
@@ -344,7 +347,7 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
         if stock_front.is_none()&&f.breach_target.is_none()&&f.existing_line>0
             &&(!f.economy_stable||f.field_only||f.recovery)&&(!f.recovery||f.field_only){
             goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
-                Purpose::ImmediateTask,f.existing_line.min(16),0,87,None,true));
+                Purpose::ImmediateTask,f.existing_line,0,87,None,true));
         }
         if f.economy_stable&&!f.recovery&&!f.field_only {
             if stock_front.is_none(){
@@ -365,7 +368,7 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
                     // concrete counter/assault target.
                     let n=f.readiness_size.unwrap_or(0);
                     // Stock-only assembly can only require stock that actually exists.
-                    let threshold=n.max(f.existing_line).clamp(1,16);
+                    let threshold=n.clamp(0,16).max(f.existing_line).max(1);
                     goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
                         Purpose::ImmediateTask,threshold,u32::from(f.scope.production&&n>f.existing_line),
                         87,None,true));
@@ -388,6 +391,13 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
                 goals.push(need(Goal::Expansion,C::YardMaker,Area::Field,
                     Purpose::Economy,1,1,85,Some(3600),true));
             }
+        }
+        // An exact front or siege does not consume unrelated physical stock.
+        // This is stock-only authority, independent of the AP069 purchase
+        // tranche; emergency and income recovery retain their old priorities.
+        if !f.recovery&&f.existing_line>0&&!goals.iter().any(|n|n.goal==Goal::Muster){
+            goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
+                Purpose::ImmediateTask,f.existing_line,0,87,None,true));
         }
     }
     if f.scope.forces&&f.existing_engineers>0 {
@@ -412,7 +422,8 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
         if !f.emergency&&!f.recovery {
             if let Some((site,count))=f.garrison.filter(|(_,n)|*n>0){
                 goals.push(need(Goal::Garrison(site),C::Occupier,Area::Target(site),
-                    Purpose::ImmediateTask,count.min(4),0,88,Some(900),true));
+                    Purpose::ImmediateTask,count.min(4),u32::from(f.scope.production&&f.economy_stable&&f.garrison_purchase),
+                    88,Some(1800),true));
             }
         }
     }

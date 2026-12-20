@@ -2075,6 +2075,8 @@ pub(super) fn review_garrison_release(brain:&mut AssistBrain,rules:&RuleSet,obs:
         let Some(ty)=obs.object_type(rules,site.type_id)else{continue;};
         let worn=i64::from(site.health)*100<i64::from(ty.strength.max(1))*40;
         let useful=within(assets.iter().copied(),site.cell,10)
+            ||members.iter().filter_map(|&m|obs.entity_type(rules,m)).any(|person|
+                super::map_value::live_cover(brain,rules,obs,site.cell,person).meaningful())
             ||ore_garrison_score(&ore,site.cell)>=ORE_GARRISON_MIN_CELLS
             ||brain.census.base_cell.is_some_and(|home|cell_distance(home,site.cell)<=HOME_REACH_CELLS);
         if !worn&&useful{continue;}
