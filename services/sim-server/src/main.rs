@@ -11,14 +11,15 @@ use vera20k_core::headless_scenario::SIM_TICK_MS;
 const USAGE: &str = "\
 vera20k-server --map NAME --ra2-dir DIR [--computers 1..119] [--seed N]
     [--difficulty mixed|easy|normal|hard|vera] [--workers N] [--ticks N]
-    [--tick-ms N] [--paced] [--passive-local] [--region-flights] [--region-events] [--region-actors] [--region-occupancy] [--region-claims] [--region-buildings] [--region-planning] [--region-post] [--region-fused]
+    [--tick-ms N] [--paced] [--passive-local] [--region-flights] [--region-events] [--region-receivers] [--region-actors] [--region-occupancy] [--region-claims] [--region-buildings] [--region-planning] [--region-post] [--region-fused]
 
-Round 6b: standalone offline authority, experimental resident actor missions.
+Round 7a: standalone offline authority, experimental resident actor missions.
 Defaults: computers=1, seed=24301, workers=6, ticks=3000, native default tick-ms.
 --paced follows wall time; otherwise run as fast as possible. Local seat is
 active unless --passive-local (headless benchmark-style).
 --region-flights enables 64x64-cell worker-owned pure projectile flight only.
 --region-events routes projectile terminal messages to ordered regional mailboxes (implies --region-flights).
+--region-receivers observes actual AoE dispatch anchors and indexes large Ares MaxAffect packets.
 --region-actors enables resident mission pages and regional local actor writes.
 --region-buildings enables certified idle Guard renewal and Rate dispatch (implies --region-actors).
 --region-planning schedules existing scan/path-admission jobs by resident actor page (implies --region-actors).
@@ -47,6 +48,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut passive_local = false;
     let mut region_flights = false;
     let mut region_events = false;
+    let mut region_receivers = false;
     let mut region_actors = false;
     let mut region_buildings = false;
     let mut region_planning = false;
@@ -80,6 +82,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             },
             "--paced" => paced = true,
             "--passive-local" => passive_local = true,
+            "--region-receivers" => region_receivers = true,
             "--region-events" => { region_flights = true; region_events = true; },
             "--region-flights" => region_flights = true,
             "--region-actors" => region_actors = true,
@@ -102,7 +105,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         load: LoadConfig {
             retail_dir: retail.ok_or("set --ra2-dir or RA2_DIR")?,
             map: map.ok_or("--map is required")?,
-            computers, seed, difficulty, passive_local, region_flights, region_events, region_actors, region_occupancy, region_claims, region_buildings, region_planning, region_post, region_fused,
+            computers, seed, difficulty, passive_local, region_flights, region_events, region_receivers, region_actors, region_occupancy, region_claims, region_buildings, region_planning, region_post, region_fused,
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,
@@ -118,8 +121,8 @@ fn run(args: Args) -> Result<(), String> {
     let runtime = load_skirmish(&args.load)?;
     let (host, client) = AuthorityHost::new(runtime)?;
     println!(
-        "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={} region_flights={} region_events={} region_actors={} region_occupancy={} region_claims={} region_buildings={} region_planning={} region_post={} region_fused={}",
-        args.load.map, args.load.computers, args.workers, args.run.tick_ms, args.run.paced, args.load.region_flights, args.load.region_events, args.load.region_actors, args.load.region_occupancy, args.load.region_claims, args.load.region_buildings, args.load.region_planning, args.load.region_post, args.load.region_fused
+        "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={} region_flights={} region_events={} region_receivers={} region_actors={} region_occupancy={} region_claims={} region_buildings={} region_planning={} region_post={} region_fused={}",
+        args.load.map, args.load.computers, args.workers, args.run.tick_ms, args.run.paced, args.load.region_flights, args.load.region_events, args.load.region_receivers, args.load.region_actors, args.load.region_occupancy, args.load.region_claims, args.load.region_buildings, args.load.region_planning, args.load.region_post, args.load.region_fused
     );
     // Intentionally keep a silent local client alive during the run. The
     // authority must progress without any request, poll or ACK from this client.
@@ -149,6 +152,13 @@ fn run(args: Args) -> Result<(), String> {
         events.reuse_attempts, events.replan_attempts, events.deferred_attempts,
     );
     let stats = report.actor_region_stats;
+    let receivers = stats.receivers;
+    println!(
+        "authority_region_receivers batches={} queued={} dispatched={} skipped={} entities={} terrain={} unknown={} repeated={} region_visits={} multi_region_batches={} max_regions={} max_records={}",
+        receivers.batches, receivers.queued, receivers.dispatched, receivers.skipped,
+        receivers.entities, receivers.terrain, receivers.unknown, receivers.repeated,
+        receivers.region_visits, receivers.multi_region_batches, receivers.max_regions, receivers.max_records,
+    );
     println!(
         "authority_region_actors mission_regions={} mission_rows={} migrations={} sleep_batches={} sleep_jobs={} sleep_visits={} ground_batches={} ground_jobs={} ground_steps={}",
         stats.active_mission_regions, stats.mission_rows, stats.mission_migrations,
@@ -213,7 +223,7 @@ mod tests {
     fn parses_large_skirmish_with_explicit_limits() {
         let args = parse([
             "--ra2-dir", "retail", "--map", "large.map", "--computers", "119",
-            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced", "--region-flights", "--region-events", "--region-actors", "--region-occupancy", "--region-claims", "--region-buildings", "--region-planning", "--region-post", "--region-fused",
+            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced", "--region-flights", "--region-events", "--region-receivers", "--region-actors", "--region-occupancy", "--region-claims", "--region-buildings", "--region-planning", "--region-post", "--region-fused",
         ].into_iter().map(str::to_owned)).unwrap();
         assert_eq!(args.load.computers, 119);
         assert_eq!(args.load.seed, 0x1234);
@@ -221,6 +231,7 @@ mod tests {
         assert!(args.run.paced);
         assert!(args.load.region_flights);
         assert!(args.load.region_events);
+        assert!(args.load.region_receivers);
         assert!(args.load.region_actors);
         assert!(args.load.region_occupancy);
         assert!(args.load.region_claims);

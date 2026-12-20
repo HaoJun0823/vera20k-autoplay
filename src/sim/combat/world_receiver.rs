@@ -830,6 +830,9 @@ pub(crate) fn commit_area_with_dispatch_into(
     let isolation_armed =
         area_near_center_ic_isolation_armed(receivers, &world.substrate.entities, current_tick);
     let mut dispatched = false;
+    #[cfg(feature = "region-authority")]
+    let mut trace = world.substrate.entities.region_receivers_enabled().then(||
+        crate::sim::entity_store::RegionReceiverTrace::new(receivers.len()));
 
     for receiver in receivers {
         match *receiver {
@@ -849,6 +852,12 @@ pub(crate) fn commit_area_with_dispatch_into(
                     continue;
                 }
                 dispatched = true;
+                #[cfg(feature = "region-authority")]
+                if let Some(trace) = &mut trace {
+                    let anchor = world.substrate.entities.get(event.target_id)
+                        .map(|entity| (entity.position.rx(), entity.position.ry()));
+                    trace.record(false, event.target_id, anchor);
+                }
                 commit_entity(
                     world,
                     run,
@@ -870,12 +879,20 @@ pub(crate) fn commit_area_with_dispatch_into(
                     continue;
                 }
                 dispatched = true;
+                #[cfg(feature = "region-authority")]
+                if let Some(trace) = &mut trace {
+                    trace.record(true, event.stable_id, Some((event.rx, event.ry)));
+                }
                 let (nested, _) = commit_terrain(world, run, event, rules, overlay_registry, pings);
                 effects.append(nested);
             }
         }
     }
 
+    #[cfg(feature = "region-authority")]
+    if let Some(trace) = trace {
+        world.substrate.entities.note_region_receivers(trace.finish());
+    }
     if isolation_armed {
         AreaDamageResult::IronCurtain
     } else if dispatched {

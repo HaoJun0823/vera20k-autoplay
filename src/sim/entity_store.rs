@@ -50,6 +50,10 @@ mod mut_views;
 mod records;
 mod region_missions;
 mod region_post;
+mod region_receivers;
+pub use region_receivers::RegionReceiverStats;
+#[cfg(feature = "region-authority")]
+pub(crate) use region_receivers::RegionReceiverTrace;
 pub use region_post::{RegionClockEdit, RegionFusionBarrier, RegionFusionStats, RegionPostBatch, RegionPostEdit, RegionPostStats};
 pub use region_missions::{ActorRegionStats, RegionMissionWork, RegionPlanningStats};
 mod rest;
@@ -132,6 +136,10 @@ pub struct EntityStore {
     region_post_enabled: bool,
     #[cfg(feature = "region-authority")]
     region_fused_enabled: bool,
+    #[cfg(feature = "region-authority")]
+    region_receivers_enabled: bool,
+    #[cfg(feature = "region-authority")]
+    region_receiver_stats: RegionReceiverStats,
 }
 
 /// The stored entities by slot and the indexes derived from them.

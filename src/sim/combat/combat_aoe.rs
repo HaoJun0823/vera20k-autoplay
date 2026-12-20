@@ -949,7 +949,7 @@ impl AoECollector {
         warhead: &WarheadType,
     ) -> AoEDamageResult {
         if self.native_occupancy {
-            limit_records_per_object(&mut self.result, warhead, self.ares);
+            limit_records_per_object(&mut self.result, warhead, self.ares, entities.region_receivers_enabled());
             return finalize_receiver_isolation_metadata(self.result, warhead);
         }
 
@@ -993,7 +993,7 @@ impl AoECollector {
             );
         }
 
-        limit_records_per_object(&mut self.result, warhead, self.ares);
+        limit_records_per_object(&mut self.result, warhead, self.ares, entities.region_receivers_enabled());
         finalize_receiver_isolation_metadata(self.result, warhead)
     }
 }
@@ -1014,6 +1014,7 @@ pub(super) fn limit_records_per_object(
     result: &mut AoEDamageResult,
     warhead: &WarheadType,
     ares: bool,
+    indexed: bool,
 ) {
     if ares {
         let Some(max_affect) = warhead
@@ -1033,30 +1034,8 @@ pub(super) fn limit_records_per_object(
             AreaDamageReceiver::Terrain(event) => event.distance_leptons,
         };
         let records = &result.receivers;
-        let mut keep = vec![true; records.len()];
-        let mut handled = Vec::new();
-        for first in 0..records.len() {
-            let object = key(&records[first]);
-            if !keep[first] || handled.contains(&object) {
-                continue;
-            }
-            handled.push(object);
-            let mut members: Vec<usize> = (first..records.len())
-                .filter(|&index| key(&records[index]) == object)
-                .collect();
-            if members.len() <= max_affect {
-                continue;
-            }
-            for slot in 0..max_affect {
-                let nearest = (slot..members.len())
-                    .min_by_key(|&at| (distance(&records[members[at]]), at))
-                    .expect("a nonempty tail");
-                members.swap(slot, nearest);
-            }
-            for &dropped in &members[max_affect..] {
-                keep[dropped] = false;
-            }
-        }
+        let keep = area_keep_mask(records.len(), max_affect, indexed,
+            |index| key(&records[index]), |index| distance(&records[index]));
         let mut kept = keep.into_iter();
         result
             .receivers
@@ -1072,6 +1051,84 @@ pub(super) fn limit_records_per_object(
                 })
                 .collect();
         }
+    }
+}
+
+// Group large lists once instead of repeatedly scanning every suffix.
+fn area_keep_mask<K: Ord + Copy>(
+    len: usize,
+    max_affect: usize,
+    indexed: bool,
+    key: impl Fn(usize) -> K,
+    distance: impl Fn(usize) -> i32,
+) -> Vec<bool> {
+    let mut keep = vec![true; len];
+    if indexed && len >= 128 {
+        let mut groups = std::collections::BTreeMap::<K, Vec<usize>>::new();
+        for index in 0..len {
+            groups.entry(key(index)).or_default().push(index);
+        }
+        // Groups are disjoint; iteration order cannot affect the final mask.
+        for members in groups.values_mut() {
+            prune_area_members(members, max_affect, &distance, &mut keep);
+        }
+    } else {
+        let mut handled = Vec::new();
+        for first in 0..len {
+            let object = key(first);
+            if !keep[first] || handled.contains(&object) {
+                continue;
+            }
+            handled.push(object);
+            let mut members: Vec<usize> = (first..len)
+                .filter(|&index| key(index) == object)
+                .collect();
+            prune_area_members(&mut members, max_affect, &distance, &mut keep);
+        }
+    }
+    keep
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_area_masks_match_serial_suffix_scans() {
+    for len in [0, 1, 127, 128, 513] {
+        for limit in [0, 1, 2, 3, 16, 1000] {
+            // Mixed kinds with colliding IDs, repeated, equal and negative distances.
+            let key = |i: usize| ((i / 7) % 2 == 0, (i * 13 + i / 11) % 23);
+            let distance = |i: usize| ((i * 19 + i / 5) % 7) as i32 - 3;
+            assert_eq!(
+                area_keep_mask(len, limit, false, key, distance),
+                area_keep_mask(len, limit, true, key, distance),
+            );
+        }
+    }
+    // A first-minimum swap changes the later tie order: do not sort stably.
+    let mut members = [0, 1, 2];
+    let mut keep = [true; 3];
+    prune_area_members(&mut members, 2, |i| [4, 4, 0][i], &mut keep);
+    assert_eq!(keep, [false, true, true]);
+}
+
+// The original selection-sort tie rule is deliberately shared by both paths:
+// after each swap the first minimum in the remaining *current* tail wins.
+fn prune_area_members(
+    members: &mut [usize],
+    max_affect: usize,
+    distance: impl Fn(usize) -> i32,
+    keep: &mut [bool],
+) {
+    if members.len() <= max_affect {
+        return;
+    }
+    for slot in 0..max_affect {
+        let nearest = (slot..members.len())
+            .min_by_key(|&at| (distance(members[at]), at))
+            .expect("a nonempty tail");
+        members.swap(slot, nearest);
+    }
+    for &dropped in &members[max_affect..] {
+        keep[dropped] = false;
     }
 }
 
