@@ -183,8 +183,7 @@ pub(super) enum PreMovePlan {
         slot: EntitySlot,
         wake_at: u32,
         note: u8,
-        next_wake: u32,
-        delay: Option<i32>,
+        renewal: super::idle_sleep::BuildingGuardRenewal,
     },
     /// One visit with its clocks and any due mission or scan.
     SteadyFoot(FootVisit),
@@ -332,8 +331,8 @@ fn compute_pre_move_one(
             };
         if sleeps_on && frame == wake_at {
             return match super::idle_sleep::regional_building_renewal(view, slot, stable_id, note) {
-                Some((next_wake, delay)) => PreMovePlan::RegionalBuildingGuard {
-                    slot, wake_at, note, next_wake, delay,
+                Some(renewal) => PreMovePlan::RegionalBuildingGuard {
+                    slot, wake_at, note, renewal,
                 },
                 None => PreMovePlan::Deferred,
             };

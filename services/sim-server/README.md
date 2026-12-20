@@ -1,4 +1,4 @@
-# Experimental authority server — round 4a
+# Experimental authority server — round 4b
 
 This native, GPU-free target is intentionally separate from the normal game.
 It owns a single ordinary offline-skirmish SimRuntime and progresses it without
@@ -97,12 +97,23 @@ dispatch. The coordinator rejects invalidation, live sound, pending world
 calls, damage, changed identity, power, voice, or bomb. The batch writes
 the authoritative mission clocks to the resident pages; short runs use
 the serial local kernel. All unadmitted buildings run the original visit.
-Ordinary Guard, combat, factory, repair and production are NOT parallelized
-by this round. The scope is deliberately smaller than general building AI.
+Round 4b additionally admits a normal unarmed Guard after its body has
+entered status 1. It excludes weapons factories, bunkers, garrisons,
+storage animation, moving bodies and active effects. An empty repair or
+reload facility may qualify only with empty radio slots and no pending
+raise/lower artwork. All other original eligibility checks still apply.
+Normal Rate jitter is drawn only *after* admission in the original Logic
+slot's Scenario stream, by the existing shared rate helper. The worker
+writes the resulting raw timer directly. A zero/negative/one-frame rate
+commits the timer without issuing a sleep mark. Disabling the mode
+invalidates outstanding certificates. Actual combat, repair service,
+factory and production remain serial.
 
 The `authority_region_buildings` line reports renewal and dispatch counts
-and the number of multi-page batches with at least one renewal. This is
-coverage, not elapsed CPU time. Run a same-seed A/B with the previous flags
+and the number of multi-page batches with at least one renewal.
+`rate_dispatches` counts the newly admitted random-rate handlers;
+`rate_worker_dispatches` counts that subset submitted in multi-page batches.
+These counters are not measured worker CPU time. Run a same-seed A/B with the previous flags
 unchanged, adding only `--region-buildings` to B. Require equal committed
 frames and hash before evaluating performance. Do not assume a speedup if
 the counter is small. No wire or save format change.

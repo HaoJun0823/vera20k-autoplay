@@ -118,6 +118,73 @@ fn regional_mission_sleep_counts_match_ordinary_parallel_actor_visits() {
                serde_json::to_value(&regional.substrate.entities).unwrap());
 }
 
+#[cfg(feature = "region-authority")]
+#[test]
+fn regional_normal_guard_and_empty_repair_pad_match_original_rate() {
+    for unit_repair in [false, true] {
+        let rules = RuleSet::from_ini(&IniFile::from_str(&format!(
+            "[General]\n[InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n\
+             [Guard]\nRate=.030\n[BuildingTypes]\n0=GAPOWR\n\
+             [GAPOWR]\nStrength=750\nArmor=wood\nFoundation=2x2\nSight=5\nPower=100\n\
+             PoweredSpecial=yes\nHasStupidGuardMode=no\nUnitRepair={}\n",
+            if unit_repair { "yes" } else { "no" },
+        ))).expect("normal Guard fixture rules");
+        let (mut ordinary, ordinary_grid) = power_plant(&rules, true);
+        let (mut regional, regional_grid) = power_plant(&rules, true);
+        let mut other = 0;
+        for sim in [&mut ordinary, &mut regional] {
+            let id = sim.spawn_object("GAPOWR", "Americans", 15, 10, 0, &rules)
+                .expect("second building on open ground");
+            if other != 0 { assert_eq!(id, other); }
+            other = id;
+            sim.separate_turn_streams(true);
+            sim.enable_region_actors(true);
+        }
+        regional.enable_region_buildings(true);
+        let mut saw_sleep = false;
+        let mut contact_added = false;
+        for frame in 0..420 {
+            // Once certified, mutate through the real EntityStore hand-out.
+            // A live radio link prevents re-certification. The other
+            // building's RNG/timer continues in Logic order.
+            if frame >= 160 && !contact_added
+                && regional.substrate.entities.sleeps_until(1).is_some()
+            {
+                for sim in [&mut ordinary, &mut regional] {
+                    sim.substrate.entities.get_mut(1).unwrap().seldom.radio_contacts.insert(other).unwrap();
+                }
+                assert!(regional.substrate.entities.sleeps_until(1).is_none());
+                contact_added = true;
+            }
+            tick(&mut ordinary, &rules, &ordinary_grid);
+            tick(&mut regional, &rules, &regional_grid);
+            assert_eq!(ordinary.state_hash(), regional.state_hash(), "repair={unit_repair} frame={frame}");
+            assert_eq!(ordinary.scenario_rng.logical_state(), regional.scenario_rng.logical_state(), "Scenario RNG frame={frame}");
+            assert_eq!(ordinary.main_rng.logical_state(), regional.main_rng.logical_state(), "Main RNG frame={frame}");
+            saw_sleep |= regional.substrate.entities.sleeps_until(1).is_some();
+            if contact_added
+                && regional.substrate.entities.get(1).unwrap().seldom.radio_contacts.contains(other)
+            {
+                assert!(regional.substrate.entities.sleeps_until(1).is_none());
+            }
+        }
+        assert!(saw_sleep && contact_added, "fixture never exercised a live certificate");
+        assert!(regional.entities().actor_region_stats().building_rate_dispatches > 0,
+            "the Rate path was never admitted, repair={unit_repair}");
+        assert_eq!(serde_json::to_value(&ordinary.substrate.entities).unwrap(),
+                   serde_json::to_value(&regional.substrate.entities).unwrap());
+        regional.enable_region_buildings(false);
+        assert_eq!(regional.substrate.entities.sleeping_count(), 0);
+        let rate_dispatches = regional.entities().actor_region_stats().building_rate_dispatches;
+        for frame in 420..500 {
+            tick(&mut ordinary, &rules, &ordinary_grid);
+            tick(&mut regional, &rules, &regional_grid);
+            assert_eq!(ordinary.state_hash(), regional.state_hash(), "disabled frame={frame}");
+        }
+        assert_eq!(regional.entities().actor_region_stats().building_rate_dispatches, rate_dispatches);
+    }
+}
+
 #[test]
 fn the_admitted_sleep_policy_keeps_an_eligible_skirmish_building_awake() {
     let rules = rules();

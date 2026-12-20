@@ -65,7 +65,7 @@ use crate::sim::ext_modules::module_motion_active;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::InternedId;
 use crate::sim::intern::StringInterner;
-use crate::sim::mission::{MissionId, MissionType};
+use crate::sim::mission::{MissionDispatchTimer, MissionId, MissionType};
 use crate::sim::occupancy::OccupancyGrid;
 use crate::sim::power_system::PowerStates;
 use crate::sim::radiation::RadiationState;
@@ -644,21 +644,47 @@ fn building_sleep(
     slot: crate::sim::entity_store::EntitySlot,
     id: u64,
 ) -> Option<(u32, u8)> {
-    let note = building_guard_fit(view, slot, id)?;
+    let (note, _) = building_guard_fit(view, slot, id)?;
     let now = view.world.session.binary_frame();
-    let remaining = view.world.entities.mission_at(slot).dispatch_timer().remaining_if_pending(now)?;
+    let timer = view.world.entities.mission_at(slot).dispatch_timer();
+    Some((guard_sleep_wake(now, timer)?, note))
+}
+
+/// Both certificate creation and renewal use the real timer semantics. A
+/// short, expired, negative, or unrepresentable delay cannot issue a mark.
+fn guard_sleep_wake(now: u32, timer: MissionDispatchTimer) -> Option<u32> {
+    let remaining = timer.remaining_if_pending(now)?;
     let frames = u32::try_from(remaining).ok()?.min(SLEEP_CAP_FRAMES);
     let wake_at = now.checked_add(frames)?;
-    (wake_at > now.saturating_add(1)).then_some((wake_at, note))
+    (wake_at > now.saturating_add(1)).then_some(wake_at)
+}
+
+#[cfg(all(test, tests_sim_world_c_o))]
+#[test]
+fn guard_sleep_wake_keeps_short_negative_and_overflowed_rates_awake() {
+    for (now, delay, expected) in [
+        (100, -2, None), (100, 0, None), (100, 1, None),
+        (100, 2, Some(102)), (100, 100, Some(164)),
+        (u32::MAX - 1, 2, None), (u32::MAX, 100, None),
+    ] {
+        assert_eq!(guard_sleep_wake(now, MissionDispatchTimer::from_raw(now as i32, delay)), expected);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardCadence {
+    Fixed,
+    Rate { unit_repair: bool },
 }
 
 /// Same live eligibility test used by the ordinary sleep decision, without
-/// its timer gate. No extra building type is admitted by this experiment.
+/// its timer gate. A normal Guard type is admitted only with the opt-in
+/// resident-building mode and the additional no-effect proof below.
 fn building_guard_fit(
     view: &super::ActorView<'_>,
     slot: crate::sim::entity_store::EntitySlot,
     id: u64,
-) -> Option<u8> {
+) -> Option<(u8, GuardCadence)> {
     let world = &view.world;
     let entities = world.entities;
     let session = world.session;
@@ -670,8 +696,13 @@ fn building_guard_fit(
     let object = world.interner.object_type(entity.type_ref(), rules)?;
     // The type: every step its visit runs returns on the building's own
     // state or on the owner's power.
-    let plain = object.has_stupid_guard_mode
-        && !object.has_factory()
+    if !object.has_stupid_guard_mode && !entities.region_buildings_enabled() {
+        return None;
+    }
+    if object.has_stupid_guard_mode && (object.unit_repair || object.unit_reload) {
+        return None;
+    }
+    let plain = !object.has_factory()
         && object.super_weapon.is_none()
         && object.super_weapon2.is_none()
         && !object.is_gattling
@@ -682,8 +713,6 @@ fn building_guard_fit(
         && object.ambient_sound.is_none()
         && object.working_sound.is_none()
         && object.not_working_sound.is_none()
-        && !object.unit_repair
-        && !object.unit_reload
         && !object.refinery
         && !object.infantry_absorb
         && !object.overpowerable
@@ -695,12 +724,44 @@ fn building_guard_fit(
     if !plain {
         return None;
     }
+    let mission = entities.mission_at(slot);
+    let cadence = if object.has_stupid_guard_mode {
+        GuardCadence::Fixed
+    } else {
+        // Status 0 starts the idle body; leave it to the original handler.
+        // Even an empty service depot is not local if its raise/lower
+        // animation would be retired in UpdateAnimation. Empty radio slots
+        // make both the Guard contact head and reload tail inert.
+        let anim_slots = entity.building_art.anim_slots();
+        if mission.handler_state() != 1
+            || object.weapons_factory
+            || object.bunker
+            || object.can_be_occupied
+            || entity.building_upgrades().count() != 0
+            || object.storage != 0
+            || object.silo_damage(rules)
+            || (object.unit_repair
+                && !object.naval
+                && (anim_slots[8].is_some() || anim_slots[11].is_some()))
+            || !entities.status_at(slot).is_active()
+            || !entity.seldom.radio_contacts.is_empty()
+            || entity.building_body_queued()
+            || entity.in_construction_bstate()
+            || entity.in_active_bstate()
+            || entity.is_falling_down()
+            || !entity.door_rests()
+            || entity.veterancy.rank_changed()
+            || entity.voxel_recoil_moves()
+        {
+            return None;
+        }
+        GuardCadence::Rate { unit_repair: object.unit_repair }
+    };
     // The state: nothing in progress.
     let status = entities.status_at(slot);
     let airstrike_tint = entities.airstrike_tint_at(slot);
     let health_val = entities.health_at(slot);
     let health = health_val.current();
-    let mission = entities.mission_at(slot);
     let idle = status.is_object_alive()
         && !status.in_limbo()
         && !status.is_dying()
@@ -790,19 +851,53 @@ fn building_guard_fit(
     if !idle {
         return None;
     }
-    Some(power_note(world.power_states, session.binary_frame(), entity.owner()))
+    if matches!(cadence, GuardCadence::Rate { .. })
+        && super::techno_ai::passive_block_acts(view, slot, entity)
+    {
+        return None;
+    }
+    Some((power_note(world.power_states, session.binary_frame(), entity.owner()), cadence))
 }
 
-/// Re-evaluate the complete certificate at its expiry. The admitted type
-/// can only dispatch the no-RNG, no-contact StupidGuard handler.
+/// Read-only decision. The rate variant deliberately contains no random
+/// result: a stale admission must not consume a Scenario draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BuildingGuardRenewal {
+    Cap { wake_at: u32 },
+    Fixed,
+    Rate { unit_repair: bool },
+}
+
+impl BuildingGuardRenewal {
+    /// Resolve only AFTER the coordinator accepts the visit at its Logic
+    /// position, using the same per-turn stream as the original dispatch.
+    pub(super) fn resolve(
+        self, now: u32, rng: &mut SimRng, rules: &RuleSet,
+    ) -> (Option<u32>, Option<i32>, bool) {
+        use super::techno_ai::building_missions::{STUPID_GUARD_DELAY, guard_rate_delay};
+        let (delay, rate) = match self {
+            Self::Cap { wake_at } => return (Some(wake_at), None, false),
+            Self::Fixed => (STUPID_GUARD_DELAY, false),
+            Self::Rate { unit_repair } => (
+                guard_rate_delay(rng, rules, MissionType::Guard, unit_repair), true,
+            ),
+        };
+        let timer = MissionDispatchTimer::from_raw(now as i32, delay);
+        (guard_sleep_wake(now, timer), Some(delay), rate)
+    }
+}
+
+/// Re-evaluate the complete certificate at its expiry. For normal Guard
+/// the existing handler's contact and body branches must all be inert.
 pub(super) fn regional_building_renewal(
     view: &super::ActorView<'_>,
     slot: crate::sim::entity_store::EntitySlot,
     id: u64,
     expected_note: u8,
-) -> Option<(u32, Option<i32>)> {
+) -> Option<BuildingGuardRenewal> {
     let world = &view.world;
-    if building_guard_fit(view, slot, id)? != expected_note {
+    let (note, cadence) = building_guard_fit(view, slot, id)?;
+    if note != expected_note {
         return None;
     }
     let entity = world.entities.get_slot(slot)?;
@@ -814,15 +909,15 @@ pub(super) fn regional_building_renewal(
         return None;
     }
     let now = world.session.binary_frame();
-    let (frames, delay) = if world.entities.mission_handler_due_at(slot, now) {
-        let delay = super::techno_ai::building_missions::STUPID_GUARD_DELAY;
-        (u32::try_from(delay).ok()?, Some(delay))
+    if world.entities.mission_handler_due_at(slot, now) {
+        Some(match cadence {
+            GuardCadence::Fixed => BuildingGuardRenewal::Fixed,
+            GuardCadence::Rate { unit_repair } => BuildingGuardRenewal::Rate { unit_repair },
+        })
     } else {
-        let remaining = world.entities.mission_at(slot).dispatch_timer().remaining_if_pending(now)?;
-        (u32::try_from(remaining).ok()?, None)
-    };
-    let wake_at = now.checked_add(frames.min(SLEEP_CAP_FRAMES))?;
-    (wake_at > now.saturating_add(1)).then_some((wake_at, delay))
+        let timer = world.entities.mission_at(slot).dispatch_timer();
+        Some(BuildingGuardRenewal::Cap { wake_at: guard_sleep_wake(now, timer)? })
+    }
 }
 
 /// Something outside sleeping infantryman `id` that its next turn would

@@ -1940,7 +1940,7 @@ impl Simulation {
                                 continue;
                             }
                         }
-                        PreMovePlan::RegionalBuildingGuard { slot, wake_at, note, next_wake, delay } => {
+                        PreMovePlan::RegionalBuildingGuard { slot, wake_at, note, renewal } => {
                             // No callback or later actor may observe the delayed mission write.
                             // A single changed dependency, pending call, or live sound consumer
                             // sends the visit through its original ordered AI path.
@@ -1958,12 +1958,27 @@ impl Simulation {
                                     stable_id, slot, wake_at, note, EntityCategory::Structure, Some(&mut sleep_counts),
                                 )
                             {
+                                // No random draw until every fallback gate has passed.
+                                // A regular Guard uses exactly the original turn stream
+                                // (including rejection sampling and the draw observer).
+                                let (next_wake, delay, rate) = if matches!(
+                                    renewal, super::idle_sleep::BuildingGuardRenewal::Rate { .. }
+                                ) {
+                                    #[cfg(any(test, feature = "test-support"))]
+                                    let _draw_context = crate::sim::rng::observe_logic_object(stable_id);
+                                    enter_turn_stream(&mut self.scenario_rng, self.turn_streams, stable_id);
+                                    let result = renewal.resolve(binary_frame, &mut self.scenario_rng, rules);
+                                    leave_turn_stream(&mut self.scenario_rng, self.turn_streams, stable_id);
+                                    result
+                                } else {
+                                    renewal.resolve(binary_frame, &mut self.scenario_rng, rules)
+                                };
                                 let (actual_slot, _, work) = sleep_counts.last_mut().expect("admitted visit");
                                 self.substrate.entities.renew_region_building_sleep(
                                     *actual_slot, stable_id, binary_frame, next_wake, note, delay.is_some(),
                                 );
                                 *work = crate::sim::entity_store::RegionMissionWork::Building {
-                                    now: binary_frame as i32, delay,
+                                    now: binary_frame as i32, delay, rate,
                                 };
                                 continue;
                             }

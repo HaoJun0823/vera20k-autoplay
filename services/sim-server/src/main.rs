@@ -13,13 +13,13 @@ vera20k-server --map NAME --ra2-dir DIR [--computers 1..119] [--seed N]
     [--difficulty mixed|easy|normal|hard|vera] [--workers N] [--ticks N]
     [--tick-ms N] [--paced] [--passive-local] [--region-flights] [--region-actors] [--region-occupancy] [--region-claims] [--region-buildings]
 
-Round 4a: standalone offline authority, experimental resident actor missions.
+Round 4b: standalone offline authority, experimental resident actor missions.
 Defaults: computers=1, seed=24301, workers=6, ticks=3000, native default tick-ms.
 --paced follows wall time; otherwise run as fast as possible. Local seat is
 active unless --passive-local (headless benchmark-style).
 --region-flights enables 64x64-cell worker-owned pure projectile flight only.
 --region-actors enables resident mission pages and regional local actor writes.
---region-buildings enables certified idle Guard renewal (implies --region-actors).
+--region-buildings enables certified idle Guard renewal and Rate dispatch (implies --region-actors).
 --region-occupancy enables region-owned ordered cell lists and crossing mailboxes.
 --region-claims enables raw occupation pages and atomic regional claim groups.
 ";
@@ -137,8 +137,8 @@ fn run(args: Args) -> Result<(), String> {
         stats.ground_batches, stats.ground_jobs, stats.ground_steps
     );
     println!(
-        "authority_region_buildings renewals={} dispatches={} worker_batches={}",
-        stats.building_renewals, stats.building_dispatches, stats.building_worker_batches,
+        "authority_region_buildings renewals={} dispatches={} rate_dispatches={} rate_worker_dispatches={} worker_batches={}",
+        stats.building_renewals, stats.building_dispatches, stats.building_rate_dispatches, stats.building_rate_worker_dispatches, stats.building_worker_batches,
     );
     let stats = report.occupancy_region_stats;
     println!(

@@ -37,6 +37,8 @@ pub struct ActorRegionStats {
     pub sleep_visits: u64,
     pub building_renewals: u64,
     pub building_dispatches: u64,
+    pub building_rate_dispatches: u64,
+    pub building_rate_worker_dispatches: u64,
     pub building_worker_batches: u64,
     pub ground_batches: u64,
     pub ground_jobs: u64,
@@ -102,6 +104,8 @@ pub(super) struct RegionMissions {
     sleep_visits: u64,
     building_renewals: u64,
     building_dispatches: u64,
+    building_rate_dispatches: u64,
+    building_rate_worker_dispatches: u64,
     building_worker_batches: u64,
     buildings_enabled: bool,
 }
@@ -111,12 +115,12 @@ pub(super) struct RegionMissions {
 #[derive(Clone, Copy, Debug)]
 pub enum RegionMissionWork {
     Count,
-    Building { now: i32, delay: Option<i32> },
+    Building { now: i32, delay: Option<i32>, rate: bool },
 }
 impl RegionMissionWork {
     fn apply(self, mission: &mut MissionCom) {
         mission.count_ai_visit();
-        if let Self::Building { now, delay: Some(delay) } = self {
+        if let Self::Building { now, delay: Some(delay), .. } = self {
             mission.write_dispatch_epilogue(now, delay);
         }
     }
@@ -212,9 +216,21 @@ impl RegionMissions {
     fn count_visits(&mut self, slots: &[(usize, RegionMissionWork)]) {
         self.sleep_batches += 1;
         self.sleep_visits += slots.len() as u64;
-        let renewals = slots.iter().filter(|(_, work)| matches!(work, RegionMissionWork::Building { .. })).count();
-        self.building_renewals += renewals as u64;
-        self.building_dispatches += slots.iter().filter(|(_, work)| matches!(work, RegionMissionWork::Building { delay: Some(_), .. })).count() as u64;
+        // One pass, no additional hot-path work when only 2b actor pages
+        // are enabled. Count the new actual dispatches separately.
+        let mut renewals = 0u64;
+        let mut rate_dispatches = 0u64;
+        if self.buildings_enabled {
+            for &(_, work) in slots {
+                if let RegionMissionWork::Building { delay, rate, .. } = work {
+                    renewals += 1;
+                    self.building_dispatches += u64::from(delay.is_some());
+                    rate_dispatches += u64::from(delay.is_some() && rate);
+                }
+            }
+        }
+        self.building_renewals += renewals;
+        self.building_rate_dispatches += rate_dispatches;
         // Most busy frames have short runs. Do not build/schedule tiny jobs.
         if slots.len() < 64 {
             for &(slot, work) in slots {
@@ -239,6 +255,7 @@ impl RegionMissions {
         };
         if jobs.len() > 1 {
             self.building_worker_batches += u64::from(renewals > 0);
+            self.building_rate_worker_dispatches += rate_dispatches;
             crate::sim::parallel::for_each_mut(&mut jobs, work);
         } else {
             jobs.iter_mut().for_each(work);
@@ -255,6 +272,8 @@ impl RegionMissions {
             sleep_visits: self.sleep_visits,
             building_renewals: self.building_renewals,
             building_dispatches: self.building_dispatches,
+            building_rate_dispatches: self.building_rate_dispatches,
+            building_rate_worker_dispatches: self.building_rate_worker_dispatches,
             building_worker_batches: self.building_worker_batches,
             ..ActorRegionStats::default()
         }
@@ -413,6 +432,11 @@ impl MissionColumn {
 
 impl EntityStore {
     pub fn enable_region_actors(&mut self, enabled: bool) {
+        // A normal-Guard sleeper was admitted by the optional building
+        // predicate. It cannot retain that certificate when leaving mode.
+        if !enabled && self.region_buildings_enabled() {
+            self.wake_all();
+        }
         self.cols.hot.enable_region_missions(enabled, &self.cols.entities);
         #[cfg(feature = "region-authority")]
         { self.region_ground_stats = ActorRegionStats::default(); }
@@ -423,7 +447,11 @@ impl EntityStore {
     }
 
     pub fn enable_region_buildings(&mut self, enabled: bool) {
+        let changed = self.region_buildings_enabled() != enabled;
         self.cols.hot.enable_region_buildings(enabled);
+        if changed {
+            self.wake_all();
+        }
     }
     pub fn region_buildings_enabled(&self) -> bool {
         self.cols.hot.region_buildings_enabled()

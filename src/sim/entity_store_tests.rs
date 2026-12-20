@@ -605,12 +605,14 @@ fn regional_missions_remain_authoritative_across_migration_and_compaction() {
     for i in 0..64 {
         let id = if i % 2 == 0 { 32 } else { 193 };
         let work = match i % 4 {
-            0 => super::RegionMissionWork::Building { now: i, delay: Some(100) },
-            1 => super::RegionMissionWork::Building { now: i, delay: None },
+            0 => super::RegionMissionWork::Building {
+                now: i, delay: Some(match (i / 4) % 4 { 0 => 100, 1 => 0, 2 => 1, _ => -1 }), rate: true,
+            },
+            1 => super::RegionMissionWork::Building { now: i, delay: None, rate: false },
             _ => super::RegionMissionWork::Count,
         };
         legacy.count_mission_ai_visit(id);
-        if let super::RegionMissionWork::Building { now, delay: Some(delay) } = work {
+        if let super::RegionMissionWork::Building { now, delay: Some(delay), .. } = work {
             legacy.mission_mut(id).unwrap().write_dispatch_epilogue(now, delay);
         }
         mixed.push((regional.slot_of(id).unwrap(), id, work));
@@ -619,6 +621,8 @@ fn regional_missions_remain_authoritative_across_migration_and_compaction() {
     let stats = regional.actor_region_stats();
     assert_eq!(stats.building_renewals, 32);
     assert_eq!(stats.building_dispatches, 16);
+    assert_eq!(stats.building_rate_dispatches, 16);
+    assert_eq!(stats.building_rate_worker_dispatches, 16);
     assert_eq!(stats.building_worker_batches, 1);
     assert_eq!(save(&legacy), save(&regional));
     let cloned = regional.clone();

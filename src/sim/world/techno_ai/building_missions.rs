@@ -1485,8 +1485,21 @@ pub fn mission_guard_rate_tail(
         }
     }
     // `0x004499BB..0x00449A36`: Rate for a depot, three times it otherwise.
+    guard_rate_delay(rng, rules, current, obj.unit_repair)
+}
+
+/// The shared original Guard Rate tail, after every contact/callback gate.
+/// Regional admission may call this only after proving those gates inert.
+/// Keep the signed wrapping arithmetic and RandomRanged implementation in
+/// one place, including a modded zero or negative rate.
+pub(in crate::sim::world) fn guard_rate_delay(
+    rng: &mut SimRng,
+    rules: &RuleSet,
+    current: MissionType,
+    unit_repair: bool,
+) -> i32 {
     let frames = rules.mission_control.rate_frames(current);
-    rate_delay(&mut *rng, frames, if obj.unit_repair { 1 } else { 3 })
+    rate_delay(rng, frames, if unit_repair { 1 } else { 3 })
 }
 
 /// `BuildingClass::Mission_Attack` (`0x0044ACF0`).
