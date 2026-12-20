@@ -458,6 +458,35 @@ def collect_native_probe(path, grid):
                 gameplay_transfer=False, performance_comparison=False, regions=parsed)
 
 
+def collect_native_staging(path, lifecycle):
+    """Cross-check new same-ID thaw and held constructor receipts."""
+    rows = table(path/"native-staging.csv")
+    if len(rows) != 1:
+        raise ValueError("native staging requires exactly one receipt")
+    row, = rows
+    if row["scope"] != "disposable" or any(row[k] != "true" for k in
+                                          ("source_thaw","discard","staged_hidden")):
+        raise ValueError("native staging lifecycle flags")
+    values = {k:int(row[k]) for k in ("source_id","source_restored_id","source_frozen_tick",
+        "source_retired_tick","destination_discarded_id","destination_staged_id",
+        "destination_staged_tick","destination_active_tick","health","facing","rank")}
+    a,b = lifecycle["regions"]
+    if (values["source_id"] != a["native_id"] or values["source_restored_id"] != a["native_id"]
+            or values["source_retired_tick"] != a["tick"]
+            or values["destination_staged_id"] != b["native_id"]
+            or values["destination_active_tick"] != b["tick"]
+            or values["destination_discarded_id"] <= 0
+            or values["destination_discarded_id"] == b["native_id"]):
+        raise ValueError("native staging identity mismatch")
+    if (values["source_frozen_tick"] <= 0 or values["destination_staged_tick"] <= 0
+            or values["source_frozen_tick"]+1 != a["tick"]
+            or values["destination_staged_tick"]+1 != b["tick"]
+            or values["health"] != a["initial_health"] or values["health"] != b["after_health"]
+            or values["facing"] != 64 or values["rank"] != 0):
+        raise ValueError("native staging tick or narrow snapshot mismatch")
+    return dict(row, **values)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "ra2-dir", "out"):
@@ -486,7 +515,7 @@ def main():
     p.add_argument("--parallel-first", action="store_true", help="reverse order for a repeat")
     a = p.parse_args()
     try:
-        a.ticks = (1 if a.native_transfer_probe_only else 60 if a.control_smoke_only else 3000) if a.ticks is None else a.ticks
+        a.ticks = (2 if a.native_transfer_probe_only else 60 if a.control_smoke_only else 3000) if a.ticks is None else a.ticks
         a.warmup = (0 if a.control_smoke_only or a.native_transfer_probe_only else 300) if a.warmup is None else a.warmup
         layout = None
         if a.layout:
@@ -532,8 +561,8 @@ def main():
         if a.control_smoke_only and (grid is None or a.instances < 2 or a.source_map or a.viewport):
             raise ValueError("control smoke requires a grid, >=2 regions, no source-map or viewport")
         if a.native_transfer_probe_only and (a.control_smoke_only or grid is None
-                or a.instances < 2 or a.source_map or a.viewport or a.ticks != 1 or a.warmup != 0):
-            raise ValueError("native probe requires grid >=2 regions, one frame, no control smoke/source-map/viewport")
+                or a.instances < 2 or a.source_map or a.viewport or a.ticks != 2 or a.warmup != 0):
+            raise ValueError("native probe requires grid >=2 regions, two frames, no control smoke/source-map/viewport")
         actual = pin(cpus)
         exe, retail, out = a.exe.resolve(), a.ra2_dir.resolve(), a.out.resolve()
         maps = [m.resolve() for m in a.map]
@@ -551,7 +580,7 @@ def main():
         if a.native_transfer_probe_only:
             command = [str(exe), "--ra2-dir", str(retail), "--out", str(out/"native"),
                        "--instances", str(a.instances), "--computers", str(a.computers),
-                       "--workers", str(a.workers), "--ticks", "1", "--seed", str(a.seed),
+                       "--workers", str(a.workers), "--ticks", "2", "--seed", str(a.seed),
                        "--difficulty", a.difficulty, "--grid", a.grid, "--tile-size", str(a.tile_size),
                        "--native-transfer-probe"]
             for m in maps:
@@ -562,7 +591,10 @@ def main():
             if "native_probe_finished source_retired=true destination_active=true scope=disposable" not in log_path.read_text(encoding="utf-8"):
                 raise ValueError("missing native probe success marker")
             report = collect_native_probe(out/"native", grid)
-            summary = dict(**metadata, native_probe=report)
+            if "native_staging_finished thaw=true discard=true staged_hidden=true scope=disposable" not in log_path.read_text(encoding="utf-8"):
+                raise ValueError("missing native staging success marker")
+            staging = collect_native_staging(out/"native", report)
+            summary = dict(**metadata, native_probe=report, native_staging=staging)
             (out/"native-probe-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
             print(json.dumps(summary,indent=2))
             return

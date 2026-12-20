@@ -31,7 +31,7 @@ and owner admission, detaches clients, then waits for a bounded paced run.
 Uses a small indexed view by default; --stored-view-smoke selects the old whole-grid view.
 Requires a grid of at least two regions; use --ticks 60 for a short check.
 --migration-smoke-only runs the mock state machine without retail assets.
---native-transfer-probe loads just two disposable owner worlds (no performance comparison).";
+--native-transfer-probe loads two disposable owner worlds; freeze/thaw and staged admission (no performance comparison).";
 
 fn run() -> Result<(), String> {
     if std::env::args().skip(1).eq(["--migration-smoke-only".to_string()]) {
@@ -175,7 +175,15 @@ fn run() -> Result<(), String> {
                 owner.replace('"', "\"\""),id,tick,report.health,health_after,retired,active).map_err(|e|e.to_string())?;
         }
         file.flush().map_err(|e|e.to_string())?;
+        let mut stage=BufWriter::new(std::fs::File::create(output.join("native-staging.csv")).map_err(|e|e.to_string())?);
+        writeln!(stage,"scope,source_id,source_restored_id,source_frozen_tick,source_retired_tick,destination_discarded_id,destination_staged_id,destination_staged_tick,destination_active_tick,health,facing,rank,source_thaw,discard,staged_hidden").map_err(|e|e.to_string())?;
+        writeln!(stage,"disposable,{},{},{},{},{},{},{},{},{},{},{},true,true,true",
+            report.source_id,report.source_id,report.source_frozen_tick,report.source_tick,
+            report.destination_discarded_id,report.destination_id,report.destination_staged_tick,
+            report.destination_tick,report.health,report.facing,report.rank).map_err(|e|e.to_string())?;
+        stage.flush().map_err(|e|e.to_string())?;
         println!("native_probe_finished source_retired=true destination_active=true scope=disposable");
+        println!("native_staging_finished thaw=true discard=true staged_hidden=true scope=disposable");
         return Ok(());
     }
     if control_smoke {

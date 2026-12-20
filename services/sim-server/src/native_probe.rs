@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
 
-//! 11E.3a: disposable native lifecycle probe, NOT a gameplay handoff.
+//! 11E.3b: disposable native freeze/thaw and staged admission probe, NOT a gameplay handoff.
 //! Resolve legal interior gate candidates on two owners, retire a fresh
 //! stock test unit on source, and only then construct one on destination.
 //! The two native test houses are intentionally different local bindings.
@@ -10,7 +10,7 @@
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 use vera20k_core::sim::runtime::SimRuntime;
-use vera20k_core::sim::world::{FrameEffects, TickLane, UninitContext};
+use vera20k_core::sim::world::{ConcealOutcome, FrameEffects, PlacementEvidence, TickLane, UninitContext};
 use vera20k_core::rules::object_type::ObjectCategory;
 use crate::{LoadConfig, load_skirmish};
 use crate::topology::{Grid, LocalCell, WorldCell};
@@ -124,7 +124,7 @@ fn spawn(runtime:&mut SimRuntime, gate:Candidate, expected_health:i32)->Result<u
     if !accepts(runtime,gate.local) {return Err("native probe gate no longer available".into());}
     let sim=&mut runtime.simulation;
     let owner=sim.session().current_house().ok_or("missing native probe house")?;
-    let id=sim.spawn_object_with_map_overlays(PROBE_TYPE,owner,gate.local.x,gate.local.y,0,&runtime.resources.rules)
+    let id=sim.spawn_object_with_map_overlays(PROBE_TYPE,owner,gate.local.x,gate.local.y,64,&runtime.resources.rules)
         .ok_or("native placement refused stock probe")?;
     let (actor,core)=sim.entities().get_with_core(id).ok_or("spawn result has no native record")?;
     if actor.owner()!=owner || sim.resolve(actor.type_ref())!=PROBE_TYPE
@@ -137,6 +137,98 @@ fn spawn(runtime:&mut SimRuntime, gate:Candidate, expected_health:i32)->Result<u
     }
     Ok(id)
 }
+
+/// Deliberately narrow transferable evidence. No local interned ID,
+/// native pointer, order, relationships, or arbitrary health setter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Snapshot {
+    source_id: u64,
+    health: i32,
+    facing: u8,
+    rank: u16,
+}
+
+fn snapshot(runtime:&SimRuntime,id:u64)->Result<Snapshot,String> {
+    let sim=&runtime.simulation;
+    let (actor,core)=sim.entities().get_with_core(id).ok_or("probe snapshot missing")?;
+    if sim.resolve(actor.type_ref())!=PROBE_TYPE || sim.session().current_house()!=Some(actor.owner())
+        || !sim.entities().is_object_alive(id) || core.health().current()<=0
+        || sim.object_is_pending_delete(id) {
+        return Err("unsupported probe snapshot".into());
+    }
+    let facing=sim.entities().body_facing_byte(id,sim.session().binary_frame())
+        .ok_or("missing body facing")?;
+    Ok(Snapshot{source_id:id,health:core.health().current(),facing,rank:actor.veterancy.rank()})
+}
+
+fn same_payload(runtime:&SimRuntime,id:u64,wanted:Snapshot)->Result<(),String> {
+    let actual=snapshot(runtime,id)?;
+    if actual.health!=wanted.health || actual.rank!=wanted.rank || actual.facing!=wanted.facing {
+        return Err("native snapshot fields changed".into());
+    }
+    Ok(())
+}
+
+fn held(runtime:&SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
+    same_payload(runtime,id,wanted)?;
+    let sim=&runtime.simulation;
+    // is_active() is an *alive* predicate, not on-map execution eligibility.
+    if !sim.entities().in_limbo(id) || sim.entities().is_live_on_map(id)
+        || sim.in_logic_vector(id) || sim.occupancy().contains_entity(gate.local.x,gate.local.y,id)
+        || sim.object_is_pending_delete(id) || !accepts(runtime,gate.local) {
+        return Err("held native probe is not isolated from map and logic".into());
+    }
+    Ok(())
+}
+
+fn freeze(runtime:&mut SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
+    same_payload(runtime,id,wanted)?;
+    let result=runtime.simulation.techno_limbo_with_context(id,UninitContext::new(&runtime.resources.rules));
+    if result!=ConcealOutcome::Concealed {return Err("native Limbo refused".into());}
+    held(runtime,gate,id,wanted)
+}
+
+fn reveal(runtime:&mut SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
+    held(runtime,gate,id,wanted)?;
+    let result=runtime.simulation.reveal_constructed_object_at_height(
+        id,gate.local.x,gate.local.y,wanted.facing,0,PlacementEvidence::EvaluateMark,
+        &runtime.resources.rules,&mut FrameEffects::default());
+    if result!=Some(id) {return Err("native Unlimbo refused same identity".into());}
+    same_payload(runtime,id,wanted)?;
+    let sim=&runtime.simulation;
+    let actor=sim.entities().get(id).ok_or("revealed probe not retained")?;
+    if (actor.position.rx(),actor.position.ry())!=(gate.local.x,gate.local.y)
+        || sim.entities().in_limbo(id) || !sim.entities().is_live_on_map(id)
+        || !sim.in_logic_vector(id) || !sim.occupancy().contains_entity(gate.local.x,gate.local.y,id) {
+        return Err("native Unlimbo did not register on map".into());
+    }
+    Ok(())
+}
+
+fn stage(runtime:&mut SimRuntime,gate:Candidate,wanted:Snapshot)->Result<u64,String> {
+    if !accepts(runtime,gate.local) {return Err("stage gate unavailable".into());}
+    let sim=&mut runtime.simulation;
+    let owner=sim.session().current_house().ok_or("missing diagnostic destination binding")?;
+    let id=sim.construct_object_limbo_at_height(PROBE_TYPE,owner,gate.local.x,gate.local.y,
+        wanted.facing,0,&runtime.resources.rules,&mut FrameEffects::default())
+        .ok_or("destination held construction failed")?;
+    held(runtime,gate,id,wanted)?;
+    Ok(id)
+}
+
+fn discard(runtime:&mut SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
+    held(runtime,gate,id,wanted)?;
+    if !runtime.simulation.discard_constructed_limbo(id,&runtime.resources.rules,&mut FrameEffects::default()) {
+        return Err("native held constructor discard refused".into());
+    }
+    let sim=&runtime.simulation;
+    if sim.entities().get(id).is_some() || sim.in_logic_vector(id)
+        || sim.object_is_pending_delete(id) || !accepts(runtime,gate.local) {
+        return Err("native held constructor still registered after discard".into());
+    }
+    Ok(())
+}
+
 
 fn advance(runtime:&mut SimRuntime)->Result<(),String> {
     let frame=runtime.advance_frame(&[],vera20k_core::headless_scenario::SIM_TICK_MS,
@@ -153,9 +245,11 @@ struct Retired {
     id:u64,
     tick:u64,
     health:i32,
+    snapshot:Snapshot,
+    frozen_tick:u64,
 }
 
-fn retire(runtime:&mut SimRuntime, gate:Candidate, id:u64, health:i32)->Result<Retired,String> {
+fn retire(runtime:&mut SimRuntime, gate:Candidate, id:u64, snapshot:Snapshot, frozen_tick:u64)->Result<Retired,String> {
     // UnInit is destructive and broadcasts pointer expiry; not a reversible
     // freeze. The actor is fresh and the entire world disposable.
     runtime.simulation.uninit_with_context(id,UninitContext::new(&runtime.resources.rules));
@@ -172,7 +266,7 @@ fn retire(runtime:&mut SimRuntime, gate:Candidate, id:u64, health:i32)->Result<R
         || sim.in_logic_vector(id) || sim.occupancy().contains_entity(gate.local.x,gate.local.y,id) {
         return Err("native probe source still registered after committed deletion frame".into());
     }
-    Ok(Retired{id,tick:sim.session().tick(),health})
+    Ok(Retired{id,tick:sim.session().tick(),health:snapshot.health,snapshot,frozen_tick})
 }
 
 #[derive(Debug)]
@@ -180,6 +274,10 @@ struct Arrived {
     id:u64,
     tick:u64,
     health:i32,
+    discarded_id:u64,
+    staged_tick:u64,
+    facing:u8,
+    rank:u16,
 }
 
 #[derive(Debug)]
@@ -195,6 +293,11 @@ pub struct Report {
     pub destination_tick:u64,
     pub health:i32,
     pub destination_health_after_frame:i32,
+    pub source_frozen_tick:u64,
+    pub destination_staged_tick:u64,
+    pub destination_discarded_id:u64,
+    pub facing:u8,
+    pub rank:u16,
 }
 
 /// Only two disposable native worlds are loaded, each on its existing owner
@@ -215,6 +318,7 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid)->Result<Report,String> {
     let source_load=pick_source.ok_or("missing source load")?;
     let destination_load=pick_destination.ok_or("missing destination load")?;
     let gates=Arc::new(OnceLock::<GatePair>::new());
+    let (snapshot_tx,snapshot_rx)=mpsc::sync_channel::<Snapshot>(1);
     let (ready_tx,ready_rx)=mpsc::sync_channel::<()>(1);
     let (retired_tx,retired_rx)=mpsc::sync_channel::<Retired>(1);
     let a_gates=gates.clone();
@@ -224,11 +328,27 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid)->Result<Report,String> {
         let strength=boot.strength;
         Ok((move || {
             let pair=*a_gates.get().ok_or("native probe gate not selected")?;
-            ready_rx.recv_timeout(WAIT).map_err(|e|format!("destination preflight: {e}"))?;
             let id=spawn(&mut runtime,pair.source,strength)?;
-            let retired=retire(&mut runtime,pair.source,id,strength)?;
-            // Only metadata leaves the owner, and only after actual removal.
-            retired_tx.send(Retired{id:retired.id,tick:retired.tick,health:retired.health})
+            let wanted=snapshot(&runtime,id)?;
+            if wanted.health!=strength || wanted.facing!=64 || wanted.rank!=0 {
+                return Err("probe requires fresh full-health rookie with specified facing".into());
+            }
+            // Abort rehearsal: freeze, keep the same native ID across a
+            // committed frame, and restore it using ordinary Unlimbo.
+            freeze(&mut runtime,pair.source,id,wanted)?;
+            advance(&mut runtime)?;
+            held(&runtime,pair.source,id,wanted)?;
+            let frozen_tick=runtime.simulation.session().tick();
+            reveal(&mut runtime,pair.source,id,wanted)?;
+            // Real preparation within the disposable probe. No source
+            // actor is on the map while waiting for staging.
+            freeze(&mut runtime,pair.source,id,wanted)?;
+            snapshot_tx.send(wanted).map_err(|_|"destination probe unavailable")?;
+            ready_rx.recv_timeout(WAIT).map_err(|e|format!("destination staging: {e}"))?;
+            held(&runtime,pair.source,id,wanted)?;
+            let retired=retire(&mut runtime,pair.source,id,wanted,frozen_tick)?;
+            retired_tx.send(Retired{id:retired.id,tick:retired.tick,health:retired.health,
+                snapshot:retired.snapshot,frozen_tick:retired.frozen_tick})
                 .map_err(|_|"destination probe ended before retirement receipt")?;
             Ok(retired)
         },boot))
@@ -240,11 +360,23 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid)->Result<Report,String> {
         let strength=boot.strength;
         Ok((move || {
             let pair=*b_gates.get().ok_or("native probe gate not selected")?;
-            if !accepts(&runtime,pair.destination.local) {return Err("destination gate preflight failed".into());}
+            let wanted=snapshot_rx.recv_timeout(WAIT).map_err(|e|format!("source snapshot: {e}"))?;
+            if wanted.health!=strength || wanted.rank!=0 {return Err("unsupported native snapshot".into());}
+            // First reservation is abandoned using the native constructor
+            // cancellation path. Then a new local identity is held.
+            let discarded_id=stage(&mut runtime,pair.destination,wanted)?;
+            discard(&mut runtime,pair.destination,discarded_id,wanted)?;
+            let id=stage(&mut runtime,pair.destination,wanted)?;
+            if id==discarded_id {return Err("reused discarded native identity".into());}
+            advance(&mut runtime)?;
+            held(&runtime,pair.destination,id,wanted)?;
+            let staged_tick=runtime.simulation.session().tick();
             ready_tx.send(()).map_err(|_|"source probe ended before ready")?;
             let retired=retired_rx.recv_timeout(WAIT).map_err(|e|format!("source retirement: {e}"))?;
-            if retired.health!=strength {return Err("native probe type strength differs between worlds".into());}
-            let id=spawn(&mut runtime,pair.destination,strength)?;
+            if retired.snapshot!=wanted || retired.id!=wanted.source_id {
+                return Err("native retirement receipt does not match staged snapshot".into());
+            }
+            reveal(&mut runtime,pair.destination,id,wanted)?;
             // Verify registration survives an ordinary destination frame.
             advance(&mut runtime)?;
             let sim=&runtime.simulation;
@@ -254,7 +386,12 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid)->Result<Report,String> {
                 || sim.session().current_house()!=Some(actor.owner()) || sim.resolve(actor.type_ref())!=PROBE_TYPE {
                 return Err("destination probe ceased to be active after native frame".into());
             }
-            Ok(Arrived{id,tick:sim.session().tick(),health:core.health().current()})
+            let after=snapshot(&runtime,id)?;
+            if after.facing!=wanted.facing || after.rank!=wanted.rank || after.health!=wanted.health {
+                return Err("destination snapshot changed after first active frame".into());
+            }
+            Ok(Arrived{id,tick:sim.session().tick(),health:core.health().current(),
+                discarded_id,staged_tick,facing:after.facing,rank:after.rank})
         },boot))
     });
     let (b,b_boot)=match result {Ok(pair)=>pair,Err(e)=>{cancel(vec![a]);return Err(e);}};
@@ -274,7 +411,9 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid)->Result<Report,String> {
     Ok(Report{pair:selected,source_candidates:a_boot.candidates.len(),destination_candidates:b_boot.candidates.len(),
         source_owner:a_boot.owner,destination_owner:b_boot.owner,source_id:retired.id,destination_id:arrived.id,
         source_tick:retired.tick,destination_tick:arrived.tick,health:retired.health,
-        destination_health_after_frame:arrived.health})
+        destination_health_after_frame:arrived.health,
+        source_frozen_tick:retired.frozen_tick,destination_staged_tick:arrived.staged_tick,
+        destination_discarded_id:arrived.discarded_id,facing:arrived.facing,rank:arrived.rank})
 }
 
 #[cfg(test)]
