@@ -579,7 +579,7 @@ impl Simulation {
     /// Restore transferable fields on a newly constructed, isolated native
     /// vehicle before Unlimbo. Never modify an active object's damage state.
     pub fn federation_restore_limbo_vehicle(&mut self,id:u64,health:i32,
-        veterancy:crate::sim::combat::veterancy::Veterancy)->bool {
+        veterancy:crate::sim::combat::veterancy::Veterancy,object_group:i32,control_group:i32)->bool {
         if self.in_logic_vector(id)||self.object_is_pending_delete(id){return false;}
         let entities=&mut self.substrate.entities;
         if health<=0 || !entities.in_limbo(id) || entities.is_live_on_map(id)
@@ -592,6 +592,8 @@ impl Simulation {
         estimate.reset(health);
         let Some(entity)=entities.get_mut(id) else{return false;};
         entity.veterancy=veterancy;
+        entity.assign_object_group(object_group);
+        if control_group!=object_group{entity.assign_local_control_group(control_group);}
         true
     }
 }

@@ -52,7 +52,7 @@ pub struct Receipt { pub admission:Admission, pub admitted:bool }
 #[derive(Clone,Copy,Debug)]
 pub struct Audit {
     pub committed:u64,pub actors:usize,pub admitted:u64,pub refused:u64,
-    pub crossed:u64,pub travel_rejected:u64,
+    pub crossed:u64,pub travel_rejected:u64,pub travel_retried:u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Actor { pub route:Route, pub type_name:String }
@@ -77,6 +77,9 @@ pub(crate) struct Book {
     staged:Vec<Option<Staged>>, receipts:Vec<Receipt>, admitted:u64,refused:u64,
     attached:Option<Arc<()>>, ever_attached:bool, failed:bool,
     travel:Travel, planned_frame:u64,
+    profiles:BTreeMap<usize,HomeProfile>,
+    proxy_receipts:Vec<crate::identity::ProxyBinding>,
+    ai_journeys:BTreeMap<GlobalId,(Route,WorldCell)>,
     orders:Vec<Vec<(Admission,NativeIntent)>>, refusals:Vec<Vec<Receipt>>, approaches:Vec<Vec<Approach>>,
 }
 pub(crate) type Shared = Arc<Mutex<Book>>;
@@ -116,7 +119,7 @@ impl Client {
     pub fn committed(&self)->Result<u64> { let b=lock(&self.shared)?;self.verify(&b)?;Ok(b.committed) }
     pub fn audit(&self)->Result<Audit>{
         let b=lock(&self.shared)?;self.verify(&b)?;
-        Ok(Audit{committed:b.committed,actors:b.actors.len(),admitted:b.admitted,refused:b.refused,crossed:b.travel.crossed,travel_rejected:b.travel.rejected})
+        Ok(Audit{committed:b.committed,actors:b.actors.len(),admitted:b.admitted,refused:b.refused,crossed:b.travel.crossed,travel_rejected:b.travel.rejected,travel_retried:b.travel.retried})
     }
     pub fn take_receipts(&self)->Result<Vec<Receipt>> {
         let mut b=lock(&self.shared)?;self.verify(&b)?;Ok(std::mem::take(&mut b.receipts))
@@ -144,7 +147,7 @@ impl Book {
         let bindings=HouseBindings::new(grid,&players,proxies).map_err(|e|format!("{e:?}"))?;
         let mut book=Self{grid,players,directory:Directory::new(bindings,match_id,MAX_ACTORS).map_err(|e|format!("{e:?}"))?,
             actors:BTreeMap::new(),by_region:vec![BTreeSet::new();grid.count()],committed:0,limit,sequence:0,
-            pending:BTreeMap::new(),staged:(0..grid.count()).map(|_|None).collect(),receipts:Vec::new(),admitted:0,refused:0,attached:None,ever_attached:false,failed:false,travel,planned_frame:0,
+            pending:BTreeMap::new(),staged:(0..grid.count()).map(|_|None).collect(),receipts:Vec::new(),admitted:0,refused:0,attached:None,ever_attached:false,failed:false,travel,planned_frame:0,profiles:BTreeMap::new(),proxy_receipts:vec![],ai_journeys:BTreeMap::new(),
             orders:vec![vec![];grid.count()],refusals:vec![vec![];grid.count()],approaches:vec![vec![];grid.count()]};
         for (region,delta) in initial.into_iter().enumerate() {book.apply(region,delta)?;}
         Ok(Arc::new(Mutex::new(book)))
@@ -197,7 +200,7 @@ impl Book {
                 let r=own(*actor,*epoch)?;let (region,cell)=locate(*target)?;
                 if self.travel.active(r.id){return Err("actor already travelling; stop first".into());}
                 if region!=r.native.region{
-                    if self.actors.get(&r.id).is_none_or(|a|a.type_name!=crate::native_probe::PROBE_TYPE)
+                    if self.actors.get(&r.id).is_none_or(|a|crate::native_probe::transfer::Tank::parse(&a.type_name).is_none())
                         || !self.travel.can_route(r,*target,self.grid){return Err("unsupported cross-region route or actor type".into());}
                     (r.native.region,NativeIntent::Travel(r,*target))
                 }else{(region,NativeIntent::Move(r,cell))}
@@ -253,6 +256,27 @@ impl Book {
         }
         Ok((std::mem::take(&mut b.orders[region]),std::mem::take(&mut b.refusals[region])))
     }
+    /// Owner-local requests are not client commands. A future AI world
+    /// planner supplies them; commit orders by GlobalId, not thread arrival.
+    pub(crate) fn propose_ai_journey(shared:&Shared,region:usize,frame:u64,local_id:u64,target:WorldCell)->Result<bool>{
+        let mut b=lock(shared)?;
+        if b.failed||frame!=b.committed+1 {return Err("AI proposal frame mismatch".into());}
+        let Ok(Some(route))=b.directory.by_native(NativeKey{region,local_id}) else{return Ok(false);};
+        if b.players.get(route.player).is_none_or(|p|p.seat.kind!=SeatKind::Computer)
+            || b.ai_journeys.values().filter(|(r,_)|r.native.region==region).count()>=MAX_BATCH || b.ai_journeys.contains_key(&route.id)
+            || b.travel.active(route.id)
+            || b.actors.get(&route.id).is_none_or(|a|crate::native_probe::transfer::Tank::parse(&a.type_name).is_none())
+            || !b.travel.can_route(route,target,b.grid)
+            || b.grid.unproject(target).is_none_or(|(dest,_)|dest==region){return Ok(false);}
+        b.ai_journeys.insert(route.id,(route,target));Ok(true)
+    }
+    fn proxy_requests(shared:&Shared,region:usize)->Result<Vec<(usize,HomeProfile)>>{
+        let b=lock(shared)?;
+        b.travel.required_bindings().into_iter()
+            .filter(|&(dest,player)|dest==region&&!b.directory.has_house(dest,player))
+            .map(|(_,player)|Ok((player,b.profiles.get(&player).ok_or("missing player profile")?.clone())))
+            .collect()
+    }
     fn take_approaches(shared:&Shared,region:usize)->Result<Vec<Approach>>{
         Ok(std::mem::take(&mut lock(shared)?.approaches[region]))
     }
@@ -280,6 +304,21 @@ impl Book {
             }
             if b.attached.is_some(){b.receipts.extend(stage.receipts);}
         }
+        // Native foreign House creation is owner-local; coordinator accepts
+        // only the receipts at the global commit, before fencing a departure.
+        let mut proxies=std::mem::take(&mut b.proxy_receipts);
+        proxies.sort_by_key(|p|(p.region,p.player));
+        for proxy in proxies{
+            if let Err(e)=b.directory.add_proxy(proxy){b.failed=true;return Err(format!("{e:?}"));}
+        }
+        let proposals=std::mem::take(&mut b.ai_journeys);
+        if frame<b.limit{
+            for (_, (route,target)) in proposals{
+                if b.directory.route(route.player,route.id,route.epoch).is_ok(){
+                    b.travel.queue(route,target,frame.saturating_add(1));
+                }
+            }
+        }
         if frame<b.limit {
             let book=&mut *b;
             if let Err(e)=book.travel.ready(&mut book.directory,frame){book.failed=true;return Err(e);}
@@ -295,31 +334,39 @@ impl Lane {
     pub(crate) fn new(region:usize,houses:Vec<(InternedId,usize)>,shared:Shared)->Self{
         Self{region,houses,shared,receipts:vec![],approaches:vec![]}
     }
-    fn human(&self)->Option<InternedId>{self.houses.iter().find(|(_,p)|*p==0).map(|(id,_)|*id)}
+    fn house(&self,player:usize)->Option<InternedId>{self.houses.iter().find(|(_,p)|*p==player).map(|(id,_)|*id)}
     pub(crate) fn begin(&mut self,engine:&mut Engine,frame:u64,gate:&mut crate::frame_gate::Owner)->Result<()> {
-        let owner=self.human();
-        travel::perform(&self.shared,self.region,engine,owner,frame,gate)?;
+        travel::perform(&self.shared,self.region,engine,&self.houses,frame,gate)?;
+        let owner=self.house(0);
         let(orders,mut receipts)=Book::begin(&self.shared,self.region,frame)?;
+        for (player,profile) in Book::proxy_requests(&self.shared,self.region)?{
+            let proxy=NativeProxy::provision(engine.runtime_mut(),player,profile,true)?;
+            self.houses.push((proxy.id,player));
+            lock(&self.shared)?.proxy_receipts.push(crate::identity::ProxyBinding{region:self.region,player,native_house:proxy.name});
+        }
         for (admission,intent) in orders {
             let admitted=owner.is_some_and(|owner|submit_native(engine,owner,intent));
             receipts.push(Receipt{admission,admitted});
         }
         self.approaches=Book::take_approaches(&self.shared,self.region)?.into_iter().map(|a|{
-            let accepted=!a.issue||owner.is_some_and(|owner|submit_native(engine,owner,NativeIntent::Move(a.route,a.cell)));
+            let accepted=!a.issue||self.house(a.route.player).is_some_and(|owner|
+                (a.route.player==0||a.final_leg||crate::native_probe::transfer::eligible(engine.runtime(),owner,a.route.native.local_id))
+                && submit_native_order(engine,owner,NativeIntent::Move(a.route,a.cell),true));
             (a,accepted)
         }).collect();
         self.receipts=receipts;Ok(())
     }
     pub(crate) fn stage(&mut self,engine:&mut Engine,frame:u64)->Result<()> {
         travel::prove_retirement(&self.shared,self.region,engine)?;
-        let owner=self.human();
         let results:Vec<_>=std::mem::take(&mut self.approaches).into_iter().map(|(a,accepted)|{
+            let owner=self.house(a.route.player);
             let sim=&engine.runtime().simulation;
             let valid=owner.is_some_and(|owner|sim.entities().owner_of(a.route.native.local_id)==Some(owner)
                 && sim.entities().is_live_on_map(a.route.native.local_id));
             let status=if !accepted||!valid{Status::Rejected}
-                else if a.final_leg{Status::Finished}
-                else if owner.is_some_and(|owner|crate::native_probe::transfer::arrived(engine.runtime(),owner,a.route.native.local_id,a.cell)){Status::Arrived}
+                else if owner.is_some_and(|owner|crate::native_probe::transfer::arrived(engine.runtime(),owner,a.route.native.local_id,a.cell)){
+                    if a.final_leg{Status::Finished}else{Status::Arrived}
+                }
                 else{Status::Waiting};
             (a.id,status)
         }).collect();
@@ -346,9 +393,14 @@ pub(crate) fn capture(engine:&mut Engine,houses:&[(InternedId,usize)])->Result<D
     Ok(Delta{full,changes})
 }
 fn submit_native(engine:&mut Engine,owner:InternedId,intent:NativeIntent)->bool{
+    submit_native_order(engine,owner,intent,false)
+}
+fn submit_native_order(engine:&mut Engine,owner:InternedId,intent:NativeIntent,travel_order:bool)->bool{
     let sim=&engine.runtime().simulation;
     let home=sim.session().current_house()==Some(owner);
-    if !home && !sim.houses().get(&owner).is_some_and(|h|h.federation_foreign()){return false;}
+    if !home && !sim.houses().get(&owner).is_some_and(|h|h.federation_foreign()
+        || (travel_order&&!h.is_human()&&!h.multiplay_passive()&&!h.is_defeated())){return false;}
+    if travel_order&&!matches!(&intent,NativeIntent::Move(..)){return false;}
     let owns=|r:Route| sim.entities().owner_of(r.native.local_id)==Some(owner)
         && !sim.object_is_pending_delete(r.native.local_id);
     let valid_cell=|cell:LocalCell|sim.playfield_bounds().is_some_and(|b|
@@ -441,7 +493,7 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
     let(control,tickets)=crate::frame_gate::Controller::new(loads.len(),limit)?;
     let shared=Arc::new(std::sync::OnceLock::<Shared>::new());
     let mut tasks=Vec::new();let mut players=Vec::new();let mut initial=Vec::new();
-    let mut profile:Option<HomeProfile>=None;let mut proxies=Vec::new();let mut gate_boots=Vec::new();
+    let mut profile:Option<HomeProfile>=None;let mut profiles=BTreeMap::new();let mut proxies=Vec::new();let mut gate_boots=Vec::new();
     for (region,(load,ticket)) in loads.into_iter().zip(tickets).enumerate(){
         let assigned:Vec<_>=seats.iter().filter(|s|s.region==region).copied().collect();
         let common=shared.clone();
@@ -450,7 +502,7 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
             let (mut runtime,_)=crate::engine::load_region(&load,region!=0,true)?;
             validate_grid(&runtime,Some(grid),region)?;
             let (boot,ids)=crate::live::inspect_boot(&runtime,region,load.computers)?;
-            let mut bindings=Vec::new();let mut resolved=Vec::new();
+            let mut bindings=Vec::new();let mut resolved=Vec::new();let mut local_profiles=Vec::new();
             for seat in assigned{
                 let house=*ids.get(seat.local_slot).ok_or("missing house binding")?;
                 let state=runtime.simulation.houses().get(&house).ok_or("missing competitive house")?;
@@ -459,6 +511,7 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
                     return Err("competitive house role mismatch".into());
                 }
                 bindings.push((house,seat.global_id));
+                local_profiles.push((seat.global_id,HomeProfile::read_house(&runtime,house)?));
                 resolved.push(Player{seat,native_house:boot.houses[seat.local_slot].clone()});
             }
             let (profile,proxy)=if region==0{
@@ -484,11 +537,11 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
                 let start=std::time::Instant::now();
                 let(report,samples,cells)=host.run_playable_sampled(config,ticket,true,Some(lane))?;
                 Ok(RegionReport{region,elapsed:start.elapsed(),report,samples,cells})
-            },(resolved,initial,profile,proxy,gates)))
+            },(resolved,initial,profile,proxy,gates,local_profiles)))
         });
         match loaded{
-            Ok((task,(resolved,delta,source,proxy,gates)))=>{
-                tasks.push(task);players.extend(resolved);initial.push(delta);gate_boots.push(gates);
+            Ok((task,(resolved,delta,source,proxy,gates,local_profiles)))=>{
+                tasks.push(task);players.extend(resolved);initial.push(delta);gate_boots.push(gates);profiles.extend(local_profiles);
                 if source.is_some(){profile=source;}if let Some(proxy)=proxy{proxies.push(proxy);}
             }
             Err(error)=>{control.abort(error.clone());cancel(tasks);return Err(error);}
@@ -497,6 +550,7 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
     let book=match Book::new_with_travel(grid,players,match_id,limit,initial,&proxies,Travel::new(travel::build_gates(grid,gate_boots))){
         Ok(book)=>book,Err(error)=>{control.abort(error.clone());cancel(tasks);return Err(error);}
     };
+    lock(&book)?.profiles=profiles;
     let client=match Book::attach(&book){
         Ok(client)=>client,Err(error)=>{control.abort(error.clone());cancel(tasks);return Err(error);}
     };

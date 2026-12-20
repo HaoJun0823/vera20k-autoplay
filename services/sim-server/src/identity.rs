@@ -59,6 +59,16 @@ impl HouseBindings {
         }
         Ok(Self{grid,homes,houses})
     }
+    /// Register only a verified owner-local provisioning receipt.
+    pub(crate) fn add_proxy(&mut self,p:ProxyBinding)->Result<(),Error>{
+        if p.player>=self.homes.len() || self.grid.tile(p.region).is_none()
+            || p.native_house.trim().is_empty() || self.houses.contains_key(&(p.region,p.player))
+            || self.houses.iter().any(|(&(region,_),name)|region==p.region&&name.eq_ignore_ascii_case(&p.native_house)){
+            return Err(Error::InvalidBinding);
+        }
+        self.houses.insert((p.region,p.player),p.native_house);
+        Ok(())
+    }
     pub fn home(&self,player:usize)->Option<usize> {self.homes.get(player).copied()}
     pub fn house(&self,region:usize,player:usize)->Option<&str> {
         self.houses.get(&(region,player)).map(String::as_str)
@@ -118,6 +128,10 @@ impl Directory {
         let births=vec![0;bindings.grid.count()];
         Ok(Self{bindings,match_id,capacity,births,next_tx:0,actors:BTreeMap::new(),native:BTreeMap::new()})
     }
+    pub(crate) fn has_house(&self,region:usize,player:usize)->bool{
+        self.bindings.house(region,player).is_some()
+    }
+    pub(crate) fn add_proxy(&mut self,p:ProxyBinding)->Result<(),Error>{self.bindings.add_proxy(p)}
     pub fn register(&mut self,player:usize,native:NativeKey)->Result<Route,Error> {
         if self.bindings.house(native.region,player).is_none() {return Err(Error::MissingBinding);}
         self.register_inner(player,native)

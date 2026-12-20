@@ -317,6 +317,9 @@ The point remains regional whole-Simulation parallelism with explicit
 interfaces. Prefer original rule implementations and a strict single
 authority per object. Keep build/runtime overhead opt-in.
 
-Next safe implementation: 11J scheduler contract with synthetic tests,
-then wire into the experimental host with strict global commit and explicit
-stop behavior. Do not revisit full checkpoint rendering as the primary task.
+Current checkpoint: 11J–11L.1 source increments implemented; see
+[FEDERATION_11L1_TRAVEL_OWNERS.md](FEDERATION_11L1_TRAVEL_OWNERS.md).
+Next safe increment: 11M cross-border combat/target dependency on the same
+strict owner transaction path. The AI journey ingress is not yet called by
+a world planner; retain this as an explicit 11M/11N obligation. Do not
+revisit full checkpoint rendering as the primary task.

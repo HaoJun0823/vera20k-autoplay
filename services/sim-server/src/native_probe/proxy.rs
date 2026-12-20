@@ -18,6 +18,11 @@ impl HomeProfile {
     pub(crate) fn read(runtime: &SimRuntime) -> Result<Self, String> {
         let sim = &runtime.simulation;
         let owner = sim.session().current_house().ok_or("missing source home")?;
+        Self::read_house(runtime,owner)
+    }
+
+    pub(crate) fn read_house(runtime:&SimRuntime,owner:InternedId)->Result<Self,String>{
+        let sim=&runtime.simulation;
         let house = sim.houses().get(&owner).ok_or("missing source House")?;
         let country = house.country().ok_or("source home has no country")?;
         if house.multiplay_passive() || house.is_defeated() {

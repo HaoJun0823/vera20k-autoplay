@@ -9,12 +9,13 @@ use std::collections::VecDeque;
 const MAX_JOURNEYS:usize=128;
 const DEADLINE:u64=1024;
 const MAX_GATES:usize=16;
+const MAX_BLOCKED_RETRIES:usize=3;
 type Gates=BTreeMap<(usize,usize),Vec<GatePair>>;
 
+#[derive(Clone,Debug)]
+pub(super) struct Journey { route:Route,target:WorldCell,gate:Option<GatePair>,deadline:u64,issued:bool,blocked:Vec<GatePair> }
 #[derive(Clone,Copy,Debug)]
-pub(super) struct Journey { route:Route,target:WorldCell,gate:Option<GatePair>,deadline:u64,issued:bool }
-#[derive(Clone,Copy,Debug)]
-struct Handoff { tx:Transaction,pair:GatePair,frozen:Option<Option<Payload>>,admitted:Option<Option<u64>>,retired:bool }
+struct Handoff { tx:Transaction,player:usize,pair:GatePair,frozen:Option<Option<Payload>>,admitted:Option<Option<u64>>,retired:bool }
 #[derive(Clone,Copy,Debug)]
 pub(super) struct Approach { id:GlobalId,route:Route,cell:LocalCell,issue:bool,final_leg:bool }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -22,7 +23,7 @@ pub(super) enum Status { Waiting,Arrived,Rejected,Finished }
 #[derive(Default)]
 pub(super) struct Travel {
     gates:Gates, journeys:BTreeMap<GlobalId,Journey>, handoffs:BTreeMap<GlobalId,Handoff>,
-    statuses:BTreeMap<GlobalId,Status>, pub(super) crossed:u64,pub(super) rejected:u64,
+    statuses:BTreeMap<GlobalId,Status>, pub(super) crossed:u64,pub(super) rejected:u64, pub(super) retried:u64,
 }
 fn cell_key(c:Candidate)->(usize,u16,u16){(c.region,c.local.x,c.local.y)}
 
@@ -38,7 +39,10 @@ pub(super) fn build_gates(grid:Grid,boots:Vec<BTreeMap<usize,Vec<Candidate>>>)->
                 .map(|d|GatePair{source:*s,destination:*d})).collect();
             pairs.sort_by_key(|p|(p.source.depth+p.destination.depth,
                 p.source.tangent.abs_diff(grid.pitch()/2),p.source.tangent));
-            // Spread reservations over different physical cells, not one midpoint.
+            // Reserve at most one best crossing per tangent band. Prefer shallow
+            // gates inside each band, not 16 adjacent cells at the midpoint.
+            let mut bands=BTreeSet::new();
+            pairs.retain(|p|bands.insert((u64::from(p.source.tangent)*MAX_GATES as u64/u64::from(grid.pitch())) as usize));
             pairs.truncate(MAX_GATES);
             if !pairs.is_empty(){gates.insert((a,b),pairs);}
         }
@@ -67,7 +71,7 @@ impl Travel{
     }
     pub(super) fn queue(&mut self,route:Route,target:WorldCell,frame:u64)->bool{
         if self.journeys.len()>=MAX_JOURNEYS||self.active(route.id){return false;}
-        self.journeys.insert(route.id,Journey{route,target,gate:None,deadline:frame.saturating_add(DEADLINE),issued:false});true
+        self.journeys.insert(route.id,Journey{route,target,gate:None,deadline:frame.saturating_add(DEADLINE),issued:false,blocked:vec![]});true
     }
     pub(super) fn cancel(&mut self,id:GlobalId)->bool{
         if self.handoffs.contains_key(&id){return false;}
@@ -85,12 +89,12 @@ impl Travel{
             if frame>j.deadline{expired.push(id);continue;}
             let Some((dest,cell))=grid.unproject(j.target) else{expired.push(id);continue;};
             if dest==j.route.native.region{
-                result.push(Approach{id,route:j.route,cell,issue:true,final_leg:true});continue;
+                result.push(Approach{id,route:j.route,cell,issue:!j.issued,final_leg:true});j.issued=true;continue;
             }
             if j.gate.is_none(){
                 let Some(hop)=next_hop(&self.gates,j.route.native.region,dest) else{expired.push(id);continue;};
                 if let Some(g)=self.gates.get(&(j.route.native.region,hop)).and_then(|v|v.iter().find(|g|
-                    !reserved.contains(&cell_key(g.source))&&!reserved.contains(&cell_key(g.destination)))).copied(){
+                    !j.blocked.contains(g)&&!reserved.contains(&cell_key(g.source))&&!reserved.contains(&cell_key(g.destination)))).copied(){
                     reserved.insert(cell_key(g.source));reserved.insert(cell_key(g.destination));j.gate=Some(g);
                 }
             }
@@ -101,6 +105,9 @@ impl Travel{
         for id in expired{self.journeys.remove(&id);self.rejected+=1;}
         result
     }
+    pub(super) fn required_bindings(&self)->BTreeSet<(usize,usize)>{
+        self.journeys.values().filter_map(|j|j.gate.map(|g|(g.destination.region,j.route.player))).collect()
+    }
     pub(super) fn record(&mut self,id:GlobalId,state:Status)->Result<()>{
         if self.statuses.insert(id,state).is_some(){return Err("duplicate approach receipt".into());}Ok(())
     }
@@ -108,7 +115,7 @@ impl Travel{
     /// actors. These immutable transactions are executed at next pre-step.
     pub(super) fn ready(&mut self,directory:&mut Directory,frame:u64)->Result<()>{
         for (id,state) in std::mem::take(&mut self.statuses){
-            let Some(j)=self.journeys.get(&id).copied() else{continue;};
+            let Some(j)=self.journeys.get(&id).cloned() else{continue;};
             match state{
                 Status::Rejected=>{self.journeys.remove(&id);self.rejected+=1;}
                 Status::Finished=>{self.journeys.remove(&id);}
@@ -119,7 +126,7 @@ impl Travel{
                         self.journeys.remove(&id);self.rejected+=1;continue;
                     }
                     let tx=directory.begin(j.route.player,id,j.route.epoch,pair.destination.region).map_err(|e|format!("{e:?}"))?;
-                    self.handoffs.insert(id,Handoff{tx,pair,frozen:None,admitted:None,retired:false});
+                    self.handoffs.insert(id,Handoff{tx,player:j.route.player,pair,frozen:None,admitted:None,retired:false});
                 }
             }
         }
@@ -131,12 +138,13 @@ impl Travel{
 
 /// Return an immutable plan for all owners before any phases run. Receipts
 /// are exchanged through Book, never by sharing Simulation references.
-pub(super) fn perform(shared:&Shared,region:usize,engine:&mut Engine,owner:Option<InternedId>,
+pub(super) fn perform(shared:&Shared,region:usize,engine:&mut Engine,houses:&[(InternedId,usize)],
     frame:u64,gate:&mut Owner)->Result<()>{
+    let owner_for=|player|houses.iter().find(|(_,p)|*p==player).map(|(id,_)|*id);
     let plans:Vec<_>=lock(shared)?.travel.handoffs.values().copied().collect();
     if plans.is_empty(){return Ok(());}
     for h in plans.iter().filter(|h|h.tx.from.region==region){
-        let owner=owner.ok_or("missing source player binding")?;
+        let owner=owner_for(h.player).ok_or("missing source player binding")?;
         let out=transfer::freeze(engine.runtime_mut(),owner,h.tx.from.local_id,h.pair.source)?;
         let mut b=lock(shared)?;let live=b.travel.handoffs.get_mut(&h.tx.id).ok_or("missing freeze plan")?;
         if live.frozen.replace(out).is_some(){return Err("duplicate freeze".into());}
@@ -145,7 +153,7 @@ pub(super) fn perform(shared:&Shared,region:usize,engine:&mut Engine,owner:Optio
     for h in plans.iter().filter(|h|h.tx.destination==region){
         let frozen=lock(shared)?.travel.handoffs.get(&h.tx.id).ok_or("missing destination plan")?.frozen.ok_or("missing freeze receipt")?;
         let admitted=match frozen{
-            Some(payload)=>transfer::admit(engine.runtime_mut(),owner.ok_or("missing destination proxy")?,h.pair.destination,payload)?,
+            Some(payload)=>transfer::admit(engine.runtime_mut(),owner_for(h.player).ok_or("missing destination proxy")?,h.pair.destination,payload)?,
             None=>None
         };
         let mut b=lock(shared)?;let live=b.travel.handoffs.get_mut(&h.tx.id).ok_or("missing admit plan")?;
@@ -154,7 +162,7 @@ pub(super) fn perform(shared:&Shared,region:usize,engine:&mut Engine,owner:Optio
     gate.phase(frame,2)?;
     for h in plans.iter().filter(|h|h.tx.from.region==region){
         let live=*lock(shared)?.travel.handoffs.get(&h.tx.id).ok_or("missing retirement plan")?;
-        let owner=owner.ok_or("missing source proxy")?;
+        let owner=owner_for(h.player).ok_or("missing source proxy")?;
         let admitted=live.admitted.ok_or("missing admission receipt")?;
         if let Some(payload)=live.frozen.ok_or("missing source receipt")?{
             if admitted.is_some(){transfer::retire(engine.runtime_mut(),owner,h.tx.from.local_id,h.pair.source,payload)?;}
@@ -204,13 +212,23 @@ impl Book{
                     self.by_region[dest.region].insert(dest.local_id);
                     self.actors.get_mut(&id).ok_or("missing transferred actor")?.route=route;
                     let j=self.travel.journeys.get_mut(&id).ok_or("missing journey")?;
-                    j.route=route;j.gate=None;j.issued=false;j.deadline=frame.saturating_add(DEADLINE);
+                    j.route=route;j.gate=None;j.issued=false;j.blocked.clear();j.deadline=frame.saturating_add(DEADLINE);
                     self.travel.crossed+=1;
                 }
                 None=>{
                     let route=self.directory.rejected_and_restored(h.tx,None,h.tx.from).map_err(|e|format!("{e:?}"))?;
                     self.actors.get_mut(&id).ok_or("missing rolled-back actor")?.route=route;
-                    self.travel.journeys.remove(&id);self.travel.rejected+=1;
+                    let j=self.travel.journeys.get_mut(&id).ok_or("missing restored journey")?;
+                    j.blocked.push(h.pair);
+                    let alternative=h.frozen.is_some_and(|p|p.is_some())
+                        && j.blocked.len()<=MAX_BLOCKED_RETRIES
+                        && self.travel.gates.get(&(h.pair.source.region,h.pair.destination.region))
+                            .is_some_and(|gates|gates.iter().any(|g|!j.blocked.contains(g)));
+                    if alternative {
+                        j.route=route;j.gate=None;j.issued=false;
+                        // Keep original deadline: bounded retries cannot extend a blocked hop forever.
+                        self.travel.retried+=1;
+                    } else {self.travel.journeys.remove(&id);self.travel.rejected+=1;}
                 }
             }
         }
@@ -259,7 +277,7 @@ mod tests{
             book.travel.ready(&mut book.directory,1).unwrap();
         }
         for route in &original{assert!(b.directory.route(0,route.id,0).is_err());}
-        let payload=Payload{health:100,facing:0,veterancy:Default::default()};
+        let payload=Payload{tank:transfer::Tank::Medium,strength:100,health:100,facing:0,veterancy:Default::default(),object_group:-1,control_group:-1};
         for (i,h) in b.travel.handoffs.values_mut().enumerate(){
             h.frozen=Some(Some(payload));h.admitted=Some(Some(50+i as u64));h.retired=true;
         }
@@ -293,13 +311,82 @@ mod tests{
         b.travel.record(original.id,Status::Arrived).unwrap();
         {let book=&mut *b;book.travel.ready(&mut book.directory,1).unwrap();}
         let h=b.travel.handoffs.get_mut(&original.id).unwrap();
-        h.frozen=Some(Some(Payload{health:100,facing:0,veterancy:Default::default()}));
+        h.frozen=Some(Some(Payload{tank:transfer::Tank::Medium,strength:100,health:100,facing:0,veterancy:Default::default(),object_group:-1,control_group:-1}));
         h.admitted=Some(None);h.retired=true;
         b.finalize_handoffs(2).unwrap();
         let restored=b.directory.route(0,original.id,1).unwrap();
         assert_eq!(restored.native,original.native);
         assert_eq!(b.actors.len(),1);assert_eq!(b.travel.rejected,1);
         assert!(!b.travel.active(original.id));
+    }
+
+    #[test]
+    fn ai_owner_requests_binding_then_retries_other_gate_and_waits_for_final_arrival(){
+        let grid=Grid::new(2,1,32).unwrap();
+        let players=roster(&[1,1]).into_iter().map(|seat|Player{
+            seat,native_house:format!("House{}",seat.local_slot)}).collect::<Vec<_>>();
+        let c=|region,x|Candidate{region,tangent:u32::from(x),depth:0,
+            world:grid.project(region,LocalCell{x,y:32}).unwrap(),local:LocalCell{x,y:32}};
+        let g1=GatePair{source:c(0,32),destination:c(1,32)};
+        let g2=GatePair{source:c(0,33),destination:c(1,33)};
+        let mut gates=Gates::new();gates.insert((0,1),vec![g1,g2]);
+        let initial=vec![Delta{full:true,changes:vec![
+            Change{local_id:10,value:Some((Some(1),"HTNK".into()))},
+            Change{local_id:11,value:Some((Some(0),"MTNK".into()))}]},
+            Delta{full:true,changes:vec![]}];
+        let shared=Book::new_with_travel(grid,players,99,20,initial,&[],Travel::new(gates)).unwrap();
+        let target=c(1,34).world;
+        let route=lock(&shared).unwrap().directory.by_native(NativeKey{region:0,local_id:10}).unwrap().unwrap();
+        assert!(!Book::propose_ai_journey(&shared,0,1,11,target).unwrap());
+        assert!(!Book::propose_ai_journey(&shared,1,1,10,target).unwrap());
+        assert!(Book::propose_ai_journey(&shared,0,1,10,target).unwrap());
+        assert!(!Book::propose_ai_journey(&shared,0,1,10,target).unwrap());
+        for region in 0..2{Book::stage(&shared,region,1,Delta{full:false,changes:vec![]},vec![]).unwrap();}
+        Book::commit(&shared,1).unwrap();
+        let mut b=lock(&shared).unwrap();
+        assert!(b.travel.active(route.id));
+        assert_eq!(b.travel.approaches(grid,2)[0].cell,g1.source.local);
+        assert_eq!(b.travel.required_bindings(),BTreeSet::from([(1,1)]));
+        assert!(!b.directory.has_house(1,1));
+        b.directory.add_proxy(crate::identity::ProxyBinding{region:1,player:1,native_house:"VERA_FED_PROXY_1".into()}).unwrap();
+        assert!(b.directory.has_house(1,1));assert!(!b.directory.has_house(1,0));
+        b.travel.record(route.id,Status::Arrived).unwrap();
+        {let book=&mut *b;book.travel.ready(&mut book.directory,2).unwrap();}
+        let p=Payload{tank:transfer::Tank::Heavy,strength:400,health:230,facing:0,veterancy:Default::default(),object_group:-1,control_group:-1};
+        let h=b.travel.handoffs.get_mut(&route.id).unwrap();
+        assert_eq!(h.player,1);h.frozen=Some(Some(p));h.admitted=Some(None);h.retired=true;
+        b.finalize_handoffs(3).unwrap();
+        assert_eq!(b.travel.retried,1);assert_eq!(b.travel.rejected,0);
+        let retry=b.travel.approaches(grid,4)[0];
+        assert_eq!(retry.cell,g2.source.local);assert_eq!(retry.route.epoch,1);
+        b.travel.record(route.id,Status::Arrived).unwrap();
+        {let book=&mut *b;book.travel.ready(&mut book.directory,4).unwrap();}
+        let h=b.travel.handoffs.get_mut(&route.id).unwrap();
+        h.frozen=Some(Some(p));h.admitted=Some(Some(50));h.retired=true;
+        b.finalize_handoffs(5).unwrap();
+        let final_leg=b.travel.approaches(grid,6)[0];
+        assert!(final_leg.final_leg&&final_leg.issue);
+        assert_eq!(final_leg.route.player,1);assert_eq!(final_leg.route.epoch,2);
+        b.travel.record(route.id,Status::Waiting).unwrap();
+        {let book=&mut *b;book.travel.ready(&mut book.directory,6).unwrap();}
+        assert!(b.travel.active(route.id));
+        assert!(!b.travel.approaches(grid,7)[0].issue);
+        b.travel.record(route.id,Status::Finished).unwrap();
+        {let book=&mut *b;book.travel.ready(&mut book.directory,7).unwrap();}
+        assert!(!b.travel.active(route.id));
+    }
+
+    #[test]
+    fn gate_selection_spreads_across_tangent_bands(){
+        let grid=Grid::new(2,1,32).unwrap();
+        let candidates=|region|(0..grid.pitch()).map(|tangent|Candidate{
+            region,tangent,depth:0,world:WorldCell{u:0,v:tangent},local:LocalCell{x:32,y:32}
+        }).collect();
+        let gates=build_gates(grid,vec![BTreeMap::from([(1,candidates(0))]),BTreeMap::from([(0,candidates(1))])]);
+        let pairs=&gates[&(0,1)];
+        assert_eq!(pairs.len(),MAX_GATES);
+        assert!(pairs.iter().any(|g|g.source.tangent<4));
+        assert!(pairs.iter().any(|g|g.source.tangent>=60));
     }
 
 }

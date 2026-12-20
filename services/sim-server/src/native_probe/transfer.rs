@@ -1,15 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
 // Strict pre-step native handoff adapter. Deliberately limited to the stock
-// medium tank profile; no serialization of region-local pointers or IDs.
-use super::{Candidate, accepts, PROBE_TYPE};
+// ground tank profiles; no serialization of region-local pointers or IDs.
+use super::{Candidate, accepts};
+use vera20k_core::rules::object_type::ObjectCategory;
 use vera20k_core::sim::{runtime::SimRuntime,intern::InternedId};
 use vera20k_core::sim::world::{FrameEffects,UninitContext,ConcealOutcome,PlacementEvidence};
 use vera20k_core::sim::combat::veterancy::Veterancy;
 use crate::topology::LocalCell;
 
+/// Explicit stock profiles; other native graphs require their own adapter.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Tank { Medium,Heavy,Light,Destroyer,Apocalypse }
+impl Tank {
+    pub(crate) fn parse(name:&str)->Option<Self>{
+        Some(match name {"MTNK"=>Self::Medium,"HTNK"=>Self::Heavy,"LTNK"=>Self::Light,
+            "TNKD"=>Self::Destroyer,"APOC"=>Self::Apocalypse,_=>return None})
+    }
+    fn name(self)->&'static str{match self{
+        Self::Medium=>"MTNK",Self::Heavy=>"HTNK",Self::Light=>"LTNK",
+        Self::Destroyer=>"TNKD",Self::Apocalypse=>"APOC"}}
+}
 #[derive(Clone,Copy,Debug)]
-pub(crate) struct Payload { pub health:i32,pub facing:u8,pub veterancy:Veterancy }
+pub(crate) struct Payload { pub tank:Tank,pub health:i32,pub strength:i32,pub facing:u8,
+    pub veterancy:Veterancy,pub object_group:i32,pub control_group:i32 }
 
 pub(crate) fn arrived(runtime:&SimRuntime,owner:InternedId,id:u64,cell:LocalCell)->bool {
     let sim=&runtime.simulation;
@@ -22,30 +36,33 @@ pub(crate) fn arrived(runtime:&SimRuntime,owner:InternedId,id:u64,cell:LocalCell
 fn payload(runtime:&SimRuntime,owner:InternedId,id:u64)->Option<Payload>{
     let sim=&runtime.simulation;
     let (actor,core)=sim.entities().get_with_core(id)?;
-    if actor.owner()!=owner || sim.resolve(actor.type_ref())!=PROBE_TYPE
+    let tank=Tank::parse(sim.resolve(actor.type_ref()))?;
+    let object=runtime.resources.rules.object(tank.name())?;
+    if actor.owner()!=owner || object.category!=ObjectCategory::Vehicle
         || core.health().current()<=0 || sim.object_is_pending_delete(id) {return None;}
-    Some(Payload{health:core.health().current(),facing:sim.entities().body_facing_byte(id,sim.session().binary_frame())?,
-        veterancy:actor.veterancy})
+    Some(Payload{tank,strength:object.strength,health:core.health().current(),facing:sim.entities().body_facing_byte(id,sim.session().binary_frame())?,
+        veterancy:actor.veterancy,object_group:actor.object_group(),control_group:actor.control_group()})
 }
 fn same(runtime:&SimRuntime,owner:InternedId,id:u64,p:Payload)->bool{
-    payload(runtime,owner,id).is_some_and(|a|a.health==p.health && a.facing==p.facing && a.veterancy==p.veterancy)
+    payload(runtime,owner,id).is_some_and(|a|a.tank==p.tank && a.strength==p.strength && a.health==p.health && a.facing==p.facing && a.veterancy==p.veterancy
+        && a.object_group==p.object_group && a.control_group==p.control_group)
 }
 fn isolated(runtime:&SimRuntime,id:u64,gate:Candidate)->bool {
     let s=&runtime.simulation;
     s.entities().in_limbo(id) && !s.entities().is_live_on_map(id) && !s.in_logic_vector(id)
         && !s.occupancy().contains_entity(gate.local.x,gate.local.y,id) && !s.object_is_pending_delete(id)
 }
-/// Refusal is safe only before mutation. Unexpected native side effects are
-/// fatal to the coordinated session rather than guessed rollback.
-pub(crate) fn freeze(runtime:&mut SimRuntime,owner:InternedId,id:u64,gate:Candidate)->Result<Option<Payload>,String>{
-    if !arrived(runtime,owner,id,gate.local){return Ok(None);}
-    let Some(p)=payload(runtime,owner,id) else{return Ok(None);};
+fn eligible_payload(runtime:&SimRuntime,owner:InternedId,id:u64)->Option<Payload>{
+    let p=payload(runtime,owner,id)?;
     let sim=&runtime.simulation;
-    let (actor,core)=sim.entities().get_with_core(id).ok_or("missing source")?;
-    let object=runtime.resources.rules.object(PROBE_TYPE).ok_or("missing native type")?;
+    let (actor,core)=sim.entities().get_with_core(id)?;
+    let object=runtime.resources.rules.object(p.tank.name())?;
     // Explicit limited profile. Do not recreate a transport, active reload,
     // combat target, cloak, EMP, attached effect or arbitrary native graph.
     if p.health>object.strength || actor.ammo().is_some()
+        || sim.team_script_vm().team_for_member(id).is_some() || sim.trigger_runtime().object_tag(id).is_some()
+        || actor.seldom.mind_control.is_stored() || actor.capture_manager().is_some()
+        || actor.unit_follower().is_some() || actor.is_unit_follower()
         || actor.passenger_role().is_transport() || actor.passenger_role().transporter().is_some()
         || actor.cloak().is_some() || actor.disguise_state().is_some() || actor.shield().is_some()
         || actor.ares_chronoshifting() || sim.entities().is_under_emp(id)
@@ -54,7 +71,17 @@ pub(crate) fn freeze(runtime:&mut SimRuntime,owner:InternedId,id:u64,gate:Candid
         || core.status().is_warped_out() || core.status().on_bridge()
         || !actor.seldom.ares.attach_effects_idle(object) || actor.phobos_attach_effects_is_stored() || actor.is_tethered() || actor.held_anims().next().is_some()
         || core.attack_target().target().is_some() || core.rearm_timer().remaining(sim.session().binary_frame() as i32)>0
-    {return Ok(None);}
+    {return None;}
+    Some(p)
+}
+pub(crate) fn eligible(runtime:&SimRuntime,owner:InternedId,id:u64)->bool{
+    eligible_payload(runtime,owner,id).is_some()
+}
+/// Refusal is safe only before mutation. Unexpected native side effects are
+/// fatal to the coordinated session rather than guessed rollback.
+pub(crate) fn freeze(runtime:&mut SimRuntime,owner:InternedId,id:u64,gate:Candidate)->Result<Option<Payload>,String>{
+    if !arrived(runtime,owner,id,gate.local){return Ok(None);}
+    let Some(p)=eligible_payload(runtime,owner,id) else{return Ok(None);};
     let result=runtime.simulation.techno_limbo_with_context(id,UninitContext::new(&runtime.resources.rules));
     if result!=ConcealOutcome::Concealed || !isolated(runtime,id,gate) || !same(runtime,owner,id,p){
         return Err("native source freeze invariant failed".into());
@@ -76,12 +103,12 @@ fn reveal(runtime:&mut SimRuntime,owner:InternedId,id:u64,gate:Candidate,p:Paylo
 }
 pub(crate) fn admit(runtime:&mut SimRuntime,owner:InternedId,gate:Candidate,p:Payload)->Result<Option<u64>,String>{
     if !accepts(runtime,gate.local){return Ok(None);}
-    if runtime.resources.rules.object(PROBE_TYPE).is_none_or(|ty|p.health>ty.strength || ty.strength<=0){
+    if runtime.resources.rules.object(p.tank.name()).is_none_or(|ty|ty.category!=ObjectCategory::Vehicle || p.strength!=ty.strength || p.health>ty.strength || ty.strength<=0){
         return Err("destination vehicle rules incompatible".into());
     }
-    let id=runtime.simulation.construct_object_limbo_at_height(PROBE_TYPE,owner,gate.local.x,gate.local.y,p.facing,0,
+    let id=runtime.simulation.construct_object_limbo_at_height(p.tank.name(),owner,gate.local.x,gate.local.y,p.facing,0,
         &runtime.resources.rules,&mut FrameEffects::default()).ok_or("native stage failed")?;
-    if !isolated(runtime,id,gate)||!runtime.simulation.federation_restore_limbo_vehicle(id,p.health,p.veterancy){
+    if !isolated(runtime,id,gate)||!runtime.simulation.federation_restore_limbo_vehicle(id,p.health,p.veterancy,p.object_group,p.control_group){
         return Err("native destination restore failed".into());
     }
     reveal(runtime,owner,id,gate,p)?;
@@ -97,4 +124,18 @@ pub(crate) fn retire(runtime:&mut SimRuntime,owner:InternedId,id:u64,gate:Candid
         return Err("source retirement failed".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn stock_profile_mapping_is_exact_and_excludes_special_units(){
+        for name in ["MTNK","HTNK","LTNK","TNKD","APOC"]{
+            assert_eq!(Tank::parse(name).unwrap().name(),name);
+        }
+        for name in ["E1","FV","HTK","HARV","MCV","SREF","MGTK","DISK","TEST"]{
+            assert!(Tank::parse(name).is_none());
+        }
+    }
 }
