@@ -2247,7 +2247,7 @@ impl Simulation {
                 let phase4_appended_mark = self.substrate.logic.append_watermark();
                 let phase4_removals_before = self.substrate.logic.removals();
                 if !bullet_ids.is_empty() {
-                    let post_flight_bullets = {
+                    let (post_flight_bullets, regional_events) = {
                         let _area = crate::sim::frame_profile::area(
                             crate::sim::frame_profile::phase::BULLETS,
                         );
@@ -2282,7 +2282,7 @@ impl Simulation {
                             remaining
                         } else {
                             let plans = compute_bullet_batch(&view, &self.projectiles, bullet_ids);
-                            apply_pure_bullet_batch(&mut self.projectiles, bullet_ids, plans)
+                            (apply_pure_bullet_batch(&mut self.projectiles, bullet_ids, plans), false)
                         }
                     };
                     // Invalidate only for changes made since the workers
@@ -2295,6 +2295,7 @@ impl Simulation {
                         .as_ref()
                         .map(|grid| grid.blocker_plane_epoch());
                     for step in post_flight_bullets {
+                        use crate::sim::projectile::RegionEventOutcome;
                         let stable_id = step.id();
                         if self.substrate.logic.removals() != phase4_removals_before
                             && !self
@@ -2303,6 +2304,9 @@ impl Simulation {
                                 .first_append_number(stable_id)
                                 .is_some_and(|num| num < phase4_appended_mark)
                         {
+                            if regional_events {
+                                self.projectiles.note_region_event_outcome(RegionEventOutcome::Removed);
+                            }
                             continue;
                         }
                         let geometry_changed = flight.bridge_state_changed
@@ -2314,6 +2318,9 @@ impl Simulation {
                                 .as_ref()
                                 .map(|grid| grid.blocker_plane_epoch())
                                 != phase4_wall_epoch_before;
+                        let was_prepared = regional_events && matches!(
+                            &step, crate::sim::combat::parallel_bullets::BulletPostFlight::Prepared(..)
+                        );
                         let prepared = match step {
                             crate::sim::combat::parallel_bullets::BulletPostFlight::Prepared(
                                 id,
@@ -2328,6 +2335,16 @@ impl Simulation {
                             }
                             _ => None,
                         };
+                        if regional_events {
+                            let result = if prepared.is_some() {
+                                RegionEventOutcome::ReusePrepared
+                            } else if was_prepared {
+                                RegionEventOutcome::ReplanPrepared
+                            } else {
+                                RegionEventOutcome::Deferred
+                            };
+                            self.projectiles.note_region_event_outcome(result);
+                        }
                         if let Err(error) = visit_full_turn(
                             self,
                             stable_id,

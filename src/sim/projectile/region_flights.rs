@@ -14,7 +14,7 @@ use crate::sim::intern::InternedId;
 
 const REGION_LEPTONS: i32 = 64 * 256;
 
-fn region(position: ProjectileCoord) -> (i32, i32) {
+pub fn projectile_region(position: ProjectileCoord) -> (i32, i32) {
     // Signed floor division keeps negative/outside-map positions distinct.
     (position.x.div_euclid(REGION_LEPTONS), position.y.div_euclid(REGION_LEPTONS))
 }
@@ -27,11 +27,42 @@ pub struct RegionFlightStats {
     pub pure_commits: u64,
     pub crossings: u64,
     pub duplicate_fallbacks: u64,
+    pub events: RegionEventStats,
+}
+
+/// Route counts refer to predicted impact centers, never to proven
+/// damage ownership. All dispatches still use the ordered authority.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RegionEventStats {
+    pub batches: u64,
+    pub messages: u64,
+    pub same_center: u64,
+    pub cross_center: u64,
+    pub multi_center: u64,
+    pub expires: u64,
+    pub deferred: u64,
+    pub mailboxes: u64,
+    pub peak_depth: usize,
+    pub dense_batches: u64,
+    pub heap_batches: u64,
+    pub removed: u64,
+    pub reuse_attempts: u64,
+    pub replan_attempts: u64,
+    pub deferred_attempts: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RegionEventOutcome {
+    Removed,
+    ReusePrepared,
+    ReplanPrepared,
+    Deferred,
 }
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct RegionFlightControl {
     enabled: bool,
+    events_enabled: bool,
     stats: RegionFlightStats,
 }
 
@@ -55,7 +86,7 @@ impl RegionFlightSlot<'_> {
         assert!(!self.committed, "one pure flight per region lease");
         assert_eq!(updated.id(), self.id, "a lease cannot replace another identity");
         self.renamed = self.projectile.expiry_names() != updated.expiry_names();
-        self.crossed = region(self.projectile.position()) != region(updated.position());
+        self.crossed = projectile_region(self.projectile.position()) != projectile_region(updated.position());
         *self.projectile = updated;
         self.committed = true;
     }
@@ -76,7 +107,41 @@ impl<'a> RegionFlightBatch<'a> {
 impl ProjectileStore {
     pub fn enable_region_flights(&mut self, enabled: bool) {
         self.region_flights.enabled = enabled;
+        if !enabled { self.region_flights.events_enabled = false; }
         self.region_flights.stats = RegionFlightStats::default();
+    }
+
+    pub fn enable_region_events(&mut self, enabled: bool) {
+        assert!(!enabled || self.region_flights_enabled(), "region events require regional flights");
+        self.region_flights.events_enabled = enabled;
+    }
+    pub fn region_events_enabled(&self) -> bool {
+        self.region_flights.enabled && self.region_flights.events_enabled
+    }
+    pub fn note_region_event_mailboxes(&mut self, batch: RegionEventStats) {
+        debug_assert!(self.region_events_enabled());
+        let total = &mut self.region_flights.stats.events;
+        total.batches += batch.batches;
+        total.messages += batch.messages;
+        total.same_center += batch.same_center;
+        total.cross_center += batch.cross_center;
+        total.multi_center += batch.multi_center;
+        total.expires += batch.expires;
+        total.deferred += batch.deferred;
+        total.mailboxes += batch.mailboxes;
+        total.peak_depth = total.peak_depth.max(batch.peak_depth);
+        total.dense_batches += batch.dense_batches;
+        total.heap_batches += batch.heap_batches;
+    }
+    pub fn note_region_event_outcome(&mut self, outcome: RegionEventOutcome) {
+        debug_assert!(self.region_events_enabled());
+        let stats = &mut self.region_flights.stats.events;
+        match outcome {
+            RegionEventOutcome::Removed => stats.removed += 1,
+            RegionEventOutcome::ReusePrepared => stats.reuse_attempts += 1,
+            RegionEventOutcome::ReplanPrepared => stats.replan_attempts += 1,
+            RegionEventOutcome::Deferred => stats.deferred_attempts += 1,
+        }
     }
 
     pub fn region_flights_enabled(&self) -> bool {
@@ -116,7 +181,7 @@ impl ProjectileStore {
         let mut groups = BTreeMap::<_, Vec<RegionFlightSlot<'_>>>::new();
         for (&id, projectile) in self.projectiles.iter_mut() {
             if let Some(order) = requested.remove(&id) {
-                groups.entry(region(projectile.position())).or_default().push(
+                groups.entry(projectile_region(projectile.position())).or_default().push(
                     RegionFlightSlot {
                         order, id, projectile, committed: false, renamed: false, crossed: false,
                     },

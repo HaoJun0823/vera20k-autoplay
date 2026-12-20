@@ -39,6 +39,7 @@ pub struct LoadConfig {
     /// Match the headless benchmark's passive local seat when requested.
     pub passive_local: bool,
     pub region_flights: bool,
+    pub region_events: bool,
     pub region_actors: bool,
     pub region_buildings: bool,
     pub region_planning: bool,
@@ -125,7 +126,8 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
     sim.present_effect_anims();
     sim.separate_turn_streams(true);
     sim.sleep_idle_objects(true);
-    sim.enable_region_flights(config.region_flights);
+    sim.enable_region_flights(config.region_flights || config.region_events);
+    sim.enable_region_events(config.region_events);
     sim.enable_region_actors(config.region_actors || config.region_buildings || config.region_planning || config.region_post || config.region_fused);
     sim.enable_region_buildings(config.region_buildings);
     sim.enable_region_planning(config.region_planning);

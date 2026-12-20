@@ -474,6 +474,10 @@ impl Simulation {
         self.substrate.raw_cell_occupation.enable_region_claims(enabled);
     }
 
+    pub fn enable_region_events(&mut self, enabled: bool) {
+        self.projectiles.enable_region_events(enabled);
+    }
+
     pub fn enable_region_flights(&mut self, enabled: bool) {
         self.projectiles.enable_region_flights(enabled);
     }

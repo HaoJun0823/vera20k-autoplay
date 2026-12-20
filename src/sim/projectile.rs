@@ -53,7 +53,7 @@ pub use crate::sim::projectile_state::{ProjectileCollisionMotion, ProjectileVelo
 pub mod coord;
 mod homing;
 mod region_flights;
-pub use region_flights::{RegionFlightBatch, RegionFlightSlot, RegionFlightStats};
+pub use region_flights::{projectile_region, RegionEventOutcome, RegionEventStats, RegionFlightBatch, RegionFlightSlot, RegionFlightStats};
 pub mod launch;
 pub(crate) mod native_math;
 

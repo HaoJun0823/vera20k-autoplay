@@ -1,4 +1,4 @@
-# Experimental authority server — round 6a
+# Experimental authority server — round 6b
 
 This native, GPU-free target is intentionally separate from the normal game.
 It owns a single ordinary offline-skirmish SimRuntime and progresses it without
@@ -168,3 +168,22 @@ largest job and reasons the full path was rejected (sound, jumpjet,
 identity/density admission). No world event or RNG runs on these jobs.
 Full fused work is timed inside FIRING; MOVEMENT/FIRING subphase numbers
 are not directly comparable when this flag is toggled. Compare total frame work.
+
+### Ordered terminal event mailboxes (Round 6b)
+
+`--region-events` implies `--region-flights`. Terminal projectile messages
+return from existing flight workers with their original Logic order and
+prepared payload. The coordinator routes each to the destination impact-center
+mailbox (same or different region from the start-of-flight projectile), or
+the global mailbox for multiple centers, expiry and unknown/deferred turns.
+A predicted center is **not** a damage footprint or local-write certificate.
+The coordinator drains every mailbox in Logic order, using an order-index
+join for dense message spans and a queue-head heap for sparse spans. The
+existing live geometry, identity, lifecycle and prepared-state checks are
+unchanged, and all damage and callbacks still run on the authority.
+No persistent queue, new RNG, remote protocol or autonomous region tick.
+
+`authority_region_events` reports queued route counts, mailbox depth and join
+mode, plus removed, prepared-reuse, replan and deferred *attempts*, not
+successful combat commits. Compare against the previous `--region-flights`
+path; this routing experiment may add overhead and does not parallelize damage.

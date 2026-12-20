@@ -25,6 +25,8 @@ use crate::sim::projectile::{
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::world::ProjectileCollisionWorld;
 
+mod region_events;
+
 /// Read-only narrow-component view consumed by [`compute_bullet_batch`].
 pub(crate) struct ParallelBulletView<'a> {
     pub(crate) entities: &'a EntityStore,
@@ -249,11 +251,12 @@ pub(crate) fn advance_region_bullet_batch(
     view: &ParallelBulletView<'_>,
     projectiles: &mut ProjectileStore,
     bullet_ids: &[u64],
-) -> Option<Vec<BulletPostFlight>> {
+) -> Option<(Vec<BulletPostFlight>, bool)> {
     if view.module_flight_active {
         return None;
     }
-    projectiles.with_region_flights(bullet_ids, |regions, scaled_delays, missing| {
+    let route = projectiles.region_events_enabled();
+    let (remaining, stats) = projectiles.with_region_flights(bullet_ids, |regions, scaled_delays, missing| {
         let results = crate::sim::parallel::map_mut(regions, |region| {
             let mut detached = view.dummy.detach();
             let mut remaining = Vec::new();
@@ -278,11 +281,21 @@ pub(crate) fn advance_region_bullet_batch(
             }
             remaining
         });
-        let mut remaining: Vec<_> = results.into_iter().flatten().collect();
-        remaining.extend(missing.iter().map(|&(order, id)| (order, BulletPostFlight::Deferred(id))));
-        remaining.sort_unstable_by_key(|(order, _)| *order);
-        remaining.into_iter().map(|(_, post)| post).collect()
-    })
+        let messages = results.into_iter().flatten()
+            .chain(missing.iter().map(|&(order, id)| (order, BulletPostFlight::Deferred(id))));
+        if route {
+            let (ordered, stats) = region_events::route_terminal_events(messages);
+            (ordered, Some(stats))
+        } else {
+            let mut remaining: Vec<_> = messages.collect();
+            remaining.sort_unstable_by_key(|(order, _)| *order);
+            (remaining.into_iter().map(|(_, post)| post).collect(), None)
+        }
+    })?;
+    if let Some(stats) = stats {
+        projectiles.note_region_event_mailboxes(stats);
+    }
+    Some((remaining, route))
 }
 
 /// Commit all pure Phase 4a flight updates in exact `bullet_ids` order and
@@ -628,6 +641,11 @@ mod tests {
         assert!(matches!(post_flight[0], BulletPostFlight::Prepared(501, _)));
         assert!(matches!(post_flight[1], BulletPostFlight::Deferred(502)));
         assert!(matches!(post_flight[2], BulletPostFlight::Deferred(503)));
+        let (ordered, stats) = region_events::route_terminal_events(
+            post_flight.into_iter().enumerate().rev()
+        );
+        assert_eq!(ordered.iter().map(BulletPostFlight::id).collect::<Vec<_>>(), [501, 502, 503]);
+        assert_eq!((stats.messages, stats.same_center, stats.deferred, stats.mailboxes), (3, 1, 2, 2));
     }
 
     #[test]
@@ -984,10 +1002,11 @@ mod tests {
     #[test]
     fn multi_shooter_combat_with_inviso_and_inflight_is_identical_across_thread_counts() {
         let rules = bullet_rules();
-        let run_scenario = |regional: bool| -> (Vec<u64>, usize) {
+        let run_scenario = |regional: bool, events: bool| -> (Vec<u64>, usize) {
             let mut sim = rival_arena(&rules, 0x7A);
             sim.separate_turn_streams(true);
             sim.enable_region_flights(regional);
+            sim.enable_region_events(events);
             let mut attackers = Vec::new();
             let mut defenders = Vec::new();
             for row in 0..6u16 {
@@ -1028,12 +1047,17 @@ mod tests {
                 assert!(sim.projectiles.region_flight_stats().batches > 0,
                     "test must exercise region-owned flight phase");
             }
+            if events {
+                let stats = sim.projectiles.region_flight_stats().events;
+                assert!(stats.messages > 0, "live terminal messages must be routed");
+                assert_eq!(stats.messages, stats.removed + stats.reuse_attempts + stats.replan_attempts + stats.deferred_attempts);
+            }
             (hashes, survivors)
         };
 
         let mut single_result = None;
         crate::sim::parallel::on_single_worker_for_test(|| {
-            single_result = Some(run_scenario(false));
+            single_result = Some(run_scenario(false, false));
         });
         let (hashes_1t, survivors_1t) = single_result.expect("single-thread run completed");
 
@@ -1041,7 +1065,7 @@ mod tests {
             .num_threads(4)
             .build()
             .expect("build 4-thread pool");
-        let (hashes_4t, survivors_4t) = pool_4t.install(|| run_scenario(false));
+        let (hashes_4t, survivors_4t) = pool_4t.install(|| run_scenario(false, false));
 
         assert!(
             survivors_1t < 12,
@@ -1053,10 +1077,12 @@ mod tests {
             "1-thread and 4-thread state hashes must match every frame"
         );
         let region_1t = crate::sim::parallel::worker_pool().num_threads(1)
-            .build().expect("1-thread pool").install(|| run_scenario(true));
-        let region_4t = pool_4t.install(|| run_scenario(true));
+            .build().expect("1-thread pool").install(|| run_scenario(true, false));
+        let region_4t = pool_4t.install(|| run_scenario(true, false));
         assert_eq!(region_1t, (hashes_4t.clone(), survivors_4t));
-        assert_eq!(region_4t, (hashes_4t, survivors_4t));
+        assert_eq!(region_4t, (hashes_4t.clone(), survivors_4t));
+        let mailbox_4t = pool_4t.install(|| run_scenario(true, true));
+        assert_eq!(mailbox_4t, (hashes_4t, survivors_4t));
     }
 
     #[test]
