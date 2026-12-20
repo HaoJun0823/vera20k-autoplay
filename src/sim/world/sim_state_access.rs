@@ -441,6 +441,18 @@ impl Simulation {
         &self.projectiles
     }
 
+    /// A regional handoff must not conceal or retire a Techno while a
+    /// native Bullet retains its source/target pointer. Use the existing
+    /// incremental pointer-expiry index, rather than scanning all bullets.
+    /// Query only at an actual seam arrival, on the owning simulation.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_has_projectile_reference(&mut self, actor: u64) -> bool {
+        !self
+            .expiry_listeners
+            .projectiles_reached_by(&mut self.projectiles, actor)
+            .is_empty()
+    }
+
     /// Opt-in authority experiment. Default and legacy sessions keep the
     /// original Phase 4a planner and ordered commit.
     pub fn enable_region_actors(&mut self, enabled: bool) {

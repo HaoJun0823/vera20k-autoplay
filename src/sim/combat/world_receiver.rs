@@ -3843,9 +3843,16 @@ fn emit_detonation_receivers<'r>(
             // Only an actual ordinary native Bullet detonation exports a
             // fragment. Incoming fragments never run this entry themselves.
             #[cfg(feature = "region-authority")]
-            if let Some(journal)=world.federation_impacts.as_mut(){
-                journal.observe(rules, warhead, detonation, source_house, damage,
-                    context.entered, &aoe.receivers);
+            if world.federation_impacts.is_some(){
+                // Foreign-center evidence must come from a registered live
+                // Bullet, not an immediate-effect constructor or payload.
+                let live=world.federation_impacts.as_ref().is_some_and(|j|j.foreign_center(detonation.impact))
+                    && world.in_logic_vector(detonation.projectile_id);
+                let bullet=if live{world.projectiles.get(detonation.projectile_id)}else{None};
+                if let Some(journal)=world.federation_impacts.as_mut(){
+                    journal.observe(rules, warhead, detonation, source_house, damage,
+                        context.entered, &aoe.receivers, bullet);
+                }
             }
             #[cfg(any(test, feature = "test-support"))]
             append_fixture_tiberium(

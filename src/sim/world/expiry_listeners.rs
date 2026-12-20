@@ -1184,6 +1184,23 @@ mod tests {
     }
 
     #[test]
+    fn seam_fence_observes_source_and_target_until_last_bullet_retires() {
+        let mut stores = Stores::default();
+        bullet(&mut stores, 30, 7, ProjectileTarget::Entity(8));
+        bullet(&mut stores, 31, 7, ProjectileTarget::Entity(9));
+        let mut index = ExpiryListeners::default();
+        assert_eq!(index.projectiles_reached_by(&mut stores.projectiles, 7), [30, 31]);
+        assert_eq!(index.projectiles_reached_by(&mut stores.projectiles, 8), [30]);
+        assert!(index.projectiles_reached_by(&mut stores.projectiles, 10).is_empty());
+        stores.projectiles.remove(30);
+        assert!(index.projectiles_reached_by(&mut stores.projectiles, 8).is_empty());
+        assert_eq!(index.projectiles_reached_by(&mut stores.projectiles, 7), [31]);
+        stores.projectiles.remove(31);
+        assert!(index.projectiles_reached_by(&mut stores.projectiles, 7).is_empty());
+        assert!(index.projectiles_reached_by(&mut stores.projectiles, 9).is_empty());
+    }
+
+    #[test]
     fn awaited_anim_names_share_the_existing_bullet_index_and_rebuilds() {
         let mut stores = Stores::default();
         // An awaited-only holder, and one with all three compared fields

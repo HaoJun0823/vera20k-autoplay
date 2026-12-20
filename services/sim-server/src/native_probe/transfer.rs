@@ -82,6 +82,9 @@ pub(crate) fn eligible(runtime:&SimRuntime,owner:InternedId,id:u64)->bool{
 pub(crate) fn freeze(runtime:&mut SimRuntime,owner:InternedId,id:u64,gate:Candidate)->Result<Option<Payload>,String>{
     if !arrived(runtime,owner,id,gate.local){return Ok(None);}
     let Some(p)=eligible_payload(runtime,owner,id) else{return Ok(None);};
+    // The committed arrival normally checked this already. Revalidate
+    // before the first mutation, including callers outside the playable lane.
+    if runtime.simulation.federation_has_projectile_reference(id){return Ok(None);}
     let result=runtime.simulation.techno_limbo_with_context(id,UninitContext::new(&runtime.resources.rules));
     if result!=ConcealOutcome::Concealed || !isolated(runtime,id,gate) || !same(runtime,owner,id,p){
         return Err("native source freeze invariant failed".into());

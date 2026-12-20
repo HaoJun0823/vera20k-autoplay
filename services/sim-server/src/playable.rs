@@ -57,12 +57,12 @@ pub struct Receipt { pub admission:Admission, pub admitted:bool }
 #[derive(Clone,Copy,Debug)]
 pub struct Audit {
     pub committed:u64,pub actors:usize,pub admitted:u64,pub refused:u64,
-    pub crossed:u64,pub travel_rejected:u64,pub travel_retried:u64,
+    pub crossed:u64,pub travel_rejected:u64,pub travel_retried:u64,pub travel_projectile_wait_frames:u64,
     pub combat_started:u64,pub combat_ai_started:u64,pub combat_cancelled:u64,
     pub combat_dispatched:u64,pub combat_latched:u64,pub combat_refused:u64,pub halo_partial:u64,
     pub impact_emitted:u64,pub impact_unsupported:u64,pub impact_routed:u64,pub impact_delivered:u64,
     pub impact_empty:u64,pub impact_records:u64,pub impact_excluded:u64,pub impact_retired:u64,
-    pub impact_unattributed:u64,pub impact_pending:u64,
+    pub impact_unattributed:u64,pub impact_pending:u64,pub impact_foreign_centers:u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Actor { pub route:Route, pub type_name:String }
@@ -129,14 +129,14 @@ impl Client {
     pub fn committed(&self)->Result<u64> { let b=lock(&self.shared)?;self.verify(&b)?;Ok(b.committed) }
     pub fn audit(&self)->Result<Audit>{
         let b=lock(&self.shared)?;self.verify(&b)?;
-        Ok(Audit{committed:b.committed,actors:b.actors.len(),admitted:b.admitted,refused:b.refused,crossed:b.travel.crossed,travel_rejected:b.travel.rejected,travel_retried:b.travel.retried,
+        Ok(Audit{committed:b.committed,actors:b.actors.len(),admitted:b.admitted,refused:b.refused,crossed:b.travel.crossed,travel_rejected:b.travel.rejected,travel_retried:b.travel.retried,travel_projectile_wait_frames:b.travel.projectile_wait_frames,
             combat_started:b.combat.committed.started,combat_ai_started:b.combat.committed.ai_started,combat_cancelled:b.combat.committed.cancelled,
             combat_dispatched:b.combat.committed.dispatched,combat_latched:b.combat.committed.latched,combat_refused:b.combat.committed.refused,halo_partial:b.combat.committed.halo_partial,
             impact_emitted:b.relay.committed.emitted,impact_unsupported:b.relay.committed.unsupported,
             impact_routed:b.relay.committed.routed,impact_delivered:b.relay.committed.delivered,
             impact_empty:b.relay.committed.empty,impact_records:b.relay.committed.records,
             impact_excluded:b.relay.committed.excluded,impact_retired:b.relay.committed.retired,
-            impact_unattributed:b.relay.committed.unattributed,impact_pending:b.relay.committed.pending})
+            impact_unattributed:b.relay.committed.unattributed,impact_pending:b.relay.committed.pending,impact_foreign_centers:b.relay.committed.foreign_centers})
     }
     pub fn take_receipts(&self)->Result<Vec<Receipt>> {
         let mut b=lock(&self.shared)?;self.verify(&b)?;Ok(std::mem::take(&mut b.receipts))
@@ -432,7 +432,10 @@ impl Lane {
                 && sim.entities().is_live_on_map(a.route.native.local_id));
             let status=if !accepted||!valid{Status::Rejected}
                 else if owner.is_some_and(|owner|crate::native_probe::transfer::arrived(engine.runtime(),owner,a.route.native.local_id,a.cell)){
-                    if a.final_leg{Status::Finished}else{Status::Arrived}
+                    if a.final_leg{Status::Finished}
+                    else if engine.runtime_mut().simulation.federation_has_projectile_reference(a.route.native.local_id){
+                        Status::ProjectilePending
+                    }else{Status::Arrived}
                 }
                 else{Status::Waiting};
             (a.id,status)

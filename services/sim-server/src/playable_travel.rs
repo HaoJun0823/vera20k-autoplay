@@ -21,11 +21,11 @@ struct Handoff { tx:Transaction,player:usize,pair:GatePair,frozen:Option<Option<
 #[derive(Clone,Copy,Debug)]
 pub(super) struct Approach { id:GlobalId,route:Route,cell:LocalCell,issue:bool,final_leg:bool }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(super) enum Status { Waiting,Arrived,Rejected,Finished }
+pub(super) enum Status { Waiting,ProjectilePending,Arrived,Rejected,Finished }
 #[derive(Default)]
 pub(super) struct Travel {
     gates:Gates, journeys:BTreeMap<GlobalId,Journey>, handoffs:BTreeMap<GlobalId,Handoff>,
-    statuses:BTreeMap<GlobalId,Status>, pub(super) crossed:u64,pub(super) rejected:u64, pub(super) retried:u64,
+    statuses:BTreeMap<GlobalId,Status>, pub(super) crossed:u64,pub(super) rejected:u64, pub(super) retried:u64, pub(super) projectile_wait_frames:u64,
 }
 fn cell_key(c:Candidate)->(usize,u16,u16){(c.region,c.local.x,c.local.y)}
 
@@ -157,6 +157,9 @@ impl Travel{
                 Status::Rejected=>{self.journeys.remove(&id);self.rejected+=1;}
                 Status::Finished=>{self.journeys.remove(&id);}
                 Status::Waiting=>{}
+                // Keep the existing route, gate and deadline. No directory
+                // fence or handoff phases while native bullets are alive.
+                Status::ProjectilePending=>{self.projectile_wait_frames+=1;}
                 Status::Arrived=>{
                     let Some(pair)=j.gate else{return Err("arrival without gate".into());};
                     if directory.route(j.route.player,id,j.route.epoch).is_err(){
@@ -327,6 +330,38 @@ mod tests{
             let new=b.directory.route(0,route.id,1).unwrap();assert_eq!(new.native.region,1);
             assert!(b.directory.route(0,route.id,0).is_err());
         }
+    }
+
+    #[test]
+    fn projectile_wait_does_not_fence_or_change_epoch_and_rechecks_arrival(){
+        let grid=Grid::new(2,1,32).unwrap();
+        let players=roster(&[1,1]).into_iter().map(|seat|Player{
+            seat,native_house:format!("House{}",seat.local_slot)}).collect::<Vec<_>>();
+        let c=|region|Candidate{region,tangent:0,depth:0,
+            world:grid.project(region,LocalCell{x:32,y:32}).unwrap(),local:LocalCell{x:32,y:32}};
+        let mut gates=Gates::new();gates.insert((0,1),vec![GatePair{source:c(0),destination:c(1)}]);
+        let proxy=crate::identity::ProxyBinding{region:1,player:0,native_house:"Proxy".into()};
+        let initial=vec![Delta{full:true,changes:vec![Change{local_id:10,value:Some((Some(0),"MTNK".into()))}]},
+            Delta{full:true,changes:vec![]}];
+        let shared=Book::new_with_travel(grid,players,99,20,initial,&[proxy],Travel::new(gates)).unwrap();
+        let mut b=lock(&shared).unwrap();
+        let r=b.actors.values().next().unwrap().route;
+        assert!(b.travel.queue(r,c(1).world,1));
+        assert!(b.travel.approaches(grid,1)[0].issue);
+        for frame in 1..4{
+            b.travel.record(r.id,Status::ProjectilePending).unwrap();
+            {let book=&mut *b;book.travel.ready(&mut book.directory,frame).unwrap();}
+            assert_eq!(b.directory.route(r.player,r.id,r.epoch).unwrap(),r);
+            assert!(!b.travel.in_transit(r.id));
+            let retry=b.travel.approaches(grid,frame+1)[0];
+            assert!(!retry.issue);
+            assert_eq!(retry.cell,c(0).local);
+        }
+        assert_eq!(b.travel.projectile_wait_frames,3);
+        b.travel.record(r.id,Status::Arrived).unwrap();
+        {let book=&mut *b;book.travel.ready(&mut book.directory,4).unwrap();}
+        assert!(b.travel.in_transit(r.id));
+        assert!(b.directory.route(r.player,r.id,r.epoch).is_err());
     }
 
     #[test]

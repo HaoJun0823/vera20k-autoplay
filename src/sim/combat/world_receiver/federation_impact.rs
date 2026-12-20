@@ -38,9 +38,18 @@ impl Window {
             && ((self.neighbours[0]&&u<radius)||(self.neighbours[1]&&u>=pitch-radius)
             ||(self.neighbours[2]&&v<radius)||(self.neighbours[3]&&v>=pitch-radius))
     }
-    fn contains(self,impact:ProjectileCoord)->bool{
+    pub fn contains(self,impact:ProjectileCoord)->bool{
         let(u,v)=self.axes(impact);let pitch=i64::from(self.size)*512;
         (0..pitch).contains(&u)&&(0..pitch).contains(&v)
+    }
+    /// A terminal point may be just inside an adjacent logical owner.
+    /// Reject outer-map exits and distant points, even at a corner.
+    pub fn adjacent_center(self,impact:ProjectileCoord,spread:f64)->bool{
+        if self.contains(impact)||!self.touches(impact,spread){return false;}
+        let(u,v)=self.axes(impact);let pitch=i64::from(self.size)*512;
+        (u>=0||self.neighbours[0])&&(u<pitch||self.neighbours[1])
+            &&(v>=0||self.neighbours[2])&&(v<pitch||self.neighbours[3])
+            &&(-pitch..2*pitch).contains(&u)&&(-pitch..2*pitch).contains(&v)
     }
 }
 
@@ -57,13 +66,22 @@ pub struct Batch {pub notes:Vec<Note>,pub unsupported:u64,pub overflow:bool}
 #[derive(Clone,Debug)]
 pub struct Journal {window:Window,batch:Batch}
 impl Journal {
+    pub(super) fn foreign_center(&self,impact:ProjectileCoord)->bool{!self.window.contains(impact)}
     pub(super) fn note_unsupported(&mut self,impact:ProjectileCoord,spread:f64,entered:bool){
         if entered&&self.window.touches(impact,spread){self.batch.unsupported+=1;}
     }
     pub(super) fn observe(&mut self,rules:&RuleSet,warhead:&WarheadType,det:&ProjectileDetonation,
-        house:Option<InternedId>,damage:i32,entered:bool,receivers:&[AreaDamageReceiver]){
+        house:Option<InternedId>,damage:i32,entered:bool,receivers:&[AreaDamageReceiver],
+        bullet:Option<&crate::sim::projectile::Projectile>){
         if !entered||!self.window.touches(det.impact,warhead.cell_spread_f64){return;}
-        if !self.window.contains(det.impact)||!supported(rules,warhead,det.impact,damage)
+        // A local terminal point follows 11M.1. A foreign center needs
+        // stronger evidence: a real, ordinary unguided Bullet whose native
+        // fuse ended its flight, not a collision with region padding, a
+        // missing-target expiry or a synthetic immediate detonation.
+        let foreign=!self.window.contains(det.impact);
+        let foreign_proved=!foreign||(self.window.adjacent_center(det.impact,warhead.cell_spread_f64)
+            && foreign_terminal(self.window,det,bullet));
+        if !foreign_proved||!supported(rules,warhead,det.impact,damage)
             || !matches!(det.reason,crate::sim::projectile::ProjectileDetonationReason::ReachedTarget|
                 crate::sim::projectile::ProjectileDetonationReason::Collision|
                 crate::sim::projectile::ProjectileDetonationReason::Fuse|
@@ -84,6 +102,17 @@ impl Journal {
             spread_bits:warhead.cell_spread_f64.to_bits(),source_id:det.source_id,
             source_house:house,local_victims:victims.into_iter().collect()});
     }
+}
+fn foreign_terminal(window:Window,det:&ProjectileDetonation,
+    bullet:Option<&crate::sim::projectile::Projectile>)->bool{
+    use crate::sim::projectile::{ProjectileDetonationReason,ProjectileTarget,ProjectileTrajectory};
+    matches!(det.reason,ProjectileDetonationReason::Fuse)
+        && matches!(det.target,ProjectileTarget::Entity(_)|ProjectileTarget::Cell{..})
+        && bullet.is_some_and(|b|b.trajectory()==ProjectileTrajectory::Straight
+            && b.guidance().is_none()&&!b.tracks_target()
+            && b.target()==det.target&&b.position()==det.impact&&b.source_id()==det.source_id
+            && b.payload().installed_weapon().is_some()
+            && window.contains(b.launch_origin())&&window.contains(b.launch_target()))
 }
 fn supported(rules:&RuleSet,w:&WarheadType,impact:ProjectileCoord,damage:i32)->bool{
     // AP/HE stock ground receiver semantics only. Extension-specific
@@ -213,6 +242,47 @@ mod tests{
         assert!(!w.touches(center(17,47),2.0));
         assert_eq!(w.axes(center(47,17)),(62*256,31*256));
         assert!(w.contains(center(47,17)));
+    }
+    #[test]
+    fn foreign_center_requires_existing_neighbour_and_native_terminal_evidence(){
+        use crate::sim::projectile::{ProjectileDetonationReason,ProjectilePayload,
+            ProjectileSpawn,ProjectileStore,ProjectileTarget,ProjectileTrajectory,
+            ProjectileVelocity,ProjectileVisualState,ProjectileCollisionPolicy,TargetExpiryPolicy};
+        let w=Window{size:32,neighbours:[false,true,false,false]};
+        let point=|x,y|ProjectileCoord::new(x*256+128,y*256+128,0);
+        let origin=point(46,17);
+        let outside=point(49,16);
+        assert!(w.adjacent_center(outside,2.0));
+        assert!(!w.adjacent_center(point(16,49),2.0));
+        assert!(!w.adjacent_center(point(64,1),2.0));
+        // The right/bottom corner cannot spill into a nonexistent row.
+        assert!(!w.adjacent_center(point(65,32),2.0));
+        let payload=ProjectilePayload::new(40,InternedId::from_index(3),None,false)
+            .with_installed_weapon(Some(InternedId::from_index(4)));
+        let target=ProjectileTarget::Cell{rx:47,ry:17};
+        let mut det=ProjectileDetonation{projectile_id:1,source_id:7,target,
+            impact:outside,payload,reason:ProjectileDetonationReason::Fuse};
+        assert!(!foreign_terminal(w,&det,None));
+        // Store-level synthetic terminal state, not a native battle proof.
+        let mut bullets=ProjectileStore::new();
+        bullets.spawn_at(1,0,ProjectileSpawn{
+            native_unique_id:0,line_trail:None,flat:false,source_id:7,origin,target,
+            initial_target_position:point(47,17),payload,speed_leptons_per_frame:64,
+            velocity:ProjectileVelocity::new(64,0,0),trajectory:ProjectileTrajectory::Straight,
+            guidance:None,visual:ProjectileVisualState::new(0,0,0),
+            arm_frames:0,fuse_frames:Some(0),ranged_fuse:false,tracks_target:false,
+            target_expiry:TargetExpiryPolicy::Expire,collision:ProjectileCollisionPolicy::NONE,
+        },outside);
+        let bullet=bullets.get(1);
+        assert!(foreign_terminal(w,&det,bullet));
+        det.reason=ProjectileDetonationReason::Collision;
+        assert!(!foreign_terminal(w,&det,bullet));
+        det.reason=ProjectileDetonationReason::Fuse;
+        det.target=ProjectileTarget::DummyCell;
+        assert!(!foreign_terminal(w,&det,bullet));
+        det.target=target;
+        det.impact=point(50,16);
+        assert!(!foreign_terminal(w,&det,bullet));
     }
     #[test]
     fn fragment_uses_same_native_ground_receiver_and_exclusion(){

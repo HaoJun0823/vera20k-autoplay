@@ -43,7 +43,7 @@ struct Stage {frame:u64,sources:Sources,received:Vec<Receipt>}
 #[derive(Clone,Copy,Debug,Default)]
 pub(super) struct Counts {
     pub emitted:u64,pub unsupported:u64,pub routed:u64,pub delivered:u64,pub empty:u64,
-    pub records:u64,pub excluded:u64,pub retired:u64,pub unattributed:u64,pub pending:u64,
+    pub records:u64,pub excluded:u64,pub retired:u64,pub unattributed:u64,pub pending:u64,pub foreign_centers:u64,
 }
 pub(super) struct Relay {
     pending:Vec<Vec<Packet>>,expected:Vec<Vec<Key>>,
@@ -96,6 +96,7 @@ impl Relay {
             for (ordinal,emission) in stage.sources.notes.into_iter().enumerate(){
                 let n=emission.note;
                 self.counts.emitted+=1;
+                if !window(grid,origin).contains(n.impact){self.counts.foreign_centers+=1;}
                 if emission.player.is_none(){self.counts.unattributed+=1;}
                 let source=directory.by_native(NativeKey{region:origin,local_id:n.source_id})
                     .map_err(|e|format!("{e:?}"))?.map(|r|r.id);
@@ -138,7 +139,12 @@ fn recipients(grid:Grid,origin:usize,impact:ProjectileCoord,spread_bits:u64)->Re
     let tile=grid.tile(origin).ok_or("invalid impact origin")?;
     let(u,v)=window(grid,origin).axes(impact);
     let pitch=i64::from(grid.pitch())*256;
-    if !(0..pitch).contains(&u)||!(0..pitch).contains(&v){return Err("impact center outside emitting region".into());}
+    // Core only journals proven adjacent terminal points. Revalidate
+    // geometry independently here; source padding is never a destination.
+    let w=window(grid,origin);
+    if !w.contains(impact)&&!w.adjacent_center(impact,spread){
+        return Err("impact center outside eligible emitting neighbourhood".into());
+    }
     let u=u+i64::from(tile.u)*256;let v=v+i64::from(tile.v)*256;
     let pad=(spread.ceil() as i64+1)*512;
     Ok((0..grid.count()).filter(|&other|{
@@ -222,6 +228,43 @@ mod tests{
         assert_eq!(recipients(grid,0,center(47,17),2.0f64.to_bits()).unwrap(),vec![1]);
         assert_eq!(recipients(grid,0,center(63,32),2.0f64.to_bits()).unwrap(),vec![1,2,3]);
         assert!(recipients(grid,0,center(47,17),f64::NAN.to_bits()).is_err());
+    }
+    #[test]
+    fn foreign_terminal_center_routes_to_real_owner_only(){
+        let grid=Grid::new(2,1,32).unwrap();
+        let impact=center(49,16);
+        assert_eq!(recipients(grid,0,impact,2.0f64.to_bits()).unwrap(),vec![1]);
+        let [x,y,z]=grid.translate_leptons(0,1,[impact.x,impact.y,impact.z]).unwrap();
+        assert!(window(grid,1).contains(ProjectileCoord::new(x,y,z)));
+        assert_eq!(ProjectileCoord::new(x,y,z),center(17,48));
+        assert!(recipients(grid,0,center(16,49),2.0f64.to_bits()).is_err());
+        assert!(recipients(grid,0,center(65,32),2.0f64.to_bits()).is_err());
+    }
+    #[test]
+    fn foreign_center_uses_same_exact_next_frame_receipt(){
+        let(shared,r)=fixture();
+        let mut source=emitted(r.native.local_id);
+        source.notes[0].note.impact=center(49,16);
+        {
+            let mut b=lock(&shared).unwrap();
+            b.relay.stage(0,1,source,vec![]).unwrap();
+            b.relay.stage(1,1,empty(),vec![]).unwrap();
+            b.commit_impacts(1).unwrap();
+            assert_eq!(b.relay.committed.foreign_centers,1);
+            assert_eq!(b.relay.committed.pending,1);
+        }
+        assert!(Book::take_impacts(&shared,0,2).unwrap().is_empty());
+        let deliveries=Book::take_impacts(&shared,1,2).unwrap();
+        assert_eq!(deliveries.len(),1);
+        assert!(window(Grid::new(2,1,32).unwrap(),1).contains(deliveries[0].packet.impact));
+        let receipt=Receipt{key:deliveries[0].packet.key,receipt:FragmentReceipt::default(),empty:true};
+        let mut b=lock(&shared).unwrap();
+        b.relay.stage(0,2,empty(),vec![]).unwrap();
+        b.relay.stage(1,2,empty(),vec![receipt]).unwrap();
+        b.commit_impacts(2).unwrap();
+        assert_eq!(b.relay.committed.delivered,1);
+        assert_eq!(b.relay.committed.pending,0);
+        assert_eq!(b.relay.committed.foreign_centers,1);
     }
     #[test]
     fn exact_delivery_once_and_handoff_exclusion_follows_global_id(){
