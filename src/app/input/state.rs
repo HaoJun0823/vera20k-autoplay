@@ -167,7 +167,97 @@ enum SelectionStatus {
     },
 }
 
+/// Local-only camera for the opt-in first-person battlefield preview.
+/// Coordinates are in map cells (not tactical pixels). Never serialized.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonCamera {
+    tactical_position: Option<[f32; 2]>,
+    pub xy: Option<[f32; 2]>,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub eye_height: f32,
+    pub actor: Option<u64>,
+    pub third_person: bool,
+    pub pick: Option<super::first_person::AimPick>,
+    pub force: bool,
+    pub movement: [bool;4],
+    pub last_move: Option<(u16,u16)>,
+    pub last_move_frame: Option<u32>,
+    pub attack_target: Option<crate::sim::combat::TargetKind>,
+    pub trigger_held: bool,
+}
+
+impl Default for FirstPersonCamera {
+    fn default() -> Self {
+        Self {
+            tactical_position: None,
+            xy: None,
+            yaw: std::f32::consts::FRAC_PI_4,
+            pitch: 0.0,
+            eye_height: 0.7,
+            actor: None, third_person: false, pick: None, force: false,
+            movement: [false;4], last_move: None, last_move_frame: None, attack_target: None, trigger_held: false,
+        }
+    }
+}
+
+impl FirstPersonCamera {
+    pub fn attach(&mut self,actor:u64,third_person:bool) {
+        self.actor=Some(actor);self.third_person=third_person;
+        self.pick=None;self.movement=[false;4];self.last_move=None;self.last_move_frame=None;self.attack_target=None;self.trigger_held=false;
+    }
+
+    pub fn look(&mut self,dx:f32,dy:f32){
+        if !dx.is_finite()||!dy.is_finite(){return;}
+        self.yaw=(self.yaw+dx*0.0028).rem_euclid(std::f32::consts::TAU);
+        self.pitch=(self.pitch-dy*0.0028).clamp(-1.35,1.35);
+        self.pick=None;
+    }
+
+    pub fn movement_edge(&mut self,key:KeyCode,pressed:bool)->bool{
+        let i=match key{KeyCode::KeyW=>0,KeyCode::KeyS=>1,KeyCode::KeyD=>2,KeyCode::KeyA=>3,_=>return false};
+        self.movement[i]=pressed;
+        true
+    }
+
+    pub fn direction(&self)->(f32,f32){
+        (u8::from(self.movement[0]) as f32-u8::from(self.movement[1]) as f32,
+         u8::from(self.movement[2]) as f32-u8::from(self.movement[3]) as f32)
+    }
+    /// Keyboard repeat intentionally provides movement in this first preview.
+    /// Does not issue simulation commands.
+    pub fn key_step(&mut self, key: KeyCode) {
+        self.pick = None;
+        let turn = 5.0_f32.to_radians();
+        match key {
+            KeyCode::ArrowLeft => self.yaw -= turn,
+            KeyCode::ArrowRight => self.yaw += turn,
+            KeyCode::ArrowUp => self.pitch = (self.pitch + turn).min(1.35),
+            KeyCode::ArrowDown => self.pitch = (self.pitch - turn).max(-1.35),
+            KeyCode::PageUp => self.eye_height = (self.eye_height + 0.2).min(6.0),
+            KeyCode::PageDown => self.eye_height = (self.eye_height - 0.2).max(0.3),
+            _ => {
+                let (forward, right) = match key {
+                    KeyCode::KeyW => (1.0, 0.0),
+                    KeyCode::KeyS => (-1.0, 0.0),
+                    KeyCode::KeyA => (0.0, -1.0),
+                    KeyCode::KeyD => (0.0, 1.0),
+                    _ => return,
+                };
+                if let Some(xy) = self.xy.as_mut() {
+                    let (sin, cos) = self.yaw.sin_cos();
+                    xy[0] += (cos * forward - sin * right) * 0.28;
+                    xy[1] += (sin * forward + cos * right) * 0.28;
+                }
+            }
+        }
+        self.yaw = self.yaw.rem_euclid(std::f32::consts::TAU);
+    }
+}
+
 pub struct MatchInputState {
+    /// Local-only optional perspective view.
+    pub first_person: Option<FirstPersonCamera>,
     /// Presentation display depth; ScenarioSession owns the gameplay lock.
     cursor_visibility: crate::app::input::cursor::CursorVisibility,
     /// The cursor the last drawn frame showed. Native's SetCursor writes are
@@ -1151,6 +1241,24 @@ impl MatchInputState {
         self.camera_y = y;
     }
 
+    /// Keep the tactical camera where it was before entering the preview.
+    pub fn enter_first_person(&mut self) {
+        self.first_person = Some(FirstPersonCamera {
+            tactical_position: Some([self.camera_x(), self.camera_y()]),
+            ..Default::default()
+        });
+        self.clear_held_keys();
+    }
+
+    pub fn exit_first_person(&mut self) {
+        if let Some(camera) = self.first_person.take() {
+            if let Some([x, y]) = camera.tactical_position {
+                self.set_camera_position(x, y);
+            }
+            self.clear_held_keys();
+        }
+    }
+
     pub fn zoom_level(&self) -> f32 {
         self.zoom.level()
     }
@@ -1331,6 +1439,7 @@ impl MatchInputState {
     /// Construct the match input owner with the ordinary startup defaults.
     pub fn new(hotkey_bindings: crate::app::input::hotkeys::HotkeyBindings) -> Self {
         Self {
+            first_person: None,
             cursor_visibility: Default::default(),
             shown_cursor: Default::default(),
             software_cursor_animation: crate::app::input::cursor::CursorAnimation::new(),
@@ -1674,6 +1783,7 @@ impl MatchInputState {
 
     /// New-scenario installation discards all references into the outgoing world.
     pub fn reset_targeting_for_new_world(&mut self) {
+        self.first_person = None;
         self.reset_transient_world_state();
         self.follow_target = None;
         self.foundation_latch = Default::default();

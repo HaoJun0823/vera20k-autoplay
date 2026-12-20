@@ -106,6 +106,7 @@ pub mod app {
         pub mod cursor;
         pub mod dispatch;
         pub mod entity_pick;
+        pub mod first_person;
         pub mod ferry;
         pub mod formation_line;
         pub mod formation_lock;

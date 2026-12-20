@@ -64,6 +64,8 @@ pub struct TickBoundaryPresentationMut<'a> {
 }
 
 pub struct MatchPresentationState {
+    /// Lazily created; the experimental perspective pass never alters tactical GPU state.
+    pub(crate) first_person_renderer: Option<super::render::first_person::FirstPersonRenderer>,
     atlases: MatchAtlases,
     map_view: MapTerrainPresentation,
     colors: HouseColorPresentation,
@@ -110,6 +112,7 @@ pub struct MatchPresentationState {
 impl MatchPresentationState {
     pub fn new(init: MatchPresentationInit) -> Self {
         Self {
+            first_person_renderer: None,
             atlases: MatchAtlases::new(init.software_cursor, init.ra2_shell_cursor),
             map_view: MapTerrainPresentation::default(),
             colors: HouseColorPresentation::default(),
@@ -441,11 +444,13 @@ impl MatchPresentationState {
 
     /// Free outgoing map/entity GPU atlases before loading a new match.
     pub fn drop_outgoing_map_atlases(&mut self) {
+        self.first_person_renderer = None;
         self.atlases.drop_world_map_atlases();
     }
 
     /// Drop every GPU resource held outside `RendererState` on device loss.
     pub fn drop_device_art(&mut self) {
+        self.first_person_renderer = None;
         self.atlases.drop_device_art();
         self.radar.drop_device_art();
         self.placement_preview_art.reset();

@@ -45,6 +45,7 @@ mod building_slot_native_gpu_tests;
 #[cfg(all(test, tests_app_presentation_render))]
 mod building_viewport_bounds_tests;
 mod draw_passes;
+pub(crate) mod first_person;
 #[cfg(all(test, tests_app_presentation_render))]
 mod magnetic_wave_gpu_tests;
 mod object_extras;

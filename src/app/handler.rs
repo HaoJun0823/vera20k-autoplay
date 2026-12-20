@@ -724,6 +724,186 @@ impl App {
         }
     }
 
+    fn first_person_allowed(state: &AppState) -> bool {
+        *state.frontend.chrome.screen() == GameScreen::InGame
+            && state.match_state.session_mode()
+                == crate::app::match_runtime::session::SessionMode::Skirmish
+            && !state.match_state.paused()
+            && !state.match_state.menus.is_open()
+            && state.match_state.live_network.is_none()
+            && !state.match_state.is_watching()
+            && !state.match_state.match_diagnostics.is_replay_playback()
+            && std::env::var_os("VERA_FIRST_PERSON").is_some_and(|v| v == "1")
+    }
+
+    fn first_person_order(state: &mut AppState, actor: u64, command: crate::sim::command::Command) -> bool {
+        use crate::app::input::{commands::preferred_command_owner, first_person::controllable};
+        if !Self::first_person_allowed(state)
+            || !state.match_state.sim_runtime.home_runtime().is_some_and(|rt| controllable(rt, actor))
+        {
+            return false;
+        }
+        let Some(owner) = preferred_command_owner(&state.match_state.sim_runtime) else { return false; };
+        state.match_state.try_schedule_command(&owner, command).is_some()
+    }
+
+    fn exit_first_person(state: &mut AppState) {
+        use crate::sim::command::Command;
+        if let Some(camera) = state.match_state.input.first_person {
+            if let Some(actor) = camera.actor {
+                state.match_state.sim_runtime.reclaim_for_lend();
+                let owned_attack = camera.attack_target.is_some_and(|target|
+                    state.match_state.sim_runtime.runtime().is_some_and(|rt|
+                        rt.simulation.entities().attack_target_of(actor) == Some(target)));
+                if owned_attack || camera.last_move.is_some() {
+                    Self::first_person_order(state, actor, Command::Stop { entity_id: actor });
+                }
+            }
+            state.match_state.input.exit_first_person();
+        }
+    }
+
+    /// Keep walking without relying on the operating system's keyboard repeat.
+    /// The frame counter is used only to throttle input proposals; it never
+    /// changes native movement speed or command execution ticks.
+    fn first_person_walk(state: &mut AppState) {
+        use crate::app::input::first_person;
+        use crate::sim::command::Command;
+        let Some(mut camera) = state.match_state.input.first_person else { return; };
+        let Some(actor) = camera.actor else { return; };
+        let (f, r) = camera.direction();
+        if !Self::first_person_allowed(state) || (f == 0.0 && r == 0.0)
+            || camera.trigger_held
+        {
+            return;
+        }
+        let Some(rt) = state.match_state.sim_runtime.home_runtime() else { return; };
+        let frame = rt.simulation.session().binary_frame();
+        if camera.last_move_frame.is_some_and(|last| frame.wrapping_sub(last) < 3) {
+            return;
+        }
+        camera.last_move_frame = Some(frame);
+        let goal = first_person::move_goal(rt, actor, camera.yaw, f, r);
+        if let Some((x, y)) = goal
+            && camera.last_move != goal
+            && Self::first_person_order(state, actor, Command::Move {
+                entity_id: actor, target_rx: x, target_ry: y,
+            })
+        {
+            camera.last_move = goal;
+            camera.attack_target = None;
+        }
+        state.match_state.input.first_person = Some(camera);
+    }
+
+    /// Keyboard and relative pointer input are translated to the same native
+    /// command queue as tactical clicks. No local locomotor/weapon mutation.
+    fn route_first_person(state: &mut AppState, input: Input) -> bool {
+        use crate::app::input::first_person::{self, AimDecision};
+        use crate::sim::command::Command;
+        if let Input::Key(event) = input
+            && event.state.is_pressed() && !event.repeat
+            && event.physical_key == PhysicalKey::Code(KeyCode::F6)
+        {
+            if state.match_state.input.first_person.is_some() {
+                Self::exit_first_person(state);
+            } else {
+                state.match_state.sim_runtime.reclaim_for_lend();
+                let selected = state.match_state.sim_runtime.home_runtime().and_then(first_person::chosen_unit);
+                state.match_state.input.enter_first_person();
+                if let Some((actor, third, yaw)) = selected
+                    && let Some(camera) = state.match_state.input.first_person.as_mut()
+                {
+                    camera.attach(actor, third);
+                    camera.yaw = yaw;
+                }
+            }
+            return true;
+        }
+        let Some(mut camera) = state.match_state.input.first_person else { return false; };
+        // The presentation copy deliberately omits the authoritative objects.
+        // Reclaim only for command/key edges, never for pointer motion.
+        if matches!(input, Input::Key(_) | Input::Button(MouseButton::Left, _)) {
+            state.match_state.sim_runtime.reclaim_for_lend();
+        }
+        if let Input::Key(event) = input
+            && let PhysicalKey::Code(code) = event.physical_key
+        {
+            if event.state.is_pressed() && code == KeyCode::Escape {
+                Self::exit_first_person(state);
+                return true;
+            }
+            if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
+                camera.force = state.match_state.input.hotkey_modifiers().control_key();
+            } else if let Some(actor) = camera.actor {
+                if camera.movement_edge(code, event.state.is_pressed()) {
+                    let (forward, right) = camera.direction();
+                    if forward == 0.0 && right == 0.0 {
+                        camera.last_move_frame = None;
+                        if camera.last_move.take().is_some() {
+                            Self::first_person_order(state, actor, Command::Stop { entity_id: actor });
+                        }
+                    } else {
+                        let goal = state.match_state.sim_runtime.runtime().and_then(|rt|
+                            first_person::move_goal(rt, actor, camera.yaw, forward, right));
+                        if let Some((x, y)) = goal
+                            && camera.last_move != goal
+                            && Self::first_person_order(state, actor, Command::Move {
+                                entity_id: actor, target_rx: x, target_ry: y,
+                            })
+                        {
+                            camera.last_move = goal;
+                            camera.last_move_frame = state.match_state.sim_runtime.home_runtime()
+                                .map(|rt| rt.simulation.session().binary_frame());
+                            camera.attack_target = None;
+                        }
+                    }
+                } else if event.state.is_pressed() && matches!(code,
+                    KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown)
+                {
+                    camera.key_step(code);
+                }
+            } else if event.state.is_pressed() {
+                if code == KeyCode::KeyV && !event.repeat {
+                    if let Some((actor, third, yaw)) = state.match_state.sim_runtime.runtime()
+                        .and_then(first_person::chosen_unit)
+                    {
+                        camera.attach(actor, third);
+                        camera.yaw = yaw;
+                    }
+                } else {
+                    camera.key_step(code);
+                }
+            }
+        } else if let Input::Button(MouseButton::Left, edge) = input
+            && let Some(actor) = camera.actor
+        {
+            if edge.is_pressed() && !camera.trigger_held {
+                camera.trigger_held = true;
+                let decision = state.match_state.sim_runtime.runtime().map(|rt|
+                    first_person::decide(rt, actor, camera.pick, camera.force))
+                    .unwrap_or(AimDecision::Forbidden);
+                if let AimDecision::Attack(target) = decision
+                    && let Some(command) = decision.command(actor)
+                    && Self::first_person_order(state, actor, command)
+                {
+                    camera.attack_target = Some(target);
+                    camera.last_move = None;
+                }
+            } else if !edge.is_pressed() {
+                camera.trigger_held = false;
+                if let Some(target) = camera.attack_target.take()
+                    && state.match_state.sim_runtime.runtime().is_some_and(|rt|
+                        rt.simulation.entities().attack_target_of(actor) == Some(target))
+                {
+                    Self::first_person_order(state, actor, Command::Stop { entity_id: actor });
+                }
+            }
+        }
+        state.match_state.input.first_person = Some(camera);
+        true
+    }
+
     fn route_to_layer(state: &mut AppState, input: Input) {
         use crate::app::frontend::preview_zoom;
         use crate::app::input::tooltips;
@@ -745,6 +925,13 @@ impl App {
             &state.saved_games,
             &state.exit,
         );
+        let preview_allowed = layer == InputLayer::Screen(ScreenPage::Battlefield)
+            && Self::first_person_allowed(state);
+        if !preview_allowed {
+            Self::exit_first_person(state);
+        } else if Self::route_first_person(state, input) {
+            return;
+        }
         // The blocking layers take every input first.
         match (layer, input) {
             (InputLayer::HouseOutcomeWait, Input::Key(event)) => {
@@ -4221,6 +4408,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(active) => {
                 if !active {
                     state.loading.clear_campaign_focus_buttons();
+                    Self::exit_first_person(state);
                 }
                 #[cfg(target_os = "horizon")]
                 if !active {
@@ -4539,6 +4727,23 @@ impl ApplicationHandler for App {
         }
     }
 
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if let winit::event::DeviceEvent::MouseMotion { delta } = event
+            && let Some(state) = self.state.as_mut()
+            && Self::first_person_allowed(state)
+            && let Some(camera) = state.match_state.input.first_person.as_mut()
+        {
+            camera.look(delta.0 as f32, delta.1 as f32);
+            state.platform.window.request_redraw();
+        }
+    }
+
     /// The mouse's motion while the page holds the pointer (the Lock Cursor
     /// option in the browser) moves the game's cursor as a pointer move would.
     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
@@ -4591,6 +4796,13 @@ impl ApplicationHandler for App {
         // For the performance panel's Ticks row.
         if let Some(state) = self.state.as_mut() {
             state.platform.frame_pacer.count_loop_turn();
+            if state.match_state.input.first_person.is_some() {
+                if Self::first_person_allowed(state) {
+                    Self::first_person_walk(state);
+                } else {
+                    Self::exit_first_person(state);
+                }
+            }
             // macOS Cmd+Q during a match is the Escape key's press instead of
             // a process exit (see `quit_guard`). The monitor only records it
             // while a match is running; serving it here keeps the request out

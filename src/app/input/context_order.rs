@@ -425,3 +425,10 @@ mod foot_unarmed_ctrl_tests;
 #[cfg(all(test, tests_app_input_a_c))]
 #[path = "infantry_healer_cell_tests.rs"]
 mod infantry_healer_cell_tests;
+
+/// Ordinary object Attack only. Do not convert a perspective trigger into
+/// a capture, C4, movement or guard instruction.
+pub fn perspective_object_attack(sim: &crate::sim::world::Simulation, rules: &crate::rules::ruleset::RuleSet, actor:u64,target:u64,force:bool)->bool {
+    let Some(owner)=sim.control_projection().local_command_house() else{return false};
+    matches!(click_command::object_attack_click_command(sim,rules,rules.overlay_registry(),owner,crate::app::types::OrderMode::Move,if force {OrderModifier::ForceFire}else{OrderModifier::Normal},false,actor,target),Some(crate::sim::command::Command::Attack{attacker_id,target_id}) if attacker_id==actor && target_id==target)
+}

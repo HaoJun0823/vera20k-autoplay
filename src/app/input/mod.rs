@@ -16,7 +16,7 @@ pub(crate) use vera20k_app_input::app::input::touch;
 
 pub(crate) use vera20k_app_input::app::input::{
     ares_cursor, auto_repair, beacon, build_repeat, camera, campaign_input, chat, commands,
-    context_order, cursor, dispatch, entity_pick, ferry, guard_zone, hardware_cursor, messages,
+    context_order, cursor, dispatch, entity_pick, first_person, ferry, guard_zone, hardware_cursor, messages,
     per_factory, planning_mode, power_mode, primary_rotation, radar, smart_command, state, taunt,
 };
 pub(crate) use vera20k_app_leaf::app::input::{hotkeys, sidebar_eva};

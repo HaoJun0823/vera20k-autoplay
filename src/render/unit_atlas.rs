@@ -432,6 +432,19 @@ impl UnitAtlas {
         picture.source.map(|_| picture.pool_bytes)
     }
 
+    /// Read-only native model parts for the optional perspective pass.
+    pub fn perspective_part(&self, type_id: &str, gun: i32, part: VxlLayer) -> Option<VoxelPart> {
+        let resident = self.resident.borrow();
+        let model = resident.models.get(type_id)?.model.as_ref()?;
+        let part = match part {
+            VxlLayer::Body => model.body.as_ref(),
+            VxlLayer::Turret => model.gun_parts(gun).0,
+            VxlLayer::Barrel => model.gun_parts(gun).1,
+            _ => None,
+        }?;
+        Some(part.clone())
+    }
+
     /// The atlas entry for `key`, its picture drawn the first time any draw
     /// asks for it: `TechnoClass::Draw @ 0x00706640` renders a cache miss
     /// (`0x00706ED0`) and stores it (`0x006C89E0`) for later hits to blit

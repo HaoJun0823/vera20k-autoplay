@@ -1833,6 +1833,9 @@ pub(super) fn dispatch_draw_passes<S>(
     // every completed UI/sidebar surface and no cursor: the cursor goes over
     // its copies (`draw_software_cursor`, `window_ui::draw_battlefield`).
     drop(pass);
+    super::first_person::draw_preview(
+        renderer, match_state, process_assets, screen, encoder, view,
+    );
     renderer
         .retail_screenshot_frame_cache
         .stage_in_place_composition(

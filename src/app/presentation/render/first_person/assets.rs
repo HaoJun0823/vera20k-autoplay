@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Optional local model pack. Never affects the tactical asset manager.
+use super::{Vertex, voxels};
+use crate::app::renderer_state::RendererState;
+use crate::assets::{hva_file::HvaFile, vxl_file::VxlFile};
+use crate::render::batch::BatchTexture;
+use serde_json::Value;
+use std::{collections::HashMap, path::{Path, PathBuf}};
+
+const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_MODELS: usize = 64;
+const MAX_GLB_VERTICES: usize = 240_000;
+const MAX_TEXTURE: u32 = 2048;
+
+pub(super) enum Model {
+    Vxl(voxels::Mesh),
+    Glb { mesh: Vec<([f32;3],[f32;2])>, texture: BatchTexture, tint: [f32;3] },
+}
+impl Model {
+    pub fn len(&self)->usize {match self {Self::Vxl(m)=>m.vertices.len(),Self::Glb{mesh,..}=>mesh.len()}}
+}
+pub(super) struct Pack {
+    root: Option<PathBuf>,
+    cache: HashMap<String,Option<Model>>,
+}
+fn id_ok(id:&str)->bool {
+    !id.is_empty() && id.len()<=64 && id.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'))
+}
+fn read_file(root:&Path,path:&Path)->Option<Vec<u8>> {
+    let path=path.canonicalize().ok()?;
+    if !path.starts_with(root) || !path.is_file() || path.metadata().ok()?.len()>MAX_BYTES {return None;}
+    std::fs::read(path).ok().filter(|b|b.len() as u64<=MAX_BYTES)
+}
+/// VXL header (32), one palette prefix byte, then 256 RGB triples.
+/// The supplied community VXL uses the original 6-bit palette encoding.
+fn embedded_palette(bytes: &[u8]) -> Option<Box<[[u8; 3]; 256]>> {
+    if u32_at(bytes, 16)? == 0 { return None; }
+    let raw = bytes.get(33..801)?;
+    let six_bit = raw.iter().all(|&v| v <= 63);
+    let convert = |v: u8| if six_bit { v << 2 } else { v };
+    let palette = std::array::from_fn(|i| [
+        convert(raw[i * 3]), convert(raw[i * 3 + 1]), convert(raw[i * 3 + 2]),
+    ]);
+    palette.iter().any(|c| *c != palette[0]).then(|| Box::new(palette))
+}
+
+impl Pack {
+    pub fn new()->Self {
+        let root=std::env::var_os("VERA_FIRST_PERSON_ASSETS").and_then(|p|PathBuf::from(p).canonicalize().ok());
+        Self{root,cache:HashMap::new()}
+    }
+    pub fn get(&mut self,renderer:&RendererState,id:&str)->Option<(&str,&Model)> {
+        if !id_ok(id) {return None;}
+        let id=id.to_ascii_uppercase();
+        let root=self.root.as_ref()?;
+        if !self.cache.contains_key(&id) {
+            if self.cache.len()>=4096 {return None;}
+            if self.cache.values().filter(|v|v.is_some()).count()>=MAX_MODELS {return None;}
+            let base=root.join("assets_3d").join(&id);
+            let model=read_file(root,&base.with_extension("glb")).and_then(|b|glb(renderer,&b))
+                .or_else(||read_file(root,&base.with_extension("vxl")).and_then(|b|{
+                    let vxl=VxlFile::from_bytes(&b).ok()?;
+                    let hva=read_file(root,&base.with_extension("hva")).and_then(|h|HvaFile::from_bytes(&h).ok());
+                    let mut mesh=voxels::surface(&vxl,hva.as_ref(),true,true)?;
+                    mesh.palette = embedded_palette(&b);
+                    Some(Model::Vxl(mesh))
+                }));
+            if model.is_none() {log::debug!("No supported perspective model for {id}; using retail art");}
+            self.cache.insert(id.clone(),model);
+        }
+        self.cache.get_key_value(&id).and_then(|(id,v)|Some((id.as_str(),v.as_ref()?)))
+    }
+    pub fn texture(&self,id:&str)->Option<&BatchTexture>{
+        match self.cache.get(id)?.as_ref()? {Model::Glb{texture,..}=>Some(texture),_=>None}
+    }
+}
+
+fn u32_at(bytes:&[u8],at:usize)->Option<u32>{Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))}
+fn field(v:&Value,key:&str)->Option<usize>{usize::try_from(v.get(key)?.as_u64()?).ok()}
+fn entry<'a>(doc:&'a Value,key:&str,i:usize)->Option<&'a Value>{doc.get(key)?.as_array()?.get(i)}
+fn view<'a,'d>(doc:&'d Value,bin:&'a [u8],i:usize)->Option<(&'a [u8],&'d Value)> {
+    let v=entry(doc,"bufferViews",i)?;
+    if field(v,"buffer").unwrap_or(0)!=0 {return None;}
+    let offset=field(v,"byteOffset").unwrap_or(0);
+    Some((bin.get(offset..offset.checked_add(field(v,"byteLength")?)?)?,v))
+}
+fn accessor<'a>(doc:&Value,bin:&'a [u8],i:usize,element:usize,kind:&str,component:usize)->Option<(&'a [u8],usize,usize)>{
+    let a=entry(doc,"accessors",i)?;
+    if a.get("sparse").is_some()||a.get("type")?.as_str()?!=kind||field(a,"componentType")?!=component{return None;}
+    let (data,v)=view(doc,bin,field(a,"bufferView")?)?;
+    let count=field(a,"count")?;
+    if count==0||count>MAX_GLB_VERTICES{return None;}
+    let stride=field(v,"byteStride").unwrap_or(element);
+    if stride<element{return None;}
+    let offset=field(a,"byteOffset").unwrap_or(0);
+    let end=offset.checked_add((count-1).checked_mul(stride)?)?.checked_add(element)?;
+    Some((data.get(offset..end)?,stride,count))
+}
+fn floats<const N:usize>(bytes:&[u8],stride:usize,i:usize)->Option<[f32;N]>{
+    let mut out=[0.;N];
+    for (j,v) in out.iter_mut().enumerate(){*v=f32::from_bits(u32_at(bytes,i.checked_mul(stride)?.checked_add(j*4)?)?);}
+    out.iter().all(|v|v.is_finite()).then_some(out)
+}
+
+/// Supported subset matches a static embedded, single-material GLB. Unknown
+/// scene transforms, skins, material extensions, JPEG or external buffers
+/// deliberately fail to VXL/SHP rather than produce incorrect geometry.
+fn glb(renderer:&RendererState,bytes:&[u8])->Option<Model>{
+    if bytes.get(..4)?!=b"glTF"||u32_at(bytes,4)?!=2||u32_at(bytes,8)? as usize!=bytes.len(){return None;}
+    let n=u32_at(bytes,12)? as usize;let jend=20usize.checked_add(n)?;
+    if bytes.get(16..20)?!=b"JSON"||bytes.get(jend+4..jend+8)?!=b"BIN\0"{return None;}
+    let doc:Value=serde_json::from_slice(bytes.get(20..jend)?).ok()?;
+    let start=jend.checked_add(8)?;
+    let bin=bytes.get(start..start.checked_add(u32_at(bytes,jend)? as usize)?)?;
+    if doc.get("extensionsRequired").and_then(Value::as_array).is_some_and(|a|!a.is_empty()){return None;}
+    let nodes=doc.get("nodes")?.as_array()?;
+    if nodes.len()!=1||["matrix","translation","rotation","scale","skin","children"].iter().any(|k|nodes[0].get(*k).is_some()){return None;}
+    let prim=entry(&doc,"meshes",field(&nodes[0],"mesh")?)?.get("primitives")?.as_array()?;
+    if prim.is_empty() || prim.len() > 128 { return None; }
+    let material_id = field(&prim[0], "material")?;
+    let mut mesh = Vec::new();
+    for p in prim {
+    if field(p,"material")? != material_id || field(p,"mode").unwrap_or(4)!=4{return None;}
+    let a=p.get("attributes")?;
+    let (positions,ps,pc)=accessor(&doc,bin,field(a,"POSITION")?,12,"VEC3",5126)?;
+    let (uvs,us,uc)=accessor(&doc,bin,field(a,"TEXCOORD_0")?,8,"VEC2",5126)?;
+    if uc!=pc{return None;}
+    let ix=field(p,"indices")?;
+    let component=field(entry(&doc,"accessors",ix)?,"componentType")?;
+    let width=match component{5121=>1,5123=>2,5125=>4,_=>return None};
+    let (indices,is,count)=accessor(&doc,bin,ix,width,"SCALAR",component)?;
+    if count%3!=0 || mesh.len().checked_add(count)? > MAX_GLB_VERTICES {return None;}
+    mesh.reserve(count);
+    for i in 0..count {
+        let data=indices.get(i*is..i*is+width)?;
+        let index=match width{1=>usize::from(data[0]),2=>usize::from(u16::from_le_bytes(data.try_into().ok()?)),_=>u32::from_le_bytes(data.try_into().ok()?) as usize};
+        if index>=pc{return None;}
+        let [x,y,z]=floats::<3>(positions,ps,index)?;
+        if [x,y,z].iter().any(|v|v.abs()>512.){return None;}
+        // GLB is Y-up; the preview is Z-up. Reverse horizontal Z as
+        // in the community VXL->world basis, preserving handedness.
+        mesh.push(([x,-z,y],floats::<2>(uvs,us,index)?));
+    }
+    }
+    let ground=mesh.iter().map(|v|v.0[2]).fold(f32::INFINITY,f32::min);
+    let min_x=mesh.iter().map(|v|v.0[0]).fold(f32::INFINITY,f32::min);
+    let max_x=mesh.iter().map(|v|v.0[0]).fold(f32::NEG_INFINITY,f32::max);
+    let min_y=mesh.iter().map(|v|v.0[1]).fold(f32::INFINITY,f32::min);
+    let max_y=mesh.iter().map(|v|v.0[1]).fold(f32::NEG_INFINITY,f32::max);
+    for v in &mut mesh {
+        v.0[0]-=(min_x+max_x)*0.5;
+        v.0[1]-=(min_y+max_y)*0.5;
+        v.0[2]-=ground;
+    }
+    let material=entry(&doc,"materials",material_id)?;
+    if material.get("alphaMode").and_then(Value::as_str)==Some("BLEND"){return None;}
+    let pbr=material.get("pbrMetallicRoughness")?;
+    let tex=pbr.get("baseColorTexture")?;
+    if field(tex,"texCoord").unwrap_or(0)!=0||tex.get("extensions").is_some(){return None;}
+    let image=entry(&doc,"images",field(entry(&doc,"textures",field(tex,"index")?)?,"source")?)?;
+    if image.get("mimeType")?.as_str()?!="image/png"{return None;}
+    let (png,_)=view(&doc,bin,field(image,"bufferView")?)?;
+    let dimensions=image::ImageReader::with_format(std::io::Cursor::new(png),image::ImageFormat::Png).into_dimensions().ok()?;
+    if dimensions.0==0||dimensions.1==0||dimensions.0>MAX_TEXTURE||dimensions.1>MAX_TEXTURE{return None;}
+    let rgba=image::load_from_memory_with_format(png,image::ImageFormat::Png).ok()?.into_rgba8();
+    let texture=renderer.batch_renderer.create_texture(&renderer.gpu,rgba.as_raw(),dimensions.0,dimensions.1);
+    let mut tint=[1.;3];
+    if let Some(f)=pbr.get("baseColorFactor").and_then(Value::as_array) {
+        if f.len()!=4{return None;}for i in 0..3{tint[i]=f[i].as_f64()?.clamp(0.,1.) as f32;}
+    }
+    Some(Model::Glb{mesh,texture,tint})
+}
+pub(super) fn append_glb(out:&mut Vec<Vertex>,mesh:&[([f32;3],[f32;2])],tint:[f32;3],center:[f32;3],yaw:f32){
+    let (s,c)=yaw.sin_cos();
+    out.extend(mesh.iter().map(|&(p,uv)|Vertex{position:[center[0]+p[0]*c-p[1]*s,center[1]+p[0]*s+p[1]*c,center[2]+p[2]],uv,color:tint,mode:3,palette:0}));
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn safe_model_ids(){for id in ["GAWEAP","foo_SNO","AB-2"]{assert!(id_ok(id));}for id in ["","../GAWEAP","C:foo","a/b","a\\b"]{assert!(!id_ok(id));}}
+    #[test]fn palette_decodes_original_six_bit_rgb() {
+        let mut bytes = vec![0; 801];
+        bytes[16] = 1;
+        bytes[36..39].copy_from_slice(&[63, 17, 1]);
+        assert_eq!(embedded_palette(&bytes).unwrap()[1], [252, 68, 4]);
+        assert!(embedded_palette(&bytes[..800]).is_none());
+    }
+    #[test]fn glb_accessor_rejects_overrun(){
+        let d=serde_json::json!({"bufferViews":[{"buffer":0,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":2}]});
+        assert!(accessor(&d,&[0;12],0,12,"VEC3",5126).is_none());
+    }
+}
