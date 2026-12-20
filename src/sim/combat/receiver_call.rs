@@ -695,10 +695,13 @@ pub(super) fn resolve_receive_damage_with_input(
         && numeric.is_some();
     #[cfg(feature = "region-authority")]
     let mut cached = if volley_query {
-        numeric.and_then(|warhead| entities.region_volley_proposal(damage::receive::DamageMathInput {
-            incoming: receiver_input, warhead, divisors, distance: distance_leptons,
-            no_damage: scenario_no_damage, max_damage: rules.combat_damage.max_damage,
-        }))
+        numeric.and_then(|warhead| {
+            let input = damage::receive::DamageMathInput {
+                incoming: receiver_input, warhead, divisors, distance: distance_leptons,
+                no_damage: scenario_no_damage, max_damage: rules.combat_damage.max_damage,
+            };
+            input.from_volley(entities.region_volley_cache()?)
+        })
     } else { None };
     #[cfg(feature = "region-authority")]
     let mut provided = proposed_math;

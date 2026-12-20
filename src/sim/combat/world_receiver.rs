@@ -846,7 +846,7 @@ pub(crate) fn prepare_region_volley(
             }
         }
     }
-    if let Some((cache, stats)) = damage::receive::DamageVolleyCache::build(&candidates) {
+    if let Some((cache, stats)) = damage::receive::build_region_volley(&candidates) {
         world.substrate.entities.install_region_volley(cache, stats);
     }
 }

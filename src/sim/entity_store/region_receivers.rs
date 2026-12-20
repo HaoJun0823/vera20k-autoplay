@@ -6,7 +6,7 @@
 
 use super::EntityStore;
 #[cfg(feature = "region-authority")]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RegionReceiverStats {
@@ -25,7 +25,7 @@ pub struct RegionReceiverStats {
 }
 
 #[cfg(feature = "region-authority")]
-pub(crate) struct RegionReceiverTrace {
+pub struct RegionReceiverTrace {
     stats: RegionReceiverStats,
     regions: BTreeSet<(u16, u16)>,
     recipients: BTreeSet<(bool, u64)>,
@@ -33,7 +33,7 @@ pub(crate) struct RegionReceiverTrace {
 
 #[cfg(feature = "region-authority")]
 impl RegionReceiverTrace {
-    pub(crate) fn new(queued: usize) -> Self {
+    pub fn new(queued: usize) -> Self {
         Self {
             stats: RegionReceiverStats { batches: 1, queued: queued as u64, ..Default::default() },
             regions: BTreeSet::new(),
@@ -41,7 +41,7 @@ impl RegionReceiverTrace {
         }
     }
 
-    pub(crate) fn record(&mut self, terrain: bool, id: u64, anchor: Option<(u16, u16)>) {
+    pub fn record(&mut self, terrain: bool, id: u64, anchor: Option<(u16, u16)>) {
         self.stats.dispatched += 1;
         if terrain { self.stats.terrain += 1; } else { self.stats.entities += 1; }
         if !self.recipients.insert((terrain, id)) { self.stats.repeated += 1; }
@@ -53,7 +53,7 @@ impl RegionReceiverTrace {
         }
     }
 
-    pub(crate) fn finish(mut self) -> RegionReceiverStats {
+    pub fn finish(mut self) -> RegionReceiverStats {
         let count = self.regions.len() as u64;
         self.stats.skipped = self.stats.queued - self.stats.dispatched;
         self.stats.region_visits = count;
@@ -89,6 +89,36 @@ pub struct RegionVolleyStats {
     pub kernel_reused: u64,
 }
 
+/// Exact arithmetic operand keys shared with the runtime's receiver math.
+/// Only primitive bit patterns cross the world/runtime crate boundary.
+pub type DamageDivideKey = (i32, u32, u64, u64, Option<u64>);
+pub type DamageRecipeKey = (DamageDivideKey, u64, u64, u64, i32, bool, i32);
+
+/// Transient frame-local numeric storage. The runtime alone prepares recipes
+/// and validates live operands; this lower crate does not perform damage math.
+#[cfg(feature = "region-authority")]
+#[derive(Debug, Default)]
+pub struct RegionVolleyCache {
+    divides: BTreeMap<DamageDivideKey, i32>,
+    kernels: BTreeMap<DamageRecipeKey, i32>,
+}
+
+#[cfg(feature = "region-authority")]
+impl RegionVolleyCache {
+    pub fn insert(&mut self, key: DamageRecipeKey, defended: i32, delta: i32) {
+        self.divides.insert(key.0, defended);
+        self.kernels.insert(key, delta);
+    }
+
+    pub fn divide_key_count(&self) -> usize { self.divides.len() }
+
+    /// A divide can be reused even if the exact kernel recipe is missing.
+    pub fn lookup(&self, key: DamageRecipeKey) -> Option<(i32, Option<i32>)> {
+        let defended = *self.divides.get(&key.0)?;
+        Some((defended, self.kernels.get(&key).copied()))
+    }
+}
+
 impl EntityStore {
     pub fn enable_region_volley(&mut self, enabled: bool) {
         #[cfg(feature = "region-authority")]
@@ -102,14 +132,14 @@ impl EntityStore {
     }
 
     #[cfg(feature = "region-authority")]
-    pub(crate) fn region_volley_enabled(&self) -> bool { self.region_volley_enabled }
+    pub fn region_volley_enabled(&self) -> bool { self.region_volley_enabled }
 
     #[cfg(feature = "region-authority")]
-    pub(crate) fn region_volley_active(&self) -> bool { self.region_volley.is_some() }
+    pub fn region_volley_active(&self) -> bool { self.region_volley.is_some() }
 
     #[cfg(feature = "region-authority")]
-    pub(crate) fn install_region_volley(
-        &mut self, cache: crate::sim::combat::damage::receive::DamageVolleyCache, batch: RegionVolleyStats,
+    pub fn install_region_volley(
+        &mut self, cache: RegionVolleyCache, batch: RegionVolleyStats,
     ) {
         debug_assert!(self.region_volley.is_none());
         self.region_volley = Some(cache);
@@ -123,17 +153,15 @@ impl EntityStore {
     }
 
     #[cfg(feature = "region-authority")]
-    pub(crate) fn clear_region_volley(&mut self) { self.region_volley = None; }
+    pub fn clear_region_volley(&mut self) { self.region_volley = None; }
 
     #[cfg(feature = "region-authority")]
-    pub(crate) fn region_volley_proposal(&self, input: crate::sim::combat::damage::receive::DamageMathInput)
-        -> Option<crate::sim::combat::damage::receive::PreparedDamageMath>
-    {
-        self.region_volley.as_ref()?.lookup(input)
+    pub fn region_volley_cache(&self) -> Option<&RegionVolleyCache> {
+        self.region_volley.as_ref()
     }
 
     #[cfg(feature = "region-authority")]
-    pub(crate) fn note_region_volley_query(&mut self, hit: bool, divides: bool, kernel: bool) {
+    pub fn note_region_volley_query(&mut self, hit: bool, divides: bool, kernel: bool) {
         let total = &mut self.region_volley_stats;
         total.queries += 1;
         total.hits += u64::from(hit);
@@ -159,7 +187,7 @@ impl EntityStore {
     }
 
     #[cfg(feature = "region-authority")]
-    pub(crate) fn note_region_damage(&mut self, batch: RegionDamageStats) {
+    pub fn note_region_damage(&mut self, batch: RegionDamageStats) {
         let total = &mut self.region_damage_stats;
         total.batches += batch.batches;
         total.regions += batch.regions;
@@ -188,7 +216,7 @@ impl EntityStore {
     }
 
     #[cfg(feature = "region-authority")]
-    pub(crate) fn note_region_receivers(&mut self, batch: RegionReceiverStats) {
+    pub fn note_region_receivers(&mut self, batch: RegionReceiverStats) {
         let total = &mut self.region_receiver_stats;
         total.batches += batch.batches;
         total.queued += batch.queued;
@@ -205,9 +233,27 @@ impl EntityStore {
     }
 }
 
-#[cfg(all(test, feature = "region-authority"))]
+#[cfg(all(test, tests_sim_world, feature = "region-authority"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_cache_keeps_divides_and_exact_recipes_distinct() {
+        let divide = (100, 1.0f32.to_bits(), 1.0f64.to_bits(), 1.0f64.to_bits(), None);
+        let recipe = (divide, 2.0f64.to_bits(), 0.5f64.to_bits(), 1.0f64.to_bits(), 0, false, 10000);
+        let mut changed = recipe;
+        changed.4 = 77;
+        let mut cache = RegionVolleyCache::default();
+        assert_eq!(cache.lookup(recipe), None);
+        cache.insert(recipe, 100, 80);
+        assert_eq!(cache.lookup(recipe), Some((100, Some(80))));
+        assert_eq!(cache.lookup(changed), Some((100, None)));
+        cache.insert(changed, 100, 50);
+        assert_eq!(cache.lookup(changed), Some((100, Some(50))));
+        assert_eq!(cache.divide_key_count(), 1);
+        changed.0.3 = (-0.0f64).to_bits();
+        assert_eq!(cache.lookup(changed), None);
+    }
 
     #[test]
     fn receiver_anchor_trace_distinguishes_identity_kind_and_boundary() {

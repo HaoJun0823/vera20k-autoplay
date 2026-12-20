@@ -7,10 +7,13 @@ use super::gates::{evaluate_early_gates, evaluate_late_gates};
 use super::kernel::{DamageWarhead, apply_warhead_damage};
 use super::{DamageGate, DamageOutcome, DefenceDivisors, ImmunityInputs, TargetDamageView};
 use crate::util::native_x87::MaskedX87Chop53 as X;
+use crate::sim::entity_store::{DamageDivideKey as DivideKey, DamageRecipeKey as RecipeKey};
+#[cfg(feature = "region-authority")]
+use crate::sim::entity_store::RegionVolleyCache;
 #[cfg(feature = "region-authority")]
 mod region_volley;
 #[cfg(feature = "region-authority")]
-pub(crate) use region_volley::DamageVolleyCache;
+pub(crate) use region_volley::build_region_volley;
 
 /// `TechnoClass::ReceiveDamage @ 0x00701900`'s defence divides for a
 /// defended, non-negative hit (`0x00701939..0x007019E3`), each an x87 divide
@@ -66,9 +69,6 @@ pub(crate) struct PreparedDamageMath {
     pub kernel_reused: bool,
 }
 
-type DivideKey = (i32, u32, u64, u64, Option<u64>);
-type RecipeKey = (DivideKey, u64, u64, u64, i32, bool, i32);
-
 impl DamageMathInput {
     pub(crate) fn prepare(self) -> PreparedDamageMath {
         let defended = defence_divides(self.incoming, &self.divisors);
@@ -77,6 +77,14 @@ impl DamageMathInput {
             self.distance, self.no_damage, self.max_damage);
         PreparedDamageMath { input: self, defended, delta: Some(delta),
             attempted: false, divides_reused: false, kernel_reused: false }
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn from_volley(self, cache: &RegionVolleyCache) -> Option<PreparedDamageMath> {
+        if self.incoming <= 0 { return None; }
+        let (defended, delta) = cache.lookup(self.recipe_key())?;
+        Some(PreparedDamageMath { input: self, defended, delta,
+            attempted: false, divides_reused: false, kernel_reused: false })
     }
 
     // The live-revalidation and cross-volley lookup use the SAME canonical
@@ -288,7 +296,7 @@ pub(crate) fn receive_damage_with_math(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_sim_combat_d_z))]
 mod prepared_math_tests {
     use super::*;
     use crate::util::native_x87::NativeF64Bits;

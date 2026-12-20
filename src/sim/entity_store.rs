@@ -53,7 +53,8 @@ mod region_post;
 mod region_receivers;
 pub use region_receivers::{RegionReceiverStats, RegionDamageStats, RegionVolleyStats};
 #[cfg(feature = "region-authority")]
-pub(crate) use region_receivers::RegionReceiverTrace;
+pub use region_receivers::{RegionReceiverTrace, RegionVolleyCache};
+pub use region_receivers::{DamageDivideKey, DamageRecipeKey};
 pub use region_post::{RegionClockEdit, RegionFusionBarrier, RegionFusionStats, RegionPostBatch, RegionPostEdit, RegionPostStats};
 pub use region_missions::{ActorRegionStats, RegionActivePoseStats, RegionMissionWork, RegionPlanningStats};
 mod rest;
@@ -151,7 +152,7 @@ pub struct EntityStore {
     #[cfg(feature = "region-authority")]
     region_volley_stats: RegionVolleyStats,
     #[cfg(feature = "region-authority")]
-    region_volley: Option<crate::sim::combat::damage::receive::DamageVolleyCache>,
+    region_volley: Option<RegionVolleyCache>,
     #[cfg(feature = "region-authority")]
     region_damage_stats: RegionDamageStats,
     #[cfg(feature = "region-authority")]

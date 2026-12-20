@@ -143,6 +143,15 @@ impl<V: Clone + Default> OccupancyCells<V> {
         }
     }
 
+    pub(super) fn values(&self) -> Box<dyn Iterator<Item = &V> + '_> {
+        match self {
+            Self::Dense(d) => Box::new(d.values()),
+            Self::Regional(r) => Box::new(r.presence.iter().map(move |(key, _)| {
+                &r.pages[&region(key)][&key]
+            })),
+        }
+    }
+
     pub(super) fn values_mut(&mut self) -> Box<dyn Iterator<Item = &mut V> + '_> {
         match self {
             Self::Dense(d) => Box::new(d.values_mut()),
@@ -381,6 +390,22 @@ mod tests {
     use vera20k_sim_storage::sim::slots::Slots;
 
     #[test]
+    fn values_follow_canonical_cell_order_in_both_storage_modes() {
+        // Interleaved region/page keys: page traversal is not global cell order.
+        let mut cells = OccupancyCells::<u32>::new();
+        for (key, value) in [((1, 64), 1), ((0, 64), 2), ((1, 1), 3),
+                             ((64, 1), 4), ((0, 1), 5)] {
+            cells.get_or_insert_with(key, || value);
+        }
+        let expected: Vec<_> = cells.values().copied().collect();
+        assert_eq!(expected, vec![5, 2, 3, 1, 4]);
+        cells.enable(true);
+        assert_eq!(cells.values().copied().collect::<Vec<_>>(), expected);
+        cells.enable(false);
+        assert_eq!(cells.values().copied().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
     fn regional_crossings_match_ordered_membership_and_wire() {
         let mut slots = Slots::default();
         let mut serial = OccupancyGrid::new();
@@ -424,6 +449,14 @@ mod tests {
             assert_eq!(regional.get(cell.0, cell.1).map(CellOccupancy::as_slice),
                 serial.get(cell.0, cell.1).map(CellOccupancy::as_slice));
         }
+        // The state hash must also remain equal across storage modes.
+        use std::hash::{DefaultHasher, Hasher};
+        let hash = |grid: &OccupancyGrid| {
+            let mut hasher = DefaultHasher::new();
+            grid.hash_memberships(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&regional), hash(&serial));
         let bytes = crate::util::save_codec::serialize(&serial).unwrap();
         assert_eq!(bytes, crate::util::save_codec::serialize(&regional).unwrap());
         let restored: OccupancyGrid = crate::util::save_codec::deserialize(&bytes).unwrap();
