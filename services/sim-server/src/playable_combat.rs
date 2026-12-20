@@ -15,7 +15,7 @@ const MAX_HALO_MEMBERS:usize=4096;
 const MAX_HALO_ROWS:usize=256;
 
 #[derive(Clone,Copy,Debug)]
-struct Pursuit { player:usize,target:GlobalId,target_player:usize,destination:usize,deadline:u64 }
+struct Pursuit { player:usize,target:GlobalId,target_player:usize,destination:usize,deadline:u64,engaged:Option<(NativeKey,NativeKey)> }
 #[derive(Clone,Copy,Debug)]
 pub(super) enum Order { Attack(Route,Route), Stop(Route) }
 #[derive(Clone,Copy,Debug)]
@@ -26,7 +26,7 @@ pub(super) struct Halo { frame:u64,partial:bool,rows:Vec<Row> }
 #[derive(Clone,Copy,Debug,Default)]
 pub(super) struct Counts {
     pub started:u64,pub ai_started:u64,pub cancelled:u64,pub dispatched:u64,
-    pub latched:u64,pub refused:u64,pub halo_partial:u64,
+    pub latched:u64,pub refused:u64,pub halo_partial:u64,pub rendezvous:u64,pub resumed:u64,
 }
 pub(super) struct Combat {
     pursuits:BTreeMap<GlobalId,Pursuit>,
@@ -42,6 +42,9 @@ impl Combat {
         counts:Counts::default(),committed:Counts::default(),
     }}
     pub(super) fn active(&self,id:GlobalId)->bool{self.pursuits.contains_key(&id)}
+    pub(super) fn travelling(&self,id:GlobalId)->bool{
+        self.pursuits.get(&id).is_some_and(|p|p.engaged.is_none())
+    }
     pub(super) fn cancel(&mut self,id:GlobalId){
         if self.pursuits.remove(&id).is_some(){self.counts.cancelled+=1;}
     }
@@ -52,8 +55,13 @@ impl Combat {
         self.halos[region]=Some(halo);Ok(())
     }
     pub(super) fn commit(&mut self){self.committed=self.counts;}
-    pub(super) fn note(&mut self,accepted:bool,latched:bool){
-        if accepted{self.counts.dispatched+=1;}else{self.counts.refused+=1;}
+    pub(super) fn note(&mut self,r:Route,t:Route,accepted:bool,latched:bool){
+        if accepted{self.counts.dispatched+=1;}else{
+            self.counts.refused+=1;
+            if self.pursuits.get(&r.id).is_some_and(|p|p.target==t.id&&p.engaged==Some((r.native,t.native))){
+                self.cancel(r.id);
+            }
+        }
         if latched{self.counts.latched+=1;}
     }
 }
@@ -111,7 +119,7 @@ fn in_contact(a:Row,b:Row)->bool{
 impl Book {
     pub(super) fn can_pursue(&self,r:Route,t:Route)->bool{
         r.player!=t.player && self.players.get(t.player).is_some()
-            && !self.travel.active(r.id)&&!self.combat.active(r.id)
+            && !self.travel.active(r.id)&&!self.combat.travelling(r.id)
             && self.actors.get(&r.id).is_some_and(|a|crate::native_probe::transfer::Tank::parse(&a.type_name).is_some())
             && self.travel.can_reach_region(r,t.native.region)
     }
@@ -119,12 +127,18 @@ impl Book {
         if self.combat.pursuits.len()>=MAX_PURSUITS || !self.can_pursue(r,t)
             || !self.travel.queue_region(r,t.native.region,frame){return false;}
         self.combat.pursuits.insert(r.id,Pursuit{player:r.player,target:t.id,target_player:t.player,
-            destination:t.native.region,deadline:frame.saturating_add(MAX_PURSUIT_FRAMES)});
+            destination:t.native.region,deadline:frame.saturating_add(MAX_PURSUIT_FRAMES),engaged:None});
         self.combat.counts.started+=1;if ai{self.combat.counts.ai_started+=1;}true
     }
     /// Plan against the last globally committed identity directory. Busy
     /// actors remain fenced until the ongoing native handoff commits.
     pub(super) fn plan_pursuits(&mut self,frame:u64){
+        // Mutual pursuits would otherwise swap regions indefinitely.
+        // Pick the lower global identity as the stationary rendezvous
+        // owner, independent of worker scheduling. Only the peer travels.
+        let anchors:BTreeSet<_>=self.combat.pursuits.iter().filter_map(|(&id,p)|
+            (id<p.target&&self.combat.pursuits.get(&p.target).is_some_and(|q|q.target==id)).then_some(id)
+        ).collect();
         for(id,mut p)in std::mem::take(&mut self.combat.pursuits){
             let r=self.directory.current(id);
             let t=self.directory.current(p.target);
@@ -135,13 +149,33 @@ impl Book {
                 (Ok(r),Ok(t)) if r.player==p.player && t.player==p.target_player && frame<=p.deadline=>(r,t),
                 (r,_)=>{
                     self.travel.cancel(id);
-                    if let Ok(r)=r{if r.player==p.player{self.combat.orders[r.native.region].push(Order::Stop(r));}}
+                    if let Ok(r)=r{if r.player==p.player&&(p.engaged.is_none()||frame<=p.deadline){self.combat.orders[r.native.region].push(Order::Stop(r));}}
                     self.combat.counts.cancelled+=1;continue;
                 }
             };
             if r.native.region==t.native.region{
                 self.travel.cancel(id);
-                self.combat.orders[r.native.region].push(Order::Attack(r,t));continue;
+                if p.engaged!=Some((r.native,t.native)){
+                    self.combat.orders[r.native.region].push(Order::Attack(r,t));
+                    p.engaged=Some((r.native,t.native));
+                    // An engaged attack is no longer a travelling journey.
+                    p.deadline=frame.saturating_add(MAX_PURSUIT_FRAMES);
+                }
+                self.combat.pursuits.insert(id,p);continue;
+            }
+            if p.engaged.take().is_some(){
+                p.deadline=frame.saturating_add(MAX_PURSUIT_FRAMES);
+                self.combat.counts.resumed+=1;
+                p.destination=r.native.region; // force a fresh route below
+            }
+            if anchors.contains(&id){
+                if self.travel.active(id){
+                    self.travel.cancel(id);
+                    self.combat.orders[r.native.region].push(Order::Stop(r));
+                    self.combat.counts.rendezvous+=1;
+                }
+                p.destination=r.native.region;
+                self.combat.pursuits.insert(id,p);continue;
             }
             if p.destination!=t.native.region{
                 self.travel.cancel(id);
@@ -179,7 +213,7 @@ impl Book {
                     if remote.partial{continue;}
                     for b in remote.rows.iter().filter(|b|b.player!=a.player&&in_contact(*a,**b)){
                         let Ok(Some(t))=self.directory.by_native(NativeKey{region:peer,local_id:b.local_id})else{continue;};
-                        if t.player!=b.player||!self.can_pursue(r,t){continue;}
+                        if t.player!=b.player||self.combat.active(r.id)||!self.can_pursue(r,t){continue;}
                         let u=u64::from(a.world.u.abs_diff(b.world.u));
                         let v=u64::from(a.world.v.abs_diff(b.world.v));
                         let key=(u*u+v*v,r.id,t.id);
@@ -244,6 +278,42 @@ mod tests{
         let orders=b.combat.take_orders(1);
         assert!(matches!(orders.as_slice(),[Order::Attack(x,y)] if *x==route&&*y==t));
         b.plan_pursuits(4);assert!(b.combat.take_orders(1).is_empty());
+    }
+
+    #[test]
+    fn engaged_target_migrating_again_resumes_pursuit_without_reissuing_each_frame(){
+        let(shared,r,_,t)=fixture();
+        let mut b=lock(&shared).unwrap();
+        assert!(b.start_pursuit(r,t,1,false));
+        let tx=b.directory.begin(r.player,r.id,r.epoch,1).unwrap();
+        let dst=NativeKey{region:1,local_id:50};
+        b.directory.staged(tx,dst).unwrap();b.directory.request_activation(tx).unwrap();
+        b.directory.activated(tx,dst).unwrap();
+        let moved=b.directory.finalized(tx,dst,r.native).unwrap();
+        b.plan_pursuits(2);
+        assert!(b.combat.active(r.id));assert!(!b.combat.travelling(r.id));
+        assert_eq!(b.combat.take_orders(1).len(),1);
+        b.plan_pursuits(3);assert!(b.combat.take_orders(1).is_empty());
+        b.directory.add_proxy(crate::identity::ProxyBinding{region:0,player:t.player,native_house:"Other".into()}).unwrap();
+        let tx=b.directory.begin(t.player,t.id,t.epoch,0).unwrap();
+        let dst=NativeKey{region:0,local_id:77};
+        b.directory.staged(tx,dst).unwrap();b.directory.request_activation(tx).unwrap();
+        b.directory.activated(tx,dst).unwrap();b.directory.finalized(tx,dst,t.native).unwrap();
+        b.plan_pursuits(4);
+        assert!(b.combat.travelling(r.id));assert!(b.travel.active(r.id));
+        assert_eq!(b.combat.counts.resumed,1);
+        assert_eq!(b.directory.current(r.id).unwrap(),moved);
+    }
+    #[test]
+    fn reciprocal_pursuits_choose_one_traveller(){
+        let(shared,_,a,b)=fixture();
+        let mut book=lock(&shared).unwrap();
+        assert!(book.start_pursuit(a,b,1,true));assert!(book.start_pursuit(b,a,1,true));
+        book.plan_pursuits(1);
+        assert_ne!(book.travel.active(a.id),book.travel.active(b.id));
+        let anchor=a.id.min(b.id);
+        assert!(!book.travel.active(anchor));
+        assert_eq!(book.combat.counts.rendezvous,1);
     }
 
     #[test]

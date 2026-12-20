@@ -329,3 +329,12 @@ Do not mark 11M complete on the basis of terminal impact transport alone.
 Full splash/credit/weapon compatibility is not yet established. AI contact is a limited FFA policy; general strategy,
 global alliances/fog and player ledger remain 11N obligations. Do not
 revisit full checkpoint rendering as the primary task.
+
+
+11M Final source checkpoint:
+[FEDERATION_11M_FINAL_COMBAT.md](FEDERATION_11M_FINAL_COMBAT.md).
+The initial pursuit-based profile now includes stable reciprocal rendezvous,
+target re-pursuit, and owner-routed stock tank native kill experience.
+Proceed to 11N development for the 120-seat prototype. The original 11M
+direct-fire/continuous-flight and native parity gate is explicitly still open;
+the narrow scope is a development sequencing decision, not an acceptance pass.

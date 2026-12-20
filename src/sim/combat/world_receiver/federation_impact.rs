@@ -64,7 +64,34 @@ pub struct Note {
 #[derive(Clone,Debug,Default)]
 pub struct Batch {pub notes:Vec<Note>,pub unsupported:u64,pub overflow:bool}
 #[derive(Clone,Debug)]
-pub struct Journal {window:Window,batch:Batch}
+pub struct Journal {window:Window,batch:Batch,credit:Option<CreditScope>}
+#[derive(Clone,Debug)]
+struct CreditScope {
+    house:InternedId,source_type:String,victims:BTreeSet<u64>,awards:Vec<KillAward>,active:Option<u64>,warhead:InternedId,
+}
+/// Native RecordKill continuation inputs, not an inferred HP/death count.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct KillAward {pub points:i32,pub recipient_cost:i32}
+impl Journal {
+    pub(super) fn enter_credit_receiver(&mut self,event:&EntityDamageEvent)->bool{
+        let Some(c)=self.credit.as_mut()else{return false;};
+        if c.active.is_some()||event.attacker_id!=RAD_NO_ATTACKER||event.source_house!=Some(c.house)
+            ||event.warhead_ref!=c.warhead||!c.victims.contains(&event.target_id){return false;}
+        c.active=Some(event.target_id);true
+    }
+    pub(super) fn leave_credit_receiver(&mut self){
+        if let Some(c)=self.credit.as_mut(){c.active=None;}
+    }
+    pub(crate) fn credit_source_type(&self,victim:u64,house:InternedId)->Option<&str>{
+        self.credit.as_ref().filter(|c|c.house==house&&c.active==Some(victim)&&c.victims.contains(&victim))
+            .map(|c|c.source_type.as_str())
+    }
+    pub(crate) fn observe_kill(&mut self,victim:u64,house:InternedId,award:KillAward){
+        if let Some(c)=self.credit.as_mut(){
+            if c.house==house&&c.active==Some(victim)&&c.victims.remove(&victim){c.awards.push(award);}
+        }
+    }
+}
 impl Journal {
     pub(super) fn foreign_center(&self,impact:ProjectileCoord)->bool{!self.window.contains(impact)}
     pub(super) fn note_unsupported(&mut self,impact:ProjectileCoord,spread:f64,entered:bool){
@@ -126,8 +153,8 @@ fn supported(rules:&RuleSet,w:&WarheadType,impact:ProjectileCoord,damage:i32)->b
         && !w.radiation&&!w.nuke_maker&&!w.sonic&&!w.causes_delay_kill
 }
 
-#[derive(Clone,Copy,Debug,Default)]
-pub struct FragmentReceipt {pub receiver_records:usize,pub excluded_records:usize,pub retired_receivers:usize}
+#[derive(Clone,Debug,Default)]
+pub struct FragmentReceipt {pub receiver_records:usize,pub excluded_records:usize,pub retired_receivers:usize,pub awards:Vec<KillAward>}
 
 fn resolve_profile<'a>(rules:&'a RuleSet,warhead:&str,spread_bits:u64,impact:ProjectileCoord,damage:i32)
     ->Result<&'a WarheadType,String>{
@@ -159,7 +186,7 @@ fn fragment_cells(world:&Simulation,w:&WarheadType,impact:ProjectileCoord)->Resu
 }
 impl Simulation {
     pub fn enable_federation_impacts(&mut self,window:Window){
-        self.federation_impacts=Some(Journal{window,batch:Batch::default()});
+        self.federation_impacts=Some(Journal{window,batch:Batch::default(),credit:None});
     }
     pub fn take_federation_impacts(&mut self)->Option<Batch>{
         self.federation_impacts.as_mut().map(|j|std::mem::take(&mut j.batch))
@@ -178,6 +205,12 @@ impl Simulation {
     pub fn federation_receive_fragment(&mut self,rules:&RuleSet,impact:ProjectileCoord,damage:i32,
         warhead:&str,spread_bits:u64,source_house:Option<InternedId>,source_id:Option<u64>,
         excluded:&BTreeSet<u64>,frame_effects:&mut FrameEffects<'_>)->Result<FragmentReceipt,String>{
+        self.federation_receive_fragment_with_credit(rules,impact,damage,warhead,spread_bits,
+            source_house,source_id,excluded,None,frame_effects)
+    }
+    pub fn federation_receive_fragment_with_credit(&mut self,rules:&RuleSet,impact:ProjectileCoord,damage:i32,
+        warhead:&str,spread_bits:u64,source_house:Option<InternedId>,source_id:Option<u64>,
+        excluded:&BTreeSet<u64>,credit_type:Option<&str>,frame_effects:&mut FrameEffects<'_>)->Result<FragmentReceipt,String>{
         if self.federation_impacts.is_none(){return Err("federation impact lane not enabled".into());}
         let w=resolve_profile(rules,warhead,spread_bits,impact,damage)?;
         let cells=fragment_cells(self,w,impact)?;
@@ -217,18 +250,48 @@ impl Simulation {
             AreaDamageReceiver::Entity(e)=>Some(e.target_id),_=>None,
         }).collect();
         let receiver_records=aoe.receivers.len();
+        // No duplicate XP when the real source is already in this owner.
+        if source==RAD_NO_ATTACKER && !rules.npatch_fixes(){
+            if let (Some(house),Some(ty))=(source_house,credit_type){
+                if stock_credit_type(ty)&&rules.object(ty).is_some_and(|o|o.trainable){
+                    let journal=self.federation_impacts.as_mut().expect("enabled impact lane");
+                    if journal.credit.is_some(){return Err("nested federation credit scope".into());}
+                    journal.credit=Some(CreditScope{house,source_type:ty.to_string(),victims:ids.clone(),awards:vec![],active:None,warhead:wh});
+                }
+            }
+        }
         let mut run=ReceiverRun::default().with_effects(frame_effects);
         let mut effects=DeathEffects::default();let mut pings=Vec::new();
         commit_area_with_dispatch_into(self,&mut run,&aoe.receivers,rules,Some(rules.overlay_registry()),&mut effects,&mut pings);
+        // Close the credit scope before deferred/native tail effects. They
+        // may destroy other objects but are not this fragment's receivers.
+        let awards=self.federation_impacts.as_mut().and_then(|j|j.credit.take())
+            .map_or_else(Vec::new,|c|c.awards);
         let receipt=DamageConsequences::immediate(effects,pings,run.finish()).commit(self,rules,frame_effects);
         if receipt.bridge_state_changed(){
             self.publish_trigger_effects([crate::sim::trigger_runtime::TriggerEffect::BridgeStateChanged]);
         }
         let retired_receivers=ids.iter().filter(|&&id|!self.substrate.entities.is_live_on_map(id)
             ||self.object_is_pending_delete(id)).count();
-        Ok(FragmentReceipt{receiver_records,excluded_records,retired_receivers})
+        Ok(FragmentReceipt{receiver_records,excluded_records,retired_receivers,awards})
+    }
+    /// Pay only a certified native RecordKill award at the current source
+    /// owner. The recipient's native rank/promotion sample remains unchanged.
+    pub fn federation_award_remote_kill(&mut self,rules:&RuleSet,actor:u64,owner:InternedId,
+        type_name:&str,award:KillAward)->bool{
+        if self.federation_impacts.is_none()||!stock_credit_type(type_name)||rules.ares()||rules.phobos()
+            ||rules.kratos()||rules.npatch_fixes()||award.points<=0||award.recipient_cost<=0
+            ||!self.substrate.entities.is_live_on_map(actor)||self.object_is_pending_delete(actor){return false;}
+        let Some(e)=self.substrate.entities.get_mut(actor)else{return false;};
+        if e.owner()!=owner||self.interner.resolve(e.type_ref())!=type_name
+            ||!rules.object(type_name).is_some_and(|o|o.trainable)
+            ||e.passenger_role().transporter().is_some(){return false;}
+        e.veterancy.award_kill(award.recipient_cost,award.points,true,
+            rules.general.veteran_ratio,rules.general.veteran_cap);
+        true
     }
 }
+fn stock_credit_type(ty:&str)->bool{matches!(ty,"MTNK"|"HTNK"|"LTNK"|"TNKD"|"APOC")}
 
 #[cfg(test)]
 mod tests{
@@ -318,6 +381,34 @@ mod tests{
         assert_eq!(health(&world),after);
         assert!(world.take_federation_impacts().unwrap().notes.is_empty(),
             "a received fragment is not a new native Bullet detonation");
+    }
+
+    #[test]
+    fn remote_credit_is_native_exact_zero_award_and_owner_checked(){
+        let Some(retail)=crate::rules::retail_ini_fixture::retail_battle_rules()else{return;};
+        let rules=&retail.rules;
+        let mut world=crate::sim::arena_fixture::rival_arena(rules,1);
+        crate::sim::world::intern_rule_type_ids(&mut world.interner,rules);
+        world.resolve_type_handles(rules);
+        let source=world.spawn_object("MTNK","Americans",10,10,0,rules).unwrap();
+        let victim=world.spawn_object("HTNK","Russians",18,16,0,rules).unwrap();
+        let owner=world.substrate.entities.owner_of(source).unwrap();
+        let enemy=world.substrate.entities.owner_of(victim).unwrap();
+        let impact=ProjectileCoord::new(18*256+128,16*256+128,0);
+        let w=rules.warhead("HE").unwrap();
+        world.enable_federation_impacts(Window{size:32,neighbours:[false,true,false,false]});
+        let before=world.substrate.entities.get(source).unwrap().veterancy;
+        let receipt=world.federation_receive_fragment_with_credit(rules,impact,100000,"HE",w.cell_spread_f64.to_bits(),
+            Some(owner),None,&BTreeSet::new(),Some("MTNK"),&mut FrameEffects::default()).unwrap();
+        assert_eq!(receipt.awards.len(),1);
+        let award=receipt.awards[0];
+        assert!(award.points>0&&award.recipient_cost>0);
+        assert_eq!(world.substrate.entities.get(source).unwrap().veterancy,before);
+        assert!(!world.federation_award_remote_kill(rules,source,enemy,"MTNK",award));
+        assert!(world.federation_award_remote_kill(rules,source,owner,"MTNK",award));
+        let mut expected=before;
+        expected.award_kill(award.recipient_cost,award.points,true,rules.general.veteran_ratio,rules.general.veteran_cap);
+        assert_eq!(world.substrate.entities.get(source).unwrap().veterancy,expected);
     }
 
     #[test]

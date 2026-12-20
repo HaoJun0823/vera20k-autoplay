@@ -5,10 +5,11 @@
 //! Source emits at frame F; destinations consume after F+1 handoffs,
 //! before F+1 ordinary native step. Every packet has exactly one receiver.
 use super::*;
-use vera20k_core::sim::combat::world_receiver::federation_impact::{self,Window,FragmentReceipt};
+use vera20k_core::sim::combat::world_receiver::federation_impact::{self,Window,FragmentReceipt,KillAward};
 use vera20k_core::sim::projectile::ProjectileCoord;
 
 const MAX_DEST_PACKETS:usize=8192;
+const MAX_CREDITS:usize=8192;
 
 pub(super) fn window(grid:Grid,region:usize)->Window{
     let tile=grid.tile(region).expect("validated region");
@@ -22,7 +23,7 @@ struct Key {frame:u64,origin:usize,ordinal:usize}
 #[derive(Clone,Debug)]
 pub(super) struct Packet{
     key:Key,deliver_frame:u64,region:usize,impact:ProjectileCoord,damage:i32,warhead:String,spread_bits:u64,
-    player:Option<usize>,source:Option<GlobalId>,excluded:Arc<[GlobalId]>,
+    player:Option<usize>,source:Option<GlobalId>,source_type:Option<String>,excluded:Arc<[GlobalId]>,
 }
 #[derive(Debug)]
 struct Emission {note:federation_impact::Note,player:Option<usize>}
@@ -36,25 +37,47 @@ pub(super) fn source_batch(batch:federation_impact::Batch,houses:&[(InternedId,u
     }).collect()}
 }
 
-#[derive(Clone,Copy,Debug)]
+#[derive(Clone,Debug)]
 pub(super) struct Receipt {key:Key,receipt:FragmentReceipt,empty:bool}
 struct Stage {frame:u64,sources:Sources,received:Vec<Receipt>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+struct CreditKey {impact:Key,receiver:usize,ordinal:usize}
+#[derive(Clone,Debug)]
+struct Credit {key:CreditKey,frame:u64,source:GlobalId,player:usize,type_name:String,award:KillAward}
+pub(super) struct CreditDelivery {credit:Credit,local_id:u64}
+pub(super) struct CreditReceipt {key:CreditKey,applied:bool}
+impl CreditDelivery {
+    pub(super) fn execute(self,lane:&Lane,engine:&mut Engine)->CreditReceipt{
+        let c=self.credit;
+        let applied=lane.house(c.player).is_some_and(|owner|{
+            let rt=engine.runtime_mut();
+            rt.simulation.federation_award_remote_kill(&rt.resources.rules,self.local_id,owner,&c.type_name,c.award)
+        });
+        CreditReceipt{key:c.key,applied}
+    }
+}
 
 #[derive(Clone,Copy,Debug,Default)]
 pub(super) struct Counts {
     pub emitted:u64,pub unsupported:u64,pub routed:u64,pub delivered:u64,pub empty:u64,
-    pub records:u64,pub excluded:u64,pub retired:u64,pub unattributed:u64,pub pending:u64,pub foreign_centers:u64,
+    pub records:u64,pub excluded:u64,pub retired:u64,pub unattributed:u64,pub pending:u64,pub foreign_centers:u64,pub credit_queued:u64,pub credit_applied:u64,pub credit_skipped:u64,pub credit_pending:u64,
 }
 pub(super) struct Relay {
     pending:Vec<Vec<Packet>>,expected:Vec<Vec<Key>>,
     staged:Vec<Option<Stage>>,
     counts:Counts,pub(super) committed:Counts,
+    credit_sources:Vec<BTreeMap<Key,(GlobalId,usize,String)>>,
+    credits:Vec<Credit>,credit_ready:Vec<Vec<CreditDelivery>>,
+    credit_expected:Vec<Vec<CreditKey>>,credit_frame:u64,
 }
 impl Relay {
     pub(super) fn new(regions:usize)->Self{Self{
         pending:vec![vec![];regions],expected:vec![vec![];regions],
         staged:(0..regions).map(|_|None).collect(),
-        counts:Counts::default(),committed:Counts::default()}}
+        counts:Counts::default(),committed:Counts::default(),
+        credit_sources:vec![BTreeMap::new();regions],credits:vec![],
+        credit_ready:(0..regions).map(|_|vec![]).collect(),
+        credit_expected:vec![vec![];regions],credit_frame:0}}
     fn take(&mut self,region:usize,frame:u64)->Result<Vec<Packet>>{
         if self.pending[region].iter().any(|p|p.deliver_frame!=frame||p.region!=region){
             return Err("impact delivery frame mismatch".into());
@@ -63,6 +86,9 @@ impl Relay {
     }
     pub(super) fn stage(&mut self,region:usize,frame:u64,sources:Sources,received:Vec<Receipt>)->Result<()>{
         if self.staged[region].is_some(){return Err("duplicate impact stage".into());}
+        if received.iter().any(|r|r.receipt.awards.len()>r.receipt.receiver_records){
+            return Err("kill award exceeds native receiver count".into());
+        }
         if sources.overflow||sources.notes.len()>federation_impact::MAX_NOTES{
             return Err("native impact journal capacity exceeded".into());
         }
@@ -74,13 +100,27 @@ impl Relay {
         self.staged[region]=Some(Stage{frame,sources,received});
         Ok(())
     }
+    pub(super) fn stage_credits(&mut self,region:usize,receipts:Vec<CreditReceipt>)->Result<()>{
+        if !self.credit_ready[region].is_empty()||
+            !receipts.iter().map(|r|r.key).eq(self.credit_expected[region].iter().copied()){
+            return Err("missing or duplicate kill credit receipt".into());
+        }
+        self.credit_expected[region].clear();
+        for receipt in receipts{
+            if receipt.applied{self.counts.credit_applied+=1;}else{self.counts.credit_skipped+=1;}
+        }
+        Ok(())
+    }
     /// Metadata only, after lifecycle reconciliation but before fencing new
     /// handoffs. Local victim IDs that survived now have canonical global
     /// identities, including newly born or just transferred units.
-    fn commit(&mut self,grid:Grid,directory:&Directory,frame:u64,required:bool)->Result<()>{
+    fn commit(&mut self,grid:Grid,directory:&Directory,actors:&BTreeMap<GlobalId,Actor>,frame:u64,required:bool)->Result<()>{
         if !required&&self.staged.iter().all(Option::is_none){return Ok(());}
         if self.staged.iter().any(|s|s.as_ref().is_none_or(|s|s.frame!=frame)){
             return Err("incomplete impact commit watermark".into());
+        }
+        if self.credit_expected.iter().any(|v|!v.is_empty())||self.credit_ready.iter().any(|v|!v.is_empty()){
+            return Err("incomplete kill credit delivery".into());
         }
         for origin in 0..grid.count(){
             let stage=self.staged[origin].take().expect("verified impact stage");
@@ -92,7 +132,19 @@ impl Relay {
                 self.counts.records+=delivered.receipt.receiver_records as u64;
                 self.counts.excluded+=delivered.receipt.excluded_records as u64;
                 self.counts.retired+=delivered.receipt.retired_receivers as u64;
+                if !delivered.receipt.awards.is_empty(){
+                    let (source,player,type_name)=self.credit_sources[origin].get(&delivered.key)
+                        .ok_or("unbound native kill award")?.clone();
+                    for (ordinal,award) in delivered.receipt.awards.into_iter().enumerate(){
+                        if award.points<=0||award.recipient_cost<=0{continue;}
+                        if self.credits.len()>=MAX_CREDITS{return Err("native kill credit capacity exceeded".into());}
+                        self.credits.push(Credit{key:CreditKey{impact:delivered.key,receiver:origin,ordinal},
+                            frame:frame+1,source,player,type_name:type_name.clone(),award});
+                        self.counts.credit_queued+=1;
+                    }
+                }
             }
+            self.credit_sources[origin].clear();
             for (ordinal,emission) in stage.sources.notes.into_iter().enumerate(){
                 let n=emission.note;
                 self.counts.emitted+=1;
@@ -100,6 +152,9 @@ impl Relay {
                 if emission.player.is_none(){self.counts.unattributed+=1;}
                 let source=directory.by_native(NativeKey{region:origin,local_id:n.source_id})
                     .map_err(|e|format!("{e:?}"))?.map(|r|r.id);
+                let source_type=source.and_then(|id|actors.get(&id))
+                    .filter(|a|Some(a.route.player)==emission.player&&crate::native_probe::transfer::Tank::parse(&a.type_name).is_some())
+                    .map(|a|a.type_name.clone());
                 let mut excluded=BTreeSet::new();
                 for id in n.local_victims{
                     if let Some(r)=directory.by_native(NativeKey{region:origin,local_id:id})
@@ -112,7 +167,7 @@ impl Relay {
                         .ok_or("impact coordinate overflow")?;
                     self.pending[region].push(Packet{key:Key{frame,origin,ordinal},deliver_frame:frame+1,region,
                         impact:ProjectileCoord::new(x,y,z),damage:n.damage,warhead:n.warhead.clone(),
-                        spread_bits:n.spread_bits,player:emission.player,source,excluded:excluded.clone()});
+                        spread_bits:n.spread_bits,player:emission.player,source,source_type:source_type.clone(),excluded:excluded.clone()});
                     self.counts.routed+=1;
                 }
             }
@@ -120,10 +175,16 @@ impl Relay {
         for region in 0..grid.count(){
             self.pending[region].sort_by_key(|p|p.key);
             self.expected[region]=self.pending[region].iter().map(|p|p.key).collect();
+            self.credit_sources[region]=self.pending[region].iter().filter_map(|p|
+                Some((p.key,(p.source?,p.player?,p.source_type.clone()?)))).collect();
         }
         self.counts.pending=self.pending.iter().map(|v|v.len() as u64).sum();
         if self.counts.delivered.checked_add(self.counts.pending)!=Some(self.counts.routed){
             return Err("impact delivery conservation failed".into());
+        }
+        self.counts.credit_pending=self.credits.len() as u64;
+        if self.counts.credit_applied+self.counts.credit_skipped+self.counts.credit_pending!=self.counts.credit_queued{
+            return Err("kill credit conservation failed".into());
         }
         self.committed=self.counts;
         Ok(())
@@ -160,10 +221,29 @@ pub(super) struct Delivery {
 }
 impl Book {
     pub(super) fn commit_impacts(&mut self,frame:u64)->Result<()>{
-        self.relay.commit(self.grid,&self.directory,frame,!self.profiles.is_empty())
+        self.relay.commit(self.grid,&self.directory,&self.actors,frame,!self.profiles.is_empty())
     }
     fn impact_native(&self,id:GlobalId)->Option<(usize,NativeKey)>{
         self.travel.post_handoff_native(id).or_else(||self.directory.current(id).ok().map(|r|(r.player,r.native)))
+    }
+    /// Partition the queued awards once after all handoff phases. Global
+    /// identity, current authoritative native key and player must agree.
+    pub(super) fn take_credits(shared:&Shared,region:usize,frame:u64)->Result<Vec<CreditDelivery>>{
+        let mut b=lock(shared)?;
+        if b.relay.credit_frame!=frame{
+            let mut credits=std::mem::take(&mut b.relay.credits);
+            credits.sort_by_key(|c|c.key);
+            for c in credits{
+                if c.frame!=frame{return Err("kill credit frame mismatch".into());}
+                if let Some((player,key))=b.impact_native(c.source).filter(|(p,_)|*p==c.player){
+                    let _=player;
+                    b.relay.credit_expected[key.region].push(c.key);
+                    b.relay.credit_ready[key.region].push(CreditDelivery{credit:c,local_id:key.local_id});
+                }else{b.relay.counts.credit_skipped+=1;}
+            }
+            b.relay.credit_frame=frame;
+        }
+        Ok(std::mem::take(&mut b.relay.credit_ready[region]))
     }
     pub(super) fn take_impacts(shared:&Shared,region:usize,frame:u64)->Result<Vec<Delivery>>{
         let mut b=lock(shared)?;
@@ -193,10 +273,11 @@ impl Delivery {
             None=>None,
         };
         let runtime=engine.runtime_mut();
-        let receipt=runtime.simulation.federation_receive_fragment(&runtime.resources.rules,packet.impact,
-            packet.damage,&packet.warhead,packet.spread_bits,house,self.source_local,&self.excluded,
+        let receipt=runtime.simulation.federation_receive_fragment_with_credit(&runtime.resources.rules,packet.impact,
+            packet.damage,&packet.warhead,packet.spread_bits,house,self.source_local,&self.excluded,packet.source_type.as_deref(),
             &mut vera20k_core::sim::world::FrameEffects::default())?;
-        Ok(Receipt{key:packet.key,receipt,empty:receipt.receiver_records==0})
+        let empty=receipt.receiver_records==0;
+        Ok(Receipt{key:packet.key,receipt,empty})
     }
 }
 
@@ -291,9 +372,9 @@ mod tests{
         assert!(!delivery.excluded.contains(&10));
         assert_eq!(delivery.packet.impact,center(15,49));
         assert!(Book::take_impacts(&shared,1,2).unwrap().is_empty());
-        let receipt=Receipt{key:delivery.packet.key,receipt:FragmentReceipt{receiver_records:0,excluded_records:1,retired_receivers:0},empty:true};
+        let receipt=Receipt{key:delivery.packet.key,receipt:FragmentReceipt{receiver_records:0,excluded_records:1,retired_receivers:0,awards:vec![]},empty:true};
         let mut b=lock(&shared).unwrap();
-        assert!(b.relay.stage(1,2,empty(),vec![receipt,receipt]).is_err());
+        assert!(b.relay.stage(1,2,empty(),vec![receipt.clone(),receipt.clone()]).is_err());
         assert!(b.relay.stage(1,2,empty(),vec![]).is_err());
         b.relay.stage(1,2,empty(),vec![receipt]).unwrap();
         b.relay.stage(0,2,empty(),vec![]).unwrap();
@@ -301,6 +382,49 @@ mod tests{
         assert_eq!(b.relay.committed.delivered,1);
         assert_eq!(b.relay.committed.excluded,1);
         assert_eq!(b.relay.committed.pending,0);
+    }
+    #[test]
+    fn native_award_is_routed_once_to_current_source_owner(){
+        let(shared,r)=fixture();
+        let mut source=emitted(99);
+        source.notes[0].player=Some(r.player);
+        source.notes[0].note.source_id=r.native.local_id;
+        let mut b=lock(&shared).unwrap();
+        b.relay.stage(0,1,source,vec![]).unwrap();
+        b.relay.stage(1,1,empty(),vec![]).unwrap();
+        b.commit_impacts(1).unwrap();
+        let packet=b.relay.take(1,2).unwrap().pop().unwrap();
+        assert_eq!(packet.source,Some(r.id));assert_eq!(packet.source_type.as_deref(),Some("MTNK"));
+        let receipt=Receipt{key:packet.key,empty:false,receipt:FragmentReceipt{
+            receiver_records:1,retired_receivers:1,excluded_records:0,
+            awards:vec![KillAward{points:900,recipient_cost:700}]}};
+        b.relay.stage(0,2,empty(),vec![]).unwrap();
+        b.relay.stage(1,2,empty(),vec![receipt]).unwrap();
+        b.commit_impacts(2).unwrap();
+        assert_eq!(b.relay.committed.credit_pending,1);
+        let tx=b.directory.begin(r.player,r.id,r.epoch,1).unwrap();
+        let dst=NativeKey{region:1,local_id:99};
+        b.directory.staged(tx,dst).unwrap();b.directory.request_activation(tx).unwrap();
+        b.directory.activated(tx,dst).unwrap();b.directory.finalized(tx,dst,r.native).unwrap();
+        drop(b);
+        assert!(Book::take_credits(&shared,0,3).unwrap().is_empty());
+        let mut credits=Book::take_credits(&shared,1,3).unwrap();
+        assert_eq!(credits.len(),1);
+        let c=credits.pop().unwrap();
+        assert_eq!(c.local_id,99);assert_eq!(c.credit.source,r.id);
+        assert_eq!(c.credit.award.points,900);
+        assert!(Book::take_credits(&shared,1,3).unwrap().is_empty());
+        let mut b=lock(&shared).unwrap();
+        assert!(b.relay.stage_credits(1,vec![]).is_err());
+        let ack=||CreditReceipt{key:c.credit.key,applied:true};
+        assert!(b.relay.stage_credits(1,vec![ack(),ack()]).is_err());
+        b.relay.stage_credits(1,vec![ack()]).unwrap();
+        assert!(b.relay.stage_credits(1,vec![ack()]).is_err());
+        b.relay.stage(0,3,empty(),vec![]).unwrap();
+        b.relay.stage(1,3,empty(),vec![]).unwrap();
+        b.commit_impacts(3).unwrap();
+        assert_eq!(b.relay.committed.credit_applied,1);
+        assert_eq!(b.relay.committed.credit_pending,0);
     }
     #[test]
     fn overflow_and_incomplete_watermark_refused(){

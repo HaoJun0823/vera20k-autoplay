@@ -749,6 +749,28 @@ impl crate::sim::world::Simulation {
             .trigger_runtime
             .module_listens(vera20k_wasm_ext_abi::triggers::EVENT_EXPERIENCE_GAINED)
             .then(Vec::new);
+        // The opt-in fragment adapter can pay an out-of-owner stock
+        // tank's native veterancy award at its actual owning simulation.
+        // Read the same live victim and captured cost as RecordKill below,
+        // after Tags; never infer a kill from a disappearing actor.
+        #[cfg(feature = "region-authority")]
+        if witness_terminal
+            && matches!(callback, KillCallback::Settled { .. })
+            && let KillSource::House(Some(house)) = source
+            && let Some(journal) = self.federation_impacts.as_mut()
+            && let Some(ty) = journal.credit_source_type(victim_id, house)
+            && let Some(victim) = self.substrate.entities.get(victim_id)
+            && !victim.tracking_facts().dont_score()
+            && let Some(recipient) = rules.object(ty)
+        {
+            let victim_house = self.houses.get(&victim.owner())
+                .map(|h| h as &dyn crate::rules::ruleset::HouseCostFactorSource);
+            let recipient_cost = rules.cost_of_with(recipient, victim_house);
+            let allied = self.house_alliances.is_allied(&self.interner, house, victim.owner());
+            let points = super::veterancy::kill_award_points(victim_cost, victim.veterancy.rank_kind(), allied);
+            journal.observe_kill(victim_id, house,
+                super::world_receiver::federation_impact::KillAward{points,recipient_cost});
+        }
         let promote_now = record_kill_and_award(
             &mut self.substrate.entities,
             &mut self.houses,

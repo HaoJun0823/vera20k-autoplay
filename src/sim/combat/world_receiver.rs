@@ -949,6 +949,8 @@ pub(crate) fn commit_area_with_dispatch_into(
                         .map(|entity| (entity.position.rx(), entity.position.ry()));
                     trace.record(false, event.target_id, anchor);
                 }
+                #[cfg(feature = "region-authority")]
+                let credit_receiver=world.federation_impacts.as_mut().is_some_and(|j|j.enter_credit_receiver(&event));
                 commit_entity(
                     world,
                     run,
@@ -960,6 +962,10 @@ pub(crate) fn commit_area_with_dispatch_into(
                     pings,
                     prepared.as_mut().and_then(|(slots, _)| slots[index].as_mut()),
                 );
+                #[cfg(feature = "region-authority")]
+                if credit_receiver{
+                    if let Some(j)=world.federation_impacts.as_mut(){j.leave_credit_receiver();}
+                }
             }
             combat_aoe::AreaDamageReceiver::Terrain(event) => {
                 if (isolation_armed && event.near_center_ic_isolation_eligible)
