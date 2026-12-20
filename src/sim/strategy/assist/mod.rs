@@ -1378,6 +1378,7 @@ impl Brain for AssistBrain {
 
     fn think(&mut self, rules: &RuleSet, obs: &Observation<'_>, out: &mut Outbox) {
         let mut performance=perf::Clock::start(obs.decision_profile_enabled());
+        let first_pass=self.last_tick==0;
         self.last_tick = obs.tick();
         if self.work_scope.is_none(){
             self.work_scope=Some((obs.production_enabled(),obs.forces_enabled(),obs.abilities_enabled()));
@@ -1809,7 +1810,7 @@ impl Brain for AssistBrain {
         self.yard_reserve=0;
         self.quality_reserve=0;
         let remaining=procurement::run(self,rules,obs,&sightings,budget,out);
-        tasking::sync(self,obs);
+        tasking::sync(self,rules,obs);
         if obs.tick()%600==0 {
             log::info!("auto play: ap032_budget_ledger tick={} cash={} debt={} input_free={} output_free={} output_committed={} proposed={}",
                 obs.tick(),obs.credits(),budget.committed,budget.free,remaining.free,remaining.committed,
@@ -2119,12 +2120,12 @@ impl Brain for AssistBrain {
         // Identify the integrated executable under test. Older RC11 labels
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
-        if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-072 parent=AP-071 contract=5",obs.tick());
+        if first_pass||obs.tick()%600==0 {
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-073 parent=AP-072 contract=5",obs.tick());
             // Report actual runtime configuration, not v2.0 certification.
             log::info!("auto play: ap072_host_profile {}",serde_json::json!({
                 "tick":obs.tick(),"house":obs.house().index(),"adapter":"Vera20kNative",
-                "baseline":"AP-072","interaction":"in_process_borrowed",
+                "baseline":"AP-073","interaction":"in_process_borrowed",
                 "rule_source_hash":rules.source_ini_hash(),"census_honest":self.honest,
                 "production":obs.production_enabled(),"forces":obs.forces_enabled(),
                 "abilities":obs.abilities_enabled(),"decision_profile":obs.decision_profile_enabled(),

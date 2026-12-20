@@ -58,6 +58,9 @@ pub enum DecisionEvent<K> {
 struct Decision<K> {
     id: DecisionRef,
     requirements: BTreeMap<u32, Requirement<K>>,
+    // Only the immediate predecessor and unchanged stock semantics. Not a
+    // live mandate, an allocation, or permission to execute under old rights.
+    stock_continuity: Option<(DecisionRef, BTreeSet<u32>)>,
 }
 
 /// Owned by L1. Give L2 &Mandates, never &mut Mandates. Decision IDs are
@@ -109,7 +112,7 @@ impl<K: Copy + Ord> Mandates<K> {
         let rows = Self::validate(now, requirements)?;
         let id = DecisionRef { id: DecisionId(self.next), revision: 1 };
         self.next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
-        self.active.insert(id.id, Decision { id, requirements: rows });
+        self.active.insert(id.id, Decision { id, requirements: rows, stock_continuity: None });
         self.history.record(now, DecisionEvent::Published { decision: id, predecessor: None,
             cause, requirements: requirements.to_vec() });
         Ok(id)
@@ -117,12 +120,23 @@ impl<K: Copy + Ord> Mandates<K> {
 
     pub fn revise(&mut self, now: Tick, previous: DecisionRef, cause: DecisionCause,
                   requirements: &[Requirement<K>]) -> Result<DecisionRef, Error> {
-        if !self.active.get(&previous.id).is_some_and(|d| d.id == previous) {
-            return Err(Error::StaleDecision);
-        }
+        let old = self.active.get(&previous.id).filter(|d| d.id == previous)
+            .ok_or(Error::StaleDecision)?;
         let rows = Self::validate(now, requirements)?;
         let id = DecisionRef { revision: previous.revision.checked_add(1).ok_or(Error::Exhausted)?, ..previous };
-        self.active.insert(id.id, Decision { id, requirements: rows });
+        // An explicit evidence revision may change the required count or
+        // purchasing tranche while leaving the existing stock work compatible.
+        // Never infer continuity after authority/conflict/strategic changes.
+        let stock_continuity = (cause == DecisionCause::ChangedEvidence).then(|| {
+            let slots = rows.iter().filter_map(|(&slot, next)| {
+                let prior = old.requirements.get(&slot)?;
+                (prior.key == next.key && prior.purpose == next.purpose
+                    && prior.deadline == next.deadline
+                    && prior.deadline.is_none_or(|until| now < until)).then_some(slot)
+            }).collect();
+            (previous, slots)
+        });
+        self.active.insert(id.id, Decision { id, requirements: rows, stock_continuity });
         self.history.record(now, DecisionEvent::Published { decision: id, predecessor: Some(previous),
             cause, requirements: requirements.to_vec() });
         Ok(id)
@@ -142,6 +156,16 @@ impl<K: Copy + Ord> Mandates<K> {
         if decision.id != demand.decision { return None; }
         let row = *decision.requirements.get(&demand.slot)?;
         row.deadline.is_none_or(|until| now < until).then_some(row)
+    }
+
+    /// A narrow, direct lineage witness for stock continuity, never old
+    /// authorization. Consumers must separately qualify actors, allocate
+    /// stock and enforce the exact new lease. Missing/skipped/revoked
+    /// revisions and changed deadline/key/purpose fail closed.
+    pub fn stock_continues(&self, now: Tick, previous: DemandRef, next: DemandRef) -> bool {
+        previous.slot == next.slot && self.requirement(now, next).is_some()
+            && self.active.get(&next.decision.id).and_then(|d| d.stock_continuity.as_ref())
+                .is_some_and(|(prior, slots)| *prior == previous.decision && slots.contains(&next.slot))
     }
 
     pub fn history(&self) -> &History<DecisionEvent<K>> { &self.history }
@@ -258,6 +282,15 @@ impl<K: Copy + Ord> DemandBook<K> {
     }
     pub fn stock_lease(&self, actor: ActorId) -> Option<StockLease> { self.stock.get(&actor).copied() }
     pub fn stock_owner(&self, actor: ActorId) -> Option<DemandRef> { self.stock_lease(actor).map(|l| l.demand) }
+    /// Recovery stock is neither ready stock nor pending production.
+    /// Count only exact still-owned lease identities from the host's
+    /// current recovery observations. A recall/rebind invalidates the
+    /// old donor's held contribution immediately.
+    pub fn held_count(&self,demand:DemandRef,held:&BTreeMap<ActorId,StockLease>)->u32{
+        held.iter().filter(|(actor,lease)|**actor==lease.actor&&lease.demand==demand
+            &&self.stock_lease(**actor)==Some(**lease)).count().min(u32::MAX as usize) as u32
+    }
+
     pub fn purchase(&self, id: PurchaseId) -> Option<Purchase<K>> { self.purchases.get(&id).copied() }
     pub fn outstanding(&self) -> impl Iterator<Item = Purchase<K>> + '_ {
         self.purchases.values().copied()
@@ -287,6 +320,26 @@ impl<K: Copy + Ord> DemandBook<K> {
         self.next_stock = self.next_stock.checked_add(1).ok_or(Error::Exhausted)?;
         self.stock.insert(actor, lease);
         self.history.record(now, Event::StockReserved(lease));
+        Ok(lease)
+    }
+
+    /// L2 commits an authorized change of physical ownership atomically.
+    /// Host is responsible for recall permission and interruptibility.
+    /// Invalid/stale target, old lease or counter exhaustion never drops
+    /// the donor. No native command or purchase is implied.
+    pub fn reassign_stock(&mut self,now:Tick,mandates:&Mandates<K>,expected:StockLease,
+        to:DemandRef,key:K,qualified:bool)->Result<StockLease,Error>{
+        if !qualified||mandates.requirement(now,expected.demand).is_none(){return Err(Error::Unauthorized);}
+        let row=mandates.requirement(now,to).ok_or(Error::Unauthorized)?;
+        if row.key!=key{return Err(Error::WrongProduct);}
+        if self.stock_lease(expected.actor)!=Some(expected){return Err(Error::WrongReceipt);}
+        if to==expected.demand{return Ok(expected);}
+        let lease=StockLease{id:self.next_stock,actor:expected.actor,demand:to};
+        let next=self.next_stock.checked_add(1).ok_or(Error::Exhausted)?;
+        self.stock.insert(expected.actor,lease);
+        self.next_stock=next;
+        self.history.record(now,Event::StockReleased{lease:expected,reason:StockRelease::Reassigned});
+        self.history.record(now,Event::StockReserved(lease));
         Ok(lease)
     }
 

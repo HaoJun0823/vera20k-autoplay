@@ -30,6 +30,7 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
         serde_json::json!({"actor":id,"role":role,"cell":u.cell,"hp":u.health_permille,
             "lease":lease.map(|l|l.id),"task":duty.map(|(t,_,_)|t.0),
             "task_lease":duty.map(|(_,s,_)|s.lease.id),
+            "mission":brain.tasking.mission_id(id),
             "goal":duty.map(|(_,s,_)|format!("{:?}",s.goal)),
             "phase":duty.map(|(_,_,p)|format!("{p:?}")),
             "manual":manual,"controllable":u.controllable(),"service":service,"handoff":handoff,
@@ -84,7 +85,7 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
     }
     let income_count=income.len();income.truncate(128);
     log::info!("auto play: ap068_snapshot {}",serde_json::json!({
-        "tick":now,"house":obs.house().index(),"version":"AP-072","forces":obs.forces_enabled(),
+        "tick":now,"house":obs.house().index(),"version":"AP-073","forces":obs.forces_enabled(),
         "production":obs.production_enabled(),"credits":obs.credits(),"unit_count":unit_count,
         "actors":actors,"lines":lines,"producer_count":producer_count,"producers":producers,"ready":ready,"income_count":income_count,"income":income,
         "final_intent_count":out.intents.len(),"final_order_count":out.orders.len()}));

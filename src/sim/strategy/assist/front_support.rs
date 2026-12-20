@@ -148,15 +148,36 @@ pub(super) fn candidate(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u
     let mut choices:Vec<_>=std::iter::once(u.cell).chain(posts(a.cell)).filter(|&at|
         cell_distance(at,a.cell)<=FOLLOW_RADIUS&&valid(obs,ty,u.cell,at)&&in_range(at,e.contact,f)).collect();
     choices.sort_by_key(|&at|(cell_distance(u.cell,at),at));choices.dedup();
-    choices.into_iter().take(4).filter(|&at|
-        if at==u.cell{obs.engage(rules,u.entity_id,e.contact.entity_id)==Engage::Ready}
-        else{safety::safe_attack_leg(rules,obs,u,at,visible)})
-        .filter_map(|at|{
-            let travel=super::action_tools::travel_time(ty,u.cell,at)?.latest();
-            let loss=loss(current,field.pressure(rules,obs,u.entity_id,at)?,hp,travel)?;
-            Some((Candidate{actor:u.entity_id,target:e.quote.target,rate90:f.output90_milli,
-                loss_permille:loss,travel,cost},at))
-        }).min_by_key(|(r,at)|(r.loss_permille,r.travel,*at))
+    choices.into_iter().take(4).filter_map(|at|
+        quote_post(rules,obs,u,e,field,visible,ty,f,current,hp,cost,at))
+        .min_by_key(|(r,at)|(r.loss_permille,r.travel,*at))
+}
+
+fn quote_post(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:Opponent,field:&Field,
+    visible:&[EnemyEntity],ty:&ObjectType,f:DirectFire,current:Fire,hp:u64,cost:u64,at:Cell)->Option<(Candidate,Cell)>{
+    if at==u.cell{
+        if obs.engage(rules,u.entity_id,e.contact.entity_id)!=Engage::Ready{return None;}
+    }else if !safety::safe_attack_leg(rules,obs,u,at,visible){return None;}
+    let travel=super::action_tools::travel_time(ty,u.cell,at)?.latest();
+    let loss=loss(current,field.pressure(rules,obs,u.entity_id,at)?,hp,travel)?;
+    Some((Candidate{actor:u.entity_id,target:e.quote.target,rate90:f.output90_milli,
+        loss_permille:loss,travel,cost},at))
+}
+
+/// Requote one actual ongoing post without searching the whole neighborhood.
+/// Preserve it only when it remains a useful firing location for the same
+/// current threat within the current physical tether.
+pub(super) fn continuing_post(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,a:&Anchor,
+    e:Opponent,field:&Field,visible:&[EnemyEntity],at:Cell)->Option<Candidate>{
+    if !regional_advantage::usable(brain,obs,u)||a.members.contains(&u.entity_id)
+        ||cell_distance(at,a.cell)>FOLLOW_RADIUS{return None;}
+    let ty=obs.object_type(rules,u.type_id)?;
+    let f=direct(rules,obs,u,e.contact)?;
+    if !valid(obs,ty,u.cell,at)||!in_range(at,e.contact,f){return None;}
+    let current=field.pressure(rules,obs,u.entity_id,u.cell)?;
+    let hp=obs.health(u.entity_id)?.max(0) as u64*1000;
+    let cost=obs.cost_of(rules,ty).max(0) as u64;
+    quote_post(rules,obs,u,e,field,visible,ty,f,current,hp,cost,at).map(|(c,_)|c)
 }
 
 pub(super) fn projected(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType,from:Cell,a:&Anchor,
@@ -235,6 +256,14 @@ pub(super) fn compatible_guard(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:Ene
 
 /// Actual parent lease membership, not the hypothetical L1 roster.
 pub(super) fn live_anchor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,front:u64)->Option<Anchor>{
+    anchor_from_leases(brain,rules,obs,front,brain.procurement.stock_leases())
+}
+
+/// Same dependency query for the allocator (which temporarily owns the
+/// broker) and actor execution. No prior anchor/virtual primary may satisfy
+/// a current parent relationship.
+pub(super) fn anchor_from_leases(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,front:u64,
+    leases:impl Iterator<Item=vera20k_skylyn_core::demand::StockLease>)->Option<Anchor>{
     use vera20k_skylyn_core::decision::Goal;
     let plan=brain.director.l1.support_plan(front,obs.tick())?;
     let target_live=if plan.parent==Goal::Capture(front){
@@ -242,7 +271,7 @@ pub(super) fn live_anchor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }else{obs.visible_enemy_contains(front)&&obs.is_hostile(front)};
     if !obs.forces_enabled()||!target_live{return None;}
     let parent=brain.director.l1.council().demand(obs.tick(),plan.parent)?;
-    let ids:BTreeSet<_>=brain.procurement.stock_leases().filter(|l|l.demand==parent&&plan.primary.contains(&l.actor))
+    let ids:BTreeSet<_>=leases.filter(|l|l.demand==parent&&plan.primary.contains(&l.actor))
         .map(|l|l.actor).collect();
     // Follow the same real pod as the assault adapter when that group
     // still exists. Recompute positions; never expose its previous cell
@@ -260,6 +289,18 @@ pub(super) fn live_anchor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
 pub(super) fn legal_fire(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,front:u64,
     target:u64,visible:&[EnemyEntity])->bool{
     if target==front||!obs.visible_enemy_contains(target)||!obs.is_hostile(target)
+        ||obs.engage(rules,u.entity_id,target)!=Engage::Ready{return false;}
+    let Some(a)=live_anchor(brain,rules,obs,front)else{return false;};
+    let field=Field::read(rules,obs,visible);
+    legal_fire_at(brain,rules,obs,u,front,target,visible,&a,&field,||
+        opponents(brain,rules,obs,&a,front,visible).iter().any(|e|e.quote.target==target))
+}
+
+/// Same ready-fire proof using current per-pass shared observations. The
+/// independently called final gate above refreshes them before submission.
+pub(super) fn legal_fire_at(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,front:u64,
+    target:u64,visible:&[EnemyEntity],a:&Anchor,field:&Field,is_threat:impl FnOnce()->bool)->bool{
+    if target==front||!obs.visible_enemy_contains(target)||!obs.is_hostile(target)
         ||obs.visible_enemy_invulnerable(target)||!obs.can_hurt(rules,u.entity_id,target)
         ||obs.engage(rules,u.entity_id,target)!=Engage::Ready{return false;}
     let Some(e)=visible.iter().find(|e|e.entity_id==target).copied()else{return false;};
@@ -267,14 +308,12 @@ pub(super) fn legal_fire(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     if orders::active_capture_prize(brain,rules,obs,e)||!compatible_guard(rules,obs,u,e,plan.parent){return false;}
     if !obs.can_contribute_attack(rules,u.entity_id,target)&&!matches!(plan.parent,
         vera20k_skylyn_core::decision::Goal::Capture(_)){return false;}
-    let Some(a)=live_anchor(brain,rules,obs,front)else{return false;};
     let hp=obs.health(u.entity_id).unwrap_or(0).max(0) as u64*1000;
-    let field=Field::read(rules,obs,visible);
     if hp==0||field.pressure(rules,obs,u.entity_id,u.cell).and_then(|p|risk::damage(p,90))
         .is_none_or(|n|n>hp.saturating_mul(450)/1000){return false;}
     let self_defense=obs.can_hurt(rules,target,u.entity_id)&&obs.engage(rules,target,u.entity_id)==Engage::Ready;
     self_defense||cell_distance(u.cell,a.cell)<=FOLLOW_RADIUS+2
-        &&opponents(brain,rules,obs,&a,front,visible).iter().any(|e|e.quote.target==target)
+        &&is_threat()
 }
 
 

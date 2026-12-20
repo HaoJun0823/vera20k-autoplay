@@ -767,8 +767,11 @@ impl TaskLedger {
                 }
                 // A matching own weapon cycle is activity, not proof of a
                 // kill or economic damage. It does not extend the hard lease.
+                let matching=census.unit(actor).is_some_and(|u|
+                    u.mission.known()==Some(crate::sim::mission::MissionType::Attack))
+                    &&obs.attack_target(actor)==Some(target);
                 if job.observe_counter_fire(now,obs.own_rearm_start(actor),
-                    obs.own_ammo(actor),obs.attack_target(actor)==Some(target)) {
+                    obs.own_ammo(actor),matching) {
                     log::info!("auto play: skylyn_advantage_raid_activity tick={now} actor={actor} target={target}");
                 }
             }
@@ -893,7 +896,13 @@ impl TaskLedger {
                 ended.push((actor,EndReason::Unconfirmed));
                 continue;
             }
-            if !job.observe_progress(now,unit.cell) && (
+            // A retreat, independent movement or another local order
+            // cannot renew an exact raid's native execution journal.
+            let matching=job.kind!=JobKind::EconomicRaid
+                ||unit.mission.known()==Some(crate::sim::mission::MissionType::Attack)
+                    &&job.target.is_some_and(|t|obs.attack_target(actor)==Some(t));
+            if !matching{job.last_cell=unit.cell;}
+            if !(matching&&job.observe_progress(now,unit.cell)) && (
                 job.cell.is_some_and(|cell| squared_distance(cell,unit.cell)<=2)
                 || job.target.is_some_and(|target|obs.attack_target(actor)==Some(target)))
             {

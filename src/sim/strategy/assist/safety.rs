@@ -467,6 +467,14 @@ impl CaptureRisk {
         }
         risk
     }
+    pub(super) fn with_control(director:&Director,rules:&RuleSet,obs:&Observation<'_>,actor:u64,
+        from:Cell,visible:&[EnemyEntity])->Self{
+        let mut risk=Self::read(rules,obs,actor,from,visible);
+        if !tactics::psychic_immune(rules,obs,actor){
+            risk.hard.extend(director.control_guns.iter().map(|(_,g)|*g));
+        }
+        risk
+    }
     pub(super) fn route(&self,from:Cell,to:Cell)->bool {
         !self.present_fire && safe_leg(&self.hard,from,to,false)
             && self.mobile.iter().all(|g|!crosses_mobile_range(from,to,g.at,g.reach))
@@ -552,6 +560,23 @@ pub(super) fn specialist_approach_safe(rules:&RuleSet,obs:&Observation<'_>,
     actor:u64,target:u64)->bool {
     let visible:Vec<_>=obs.visible_enemy_entities().collect();
     capture_approach(rules,obs,actor,target,true,&visible,None,None)
+}
+
+/// The same current direct approach policy used by the final native review.
+/// Current native eligibility and site safety remain separate witnesses.
+pub(super) fn engineer_current_approach(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    actor:u64,target:u64,visible:&[EnemyEntity])->bool{
+    let Some(from)=obs.observed_object_cell(actor)else{return false;};
+    let Some(to)=obs.observed_object_cell(target)else{return false;};
+    if !brain.safety.specialist_route(false,from,to){return false;}
+    let risk=CaptureRisk::with_control(&brain.safety,rules,obs,actor,from,visible);
+    capture_approach_check(rules,obs,actor,target,true,visible,None,Some(&risk)).allowed()
+}
+/// Shared specialist waypoint geometry (including learned control guns).
+pub(super) fn engineer_leg_safe(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,actor:u64,
+    from:Cell,to:Cell,visible:&[EnemyEntity])->bool{
+    brain.safety.specialist_route(false,from,to)
+        &&CaptureRisk::with_control(&brain.safety,rules,obs,actor,from,visible).route(from,to)
 }
 
 pub(super) fn garrison_approach_safe(rules:&RuleSet,obs:&Observation<'_>,
@@ -2938,13 +2963,8 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
             let capture_path=(matches!(native,Some(Goal::Capture{..}))||native.is_some_and(capture_waypoint))
                 &&!agent&&(unit.traits.engineer||garrison_entry);
             let capture_risk=(!agent&&(unit.traits.engineer||garrison_entry)
-                &&(capture_path||matches!(next,Some(Goal::Capture{..})))).then(||{
-                let mut risk=CaptureRisk::read(rules,obs,id,unit.cell,&visible);
-                if !tactics::psychic_immune(rules,obs,id){
-                    risk.hard.extend(brain.safety.control_guns.iter().map(|(_,g)|*g));
-                }
-                risk
-            });
+                &&(capture_path||matches!(next,Some(Goal::Capture{..})))).then(||
+                CaptureRisk::with_control(&brain.safety,rules,obs,id,unit.cell,&visible));
             let capture_check=|g:Goal,continuing:bool| {
                 use CaptureCheck::*;
                 let Goal::Capture{target}=g else{return NotCapture;};
@@ -2988,7 +3008,7 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                         if unit.traits.engineer&&!agent
                             &&(memory_post(cell)||brain.tasking.route_waypoint(id,cell)||brain.specialist_waypoints.get(&id).is_some_and(|(_,post,_,_,_)|*post==cell))
                         {
-                            return learned||!capture_leg_safe(rules,obs,id,unit.cell,cell,&visible)
+                            return learned||!engineer_leg_safe(brain,rules,obs,id,unit.cell,cell,&visible)
                                 ||!valid_cell(rules,obs,unit,cell);
                         }
                     }

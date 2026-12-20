@@ -148,8 +148,17 @@ pub(super) fn settling_candidate(brain:&AssistBrain,rules:&RuleSet,obs:&Observat
 /// *same* goal only. No movement orders are authorized by this predicate.
 pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     need:Need,u:&Unit,visible:&[EnemyEntity])->bool{
+    stock_qualified_with_owner(brain,rules,obs,need,u,visible,brain.procurement.stock_owner(u.entity_id))
+}
+/// Qualification must use the actual allocating ledger, not a default
+/// AssistBrain slot during the L2 transaction.
+pub(super) fn stock_qualified_with_owner(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    need:Need,u:&Unit,visible:&[EnemyEntity],owner:Option<vera20k_skylyn_core::contracts::DemandRef>)->bool{
     let live=brain.tasking.goal(u.entity_id).and_then(|g|
         brain.director.l1.council().demand(obs.tick(),g));
+    let desired=brain.director.l1.council().demand(obs.tick(),need.goal);
+    if owner.is_some()&&owner!=desired&&!brain.tasking.duty_snapshot(u.entity_id)
+        .is_some_and(|(_,spec,_)|Some(spec.lease.demand)==owner){return false;}
     if brain.director.l1.actor_paused(obs.tick(),need.goal,u.entity_id)
         ||brain.tasking.review_holds_stock(u.entity_id,live)||brain.tasking.rotating(u.entity_id){return false;}
     if super::ferry_work::is_ferry(need.goal){
@@ -181,20 +190,20 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
         if !u.controllable()||!super::mandates::fits(rules,ty,u.traits,C::Screen)
             ||obs.observed_object_cell(id).is_none_or(|at|cell_distance(u.cell,at)>24){return false;}
         return obs.forces_enabled()&&super::economic_control::contest_defender(brain,rules,obs,id,visible)
-            .is_some_and(|e|super::economic_control::contest_actor(brain,rules,obs,u,id,e));
+            .is_some_and(|e|super::economic_control::contest_actor_with_stock(brain,rules,obs,u,id,e,owner.is_some()));
     }
     if let Goal::ProtectIncome(id)=need.goal{
         if !brain.director.l1.income_stock(id,u.entity_id)||!u.controllable()||!super::mandates::fits(rules,ty,u.traits,C::Screen)
             ||obs.observed_object_cell(id).is_none_or(|at|cell_distance(u.cell,at)>24){return false;}
         let opponents=super::economic_control::threats(rules,obs,id,visible);
-        return obs.forces_enabled()&&super::economic_control::guard_actor(brain,rules,obs,u,id,&opponents,visible);
+        return obs.forces_enabled()&&super::economic_control::guard_actor(brain,rules,obs,u,id,&opponents,visible,owner.is_some());
     }
     if let Goal::Garrison(id)=need.goal{
         return obs.forces_enabled()&&obs.observed_object_cell(id).is_some_and(|at|
             super::field_service::can_stage(brain,rules,obs,u,id,at,visible));
     }
     if let Goal::Raid(id)|Goal::Intercept(id)=need.goal{
-        return obs.forces_enabled()&&super::advantage::raid_actor_eligible(brain,rules,obs,u,id);
+        return obs.forces_enabled()&&super::advantage::raid_actor_eligible_with_stock(brain,rules,obs,u,id,owner.is_some());
     }
     if !(super::mandates::fits(rules,ty,u.traits,need.key.capability)
         ||need.goal==Goal::MobileStandby&&super::advantage::parasite_stock(rules,ty,u.traits)){
@@ -245,7 +254,7 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
         (brain.director.l1.support_handoff(goal,need.goal,u.entity_id,obs.tick())
             ||brain.director.l1.council().records().find(|r|r.need.goal==goal)
                 .is_some_and(|donor|vera20k_skylyn_core::decision::recall_allowed(donor.need,need)))
-        &&!u.in_service()&&obs.attack_target(u.entity_id).is_none()&&task.is_none());
+        &&!u.in_service()&&super::tasking::open_attack_interruptible(brain,rules,obs,u.entity_id)&&task.is_none());
     let native_mining=need.goal==Goal::Foundation(C::Harvester)
         &&matches!(u.mission.known(),Some(crate::sim::mission::MissionType::Harvest
             |crate::sim::mission::MissionType::Unload));
@@ -257,7 +266,8 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     if let Some(current)=obs.attack_target(u.entity_id){
         if matches!(need.key.capability,C::LineCombat|C::Siege|C::Screen|C::AntiAir)
             &&!matches!(need.goal,Goal::Defense|Goal::AirDefense|Goal::Muster|Goal::Rebuild)
-            &&!matches!(need.key.area,Area::Target(id) if id==current){return false;}
+            &&!matches!(need.key.area,Area::Target(id) if id==current)
+            &&!recallable{return false;}
     }
     if matches!(need.goal,Goal::Defense|Goal::AirDefense)
         &&!brain.census.home_cells.iter().any(|&at|cell_distance(at,u.cell)<=18){return false;}
@@ -302,10 +312,12 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
         // checks the current site and exact producer-to-site route.
         if visible.len()>512{return false;}
         let Some(site)=obs.current_contact(rules,id)else{return false;};
-        if !super::site_risk::capture_site_safe(&brain.census,rules,obs,id,visible){return false;}
-        if super::site_risk::engineer_route_risk(rules,obs,ty,visible,u.cell,site.cell)>2{
+        if !obs.can_take_building(rules,u.entity_id,id)
+            ||!super::site_risk::capture_site_safe(&brain.census,rules,obs,id,visible){return false;}
+        if super::site_risk::engineer_route_risk(rules,obs,ty,visible,u.cell,site.cell)>2
+            ||!super::safety::engineer_current_approach(brain,rules,obs,u.entity_id,id,visible){
             let posts=super::orders::building_perimeter(rules,obs,id);
-            if super::action_tools::capture_detour(rules,obs,u,&posts,visible,None).is_none(){return false;}
+            if super::action_tools::capture_detour(&brain.safety,rules,obs,u,&posts,visible,None).is_none(){return false;}
         }
     }
     true

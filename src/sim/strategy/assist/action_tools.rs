@@ -5,16 +5,17 @@ use vera20k_skylyn_core::knowledge::{navigation::{self,Cell,Status},QueryBudget}
 use super::{census::Unit,orders,safety};
 /// Local detours are intentionally small. Native Move still owns movement;
 /// a safe grid prefix is not a guarantee of the native route.
-pub(super) fn capture_detour(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
+pub(super) fn capture_detour(director:&safety::Director,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
     posts:&[Cell],visible:&[EnemyEntity],excluded:Option<Cell>)->Option<(Cell,u64)>{
     if visible.len()>512{return None;}
     let id=u.entity_id;let from=u.cell;
-    let risk=safety::CaptureRisk::read(rules,obs,id,from,visible);
+    let risk=safety::CaptureRisk::with_control(director,rules,obs,id,from,visible);
     let targets:Vec<_>=posts.iter().copied().filter(|&(x,y)|obs.is_cell_visible(x,y)
         &&obs.is_ground_walkable(x,y)&&orders::reachable(rules,obs,id,(x,y))).take(32).collect();
     let route=navigation::search(from,&targets,&mut QueryBudget::new(1800),|a,b|{
         (Some(b)!=excluded&&obs.is_cell_in_playfield(b.0,b.1)&&obs.is_cell_visible(b.0,b.1)
-            &&obs.is_ground_walkable(b.0,b.1)&&risk.route(a,b)).then_some(1)
+            &&obs.is_ground_walkable(b.0,b.1)&&risk.route(a,b)
+            &&director.specialist_route(false,a,b)).then_some(1)
     });
     if route.status!=Status::Reached{return None;}
     // Use a short straight prefix (rather than cut corners through blocked
@@ -25,10 +26,11 @@ pub(super) fn capture_detour(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
     let dy=i32::from(post.1)-i32::from(from.1);
     for at in first.take(4){
         if i32::from(at.0)-i32::from(post.0)!=dx||i32::from(at.1)-i32::from(post.1)!=dy{break;}
-        if !risk.route(from,at){break;}
+        if !risk.route(from,at)||!director.specialist_route(false,from,at){break;}
         post=at;
     }
-    orders::reachable(rules,obs,id,post).then_some((post,route.cost))
+    (orders::reachable(rules,obs,id,post)&&risk.route(from,post)
+        &&director.specialist_route(false,from,post)).then_some((post,route.cost))
 }
 
 /// Type speed is a native conversion, but terrain/turns and the actual

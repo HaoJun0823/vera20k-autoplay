@@ -2,7 +2,7 @@
 //! or game clock. A lease is a reservation; a duty is the right to pursue
 //! its explicitly delegated local objective. Native acceptance is not success.
 use std::collections::{BTreeMap,BTreeSet};
-use crate::{ActorId,Tick,contracts::{DemandRef,EndReason,TaskId,TaskIds},
+use crate::{ActorId,Tick,contracts::{DemandRef,EndReason,MissionId,TaskId,TaskIds},
     autonomy::{Choice,Delegation,Fallback,FallbackTrigger,Risk,Step,TaskContract},
     decision::{Capability,Goal},demand::StockLease};
 
@@ -43,6 +43,12 @@ impl Spec {
             _=>return None,
         })
     }
+}
+/// Open combat stock can keep its enclosing mission over a direct,
+/// compatible evidence revision. Exact targets and specialist work are
+/// deliberately excluded from this physical continuity policy.
+pub fn stock_mission_continues(goal:Goal)->bool{
+    matches!(goal,Goal::Muster|Goal::Rebuild|Goal::Defense|Goal::AirDefense|Goal::MobileStandby)
 }
 /// Recurring duties own a sequence of native steps, not one waypoint.
 /// Exact asset surveys are reviewed by the host when the asset changes;
@@ -147,9 +153,9 @@ pub fn review_plan(n:ReviewNotice,other_live:bool)->ReviewPlan{
 }
 #[derive(Debug)]
 pub struct Duty {
-    pub spec:Spec,pub id:TaskId,pub phase:Phase,pub retry_at:Tick,
+    pub spec:Spec,pub id:TaskId,pub mission:MissionId,pub phase:Phase,pub retry_at:Tick,
     pub contract:TaskContract<Action,Method,Local>,
-    pending:Option<Request>,refusals:u8,
+    pending:Option<(Request,Step<Action,Method,Local>)>,refusals:u8,
     review:Option<(ReviewNotice,Option<Disposition>)>,
 }
 impl Duty {
@@ -234,8 +240,17 @@ impl Book {
         Some(Change::Retired{spec:d.spec,id:d.id,reason})
     }
     /// Live exact leases are the only assignment source. Duplicate actor
-    /// evidence is ambiguous and fails closed. Revisions never inherit a task.
+    /// evidence is ambiguous and fails closed. Revisions never inherit a binding.
     pub fn sync(&mut self,now:Tick,specs:impl IntoIterator<Item=Spec>,scoped:bool)->Vec<Change>{
+        self.sync_continuing(now,specs,scoped,&BTreeSet::new())
+    }
+
+    /// L2/host supplied candidates must already have a verified direct L1
+    /// stock-continuity witness and a newly allocated qualified lease. Narrow
+    /// Open combat stock only. Never carry pending requests, refusal counts
+    /// or terminal reviews; fresh binding and contract are mandatory.
+    pub fn sync_continuing(&mut self,now:Tick,specs:impl IntoIterator<Item=Spec>,scoped:bool,
+        continuing:&BTreeSet<ActorId>)->Vec<Change>{
         let mut desired=BTreeMap::new();let mut ambiguous=BTreeSet::new();
         if scoped{
             for s in specs{
@@ -244,6 +259,24 @@ impl Book {
             }
         }
         for id in ambiguous{desired.remove(&id);}
+        let mut inherited=BTreeMap::new();
+        for &actor in continuing{
+            let Some(old)=self.rows.get(&actor)else{continue;};
+            let Some(next)=desired.get(&actor)else{continue;};
+            let prior=old.spec.lease.demand;
+            let successor=next.lease.demand;
+            if old.spec.goal==next.goal&&stock_mission_continues(next.goal)
+                &&old.phase!=Phase::AwaitReview&&old.spec.deadline==next.deadline
+                &&old.spec.deadline.is_none_or(|until|now<until)
+                &&old.spec.lease.id!=next.lease.id
+                &&prior.slot==successor.slot&&prior.decision.id==successor.decision.id
+                &&prior.decision.revision.checked_add(1)==Some(successor.decision.revision){
+                // Only a negative timing constraint can survive: it does
+                // not assert that a prior command is still working.
+                let phase=if old.phase==Phase::Recovering{Phase::Recovering}else{Phase::Assigned};
+                inherited.insert(actor,(old.mission,phase,old.retry_at.max(now)));
+            }
+        }
         let mut changes=Vec::new();
         let old:Vec<_>=self.rows.iter().filter_map(|(&id,d)|
             (desired.get(&id)!=Some(&d.spec)).then_some(id)).collect();
@@ -254,7 +287,9 @@ impl Book {
             if self.rows.contains_key(&actor){continue;}
             let Some(id)=self.ids.allocate()else{break;};
             let Some(objective)=spec.objective()else{continue;};
-            self.rows.insert(actor,Duty{spec,id,phase:Phase::Assigned,retry_at:now,
+            let (mission,phase,retry_at)=inherited.remove(&actor)
+                .unwrap_or((MissionId(id.0),Phase::Assigned,now));
+            self.rows.insert(actor,Duty{spec,id,mission,phase,retry_at,
                 contract:contract(spec,id,objective),pending:None,refusals:0,review:None});
             changes.push(Change::Assigned{spec,id});
         }
@@ -267,12 +302,18 @@ impl Book {
             ||!d.allows(now,lease,scoped,step){return None;}
         self.serial=self.serial.checked_add(1)?;
         let request=Request{actor,task:d.id,lease:lease.id,tick:now,serial:self.serial};
-        d.pending=Some(request);Some(request)
+        d.pending=Some((request,step));Some(request)
     }
     pub fn receipt(&mut self,now:Tick,request:Request,receipt:Receipt)->bool{
         let Some(d)=self.rows.get_mut(&request.actor)else{return false;};
-        if d.pending!=Some(request)||now<request.tick{return false;}
+        let Some((expected,work))=d.pending else{return false;};
+        if expected!=request||now<request.tick{return false;}
         d.pending=None;
+        // Admission of a subordinate interruption says nothing about
+        // whether the enclosing objective's method recovered.
+        if work.method==Method::Safety||matches!(work.local_goal,Local::Shelter|Local::LocalFire|Local::Disarm){
+            return true;
+        }
         match receipt{
             Receipt::Queued|Receipt::Standing=>{
                 if matches!(d.phase,Phase::Assigned|Phase::Recovering){d.phase=Phase::Working;}
@@ -297,11 +338,11 @@ impl Book {
     pub fn suspend(&mut self,now:Tick,actor:ActorId,task:TaskId)->bool{
         let Some(d)=self.rows.get_mut(&actor)else{return false;};
         if d.id!=task||d.phase==Phase::AwaitReview{return false;}
-        d.phase=Phase::Recovering;d.retry_at=now;d.pending=None;true
+        d.phase=Phase::Recovering;d.retry_at=d.retry_at.max(now);d.pending=None;true
     }
     pub fn expire_requests(&mut self,now:Tick){
         for d in self.rows.values_mut(){
-            if d.pending.is_some_and(|r|r.tick<now){d.pending=None;}
+            if d.pending.is_some_and(|(r,_)|r.tick<now){d.pending=None;}
         }
     }
     /// Observed subtask termination, not an admission receipt. A specialist

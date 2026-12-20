@@ -5435,7 +5435,7 @@ mod v22_observation_regressions {
     fn a_trigger_created_overlay_crate_is_seen_without_an_authority_slot() {
         let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules()
             else { return; };
-        let Some(crate_id) = (0..=u8::MAX)
+        let Some(crate_id) = (0..=u16::MAX)
             .find(|id| rules.overlay_registry().flags(*id)
                 .is_some_and(|flags| flags.crate_type))
         else { return; };

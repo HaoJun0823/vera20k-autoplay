@@ -96,6 +96,9 @@ impl State {
         }
     }
     pub(super) fn council(&self)->&Council<Provider>{&self.council}
+    /// The published plan may change concrete members without changing
+    /// the portable requirement revision. L2 must observe both identities.
+    pub(super) fn review_epoch(&self)->Option<u64>{self.last}
     /// Purchase selection is separate from the standing duty. Older live
     /// tranches may finish but cannot begin another speculative purchase.
     pub(super) fn purchase_selected(&self,goal:Goal,product:Provider)->bool{
@@ -104,8 +107,10 @@ impl State {
     /// Actual front qualification is read-only L1 evidence, not an actor
     /// lease. L2 independently validates current compatibility and scope.
     pub(super) fn front_stock(&self,target:u64,actor:u64,product:Provider,health:u16)->bool{
-        self.front.as_ref().filter(|p|p.target==target).is_some_and(|p|
-            p.qualified(target,actor,product)&&(p.stock.contains(&actor)||health>=650))
+        self.front_member(target,actor,product)&&(self.front_preferred(target,actor)||health>=650)
+    }
+    pub(super) fn front_member(&self,target:u64,actor:u64,product:Provider)->bool{
+        self.front.as_ref().is_some_and(|p|p.qualified(target,actor,product))
     }
     pub(super) fn front_preferred(&self,target:u64,actor:u64)->bool{
         self.front.as_ref().is_some_and(|p|p.target==target&&p.stock.contains(&actor))
@@ -626,7 +631,7 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             for u in brain.census.units.iter().filter(|u|u.traits.engineer&&u.controllable()).take(2){
                 if detour_queries==0{break;}
                 detour_queries-=1;
-                if super::action_tools::capture_detour(rules,obs,u,&perimeter,visible,None).is_some(){detour=true;break;}
+                if super::action_tools::capture_detour(&brain.safety,rules,obs,u,&perimeter,visible,None).is_some(){detour=true;break;}
             }
         }
         let route_risk=direct_risk||detour;
@@ -1589,6 +1594,34 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }
     for (goal,request) in requests {
         log::info!("auto play: ap031_l1_review tick={now} goal={goal:?} request={:?} rejected=no_live_objective",request.reason);
+    }
+    // Support quotes were freshly made against the then-current physical
+    // parent BEFORE the council publishes the resulting revisions. L1 may
+    // explicitly bind that quote to a direct compatible evidence revision
+    // in this same review only. This is not a lease or a copied allowance.
+    // L2/L3 independently require the retained actual parent members.
+    let rebindings:Vec<_>=brain.director.l1.support.iter().filter_map(|(&front,p)|{
+        let next=brain.director.l1.council.demand(now,p.parent);
+        (next!=Some(p.parent_demand)).then_some((front,p.parent_demand,next.filter(|&next|
+            brain.director.l1.council.mandates().stock_continues(now,p.parent_demand,next))))
+    }).collect();
+    for (front,previous,next) in rebindings{
+        if let Some(next)=next{
+            if let Some(p)=brain.director.l1.support.get_mut(&front){p.parent_demand=next;}
+            log::info!("auto play: ap075_support_dependency {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"front":front,"status":"CompatibleCurrent",
+                "previous":[previous.decision.id.0,previous.decision.revision,previous.slot],
+                "next":[next.decision.id.0,next.decision.revision,next.slot]
+            }));
+        }else{
+            // Leave the unavailable exact child fail-closed, then request
+            // another ordinary L1 review after L2 reconciles the parent.
+            brain.director.l1.task_review_dirty=true;
+            log::info!("auto play: ap075_support_dependency {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"front":front,"status":"ParentUnavailable",
+                "previous":[previous.decision.id.0,previous.decision.revision,previous.slot]
+            }));
+        }
     }
     // Bind selected sequences to the actual resulting L1 revision, after
     // all review requests have been processed. Never attribute a new order

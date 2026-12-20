@@ -210,3 +210,92 @@ fn ap029_invalid_mandates_do_not_mutate_decision_register() {
     assert_eq!(l1.revise(2,d,DecisionCause::ChangedEvidence,&[requirement(0,0,true)]),Err(Error::InvalidRequirement));
     assert!(l1.requirement(2,DemandRef{decision:d,slot:0}).is_some());
 }
+
+#[test]
+fn ap073_stock_lineage_does_not_grant_old_authority() {
+    let mut l1=Mandates::new(0); // lineage is not reconstructed from log history
+    let mut l2=DemandBook::new(16);
+    let a=DemandRef{decision:l1.publish(1,DecisionCause::StrategicChoice,&[requirement(0,3,false)]).unwrap(),slot:0};
+    let old=l2.reserve_stock(2,&l1,a,71,10,true).unwrap();
+    let b=DemandRef{decision:l1.revise(3,a.decision,DecisionCause::ChangedEvidence,&[requirement(0,5,true)]).unwrap(),slot:0};
+    assert!(l1.stock_continues(3,a,b));
+    assert!(l1.requirement(3,a).is_none());
+    l2.reconcile_mandates(3,&l1);
+    assert_eq!(l2.reserve_stock(3,&l1,a,71,10,true),Err(Error::Unauthorized));
+    assert_eq!(l2.reserve_stock(3,&l1,b,71,10,false),Err(Error::Unauthorized));
+    let fresh=l2.reserve_stock(3,&l1,b,71,10,true).unwrap();
+    assert_ne!(fresh.id,old.id);
+    assert!(!l2.release_stock(3,old,StockRelease::ScopeReleased));
+    assert_eq!(l2.stock_lease(71),Some(fresh));
+    let c=DemandRef{decision:l1.revise(4,b.decision,DecisionCause::AuthorizationChanged,&[requirement(0,5,false)]).unwrap(),slot:0};
+    assert!(!l1.stock_continues(4,b,c));
+    assert!(!l1.stock_continues(4,a,c));
+    assert!(!l1.stock_continues(4,a,b));
+}
+
+#[test]
+fn ap073_stock_lineage_requires_same_work_and_live_immediate_predecessor() {
+    let mut l1=Mandates::new(16);
+    let a=DemandRef{decision:l1.publish(1,DecisionCause::StrategicChoice,&[requirement(0,3,false)]).unwrap(),slot:0};
+    let b=DemandRef{decision:l1.revise(2,a.decision,DecisionCause::ChangedEvidence,&[requirement(0,4,false)]).unwrap(),slot:0};
+    let c=DemandRef{decision:l1.revise(3,b.decision,DecisionCause::ChangedEvidence,&[requirement(0,5,false)]).unwrap(),slot:0};
+    assert!(l1.stock_continues(3,b,c));
+    assert!(!l1.stock_continues(3,a,c));
+    assert!(!l1.stock_continues(100,b,c));
+    let d=DemandRef{decision:l1.revise(4,c.decision,DecisionCause::ChangedEvidence,
+        &[Requirement{key:20,..requirement(0,5,false)}]).unwrap(),slot:0};
+    assert!(!l1.stock_continues(4,c,d));
+    let e=DemandRef{decision:l1.revise(5,d.decision,DecisionCause::ChangedEvidence,
+        &[Requirement{key:20,deadline:Some(200),..requirement(0,5,false)}]).unwrap(),slot:0};
+    assert!(!l1.stock_continues(5,d,e));
+    l1.revoke(6,e.decision,DecisionCause::PlayerIntent).unwrap();
+    let f=DemandRef{decision:l1.publish(7,DecisionCause::StrategicChoice,
+        &[Requirement{key:20,deadline:Some(200),..requirement(0,5,false)}]).unwrap(),slot:0};
+    assert!(!l1.stock_continues(7,e,f));
+}
+
+#[test]
+fn ap075_stock_recall_is_atomic_and_old_lease_cannot_mutate_new_owner(){
+    let mut l1=Mandates::new(16);
+    let mut l2=DemandBook::new(16);
+    let d=l1.publish(1,DecisionCause::StrategicChoice,&[requirement(0,1,false),requirement(1,1,false)]).unwrap();
+    let a=DemandRef{decision:d,slot:0};
+    let b=DemandRef{decision:d,slot:1};
+    let old=l2.reserve_stock(2,&l1,a,71,10,true).unwrap();
+    assert_eq!(l2.reassign_stock(3,&l1,old,b,99,true),Err(Error::WrongProduct));
+    assert_eq!(l2.reassign_stock(3,&l1,old,b,10,false),Err(Error::Unauthorized));
+    assert_eq!(l2.reassign_stock(3,&l1,old,DemandRef{slot:2,..b},10,true),Err(Error::Unauthorized));
+    assert_eq!(l2.stock_lease(71),Some(old));
+    let new=l2.reassign_stock(4,&l1,old,b,10,true).unwrap();
+    assert_ne!(new.id,old.id);
+    assert_eq!(l2.stock_lease(71),Some(new));
+    assert_eq!(l2.reassign_stock(5,&l1,old,a,10,true),Err(Error::WrongReceipt));
+    assert!(!l2.release_stock(5,old,StockRelease::Reassigned));
+    assert_eq!(l2.stock_lease(71),Some(new));
+    assert_eq!(l2.stock_leases().count(),1);
+}
+
+#[test]
+fn ap077_recovery_stock_is_recomputed_after_recall(){
+    use std::collections::BTreeMap;
+    let mut l1=Mandates::new(16);
+    let mut l2=DemandBook::new(16);
+    let d=l1.publish(1,DecisionCause::StrategicChoice,&[requirement(0,2,false),requirement(1,1,false)]).unwrap();
+    let a=DemandRef{decision:d,slot:0};let b=DemandRef{decision:d,slot:1};
+    let old=l2.reserve_stock(2,&l1,a,71,10,true).unwrap();
+    let other=l2.reserve_stock(2,&l1,a,72,10,true).unwrap();
+    let held=BTreeMap::from([(71,old),(72,other),(73,old)]);
+    assert_eq!(l2.held_count(a,&held),2);
+    assert_eq!(l2.held_count(b,&held),0);
+    assert_eq!(l2.reassign_stock(3,&l1,old,b,10,false),Err(Error::Unauthorized));
+    assert_eq!(l2.held_count(a,&held),2);
+    let moved=l2.reassign_stock(4,&l1,old,b,10,true).unwrap();
+    assert_eq!(l2.held_count(a,&held),1);
+    assert_eq!(l2.held_count(b,&held),0);
+    // Even a return later to exactly the former demand has a new token.
+    let returned=l2.reassign_stock(5,&l1,moved,a,10,true).unwrap();
+    assert_ne!(returned.id,old.id);
+    assert_eq!(l2.held_count(a,&held),1);
+    assert!(l2.release_stock(6,other,StockRelease::ScopeReleased));
+    assert_eq!(l2.held_count(a,&held),0);
+}

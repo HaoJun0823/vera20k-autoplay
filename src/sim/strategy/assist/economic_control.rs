@@ -58,6 +58,9 @@ pub(super) fn threats(rules:&RuleSet,obs:&Observation<'_>,id:u64,visible:&[Enemy
 /// Only free patrol stock or lower-priority flexible stock can be assigned.
 /// Paid exact assaults, siege screens and player actors are left alone.
 fn field_available(brain:&AssistBrain,obs:&Observation<'_>,u:&Unit,goal:Goal)->bool{
+    field_available_with_stock(brain,obs,u,goal,brain.procurement.stock_owner(u.entity_id).is_some())
+}
+fn field_available_with_stock(brain:&AssistBrain,obs:&Observation<'_>,u:&Unit,goal:Goal,leased:bool)->bool{
     if !super::regional_advantage::usable(brain,obs,u)||!obs.owns_object(u.entity_id)
         ||brain.joint_ops.reserves(u.entity_id)||brain.tracked.tasks.get(u.entity_id).is_some(){return false;}
     let assigned=brain.tasking.goal(u.entity_id);
@@ -65,7 +68,7 @@ fn field_available(brain:&AssistBrain,obs:&Observation<'_>,u:&Unit,goal:Goal)->b
     if obs.attack_target(u.entity_id).is_some(){return false;}
     match assigned{
         Some(Goal::MobileStandby|Goal::Reserve|Goal::Muster|Goal::Rebuild|Goal::ProtectIncome(_)|Goal::SupportFront(_))=>true,
-        None=>!brain.census.exclusive.contains(&u.entity_id)&&brain.procurement.stock_lease(u.entity_id).is_none(),
+        None=>!brain.census.exclusive.contains(&u.entity_id)&&!leased,
         _=>false,
     }
 }
@@ -108,9 +111,9 @@ pub(super) fn guard_post(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,anchor:Cell
 }
 
 pub(super) fn guard_actor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
-    id:u64,opponents:&[EnemyEntity],visible:&[EnemyEntity])->bool{
+    id:u64,opponents:&[EnemyEntity],visible:&[EnemyEntity],leased:bool)->bool{
     let Some(at)=own_subject(rules,obs,id)else{return false;};
-    if !field_available(brain,obs,u,Goal::ProtectIncome(id))||!obs.object_type(rules,u.type_id).is_some_and(|ty|
+    if !field_available_with_stock(brain,obs,u,Goal::ProtectIncome(id),leased)||!obs.object_type(rules,u.type_id).is_some_and(|ty|
         super::mandates::fits(rules,ty,u.traits,Capability::Screen)){return false;}
     // Ability to protect THIS subject, not nominal ground combat points.
     if !opponents.iter().any(|e|obs.can_hurt(rules,u.entity_id,e.entity_id)){return false;}
@@ -362,8 +365,12 @@ pub(super) fn contest_defender(brain:&AssistBrain,rules:&RuleSet,obs:&Observatio
 
 pub(super) fn contest_actor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
     prize:u64,defender:EnemyEntity)->bool{
+    contest_actor_with_stock(brain,rules,obs,u,prize,defender,brain.procurement.stock_owner(u.entity_id).is_some())
+}
+pub(super) fn contest_actor_with_stock(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
+    prize:u64,defender:EnemyEntity,leased:bool)->bool{
     let Some(at)=obs.observed_object_cell(prize)else{return false;};
-    field_available(brain,obs,u,Goal::Contest(prize))&&cell_distance(u.cell,at)<=24
+    field_available_with_stock(brain,obs,u,Goal::Contest(prize),leased)&&cell_distance(u.cell,at)<=24
         &&obs.has_zone_grid()&&obs.object_type(rules,u.type_id).is_some_and(|ty|
             super::mandates::fits(rules,ty,u.traits,Capability::Screen)
             &&orders::building_perimeter_reachable(rules,obs,ty.movement_zone,u.cell,prize))

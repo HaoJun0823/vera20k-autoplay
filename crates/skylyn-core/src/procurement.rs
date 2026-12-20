@@ -59,6 +59,10 @@ impl<K:Copy+Ord,P:Copy+Ord,L:Copy+Ord> Broker<K,P,L>{
         actor:ActorId,key:K,usable:bool)->Result<crate::demand::StockLease,Error>{
         self.book.reserve_stock(now,mandates,d,actor,key,usable)
     }
+    pub fn reassign_stock(&mut self,now:Tick,mandates:&Mandates<K>,expected:crate::demand::StockLease,
+        to:DemandRef,key:K,qualified:bool)->Result<crate::demand::StockLease,Error>{
+        self.book.reassign_stock(now,mandates,expected,to,key,qualified)
+    }
     pub fn release_stock(&mut self,now:Tick,lease:crate::demand::StockLease,
         reason:crate::demand::StockRelease)->bool{
         self.book.release_stock(now,lease,reason)

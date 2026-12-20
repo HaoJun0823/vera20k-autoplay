@@ -4,14 +4,28 @@ use crate::{Tick,contracts::TaskId};
 use crate::knowledge::{navigation::Cell,time::TickRange};
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Progress{Moving,Waiting,Reached,Stalled}
+/// Shared native movement evidence classifier. Reacquisition is a baseline,
+/// never attributable progress. Hosts supply only the current native match.
+#[derive(Debug,Clone,Copy,Default)]
+pub(crate) struct TravelEvidence{seen:bool,continuous:bool}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) enum TravelSample{Absent,First,Resumed,Continuous}
+impl TravelEvidence{
+    pub(crate) fn sample(&mut self,matching:bool)->TravelSample{
+        if !matching{self.continuous=false;return TravelSample::Absent;}
+        let sample=if !self.seen{TravelSample::First}
+            else if !self.continuous{TravelSample::Resumed}else{TravelSample::Continuous};
+        self.seen=true;self.continuous=true;sample
+    }
+}
 #[derive(Debug,Clone,Copy)]
 pub struct Motion{
-    pub task:TaskId,pub waypoint:Cell,best:u32,last:Tick,grace:Tick,
+    pub task:TaskId,pub waypoint:Cell,best:u32,last:Tick,grace:Tick,evidence:TravelEvidence,
 }
 fn distance(a:Cell,b:Cell)->u32{u32::from(a.0.abs_diff(b.0))+u32::from(a.1.abs_diff(b.1))}
 impl Motion{
     pub fn new(task:TaskId,now:Tick,from:Cell,waypoint:Cell,estimate:TickRange)->Self{
-        Self{task,waypoint,best:distance(from,waypoint),last:now,grace:estimate.latest().saturating_add(30).clamp(60,300)}
+        Self{task,waypoint,best:distance(from,waypoint),last:now,grace:estimate.latest().saturating_add(30).clamp(60,300),evidence:TravelEvidence::default()}
     }
     /// Caller has verified the same objective and that the actual native
     /// destination still matches. Transfer only physical progress, never
@@ -26,6 +40,23 @@ impl Motion{
         if paused{return Progress::Waiting;}
         if now.saturating_sub(self.last)>=self.grace{Progress::Stalled}else{Progress::Waiting}
     }
+    /// A requested waypoint is not a native mission. Only a matching
+    /// current destination can attribute incremental movement to this leg.
+    /// Arrival is a physical fact even if native navigation has cleared.
+    pub fn observe_native(&mut self,now:Tick,at:Cell,matching:bool,paused:bool)->Progress{
+        let d=distance(at,self.waypoint);
+        if d==0{return Progress::Reached;}
+        if paused{self.evidence.sample(false);return Progress::Waiting;}
+        match self.evidence.sample(matching){
+            TravelSample::First=>{self.best=d;self.last=now;Progress::Waiting}
+            TravelSample::Continuous=>self.observe(now,at,false),
+            sample=>{
+                if sample==TravelSample::Resumed{self.best=self.best.min(d);}
+                if now.saturating_sub(self.last)>=self.grace{Progress::Stalled}else{Progress::Waiting}
+            }
+        }
+    }
+
 }
 #[derive(Debug,Clone,Copy)]
 pub struct Recovery{pub task:TaskId,first:Tick,attempts:u8}
@@ -34,6 +65,24 @@ impl Recovery{
     pub fn rebind(mut self,task:TaskId)->Self{self.task=task;self}
     pub fn retry(&mut self){self.attempts=self.attempts.saturating_add(1);}
     pub fn exhausted(self,now:Tick)->bool{self.attempts>=3||now.saturating_sub(self.first)>=240}
+}
+/// Reusable cooldown around an existing bounded recovery episode. Calls
+/// from different feedback routes during a window count as one attempt.
+#[derive(Debug,Clone,Copy)]
+pub struct RetryWindow{recovery:Recovery,until:Tick}
+impl RetryWindow{
+    pub fn new(task:TaskId,now:Tick)->Self{Self{recovery:Recovery::new(task,now),until:now}}
+    pub fn task(self)->TaskId{self.recovery.task}
+    pub fn until(self)->Tick{self.until}
+    pub fn waiting(self,now:Tick)->bool{now<self.until}
+    pub fn pause(&mut self,now:Tick,delay:Tick)->bool{
+        if self.recovery.exhausted(now){return false;}
+        if !self.waiting(now){
+            self.recovery.retry();
+            self.until=now.saturating_add(delay);
+        }
+        !self.recovery.exhausted(now)
+    }
 }
 #[cfg(test)]
 mod tests{
@@ -207,4 +256,58 @@ fn ap068_physical_progress_rebind_preserves_failure_clocks(){
     let mut r=Recovery::new(TaskId(1),0);r.retry();r.retry();
     let mut r=r.rebind(TaskId(2));r.retry();
     assert_eq!(r.task,TaskId(2));assert!(r.exhausted(60));
+}
+
+#[test]
+fn native_destination_is_required_for_travel_progress(){
+    let mut m=Motion::new(TaskId(1),0,(0,0),(10,0),TickRange::exact(30));
+    assert_eq!(m.observe_native(15,(2,0),false,false),Progress::Waiting);
+    assert_eq!(m.observe_native(60,(4,0),false,false),Progress::Stalled);
+    assert_eq!(m.observe_native(61,(4,0),true,false),Progress::Waiting);
+    assert_eq!(m.observe_native(76,(5,0),true,false),Progress::Moving);
+    assert_eq!(m.observe_native(90,(6,0),false,false),Progress::Waiting);
+    assert_eq!(m.observe_native(100,(6,0),true,false),Progress::Waiting);
+    assert_eq!(m.observe_native(136,(6,0),true,false),Progress::Stalled);
+    assert_eq!(m.observe_native(140,(10,0),false,false),Progress::Reached);
+}
+
+#[test]
+fn duplicate_retry_feedback_does_not_renew_window(){
+    let mut w=RetryWindow::new(TaskId(5),100);
+    assert!(w.pause(100,120));
+    assert!(w.pause(101,120));
+    assert!(w.pause(219,120));
+    assert_eq!(w.until(),220);
+    assert!(!w.waiting(220));
+    assert!(w.pause(220,120));
+    assert_eq!(w.until(),340);
+    assert!(!w.pause(340,120));
+    assert!(!w.pause(341,120));
+}
+
+/// A retired attack is a physical observation, not an active assignment.
+/// Nothing here authorizes an order or accepts a new strategic goal.
+#[derive(Debug,Clone,Copy)]
+pub struct AttackHandoff{pub retired:TaskId,pub target:crate::ActorId}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum HandoffStatus{Pending,NativeChanged,Reauthorized,ScopeReleased}
+impl AttackHandoff{
+    pub fn observe(self,scoped:bool,actual:Option<crate::ActorId>,exact_successor:bool)->HandoffStatus{
+        if !scoped{HandoffStatus::ScopeReleased}
+        else if actual!=Some(self.target){HandoffStatus::NativeChanged}
+        else if exact_successor{HandoffStatus::Reauthorized}
+        else{HandoffStatus::Pending}
+    }
+}
+
+#[test]
+fn native_handoff_requires_real_change_or_current_exact_authority(){
+    let h=AttackHandoff{retired:TaskId(3),target:20};
+    // A new assignment to a different goal, or a Stop receipt, is not
+    // evidence that the native pursuit has actually changed.
+    assert_eq!(h.observe(true,Some(20),false),HandoffStatus::Pending);
+    assert_eq!(h.observe(true,None,false),HandoffStatus::NativeChanged);
+    assert_eq!(h.observe(true,Some(21),false),HandoffStatus::NativeChanged);
+    assert_eq!(h.observe(true,Some(20),true),HandoffStatus::Reauthorized);
+    assert_eq!(h.observe(false,Some(20),true),HandoffStatus::ScopeReleased);
 }

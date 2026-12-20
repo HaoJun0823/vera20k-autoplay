@@ -352,6 +352,12 @@ pub(super) fn raid_witnesses_for<'a>(brain:&'a AssistBrain,rules:&RuleSet,obs:&O
 /// Exact per-actor witness shared by L1 inventory and L2 allocation.
 pub(super) fn raid_actor_eligible(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     u:&Unit,target:u64)->bool{
+    raid_actor_eligible_with_stock(brain,rules,obs,u,target,brain.procurement.stock_owner(u.entity_id).is_some())
+}
+/// Use the caller's actual L2 read view, including while the broker is
+/// temporarily detached from AssistBrain.
+pub(super) fn raid_actor_eligible_with_stock(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    u:&Unit,target:u64,leased:bool)->bool{
     let Some(cell)=obs.observed_object_cell(target)else{return false;};
     if !obs.intelligence_contact(rules,target){return false;}
     let Some(victim)=obs.entity_type(rules,target)else{return false;};
@@ -366,13 +372,13 @@ pub(super) fn raid_actor_eligible(brain:&AssistBrain,rules:&RuleSet,obs:&Observa
         &&!brain.census.exclusive.contains(&u.entity_id)&&brain.tracked.tasks.get(u.entity_id).is_none()
         &&!u.in_service()&&obs.attack_target(u.entity_id).is_none();
     let flexible=retired||match assigned{
-        None=>!brain.census.exclusive.contains(&u.entity_id)&&brain.procurement.stock_lease(u.entity_id).is_none(),
+        None=>!brain.census.exclusive.contains(&u.entity_id)&&!leased,
         Some(Goal::Survey)=>victim.category==ObjectCategory::Infantry&&u.traits.scout,
         Some(Goal::MobileStandby|Goal::Reserve|Goal::Muster)=>true,
         Some(Goal::Rebuild)=>victim.category==ObjectCategory::Infantry,
         _=>same,
     };
-    if !flexible||(!same&&obs.attack_target(u.entity_id).is_some())
+    if !flexible||(!same&&!super::tasking::open_attack_interruptible(brain,rules,obs,u.entity_id))
         ||!super::regional_advantage::usable(brain,obs,u)||u.health_permille<600
         ||!obs.owns_object(u.entity_id)||brain.joint_ops.reserves(u.entity_id)
         ||u.traits.harvester||u.traits.yard_maker||u.traits.irreplaceable||u.traits.captures

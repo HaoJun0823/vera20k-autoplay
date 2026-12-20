@@ -247,3 +247,136 @@ fn ap068_local_engineer_failure_can_use_other_stock_without_automatic_buy(){
     assert_eq!(review_plan(ReviewNotice{goal:Goal::Defense,..n},false),
         ReviewPlan::Actor{pause:360,hold_purchases:true});
 }
+
+#[test]
+fn ap073_muster_mission_survives_only_explicit_compatible_binding() {
+    let mut b=Book::default();
+    let a=spec(1,11,1,Goal::Muster);
+    b.sync(1,[a],true);
+    let old=b.get(1).unwrap().id;
+    let mission=b.get(1).unwrap().mission;
+    let pending=b.propose(2,1,a.lease,true,step(Action::Move,Local::Rally)).unwrap();
+    let next=Spec{threshold:3,..spec(1,12,2,Goal::Muster)};
+    b.sync_continuing(3,[next],true,&BTreeSet::from([1]));
+    let d=b.get(1).unwrap();
+    assert_eq!(d.mission,mission);
+    assert_ne!(d.id,old);
+    assert_eq!(d.phase,Phase::Assigned);
+    assert!(!b.receipt(3,pending,Receipt::Queued));
+    assert!(!b.outcome(3,1,old,EndReason::EffectObserved));
+    assert!(b.propose(3,1,a.lease,true,step(Action::Move,Local::Rally)).is_none());
+    assert!(b.propose(3,1,next.lease,true,step(Action::Move,Local::Rally)).is_some());
+    b.sync_continuing(4,[next],false,&BTreeSet::from([1]));
+    assert!(b.get(1).is_none());
+    b.sync_continuing(5,[next],true,&BTreeSet::from([1]));
+    assert_ne!(b.get(1).unwrap().mission,mission);
+}
+
+#[test]
+fn ap073_muster_recovery_wait_is_not_erased_by_revision() {
+    let mut b=Book::default();
+    let a=spec(1,11,1,Goal::Muster);
+    b.sync(1,[a],true);
+    let id=b.get(1).unwrap().id;
+    let mission=b.get(1).unwrap().mission;
+    assert!(b.outcome(4,1,id,EndReason::NoProgress));
+    let retry_at=b.get(1).unwrap().retry_at;
+    let next=spec(1,12,2,Goal::Muster);
+    b.sync_continuing(5,[next],true,&BTreeSet::from([1]));
+    assert_eq!(b.get(1).unwrap().mission,mission);
+    assert_eq!(b.get(1).unwrap().phase,Phase::Recovering);
+    assert_eq!(b.get(1).unwrap().retry_at,retry_at);
+    assert!(b.propose(5,1,next.lease,true,step(Action::Move,Local::Rally)).is_none());
+    assert!(b.propose(retry_at,1,next.lease,true,step(Action::Move,Local::Rally)).is_some());
+}
+
+#[test]
+fn ap073_muster_continuity_fails_closed_without_compatible_witness() {
+    for next in [
+        spec(1,12,3,Goal::Muster), // skipped revision
+        spec(1,12,2,Goal::Defense), // changed objective
+        Spec{deadline:Some(900),..spec(1,12,2,Goal::Muster)},
+        Spec{lease:StockLease{id:11,..spec(1,12,2,Goal::Muster).lease},..spec(1,12,2,Goal::Muster)},
+    ] {
+        let mut b=Book::default(); b.sync(1,[spec(1,11,1,Goal::Muster)],true);
+        let mission=b.get(1).unwrap().mission;
+        b.sync_continuing(2,[next],true,&BTreeSet::from([1]));
+        assert_ne!(b.get(1).unwrap().mission,mission);
+    }
+    let mut b=Book::default();b.sync(1,[spec(1,11,1,Goal::Muster)],true);
+    let mission=b.get(1).unwrap().mission;
+    b.sync(2,[spec(1,12,2,Goal::Muster)],true);
+    assert_ne!(b.get(1).unwrap().mission,mission);
+}
+
+#[test]
+fn ap073_await_review_and_duplicate_allocation_do_not_resume() {
+    let mut b=Book::default();
+    b.sync(1,[spec(1,11,1,Goal::Muster)],true);
+    let duty=b.get(1).unwrap();
+    let (id,mission)=(duty.id,duty.mission);
+    assert!(b.conclude(2,1,id,EndReason::NoProgress,ReviewScope::Actor));
+    b.sync_continuing(3,[spec(1,12,2,Goal::Muster)],true,&BTreeSet::from([1]));
+    assert_ne!(b.get(1).unwrap().mission,mission);
+    b.sync_continuing(4,[spec(1,13,3,Goal::Muster),spec(1,14,3,Goal::Muster)],
+        true,&BTreeSet::from([1]));
+    assert!(b.get(1).is_none());
+}
+
+#[test]
+fn ap074_open_combat_mission_is_stable_but_exact_work_is_not_inherited(){
+    for goal in [Goal::Defense,Goal::AirDefense,Goal::Rebuild,Goal::MobileStandby,
+        Goal::Muster,Goal::Raid(91),Goal::Attack(92),Goal::Capture(93)]{
+        let mut b=Book::default();
+        let a=spec(1,11,1,goal);
+        b.sync(1,[a],true);
+        let (old,mission)={let d=b.get(1).unwrap();(d.id,d.mission)};
+        let next=spec(1,12,2,goal);
+        b.sync_continuing(2,[next],true,&BTreeSet::from([1]));
+        let d=b.get(1).unwrap();
+        assert_eq!(d.mission==mission,stock_mission_continues(goal),"{goal:?}");
+        assert_ne!(d.id,old);
+        assert_eq!(d.spec.lease,next.lease);
+    }
+}
+
+#[test]
+fn subordinate_receipts_do_not_clear_or_exhaust_objective_retry(){
+    let mut b=Book::default();let s=spec(1,11,1,Goal::Capture(8));
+    b.sync(1,[s],true);
+    let safety=Step{method:Method::Safety,..step(Action::Move,Local::Shelter)};
+    let primary=step(Action::Capture,Local::Capture(8));
+    for now in [1,2,3]{
+        let r=b.propose(now,1,s.lease,true,safety).unwrap();
+        assert!(b.receipt(now,r,Receipt::Refused));
+    }
+    assert_eq!(b.get(1).unwrap().phase,Phase::Assigned);
+    for now in [10,40]{
+        let r=b.propose(now,1,s.lease,true,primary).unwrap();
+        assert!(b.receipt(now,r,Receipt::Refused));
+        let task=b.get(1).unwrap().id;
+        assert!(b.suspend(now+1,1,task));
+        let r=b.propose(now+1,1,s.lease,true,safety).unwrap();
+        assert!(b.receipt(now+1,r,Receipt::Queued));
+        assert_eq!(b.get(1).unwrap().phase,Phase::Recovering);
+        assert_eq!(b.get(1).unwrap().retry_at,now+30);
+        assert!(b.propose(now+2,1,s.lease,true,primary).is_none());
+    }
+    let r=b.propose(70,1,s.lease,true,primary).unwrap();
+    assert!(b.receipt(70,r,Receipt::Refused));
+    assert_eq!(b.get(1).unwrap().phase,Phase::AwaitReview);
+}
+
+#[test]
+fn local_fire_receipt_is_not_the_field_objective(){
+    let mut b=Book::default();let s=spec(1,11,1,Goal::Muster);
+    b.sync(1,[s],true);
+    let task=b.get(1).unwrap().id;
+    assert!(b.suspend(2,1,task));
+    let r=b.propose(2,1,s.lease,true,step(Action::Attack,Local::LocalFire)).unwrap();
+    assert!(b.receipt(2,r,Receipt::Standing));
+    assert_eq!(b.get(1).unwrap().phase,Phase::Recovering);
+    let r=b.propose(3,1,s.lease,true,step(Action::Move,Local::Rally)).unwrap();
+    assert!(b.receipt(3,r,Receipt::Queued));
+    assert_eq!(b.get(1).unwrap().phase,Phase::Working);
+}

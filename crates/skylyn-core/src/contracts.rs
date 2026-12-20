@@ -51,6 +51,12 @@ pub struct DemandRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskId(pub u64);
 
+/// Local actor work lineage, distinct from the exact revocable Duty binding.
+/// This is not an organization Task or an authority token. Allocated from
+/// the first unique binding identity; never used to admit native actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MissionId(pub u64);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PurchaseId(pub u64);
 
