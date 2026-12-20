@@ -328,3 +328,8 @@ python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib --features region
 
 For the next 120-seat A/B run enable both `--region-actors` and
 `--region-claims` in A and B, adding only `--region-joint-claims` to B.
+
+## Round 10B: common 120-seat benchmark
+
+See [the matched A/B/C performance protocol](ROUND10B_BENCHMARK.md).
+`--csv PATH` is optional, bounded and writes committed frame samples after the run.

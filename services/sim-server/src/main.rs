@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
 
+use std::io::{BufWriter, Write};
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use vera20k_authority::{AuthorityHost, Difficulty, LoadConfig, RunConfig, load_skirmish};
+use vera20k_authority::{AuthorityHost, Difficulty, FrameSample, LoadConfig, RunConfig, load_skirmish};
 use vera20k_core::headless_scenario::SIM_TICK_MS;
 
 const USAGE: &str = "\
 vera20k-server --map NAME --ra2-dir DIR [--computers 1..119] [--seed N]
     [--difficulty mixed|easy|normal|hard|vera] [--workers N] [--ticks N]
-    [--tick-ms N] [--paced] [--passive-local] [--region-flights] [--region-anims] [--region-events] [--region-receivers] [--region-damage] [--region-volley] [--region-actors] [--region-active] [--region-joint-crossings] [--region-joint-claims] [--region-occupancy] [--region-claims] [--region-buildings] [--region-planning] [--region-post] [--region-fused]
+    [--tick-ms N] [--csv PATH] [--paced] [--passive-local] [--region-flights] [--region-anims] [--region-events] [--region-receivers] [--region-damage] [--region-volley] [--region-actors] [--region-active] [--region-joint-crossings] [--region-joint-claims] [--region-occupancy] [--region-claims] [--region-buildings] [--region-planning] [--region-post] [--region-fused]
 
-Round 10a: standalone offline authority, experimental resident actor missions.
+Round 10b: standalone offline authority and optional benchmark CSV.
 Defaults: computers=1, seed=24301, workers=6, ticks=3000, native default tick-ms.
---paced follows wall time; otherwise run as fast as possible. Local seat is
+--csv writes committed frame timings after the run (limit 1000000).\n--paced follows wall time; otherwise run as fast as possible. Local seat is
 active unless --passive-local (headless benchmark-style).
 --region-flights enables 64x64-cell worker-owned pure projectile flight only.
 --region-anims commits pure shared animation clocks on leased region rows.
@@ -39,6 +40,7 @@ struct Args {
     load: LoadConfig,
     run: RunConfig,
     workers: usize,
+    csv: Option<PathBuf>,
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -51,6 +53,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut ticks = NonZeroU64::new(3000).unwrap();
     let mut tick_ms = NonZeroU32::new(SIM_TICK_MS).ok_or("invalid native default tick")?;
     let mut paced = false;
+    let mut csv = None;
     let mut passive_local = false;
     let mut region_flights = false;
     let mut region_anims = false;
@@ -93,6 +96,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 _ => return Err("invalid difficulty".into()),
             },
             "--paced" => paced = true,
+            "--csv" => csv = Some(PathBuf::from(value()?)),
             "--passive-local" => passive_local = true,
             "--region-volley" => region_volley = true,
             "--region-damage" => region_damage = true,
@@ -127,7 +131,20 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,
+        csv,
     })
+}
+
+fn write_csv(path: &Path, samples: &[FrameSample]) -> std::io::Result<()> {
+    let mut out = BufWriter::new(std::fs::File::create(path)?);
+    writeln!(out, "tick,ms,host_ms,world_tick,objects")?;
+    for sample in samples {
+        writeln!(out, "{},{:.3},{:.3},{},{}", sample.frame,
+            sample.sim_work.as_secs_f64() * 1000.0,
+            sample.host_work.as_secs_f64() * 1000.0,
+            sample.world_tick, sample.objects)?;
+    }
+    out.flush()
 }
 
 fn run(args: Args) -> Result<(), String> {
@@ -137,6 +154,8 @@ fn run(args: Args) -> Result<(), String> {
         .build_global()
         .map_err(|e| format!("configure worker pool: {e}"))?;
     let runtime = load_skirmish(&args.load)?;
+    println!("authority_start houses={} objects={}",
+        runtime.simulation.houses().order().len(), runtime.simulation.entities().len());
     let (host, client) = AuthorityHost::new(runtime)?;
     println!(
         "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={} region_flights={} region_anims={} region_events={} region_receivers={} region_damage={} region_volley={} region_actors={} region_active={} region_joint_crossings={} region_joint_claims={} region_occupancy={} region_claims={} region_buildings={} region_planning={} region_post={} region_fused={}",
@@ -144,7 +163,13 @@ fn run(args: Args) -> Result<(), String> {
     );
     // Intentionally keep a silent local client alive during the run. The
     // authority must progress without any request, poll or ACK from this client.
-    let report = host.run(args.run)?;
+    let report = if let Some(path) = &args.csv {
+        let (report, samples) = host.run_sampled(args.run)?;
+        write_csv(path, &samples).map_err(|e| format!("{}: {e}", path.display()))?;
+        report
+    } else {
+        host.run(args.run)?
+    };
     drop(client);
     let view = report.final_projection;
     let mean = if view.committed_frames == 0 { 0.0 }
@@ -261,6 +286,7 @@ mod tests {
     fn regional_animation_clocks_are_opt_in() {
         let args = parse(["--ra2-dir", "retail", "--map", "small.map"]
             .into_iter().map(str::to_owned)).unwrap();
+        assert!(args.csv.is_none());
         assert!(!args.load.region_anims);
         assert!(!args.load.region_active);
         assert!(!args.load.region_joint_crossings);
@@ -271,12 +297,13 @@ mod tests {
     fn parses_large_skirmish_with_explicit_limits() {
         let args = parse([
             "--ra2-dir", "retail", "--map", "large.map", "--computers", "119",
-            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced", "--region-flights", "--region-anims", "--region-events", "--region-receivers", "--region-damage", "--region-volley", "--region-actors", "--region-active", "--region-joint-crossings", "--region-joint-claims", "--region-occupancy", "--region-claims", "--region-buildings", "--region-planning", "--region-post", "--region-fused",
+            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--csv", "frames.csv", "--paced", "--region-flights", "--region-anims", "--region-events", "--region-receivers", "--region-damage", "--region-volley", "--region-actors", "--region-active", "--region-joint-crossings", "--region-joint-claims", "--region-occupancy", "--region-claims", "--region-buildings", "--region-planning", "--region-post", "--region-fused",
         ].into_iter().map(str::to_owned)).unwrap();
         assert_eq!(args.load.computers, 119);
         assert_eq!(args.load.seed, 0x1234);
         assert_eq!(args.run.max_frames.unwrap().get(), 30);
         assert!(args.run.paced);
+        assert_eq!(args.csv.as_deref(), Some(Path::new("frames.csv")));
         assert!(args.load.region_flights);
         assert!(args.load.region_anims);
         assert!(args.load.region_events);

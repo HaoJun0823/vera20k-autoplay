@@ -15,6 +15,7 @@ use crate::engine::Engine;
 
 const INBOX_CAPACITY: usize = 1024;
 const COMMANDS_PER_FRAME: usize = 128;
+const MAX_SAMPLED_FRAMES: u64 = 1_000_000;
 
 /// Diagnostic projection only: no hidden objects or writable world reference.
 /// The gameplay projection with entity deltas is a later milestone.
@@ -58,6 +59,16 @@ pub struct RunReport {
     pub actor_region_stats: vera20k_core::sim::entity_store::ActorRegionStats,
 }
 
+/// Optional benchmark-only sample; never retains a world or presentation copy.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameSample {
+    pub frame: u64,
+    pub world_tick: u64,
+    pub sim_work: Duration,
+    pub host_work: Duration,
+    pub objects: usize,
+}
+
 /// In-process trusted endpoint, not a remote authentication interface.
 /// Submissions never wait on the simulation; full/disconnected is explicit.
 pub struct LocalClient {
@@ -94,6 +105,11 @@ impl AuthorityHost {
     /// Standalone binary runs the same owner loop directly.
     pub fn run(self, config: RunConfig) -> Result<RunReport, String> {
         self.inner.run(config)
+    }
+
+    /// Collect only committed frames, bounded and without file I/O in the loop.
+    pub fn run_sampled(self, config: RunConfig) -> Result<(RunReport, Vec<FrameSample>), String> {
+        self.inner.run_sampled(config)
     }
 
     /// The integrated client can instead move the owner onto a dedicated
@@ -206,7 +222,21 @@ impl<D: Driver> Host<D> {
         }
     }
 
-    fn run(mut self, config: RunConfig) -> Result<RunReport, String> {
+    fn run(self, config: RunConfig) -> Result<RunReport, String> {
+        self.run_inner(config, None)
+    }
+
+    fn run_sampled(self, config: RunConfig) -> Result<(RunReport, Vec<FrameSample>), String> {
+        let limit = config.max_frames.map(NonZeroU64::get)
+            .filter(|&n| n <= MAX_SAMPLED_FRAMES)
+            .ok_or("CSV sampling requires a finite limit of at most 1000000 frames")?;
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(limit as usize).map_err(|e| e.to_string())?;
+        let report = self.run_inner(config, Some(&mut samples))?;
+        Ok((report, samples))
+    }
+
+    fn run_inner(mut self, config: RunConfig, mut samples: Option<&mut Vec<FrameSample>>) -> Result<RunReport, String> {
         let step = Duration::from_millis(u64::from(config.tick_ms.get()));
         let mut total = Duration::ZERO;
         let mut max = Duration::ZERO;
@@ -220,7 +250,10 @@ impl<D: Driver> Host<D> {
 
             let start = Instant::now();
             self.drain_ingress();
-            if !self.driver.step(config.tick_ms.get())? {
+            let sim_start = samples.is_some().then(Instant::now);
+            let committed = self.driver.step(config.tick_ms.get())?;
+            let sim_work = sim_start.map(|t| t.elapsed());
+            if !committed {
                 // Never publish an uncommitted/failed frame as a committed tick.
                 break StopReason::MatchEnded;
             }
@@ -229,6 +262,15 @@ impl<D: Driver> Host<D> {
             let work = start.elapsed();
             total += work;
             max = max.max(work);
+            if let (Some(samples), Some(sim_work)) = (samples.as_mut(), sim_work) {
+                samples.push(FrameSample {
+                    frame: self.projection.committed_frames,
+                    world_tick: self.projection.tick,
+                    sim_work,
+                    host_work: work,
+                    objects: self.projection.objects,
+                });
+            }
 
             if config.paced && !self.stop.load(Ordering::Acquire)
                 && !config.max_frames.is_some_and(|n| self.projection.committed_frames >= n.get())
@@ -345,6 +387,26 @@ mod tests {
         let (host, client) = Host::new(Fake { fail: true, ..Fake::default() });
         assert!(host.run(config(1)).is_err());
         assert_eq!(client.latest().unwrap().tick, 0);
+    }
+
+    #[test]
+    fn sampled_run_records_only_committed_frames_and_is_bounded() {
+        let (host, _client) = Host::new(Fake { stop_after: Some(2), ..Fake::default() });
+        let (run, samples) = host.run_sampled(config(10)).unwrap();
+        assert_eq!(run.reason, StopReason::MatchEnded);
+        assert_eq!(samples.len(), 2);
+        for (index, sample) in samples.iter().enumerate() {
+            assert_eq!(sample.frame, index as u64 + 1);
+            assert_eq!(sample.world_tick, sample.frame);
+            assert_eq!(sample.objects, 42);
+            assert!(sample.sim_work <= sample.host_work);
+        }
+        let (host, _client) = Host::new(Fake::default());
+        assert!(host.run_sampled(config(MAX_SAMPLED_FRAMES + 1)).is_err());
+        let (host, _client) = Host::new(Fake::default());
+        let mut unbounded = config(1);
+        unbounded.max_frames = None;
+        assert!(host.run_sampled(unbounded).is_err());
     }
 
     #[test]

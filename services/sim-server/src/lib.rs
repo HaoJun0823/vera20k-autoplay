@@ -9,4 +9,4 @@ mod engine;
 mod host;
 
 pub use engine::{Difficulty, LoadConfig, load_skirmish};
-pub use host::{AuthorityHost, LocalClient, Projection, RunConfig, RunReport, StopReason};
+pub use host::{AuthorityHost, FrameSample, LocalClient, Projection, RunConfig, RunReport, StopReason};
