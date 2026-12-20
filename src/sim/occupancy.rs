@@ -15,6 +15,16 @@ pub use crate::sim::occupancy_state::entity_occupancy_cells;
 #[path = "occupancy_scan.rs"]
 mod scan;
 
+#[cfg(feature = "region-authority")]
+#[path = "occupancy_regions.rs"]
+mod regions;
+#[cfg(feature = "region-authority")]
+pub use regions::{RegionCrossing, RegionOccupancyStats};
+#[cfg(feature = "region-authority")]
+use regions::OccupancyCells;
+#[cfg(not(feature = "region-authority"))]
+type OccupancyCells = CellMap<CellOccupancy>;
+
 use std::collections::BTreeSet;
 
 use crate::map::entities::EntityCategory;
@@ -1089,7 +1099,7 @@ impl CellOccupancy {
 /// See tools/spatial_oracle/jumpjet_entry_discovery.{py,json,meta.json}.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct OccupancyGrid {
-    cells: CellMap<CellOccupancy>,
+    cells: OccupancyCells,
     #[serde(skip)]
     targets: scan::TargetGrid,
     /// Monotonic counter bumped whenever a building enters cell occupancy
@@ -1308,7 +1318,7 @@ impl OccupancyGrid {
     /// Create an empty occupancy grid.
     pub fn new() -> Self {
         Self {
-            cells: CellMap::new(),
+            cells: OccupancyCells::new(),
             targets: scan::TargetGrid::default(),
             building_entries: 0,
             building_changes: 0,
@@ -1317,6 +1327,49 @@ impl OccupancyGrid {
             synced_layout: None,
             has_unresolved_slots: false,
         }
+    }
+
+    /// Select the resident ordered-list backend. Raw reservation bits are
+    /// intentionally unaffected. Mode is runtime-only, never saved.
+    #[cfg(feature = "region-authority")]
+    pub fn enable_regions(&mut self, enabled: bool) {
+        self.cells.enable(enabled);
+        self.targets = scan::TargetGrid::default();
+        self.entry_dirty.mark_all();
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn regions_enabled(&self) -> bool { self.cells.enabled() }
+
+    #[cfg(feature = "region-authority")]
+    pub fn region_stats(&self) -> RegionOccupancyStats { self.cells.stats() }
+
+    /// Publish a contiguous run of admitted movement crossings. Every
+    /// derived dirty marker is replayed in the original remove/add order.
+    #[cfg(feature = "region-authority")]
+    pub fn commit_region_crossings(&mut self, pending: &mut Vec<RegionCrossing>) {
+        if pending.is_empty() { return; }
+        // Small runs retain the direct ordered commit rather than paying for
+        // mailbox allocation and worker dispatch on a handful of walkers.
+        if pending.len() < 64 {
+            self.cells.record_serial(pending);
+            for m in pending.drain(..) {
+                self.remove_on_layer(m.old_cell.0, m.old_cell.1, m.id, m.old_layer);
+                self.add_with_slot(m.new_cell.0, m.new_cell.1, m.id, Some(m.slot),
+                    m.new_layer, Some(m.new_sub_cell), CellListInsertion::PrependNonBuilding);
+            }
+            return;
+        }
+        for m in pending.iter() {
+            for (x, y) in [m.old_cell, m.new_cell] {
+                self.bump_generation();
+                self.entry_dirty.note(x, y);
+                self.targets.note(x, y);
+            }
+        }
+        let removed = self.cells.commit_crossings(pending);
+        self.building_changes = self.building_changes.wrapping_add(removed);
+        pending.clear();
     }
 
     /// Keep cached `CellOccupant.slot` hints aligned with `entities`'s current

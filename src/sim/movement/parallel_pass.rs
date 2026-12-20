@@ -555,10 +555,21 @@ impl MovementScratch {
         let mut local = GroundSteps::for_batch(entities, candidates.len(), ground_edits);
         deferred.clear();
         claimed_vehicle_cells.clear();
+        #[cfg(feature = "region-authority")]
+        let mut crossings = Vec::new();
         for (page_idx, page) in pages.iter().enumerate() {
             *locomotor_rests += u64::from(page.rests);
             let base = page_idx * WIDTH;
             for &action in &page.actions {
+                // No callback, claim, path installation or local update may
+                // observe a half-published list migration.
+                #[cfg(feature = "region-authority")]
+                if !matches!(action, Action::NotAdmitted(_) | Action::Deferred(_))
+                    && !matches!(action, Action::Ordered(_, i)
+                    if matches!(&page.ordered[usize::from(i)].1, PureMove::WalkCrossCell { .. }))
+                {
+                    occupancy.commit_region_crossings(&mut crossings);
+                }
                 match action {
                     Action::NotAdmitted(offset) => {
                         candidates[base + usize::from(offset)].outcome = Motion::Skipped;
@@ -656,6 +667,8 @@ impl MovementScratch {
                             candidate.id,
                             *slot,
                             update,
+                            #[cfg(feature = "region-authority")]
+                            &mut crossings,
                         ) {
                             candidate.outcome = Motion::Skipped;
                             deferred.push(idx);
@@ -664,6 +677,8 @@ impl MovementScratch {
                 }
             }
         }
+        #[cfg(feature = "region-authority")]
+        occupancy.commit_region_crossings(&mut crossings);
         if let Some(writes) = local {
             writes.publish(entities, |pose, packed| {
                 Self::local_at(pages, packed).apply(pose, binary_frame);
@@ -2899,6 +2914,8 @@ fn apply_pure_one(
     id: u64,
     slot: EntitySlot,
     update: &PureMove,
+    #[cfg(feature = "region-authority")]
+    crossings: &mut Vec<crate::sim::occupancy::RegionCrossing>,
 ) -> bool {
     let cell_unhidden = |cell: (u16, u16)| {
         hidden_occupation.entry_count() == 0 || hidden_occupation.count(cell.0, cell.1) == 0
@@ -2973,7 +2990,13 @@ fn apply_pure_one(
             bridge_update,
             new_sub_cell,
         } => {
-            occupancy.remove_on_layer(old_cell.0, old_cell.1, id, old_layer);
+            #[cfg(feature = "region-authority")]
+            let regional = occupancy.regions_enabled();
+            #[cfg(not(feature = "region-authority"))]
+            let regional = false;
+            if !regional {
+                occupancy.remove_on_layer(old_cell.0, old_cell.1, id, old_layer);
+            }
             entities.edit_movement(slot, id, cell_unhidden(new_cell), |entity, mut hot| {
                 if let Some(loco) = entity.locomotor.as_mut() {
                     loco.begin_walk_motion();
@@ -2991,15 +3014,23 @@ fn apply_pure_one(
                 runtime.clear_blockage();
                 runtime.clear_scold_latch();
             });
-            occupancy.add_with_slot(
-                new_cell.0,
-                new_cell.1,
-                id,
-                Some(slot),
-                new_layer,
-                Some(new_sub_cell),
-                CellListInsertion::PrependNonBuilding,
-            );
+            #[cfg(feature = "region-authority")]
+            if regional {
+                crossings.push(crate::sim::occupancy::RegionCrossing {
+                    old_cell, old_layer, new_cell, new_layer, id, slot, new_sub_cell,
+                });
+            }
+            if !regional {
+                occupancy.add_with_slot(
+                    new_cell.0,
+                    new_cell.1,
+                    id,
+                    Some(slot),
+                    new_layer,
+                    Some(new_sub_cell),
+                    CellListInsertion::PrependNonBuilding,
+                );
+            }
         }
         &PureMove::WalkBlockedCode2 {
             bridge_mismatch,

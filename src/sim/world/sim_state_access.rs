@@ -447,6 +447,11 @@ impl Simulation {
         self.substrate.entities.enable_region_actors(enabled);
     }
 
+    #[cfg(feature = "region-authority")]
+    pub fn enable_region_occupancy(&mut self, enabled: bool) {
+        self.substrate.occupancy.enable_regions(enabled);
+    }
+
     pub fn enable_region_flights(&mut self, enabled: bool) {
         self.projectiles.enable_region_flights(enabled);
     }

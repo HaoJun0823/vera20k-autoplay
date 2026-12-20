@@ -11,14 +11,15 @@ use vera20k_core::headless_scenario::SIM_TICK_MS;
 const USAGE: &str = "\
 vera20k-server --map NAME --ra2-dir DIR [--computers 1..119] [--seed N]
     [--difficulty mixed|easy|normal|hard|vera] [--workers N] [--ticks N]
-    [--tick-ms N] [--paced] [--passive-local] [--region-flights] [--region-actors]
+    [--tick-ms N] [--paced] [--passive-local] [--region-flights] [--region-actors] [--region-occupancy]
 
-Round 2b: standalone offline authority, experimental resident actor missions.
+Round 3a: standalone offline authority, experimental resident actor missions.
 Defaults: computers=1, seed=24301, workers=6, ticks=3000, native default tick-ms.
 --paced follows wall time; otherwise run as fast as possible. Local seat is
 active unless --passive-local (headless benchmark-style).
 --region-flights enables 64x64-cell worker-owned pure projectile flight only.
 --region-actors enables resident mission pages and regional local actor writes.
+--region-occupancy enables region-owned ordered cell lists and crossing mailboxes.
 ";
 
 struct Args {
@@ -40,6 +41,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut passive_local = false;
     let mut region_flights = false;
     let mut region_actors = false;
+    let mut region_occupancy = false;
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("missing value for {flag}"));
@@ -68,6 +70,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--passive-local" => passive_local = true,
             "--region-flights" => region_flights = true,
             "--region-actors" => region_actors = true,
+            "--region-occupancy" => region_occupancy = true,
             _ => return Err(format!("unknown argument {flag}")),
         }
     }
@@ -81,7 +84,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         load: LoadConfig {
             retail_dir: retail.ok_or("set --ra2-dir or RA2_DIR")?,
             map: map.ok_or("--map is required")?,
-            computers, seed, difficulty, passive_local, region_flights, region_actors,
+            computers, seed, difficulty, passive_local, region_flights, region_actors, region_occupancy,
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,
@@ -97,8 +100,8 @@ fn run(args: Args) -> Result<(), String> {
     let runtime = load_skirmish(&args.load)?;
     let (host, client) = AuthorityHost::new(runtime)?;
     println!(
-        "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={} region_flights={} region_actors={}",
-        args.load.map, args.load.computers, args.workers, args.run.tick_ms, args.run.paced, args.load.region_flights, args.load.region_actors
+        "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={} region_flights={} region_actors={} region_occupancy={}",
+        args.load.map, args.load.computers, args.workers, args.run.tick_ms, args.run.paced, args.load.region_flights, args.load.region_actors, args.load.region_occupancy
     );
     // Intentionally keep a silent local client alive during the run. The
     // authority must progress without any request, poll or ACK from this client.
@@ -127,6 +130,11 @@ fn run(args: Args) -> Result<(), String> {
         stats.sleep_batches, stats.sleep_jobs, stats.sleep_visits,
         stats.ground_batches, stats.ground_jobs, stats.ground_steps
     );
+    let stats = report.occupancy_region_stats;
+    println!(
+        "authority_region_occupancy regions={} cells={} batches={} worker_batches={} jobs={} crossings={} serial_crossings={} boundary_crossings={}",
+        stats.regions, stats.cells, stats.batches, stats.worker_batches, stats.jobs, stats.crossings, stats.serial_crossings, stats.boundary_crossings
+    );
     Ok(())
 }
 
@@ -153,7 +161,7 @@ mod tests {
     fn parses_large_skirmish_with_explicit_limits() {
         let args = parse([
             "--ra2-dir", "retail", "--map", "large.map", "--computers", "119",
-            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced", "--region-flights", "--region-actors",
+            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced", "--region-flights", "--region-actors", "--region-occupancy",
         ].into_iter().map(str::to_owned)).unwrap();
         assert_eq!(args.load.computers, 119);
         assert_eq!(args.load.seed, 0x1234);
@@ -161,5 +169,6 @@ mod tests {
         assert!(args.run.paced);
         assert!(args.load.region_flights);
         assert!(args.load.region_actors);
+        assert!(args.load.region_occupancy);
     }
 }
