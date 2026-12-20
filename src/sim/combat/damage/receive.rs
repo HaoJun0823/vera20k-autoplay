@@ -41,6 +41,53 @@ pub(crate) fn defence_divides_unfloored(damage: i32, divisors: &DefenceDivisors)
     damage
 }
 
+/// Copied numeric operands; no world pointers, identities, gates or HP.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DamageMathInput {
+    pub incoming: i32,
+    pub warhead: DamageWarhead,
+    pub divisors: DefenceDivisors,
+    pub distance: i32,
+    pub no_damage: bool,
+    pub max_damage: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreparedDamageMath {
+    input: DamageMathInput,
+    defended: i32,
+    delta: i32,
+    pub attempted: bool,
+    pub divides_reused: bool,
+    pub kernel_reused: bool,
+}
+
+impl DamageMathInput {
+    pub(crate) fn prepare(self) -> PreparedDamageMath {
+        let defended = defence_divides(self.incoming, &self.divisors);
+        let delta = apply_warhead_damage(defended, self.warhead.cell_spread,
+            self.warhead.percent_at_max, self.warhead.armor_multiplier,
+            self.distance, self.no_damage, self.max_damage);
+        PreparedDamageMath { input: self, defended, delta,
+            attempted: false, divides_reused: false, kernel_reused: false }
+    }
+
+    // Bit equality, including signed zeros and NaN payloads.
+    fn matches(&self, incoming: i32, warhead: Option<DamageWarhead>,
+        divisors: &DefenceDivisors, distance: i32, no_damage: bool, max_damage: i32) -> bool {
+        let Some(w) = warhead else { return false; };
+        self.incoming == incoming && self.distance == distance
+            && self.no_damage == no_damage && self.max_damage == max_damage
+            && self.warhead.cell_spread.to_bits() == w.cell_spread.to_bits()
+            && self.warhead.percent_at_max.to_bits() == w.percent_at_max.to_bits()
+            && self.warhead.armor_multiplier.bits() == w.armor_multiplier.bits()
+            && self.divisors.house_type_armor.bits() == divisors.house_type_armor.bits()
+            && self.divisors.unit_armor.bits() == divisors.unit_armor.bits()
+            && self.divisors.ae_armor.to_bits() == divisors.ae_armor.to_bits()
+            && self.divisors.rank_armor.map(|v| v.bits()) == divisors.rank_armor.map(|v| v.bits())
+    }
+}
+
 /// Prepare the receiver packet without committing HP or predicting its result.
 /// A missing warhead takes the kernel's null-pointer exit at 4891A3.
 /// `distance_leptons` is the impact
@@ -55,6 +102,28 @@ pub(crate) fn receive_damage(
     scenario_no_damage: bool,
     max_damage: i32,
 ) -> DamageOutcome {
+    receive_damage_with_math(incoming, warhead, target, divisors, gates,
+        distance_leptons, scenario_no_damage, max_damage, None)
+}
+
+/// Only arithmetic is speculative. Every gate and its ordering remain live.
+pub(crate) fn receive_damage_with_math(
+    incoming: i32,
+    warhead: Option<DamageWarhead>,
+    target: &TargetDamageView,
+    divisors: &DefenceDivisors,
+    gates: &ImmunityInputs,
+    distance_leptons: i32,
+    scenario_no_damage: bool,
+    max_damage: i32,
+    mut proposed: Option<&mut PreparedDamageMath>,
+) -> DamageOutcome {
+    if let Some(p) = proposed.as_deref_mut() { p.attempted = true; }
+    let mut proposed = proposed.filter(|p| {
+        !gates.ignore_defenses && !gates.skip_low_damage_check && incoming > 0
+            && p.input.matches(incoming, warhead, divisors, distance_leptons,
+                scenario_no_damage, max_damage)
+    });
     let unaffected = DamageOutcome {
         readiness_damage: None,
         apply_object_damage: false,
@@ -72,9 +141,14 @@ pub(crate) fn receive_damage(
     // when the Phobos shield hook owns the zero, as `0x7019D8` does.
     let mut dmg = incoming;
     if !gates.ignore_defenses && dmg >= 0 {
-        dmg = defence_divides_unfloored(dmg, divisors);
-        if !gates.skip_low_damage_check {
-            dmg = dmg.max(1);
+        if let Some(p) = proposed.as_deref_mut() {
+            p.divides_reused = true;
+            dmg = p.defended;
+        } else {
+            dmg = defence_divides_unfloored(dmg, divisors);
+            if !gates.skip_low_damage_check {
+                dmg = dmg.max(1);
+            }
         }
     }
 
@@ -89,7 +163,14 @@ pub(crate) fn receive_damage(
         readiness_damage,
         ..unaffected
     };
-    let kernel_damage = |damage, distance| {
+    let mut kernel_damage = |damage, distance| {
+        if let Some(p) = proposed.as_deref_mut() {
+            // RelativeDamage and Psychedelic can substitute the packet/distance.
+            if damage == p.defended && distance == p.input.distance {
+                p.kernel_reused = true;
+                return p.delta;
+            }
+        }
         warhead.map_or(0, |warhead| {
             apply_warhead_damage(
                 damage,
@@ -188,6 +269,67 @@ pub(crate) fn receive_damage(
         psychedelic_value: None,
         invulnerability_impact_damage: None,
         reached_survivor_postlude: true,
+    }
+}
+
+#[cfg(test)]
+mod prepared_math_tests {
+    use super::*;
+    use crate::util::native_x87::NativeF64Bits;
+
+    fn recipe() -> DamageMathInput {
+        DamageMathInput {
+            incoming: 234,
+            warhead: DamageWarhead {
+                cell_spread: 3.0, percent_at_max: 0.5,
+                armor_multiplier: NativeF64Bits::from_bits(0.75_f64.to_bits()),
+            },
+            divisors: DefenceDivisors::default(),
+            distance: 183, no_damage: false, max_damage: 10000,
+        }
+    }
+
+    fn compare(snapshot: DamageMathInput, live: DamageMathInput,
+        gates: ImmunityInputs, target: TargetDamageView) -> PreparedDamageMath {
+        let mut proposal = snapshot.prepare();
+        let serial = receive_damage(live.incoming, Some(live.warhead), &target,
+            &live.divisors, &gates, live.distance, live.no_damage, live.max_damage);
+        let actual = receive_damage_with_math(live.incoming, Some(live.warhead), &target,
+            &live.divisors, &gates, live.distance, live.no_damage, live.max_damage, Some(&mut proposal));
+        assert_eq!(serial, actual);
+        assert!(proposal.attempted);
+        proposal
+    }
+
+    #[test]
+    fn regional_damage_math_revalidates_live_operands_and_keeps_gates() {
+        let base = recipe();
+        let gates = ImmunityInputs { affects_allies: true, ..Default::default() };
+        let target = TargetDamageView { current_hp: 300, object_immune: false, relative_damage: None };
+        let good = compare(base, base, gates, target);
+        assert!(good.divides_reused && good.kernel_reused);
+        let mut changes = [base; 9];
+        changes[0].incoming += 1;
+        changes[1].distance += 1;
+        changes[2].divisors.ae_armor = -0.0;
+        changes[3].warhead.percent_at_max = 0.25;
+        changes[4].warhead.armor_multiplier = NativeF64Bits::ONE;
+        changes[5].divisors.rank_armor = Some(NativeF64Bits::ONE);
+        changes[6].max_damage = 12;
+        changes[7].no_damage = true;
+        changes[8].warhead.cell_spread = 4.0;
+        for live in changes {
+            let p = compare(base, live, gates, target);
+            assert!(!p.divides_reused && !p.kernel_reused);
+        }
+        let blocked = compare(base, base, ImmunityInputs { invulnerable: true, ..gates }, target);
+        assert!(blocked.divides_reused && !blocked.kernel_reused);
+        let relative = compare(base, base, gates, TargetDamageView { relative_damage: Some(7), ..target });
+        assert!(relative.divides_reused && !relative.kernel_reused);
+        let forced = compare(base, base, ImmunityInputs { ignore_defenses: true, ..gates }, target);
+        assert!(!forced.divides_reused && !forced.kernel_reused);
+        let shield = compare(base, base, ImmunityInputs { skip_low_damage_check: true, ..gates }, target);
+        assert!(!shield.divides_reused && !shield.kernel_reused);
     }
 }
 

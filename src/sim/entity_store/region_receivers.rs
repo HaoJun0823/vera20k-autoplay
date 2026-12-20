@@ -64,7 +64,47 @@ impl RegionReceiverTrace {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RegionDamageStats {
+    pub batches: u64,
+    pub regions: u64,
+    pub jobs: u64,
+    pub prepared: u64,
+    pub attempted: u64,
+    pub divides_reused: u64,
+    pub kernel_reused: u64,
+}
+
 impl EntityStore {
+    pub fn enable_region_damage(&mut self, enabled: bool) {
+        #[cfg(feature = "region-authority")]
+        {
+            self.region_damage_enabled = enabled;
+            self.region_damage_stats = RegionDamageStats::default();
+        }
+        #[cfg(not(feature = "region-authority"))]
+        assert!(!enabled, "regional damage requires region-authority");
+    }
+
+    pub fn region_damage_enabled(&self) -> bool {
+        #[cfg(feature = "region-authority")]
+        { self.region_damage_enabled }
+        #[cfg(not(feature = "region-authority"))]
+        { false }
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn note_region_damage(&mut self, batch: RegionDamageStats) {
+        let total = &mut self.region_damage_stats;
+        total.batches += batch.batches;
+        total.regions += batch.regions;
+        total.jobs += batch.jobs;
+        total.prepared += batch.prepared;
+        total.attempted += batch.attempted;
+        total.divides_reused += batch.divides_reused;
+        total.kernel_reused += batch.kernel_reused;
+    }
+
     pub fn enable_region_receivers(&mut self, enabled: bool) {
         #[cfg(feature = "region-authority")]
         {

@@ -46,6 +46,7 @@ pub struct ActorRegionStats {
     pub planning: RegionPlanningStats,
     pub post: super::RegionPostStats,
     pub receivers: super::RegionReceiverStats,
+    pub damage: super::RegionDamageStats,
 }
 
 /// Counts of submitted spatial read jobs, not measurements of speedup.
@@ -553,6 +554,7 @@ impl EntityStore {
             stats.ground_steps = self.region_ground_stats.ground_steps;
             stats.post = self.region_ground_stats.post;
             stats.receivers = self.region_receiver_stats;
+            stats.damage = self.region_damage_stats;
             return stats;
         }
         #[cfg(not(feature = "region-authority"))]

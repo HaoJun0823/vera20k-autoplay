@@ -375,6 +375,44 @@ pub(crate) fn current_armor_multiplier(
     armor
 }
 
+fn numeric_warhead(
+    warhead: &WarheadType,
+    target_type: Option<&crate::rules::object_type::ObjectType>,
+) -> damage::kernel::DamageWarhead {
+    damage::kernel::DamageWarhead {
+        cell_spread: warhead.cell_spread_f64,
+        percent_at_max: warhead.percent_at_max_f64,
+        armor_multiplier: warhead.interaction(target_type.map_or(
+            crate::rules::armor::ArmorId::NONE, |object| object.armor_id())).multiplier(),
+    }
+}
+
+/// Snapshot only the cheap numeric recipe. Live receiver re-resolves all
+/// operands after its potentially mutating preludes and nested callbacks.
+#[cfg(feature = "region-authority")]
+pub(super) fn snapshot_damage_math(
+    event: &EntityDamageEvent,
+    entities: &EntityStore,
+    rules: &RuleSet,
+    interner: &StringInterner,
+    houses: &crate::sim::houses::Houses,
+    scenario_no_damage: bool,
+) -> Option<((u16, u16), damage::receive::DamageMathInput)> {
+    if event.damage <= 0 || event.receiver_flags.ignore_defenses { return None; }
+    let target = entities.get(event.target_id)?;
+    let target_type = interner.object_type(target.type_ref(), rules);
+    let warhead = interner.warhead_type(event.warhead_ref, rules)?;
+    Some(((target.position.rx() / 64, target.position.ry() / 64),
+        damage::receive::DamageMathInput {
+            incoming: event.damage,
+            warhead: numeric_warhead(warhead, target_type),
+            divisors: receiver_divisors(target, target_type, rules, interner, houses, 1.0),
+            distance: event.distance_leptons,
+            no_damage: scenario_no_damage,
+            max_damage: rules.combat_damage.max_damage,
+        }))
+}
+
 /// Build the native ReceiveDamage value ABI for one ordered area or direct
 /// receiver record and run the shared receiver exactly once. The returned
 /// signed HP delta is the only health input consumed by `commit_damage_events`.
@@ -406,6 +444,7 @@ pub(super) fn resolve_receive_damage(
         event.damage,
         false,
         ae_armor,
+        None,
     )
 }
 
@@ -425,6 +464,7 @@ pub(super) fn resolve_receive_damage_with_input(
     receiver_input: i32,
     skip_low_damage_check: bool,
     ae_armor: Option<f64>,
+    proposed_math: Option<&mut damage::receive::PreparedDamageMath>,
 ) -> Option<ResolvedReceiveDamage> {
     let distance_leptons = event.distance_leptons;
     let receiver_flags = event.receiver_flags;
@@ -644,26 +684,18 @@ pub(super) fn resolve_receive_damage_with_input(
     );
     // `arg6` stays on the ordered call: its Unit-class consumer is the crew
     // block, which the concrete death reads from the killing event.
-    let outcome = damage::receive::receive_damage(
-        receiver_input,
-        warhead.map(|warhead| damage::kernel::DamageWarhead {
-            cell_spread: warhead.cell_spread_f64,
-            percent_at_max: warhead.percent_at_max_f64,
-            armor_multiplier: warhead
-                .interaction(
-                    target_type.map_or(crate::rules::armor::ArmorId::NONE, |object| {
-                        object.armor_id()
-                    }),
-                )
-                .multiplier(),
-        }),
-        &target_view,
-        &divisors,
-        &gates,
-        distance_leptons,
-        scenario_no_damage,
-        rules.combat_damage.max_damage,
-    );
+    let numeric = warhead.map(|warhead| numeric_warhead(warhead, target_type));
+    let outcome = match proposed_math {
+        Some(proposal) => damage::receive::receive_damage_with_math(
+            receiver_input, numeric, &target_view, &divisors, &gates,
+            distance_leptons, scenario_no_damage, rules.combat_damage.max_damage,
+            Some(proposal),
+        ),
+        None => damage::receive::receive_damage(
+            receiver_input, numeric, &target_view, &divisors, &gates,
+            distance_leptons, scenario_no_damage, rules.combat_damage.max_damage,
+        ),
+    };
     // Ares TechnoClass_ReceiveDamage_IronCurtainFlash (10053B50, hook
     // 0x701A5C): `IronCurtain.Flash=` (default `[AudioVisual]
     // IronCurtainFlash=`) off goes to 0x701A98, the zero packet without the

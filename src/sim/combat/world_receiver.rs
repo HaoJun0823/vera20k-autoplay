@@ -812,6 +812,45 @@ pub(crate) fn commit_area_with_dispatch(
     (effects, result)
 }
 
+// Large AoE batches only: group copied numeric recipes by actor anchor.
+// A crowded region may contribute several jobs. No worker reads the world.
+#[cfg(feature = "region-authority")]
+fn prepare_region_damage(
+    world: &Simulation,
+    receivers: &[combat_aoe::AreaDamageReceiver],
+    rules: &RuleSet,
+    frame: ReceiverFrame,
+) -> Option<(Vec<Option<damage::receive::PreparedDamageMath>>, crate::sim::entity_store::RegionDamageStats)> {
+    if !world.substrate.entities.region_damage_enabled() || receivers.len() < 128
+        || rules.ares() || rules.phobos() || frame.debug_damage_active || frame.scenario_no_damage
+    {
+        return None;
+    }
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let mut candidates = 0;
+    for (index, receiver) in receivers.iter().enumerate() {
+        let combat_aoe::AreaDamageReceiver::Entity(event) = receiver else { continue; };
+        if let Some((region, input)) = super::receiver_call::snapshot_damage_math(
+            event, &world.substrate.entities, rules, &world.interner, &world.houses,
+            frame.scenario_no_damage,
+        ) {
+            groups.entry(region).or_default().push((index, input));
+            candidates += 1;
+        }
+    }
+    if candidates < 128 { return None; }
+    let jobs: Vec<_> = groups.values().flat_map(|group| group.chunks(32)).collect();
+    let results = crate::sim::parallel::map(&jobs, |job| {
+        job.iter().map(|&(index, input)| (index, input.prepare())).collect::<Vec<_>>()
+    });
+    let mut slots = vec![None; receivers.len()];
+    for (index, proposal) in results.into_iter().flatten() { slots[index] = Some(proposal); }
+    Some((slots, crate::sim::entity_store::RegionDamageStats {
+        batches: 1, jobs: jobs.len() as u64, regions: groups.len() as u64,
+        prepared: candidates as u64, ..Default::default()
+    }))
+}
+
 /// Dispatch an area's receivers in order. Their pings go onto the caller's
 /// `pings` as each receiver raises them, the order the House dispatcher
 /// later reads; their other effects go straight into the caller's `effects`.
@@ -834,7 +873,12 @@ pub(crate) fn commit_area_with_dispatch_into(
     let mut trace = world.substrate.entities.region_receivers_enabled().then(||
         crate::sim::entity_store::RegionReceiverTrace::new(receivers.len()));
 
-    for receiver in receivers {
+    #[cfg(feature = "region-authority")]
+    let mut prepared = prepare_region_damage(world, receivers, rules, frame);
+    #[cfg(not(feature = "region-authority"))]
+    let mut prepared: Option<(Vec<Option<damage::receive::PreparedDamageMath>>, crate::sim::entity_store::RegionDamageStats)> = None;
+
+    for (index, receiver) in receivers.iter().enumerate() {
         match *receiver {
             combat_aoe::AreaDamageReceiver::Entity(event) => {
                 world.substrate.entities.focus(event.target_id);
@@ -867,6 +911,7 @@ pub(crate) fn commit_area_with_dispatch_into(
                     overlay_registry,
                     effects,
                     pings,
+                    prepared.as_mut().and_then(|(slots, _)| slots[index].as_mut()),
                 );
             }
             combat_aoe::AreaDamageReceiver::Terrain(event) => {
@@ -889,6 +934,15 @@ pub(crate) fn commit_area_with_dispatch_into(
         }
     }
 
+    #[cfg(feature = "region-authority")]
+    if let Some((slots, mut stats)) = prepared {
+        for p in slots.into_iter().flatten() {
+            stats.attempted += u64::from(p.attempted);
+            stats.divides_reused += u64::from(p.divides_reused);
+            stats.kernel_reused += u64::from(p.kernel_reused);
+        }
+        world.substrate.entities.note_region_damage(stats);
+    }
     #[cfg(feature = "region-authority")]
     if let Some(trace) = trace {
         world.substrate.entities.note_region_receivers(trace.finish());
@@ -972,6 +1026,7 @@ pub(crate) fn commit_receiver(
                 overlay_registry,
                 &mut death,
                 pings,
+                None,
             );
             (death, damage)
         }
@@ -1237,6 +1292,7 @@ pub fn commit_entities(
             overlay_registry,
             &mut death,
             pings,
+            None,
         );
     }
     death
@@ -1277,6 +1333,7 @@ fn commit_entity(
     overlay_registry: Option<&OverlayTypeRegistry>,
     death: &mut DeathEffects,
     under_attack_events: &mut Vec<UnderAttackEvent>,
+    proposed_math: Option<&mut damage::receive::PreparedDamageMath>,
 ) -> i32 {
     let ReceiverFrame {
         tick: current_tick,
@@ -1743,6 +1800,7 @@ fn commit_entity(
             receiver_input,
             skip_low_damage_check,
             receiver_ae_armor,
+            proposed_math,
         ); // Techno701ADB..701B62 precedes bunker/warhead/Object gates, even
         // when those gates suppress the HP write. It also runs for healing
         // and IgnoreDefenses; only the earlier receiver exits skip it.
