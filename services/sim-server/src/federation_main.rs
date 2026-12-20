@@ -29,9 +29,16 @@ cross-region gameplay or authenticated view. Viewport defaults to whole grid.
 --control-smoke uses active local seats, verifies trusted in-process routing
 and owner admission, detaches clients, then waits for a bounded paced run.
 Uses a small indexed view by default; --stored-view-smoke selects the old whole-grid view.
-Requires a grid of at least two regions; use --ticks 60 for a short check.";
+Requires a grid of at least two regions; use --ticks 60 for a short check.
+--migration-smoke-only runs the mock state machine without retail assets.";
 
 fn run() -> Result<(), String> {
+    if std::env::args().skip(1).eq(["--migration-smoke-only".to_string()]) {
+        for name in vera20k_authority::migration::run_mock_smoke()? {
+            println!("migration_mock_passed {name}");
+        }
+        return Ok(());
+    }
     let mut maps = Vec::new();
     let mut retail = std::env::var_os("RA2_DIR").map(PathBuf::from);
     let mut output = None;
@@ -303,6 +310,12 @@ fn write_borders(output: &Path, reports: &[vera20k_authority::live::LiveRunRepor
 /// One deterministic pre-start ingress check followed by a detached run.
 /// Distinguish coordinator refusal from actual owner admission counters.
 fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, output: &Path, stored_view: bool) -> Result<(), String> {
+    // No native state is involved. Run once alongside the existing smoke.
+    let cases = vera20k_authority::migration::run_mock_smoke()?;
+    let mut migration = BufWriter::new(std::fs::File::create(output.join("migration-smoke.csv")).map_err(|e|e.to_string())?);
+    writeln!(migration,"scenario,pass").map_err(|e|e.to_string())?;
+    for case in cases { writeln!(migration,"{case},true").map_err(|e|e.to_string())?; }
+    migration.flush().map_err(|e|e.to_string())?;
     let mut live = LiveFederation::prepare_with_borders(loads, config, grid)?;
     let initial_economy = live.operator_economy()?;
     write_economy(&output.join("economy-start.csv"), &initial_economy).map_err(|e| e.to_string())?;

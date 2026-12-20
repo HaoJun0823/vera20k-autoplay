@@ -405,6 +405,21 @@ def collect_border_smoke(path, grid, computers, ticks, reports):
                 links=list(links.values()))
 
 
+MIGRATION_CASES = (
+    "lost_ack_and_roundtrip", "abort_before_offer", "abort_after_reservation",
+    "rejected_occupied", "invalid_and_duplicate", "competing_reservations", "fault_schedules",
+)
+
+
+def collect_migration_smoke(path):
+    """Verify the executable ran the actual Rust mock cases, not native migration."""
+    rows = table(path/"migration-smoke.csv")
+    expected = [{"scenario":case,"pass":"true"} for case in MIGRATION_CASES]
+    if rows != expected:
+        raise ValueError("missing, failed or duplicate mock migration case")
+    return dict(scope="mock_only",cases=list(MIGRATION_CASES),fault_schedule_count=64)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "ra2-dir", "out"):
@@ -510,8 +525,9 @@ def main():
             viewport = collect_view_smoke(out/"control", grid, a.computers, a.ticks, reports,
                                           "Stored" if a.stored_view_smoke else "Indexed")
             border = collect_border_smoke(out/"control", grid, a.computers, a.ticks, reports)
+            migration = collect_migration_smoke(out/"control")
             summary = dict(**metadata, control_smoke_passed=True, economy_projection_passed=True,
-                           viewport_projection_passed=True, border_exchange_validated=True, regions=reports, economy=economy, live_view=viewport, border=border)
+                           viewport_projection_passed=True, border_exchange_validated=True, regions=reports, economy=economy, live_view=viewport, border=border, migration_mock=migration)
             (out/"control-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
             print(json.dumps(summary,indent=2))
             return

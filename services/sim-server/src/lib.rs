@@ -18,3 +18,5 @@ pub mod economy_view;
 pub mod battle_view;
 
 pub mod border;
+
+pub mod migration;
