@@ -178,6 +178,13 @@ pub struct FirstPersonCamera {
     pub eye_height: f32,
     pub actor: Option<u64>,
     pub third_person: bool,
+    pub aim_ndc: [f32;2],
+    pub orbit_pointer: Option<(f32,f32)>,
+    pub tps_distance: f32,
+    pub follow_eye: Option<[f32;3]>,
+    pub follow_at: Option<crate::util::time::Instant>,
+    pub aim_ready: bool,
+    pub pending_fire: bool,
     pub pick: Option<super::first_person::AimPick>,
     aim_preview: super::first_person::AimPreview,
     pub force: bool,
@@ -197,6 +204,8 @@ impl Default for FirstPersonCamera {
             pitch: 0.0,
             eye_height: 0.7,
             actor: None, third_person: false, pick: None, force: false,
+            aim_ndc:[0.;2],orbit_pointer:None,tps_distance:5.2,
+            follow_eye:None,follow_at:None,aim_ready:false,pending_fire:false,
             aim_preview: Default::default(),
             movement: [false;4], last_move: None, last_move_frame: None, attack_target: None, trigger_held: false,
         }
@@ -206,6 +215,9 @@ impl Default for FirstPersonCamera {
 impl FirstPersonCamera {
     pub fn attach(&mut self,actor:u64,third_person:bool) {
         self.actor=Some(actor);self.third_person=third_person;
+        self.pitch=if third_person {-0.22} else {0.};
+        self.follow_eye=None;self.follow_at=None;self.orbit_pointer=None;
+        self.aim_ready=false;self.pending_fire=false;
         self.pick=None;self.aim_preview=Default::default();self.movement=[false;4];self.last_move=None;self.last_move_frame=None;self.attack_target=None;self.trigger_held=false;
     }
 
@@ -218,12 +230,26 @@ impl FirstPersonCamera {
         self.aim_preview.answer(host, self.actor, self.pick, self.force)
     }
 
+    pub fn set_aim(&mut self,point:(f32,f32),size:(u32,u32)) {
+        if size.0==0||size.1==0||!point.0.is_finite()||!point.1.is_finite(){return;}
+        let next=[(2.*point.0/size.0 as f32-1.).clamp(-1.,1.),(1.-2.*point.1/size.1 as f32).clamp(-1.,1.)];
+        if next!=self.aim_ndc {self.aim_ndc=next;self.invalidate_aim();}
+    }
+    pub fn invalidate_aim(&mut self) {
+        self.pick=None;self.aim_ready=false;self.pending_fire=false;self.aim_preview=Default::default();
+    }
+    pub fn zoom_tps(&mut self,lines:f32) {
+        if self.third_person&&lines.is_finite(){
+            self.tps_distance=(self.tps_distance-lines*0.65).clamp(3.5,9.);
+            self.invalidate_aim();
+        }
+    }
+
     pub fn look(&mut self,dx:f32,dy:f32){
         if !dx.is_finite()||!dy.is_finite(){return;}
         self.yaw=(self.yaw+dx*0.0028).rem_euclid(std::f32::consts::TAU);
         self.pitch=(self.pitch-dy*0.0028).clamp(-1.35,1.35);
-        self.pick=None;
-        self.aim_preview=Default::default();
+        self.invalidate_aim();
     }
 
     pub fn movement_edge(&mut self,key:KeyCode,pressed:bool)->bool{
@@ -239,8 +265,7 @@ impl FirstPersonCamera {
     /// Keyboard repeat intentionally provides movement in this first preview.
     /// Does not issue simulation commands.
     pub fn key_step(&mut self, key: KeyCode) {
-        self.pick = None;
-        self.aim_preview = Default::default();
+        self.invalidate_aim();
         let turn = 5.0_f32.to_radians();
         match key {
             KeyCode::ArrowLeft => self.yaw -= turn,
@@ -2203,5 +2228,38 @@ mod pause_resync_tests {
             Some(1),
             "process-lifetime veterancy category latch must survive world reset"
         );
+    }
+}
+
+
+#[cfg(test)]
+mod first_person_pointer_tests {
+    use super::FirstPersonCamera;
+    #[test]
+    fn first_person_pointer_mapping_and_stale_click() {
+        let mut camera=FirstPersonCamera::default();
+        camera.attach(1,true);
+        camera.aim_ready=true;camera.pending_fire=true;
+        camera.set_aim((750.,100.),(1000,800));
+        assert_eq!(camera.aim_ndc,[0.5,0.75]);
+        assert!(!camera.aim_ready&&!camera.pending_fire);
+        camera.aim_ready=true;
+        camera.set_aim((750.,100.),(1000,800));
+        assert!(camera.aim_ready);
+        camera.set_aim((2000.,-100.),(1000,800));
+        assert_eq!(camera.aim_ndc,[1.,1.]);
+    }
+    #[test]
+    fn first_person_tps_zoom_clamps_and_fps_does_not_zoom() {
+        let mut camera=FirstPersonCamera::default();
+        camera.attach(1,true);
+        camera.zoom_tps(100.);
+        assert_eq!(camera.tps_distance,3.5);
+        camera.zoom_tps(-100.);
+        assert_eq!(camera.tps_distance,9.);
+        camera.attach(2,false);
+        camera.zoom_tps(100.);
+        assert_eq!(camera.tps_distance,9.);
+        assert_eq!(camera.pitch,0.);
     }
 }

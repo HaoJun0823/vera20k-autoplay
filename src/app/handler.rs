@@ -763,6 +763,22 @@ impl App {
         }
     }
 
+    // Submit a native order once a ray for the current pointer has rendered.
+    fn first_person_fire(state:&mut AppState,camera:&mut crate::app::input::state::FirstPersonCamera) {
+        use crate::app::input::first_person::{self,AimDecision};
+        if !camera.pending_fire||!camera.aim_ready{return;}
+        camera.pending_fire=false;
+        let Some(actor)=camera.actor else{return;};
+        state.match_state.sim_runtime.reclaim_for_lend();
+        let decision=first_person::decide_live(&state.match_state.sim_runtime,actor,camera.pick,camera.force);
+        if let AimDecision::Attack(target)=decision
+            && let Some(command)=decision.command(actor)
+            && Self::first_person_order(state,actor,command)
+        {
+            camera.attack_target=Some(target);camera.last_move=None;
+        }
+    }
+
     /// Keep walking without relying on the operating system's keyboard repeat.
     /// The frame counter is used only to throttle input proposals; it never
     /// changes native movement speed or command execution ticks.
@@ -770,6 +786,8 @@ impl App {
         use crate::app::input::first_person;
         use crate::sim::command::Command;
         let Some(mut camera) = state.match_state.input.first_person else { return; };
+        Self::first_person_fire(state,&mut camera);
+        state.match_state.input.first_person=Some(camera);
         let Some(actor) = camera.actor else { return; };
         let (f, r) = camera.direction();
         if !Self::first_person_allowed(state) || (f == 0.0 && r == 0.0)
@@ -799,7 +817,7 @@ impl App {
     /// Keyboard and relative pointer input are translated to the same native
     /// command queue as tactical clicks. No local locomotor/weapon mutation.
     fn route_first_person(state: &mut AppState, input: Input) -> bool {
-        use crate::app::input::first_person::{self, AimDecision};
+        use crate::app::input::first_person;
         use crate::sim::command::Command;
         if let Input::Key(event) = input
             && event.state.is_pressed() && !event.repeat
@@ -821,8 +839,25 @@ impl App {
             return true;
         }
         let Some(mut camera) = state.match_state.input.first_person else { return false; };
+        let point=state.match_state.input.cursor_position();
+        let size=state.renderer.render_size(state.frontend.chrome.screen());
+        if matches!(input,Input::Move|Input::Button(MouseButton::Left,_)){
+            // Do not transfer a pending click to a new mouse location.
+            let old=camera.aim_ndc;
+            camera.set_aim(point,size);
+            if camera.aim_ndc!=old {camera.pending_fire=false;}
+        }
+        if matches!(input,Input::Move)&&camera.actor.is_some()
+            && let Some(old)=camera.orbit_pointer
+        {
+            camera.look(point.0-old.0,point.1-old.1);
+            camera.orbit_pointer=Some(point);
+        }
         // The presentation copy deliberately omits the authoritative objects.
         // Reclaim only for command/key edges, never for pointer motion.
+        if let Input::Key(event)=input && event.repeat && camera.actor.is_some()
+            && matches!(event.physical_key,PhysicalKey::Code(KeyCode::KeyW|KeyCode::KeyA|KeyCode::KeyS|KeyCode::KeyD))
+        {return true;}
         if matches!(input, Input::Key(_) | Input::Button(MouseButton::Left, _)) {
             state.match_state.sim_runtime.reclaim_for_lend();
         }
@@ -834,9 +869,17 @@ impl App {
                 return true;
             }
             if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
-                camera.force = state.match_state.input.hotkey_modifiers().control_key();
+                let force=state.match_state.input.hotkey_modifiers().control_key();
+                if camera.force!=force {camera.pending_fire=false;}
+                camera.force=force;
             } else if let Some(actor) = camera.actor {
-                if camera.movement_edge(code, event.state.is_pressed()) {
+                if code==KeyCode::Space&&event.state.is_pressed()&&!event.repeat {
+                    camera.pending_fire=false;camera.attack_target=None;camera.last_move=None;
+                    camera.last_move_frame=None;camera.movement=[false;4];
+                    Self::first_person_order(state,actor,Command::Stop{entity_id:actor});
+                } else if camera.movement_edge(code, event.state.is_pressed()) {
+                    if event.repeat{return true;}
+                    camera.pending_fire=false;
                     let (forward, right) = camera.direction();
                     if forward == 0.0 && right == 0.0 {
                         camera.last_move_frame = None;
@@ -875,30 +918,17 @@ impl App {
                     camera.key_step(code);
                 }
             }
-        } else if let Input::Button(MouseButton::Left, edge) = input
-            && let Some(actor) = camera.actor
+        } else if let Input::Button(MouseButton::Right,edge)=input {
+            camera.orbit_pointer=edge.is_pressed().then_some(point);
+        } else if let Input::Wheel(wheel)=input {
+            camera.zoom_tps(wheel.zoom_lines);
+        } else if let Input::Button(MouseButton::Left,edge)=input
+            && camera.actor.is_some()
         {
-            if edge.is_pressed() && !camera.trigger_held {
-                camera.trigger_held = true;
-                let decision = first_person::decide_live(
-                    &state.match_state.sim_runtime, actor, camera.pick, camera.force,
-                );
-                if let AimDecision::Attack(target) = decision
-                    && let Some(command) = decision.command(actor)
-                    && Self::first_person_order(state, actor, command)
-                {
-                    camera.attack_target = Some(target);
-                    camera.last_move = None;
-                }
-            } else if !edge.is_pressed() {
-                camera.trigger_held = false;
-                if let Some(target) = camera.attack_target.take()
-                    && state.match_state.sim_runtime.home_runtime().is_some_and(|rt|
-                        rt.simulation.entities().attack_target_of(actor) == Some(target))
-                {
-                    Self::first_person_order(state, actor, Command::Stop { entity_id: actor });
-                }
-            }
+            if edge.is_pressed()&&!camera.trigger_held {
+                camera.trigger_held=true;camera.pending_fire=true;
+                Self::first_person_fire(state,&mut camera);
+            } else if !edge.is_pressed() {camera.trigger_held=false;}
         }
         state.match_state.input.first_person = Some(camera);
         true
@@ -4739,8 +4769,10 @@ impl ApplicationHandler for App {
             && Self::first_person_allowed(state)
             && let Some(camera) = state.match_state.input.first_person.as_mut()
         {
-            camera.look(delta.0 as f32, delta.1 as f32);
-            state.platform.window.request_redraw();
+            if camera.actor.is_none() {
+                camera.look(delta.0 as f32, delta.1 as f32);
+                state.platform.window.request_redraw();
+            }
         }
     }
 

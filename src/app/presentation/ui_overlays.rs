@@ -3888,7 +3888,8 @@ pub fn build_software_cursor_instances(
     settings: &RetailOptionsProfile,
     targets: &CursorTargets,
 ) -> (Vec<SpriteInstance>, Option<SoftwareCursorDraw>) {
-    if !software_cursor_active || !match_state.input.cursor_visibility().is_visible() {
+    if match_state.input.first_person.is_some_and(|camera|camera.actor.is_some())
+        || !software_cursor_active || !match_state.input.cursor_visibility().is_visible() {
         return (Vec::new(), None);
     }
     let Some(id) = active_cursor_id(

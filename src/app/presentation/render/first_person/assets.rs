@@ -22,6 +22,8 @@ impl Model {
 pub(super) struct Pack {
     root: Option<PathBuf>,
     cache: HashMap<String,Option<Model>>,
+    last_used: HashMap<String,u64>,
+    frame: u64,
 }
 fn id_ok(id:&str)->bool {
     !id.is_empty() && id.len()<=64 && id.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'))
@@ -47,7 +49,19 @@ fn embedded_palette(bytes: &[u8]) -> Option<Box<[[u8; 3]; 256]>> {
 impl Pack {
     pub fn new()->Self {
         let root=std::env::var_os("VERA_FIRST_PERSON_ASSETS").and_then(|p|PathBuf::from(p).canonicalize().ok());
-        Self{root,cache:HashMap::new()}
+        Self{root,cache:HashMap::new(),last_used:HashMap::new(),frame:0}
+    }
+    pub fn begin_frame(&mut self) {
+        self.frame=self.frame.saturating_add(1);
+        // Evict only at frame start, never while GPU draw ranges still
+        // reference a model's texture. A short residency window prevents
+        // rebuilding the same distant building on every frame.
+        if self.cache.values().filter(|m|m.is_some()).count()>=MAX_MODELS {
+            let frame=self.frame;
+            let stale:Vec<_>=self.last_used.iter().filter(|(_,last)|frame.saturating_sub(**last)>90)
+                .map(|(id,_)|id.clone()).collect();
+            for id in stale {self.cache.remove(&id);self.last_used.remove(&id);}
+        }
     }
     pub fn get(&mut self,renderer:&RendererState,id:&str)->Option<(&str,&Model)> {
         if !id_ok(id) {return None;}
@@ -65,9 +79,12 @@ impl Pack {
                     mesh.palette = embedded_palette(&b);
                     Some(Model::Vxl(mesh))
                 }));
-            if model.is_none() {log::debug!("No supported perspective model for {id}; using retail art");}
+            if let Some(m)=model.as_ref(){
+                log::debug!("Perspective external model {id}: {} vertices",m.len());
+            }else{log::debug!("No supported perspective model for {id}; using retail art");}
             self.cache.insert(id.clone(),model);
         }
+        if self.cache.get(&id).is_some_and(|m|m.is_some()){self.last_used.insert(id.clone(),self.frame);}
         self.cache.get_key_value(&id).and_then(|(id,v)|Some((id.as_str(),v.as_ref()?)))
     }
     pub fn texture(&self,id:&str)->Option<&BatchTexture>{

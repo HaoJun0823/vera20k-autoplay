@@ -22,19 +22,24 @@ returns to tactical view; the saved tactical camera is restored.
 
 | Input | Attached | Observer |
 |---|---|---|
-| Relative mouse / arrows | Optical yaw and pitch | Optical yaw and pitch |
+| Mouse | Move the free aiming reticle | Optical yaw and pitch |
+| Right-drag / arrows | Orbit / optical yaw and pitch | Arrow keys: optical yaw and pitch |
+| Wheel | TPS follow distance (3.5–9 cells) | - |
+| Space | Native Stop | - |
 | WASD | Propose short native Move goals | Move camera |
 | Left click | Native Attack, only when admitted and in range | No command |
 | Ctrl + left click | Native forced attack or admitted ground cell | No command |
 | Page Up/Down | - | Change optical height |
 | Escape / F6 | Detach and restore tactical camera | Restore tactical camera |
 
-A green crosshair means a native attack candidate, red means out of range,
-gray means unavailable. It is not a reload/ready indicator. Attacks are
-existing mission commands, not per-shot FPS hits. Release/exit attempts
-ordinary Stop when the proxy has a movement goal or matching active attack.
-A click released before simulation admission can leave the ordinary attack
-mission running. Stop can cancel all native movement and combat intent.
+Red means an admitted in-range native attack; green means out of range,
+forbidden, no target, or an answer not yet available from the home runtime.
+It is not a reload/ready indicator. Click submits an existing Attack mission,
+not a per-shot FPS hit: release no longer immediately cancels a quick click.
+Space, a new movement goal, or exit can end the mission through ordinary
+native orders. A click before the next draw waits for that exact pointer's
+ray; changing the pointer cancels the pending click. A real trigger always
+rechecks native admission.
 There is no independent Turn/SetFacing command; Move and Attack cause native
 turning. The camera does not force an entity to rotate. No handpad backend is
 added; the view and direction helpers are platform-independent input seams.
@@ -42,8 +47,8 @@ added; the view and direction helpers are platform-independent input seams.
 ## Resource priority and bounds
 
 1. Local external GLB, then external VXL (+ optional same-name HVA), using
-   the object ID and then ART Image alias (uppercase names).
-2. Admitted original VXL and available turret/barrel parts in the unit atlas.
+   the deployed infantry variant when available, object ID and then ART Image alias (uppercase names).
+2. Original VXL from the rules catalog (atlas fallback), native turret slot and barrel elevation, body grounding and ART turret pivot.
 3. Existing SHP frame, including the previous grounded building impostor.
    `VERA_FP_FLAT_BUILDINGS=1` retains its diagnostic flat-card override.
 4. If none can be drawn, the object is not pickable by this geometry pass.
@@ -68,20 +73,25 @@ the assets in a patch or redistribute them just because they are public.
 * Static external models and native HVA frame zero; no dynamic part mapping,
   full animated infantry, weapon viewmodel, damage variants, snow variants,
   aircraft banking, or underwater rendering. The native turret/barrel pose
-  uses its real yaw but offsets require verification against actual assets.
+  shares the grounded body origin and ART pivot; final attachment, slope/recoil and elevation require visual verification.
 * Model mesh generation and draw/picking are CPU-side and bounded, not yet
-  profiled. No camera wall collision or interpolation. SHP triangle picking
+  profiled. TPS optical position follows smoothly; full wall collision is not implemented. SHP triangle picking
   approximates the card and does not alpha-test each pixel.
 * The visibility filter conservatively removes concealed/disguised objects
   and blackens unavailable cells. This is not a certification of RTS fog
   equivalence. Unit/target admission is revalidated before every command.
   The detached presentation copy never answers a live entity query. The
   preview uses a kept native range/admission answer for the exact published
-  generation, actor, target and force-fire input, or gray when unavailable.
+  generation, actor, target and force-fire input, or green when unavailable.
   Forced fire also matches the ray point. Before a worker tick is lent, the
   last rendered aim is answered while the live world is home. A real trigger
   always revalidates against the home runtime; a preview is never authority.
   This fixes the debug-build detached EntityStore panic.
+* The perspective pass now reads retained SHP bullets, free Anim frames
+  (published world coordinates) and laser beams. Missing/voxel-only bullet
+  art, particles, electric arcs, waves, attached building animations,
+  native translucency and exact effect anchor alignment remain incomplete.
+  Conservative visibility and a fixed budget may omit effects.
 * Actual pointer confinement, controller binding, original cursor-art
   integration, special-action commands and network/campaign support are
   deferred. The native relative pointer callback consumes motion, but does

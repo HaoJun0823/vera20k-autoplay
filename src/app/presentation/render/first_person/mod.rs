@@ -29,7 +29,8 @@ use wgpu::util::DeviceExt;
 
 const MAX_VERTICES: usize = 450_000;
 const MAX_VOXEL_VERTICES: usize = 360_000;
-const MAX_VOXEL_MODELS: usize = 64;
+const MAX_VOXEL_MODELS: usize = 96;
+const EFFECT_RESERVE:usize=6000;
 const MAX_BUILDING_PROFILES: usize = 512;
 
 #[repr(C)]
@@ -287,13 +288,41 @@ impl PickRay {
         }
     }
 }
-fn crosshair(out:&mut Vec<Vertex>,camera:FirstPersonCamera,eye:[f32;3],decision:AimDecision){
+fn aim_color(decision:AimDecision)->[f32;3]{
+    match decision{AimDecision::Attack(_)=>[1.,0.12,0.12],_=>[0.15,1.,0.25]}
+}
+fn crosshair(out:&mut Vec<Vertex>,camera:FirstPersonCamera,eye:[f32;3],uniform:&CameraUniform,decision:AimDecision){
     let [right,up,forward]=math::camera_basis(camera.yaw,camera.pitch);
-    let color=match decision{AimDecision::Attack(_)=>[0.35,1.,0.4],AimDecision::OutOfRange=>[1.,0.28,0.18],AimDecision::Forbidden=>[0.85,0.85,0.85]};
-    let point=|x:f32,y:f32|std::array::from_fn(|i|eye[i]+forward[i]*(NEAR+0.006)+right[i]*x+up[i]*y);
-    for (x0,y0,x1,y1) in [(-0.005,-0.00045,-0.0015,0.00045),(0.0015,-0.00045,0.005,0.00045),(-0.00045,-0.005,0.00045,-0.0015),(-0.00045,0.0015,0.00045,0.005)]{
+    // User-specified convention: red is attackable, green is not.
+    let color=aim_color(decision);
+    let z=NEAR+0.0005;
+    let point=|x:f32,y:f32|std::array::from_fn(|i|eye[i]+forward[i]*z
+        +right[i]*(camera.aim_ndc[0]*z/uniform.projection[0]+x)
+        +up[i]*(camera.aim_ndc[1]*z/uniform.projection[1]+y));
+    for (x0,y0,x1,y1) in [(-0.0025,-0.00020,-0.0008,0.00020),(0.0008,-0.00020,0.0025,0.00020),(-0.00020,-0.0025,0.00020,-0.0008),(-0.00020,0.0008,0.00020,0.0025)]{
         quad(out,[point(x0,y0),point(x1,y0),point(x1,y1),point(x0,y1)],[[0.;2];4],color,0,0);
     }
+}
+
+/// Real effect sprites, centered at the published world position. No pick
+/// triangles: explosions and bullets must never intercept attack targeting.
+fn effect_card(page:&mut Vec<Vertex>,entry:&crate::render::sprite_atlas::ShpSpriteEntry,mut center:[f32;3],eye:[f32;3],yaw:f32){
+    if entry.pixel_size.iter().any(|p|!p.is_finite()||*p<1.){return;}
+    let size=math::billboard_size(entry.pixel_size,0.);
+    center[2]-=size[1]*0.5;
+    let card=math::billboard(center,eye,yaw,size);
+    let [u,v]=entry.uv_origin;let [w,h]=entry.uv_size;
+    let [du,dv]=[w/entry.pixel_size[0]*0.5,h/entry.pixel_size[1]*0.5];
+    quad(page,card,[[u+du,v+dv],[u+w-du,v+dv],[u+w-du,v+h-dv],[u+du,v+h-dv]],[1.;3],
+        if source_palette_indexed(entry.source_palette){2}else{3},entry.source_palette);
+}
+
+fn beam_quad(out:&mut Vec<Vertex>,from:[f32;3],to:[f32;3],eye:[f32;3],width:f32,color:[f32;3]) {
+    let a=glam::Vec3::from_array(from);let b=glam::Vec3::from_array(to);
+    let view=glam::Vec3::from_array(eye)-(a+b)*0.5;
+    let side=(b-a).cross(view).normalize_or_zero()*width;
+    if side.length_squared()<1e-12{return;}
+    quad(out,[(a-side).to_array(),(a+side).to_array(),(b+side).to_array(),(b-side).to_array()],[[0.;2];4],color,0,0);
 }
 
 pub(crate) struct FirstPersonRenderer {
@@ -403,18 +432,26 @@ impl FirstPersonRenderer {
             camera.xy=Some([eye[0],eye[1]]);
             if camera.third_person {
                 let (sin,cos)=camera.yaw.sin_cos();
-                eye[0]-=cos*2.6;eye[1]-=sin*2.6;eye[2]+=1.65;
-                // Never let the trailing optical camera go below the terrain.
-                eye[2]=eye[2].max(ground_at(grid,[eye[0],eye[1]],eye[2])+0.35);
+                let distance=camera.tps_distance;
+                let actor_z=eye[2];
+                eye[0]-=cos*distance;eye[1]-=sin*distance;eye[2]+=distance*0.50;
+                let now=crate::util::time::Instant::now();
+                if let (Some(previous),Some(at))=(camera.follow_eye,camera.follow_at){
+                    eye=math::follow(previous,eye,now.saturating_duration_since(at).as_secs_f32());
+                }
+                // Optical camera only: no locomotor changes.
+                eye[2]=eye[2].max(ground_at(grid,[eye[0],eye[1]],actor_z)+0.35);
+                camera.follow_eye=Some(eye);camera.follow_at=Some(now);
             } else {eye[2]+=0.58;}
             eye
         } else {camera_eye(camera,terrain,grid,tactical_center)?};
         camera.pick=None;
         let camera_uniform = CameraUniform::new(*camera, eye, size.0 as f32 / size.1.max(1) as f32);
 
+        self.pack.begin_frame();
         let mut vertices = Vec::new();
         terrain_vertices(&mut vertices, terrain, grid, atlas, eye, revealed);
-        let mut ray=PickRay{eye,dir:math::camera_basis(camera.yaw,camera.pitch)[2],depth:FAR,pick:None};
+        let mut ray=PickRay{eye,dir:math::ray_direction(math::camera_basis(camera.yaw,camera.pitch),camera.aim_ndc,[camera_uniform.projection[0],camera_uniform.projection[1]]),depth:FAR,pick:None};
         ray.geometry(&vertices,None);
         let mut glb_draws: Vec<(String,Vec<Vertex>)>=Vec::new();
         let terrain_end = vertices.len() as u32;
@@ -428,7 +465,18 @@ impl FirstPersonRenderer {
         // flat card against the new grounded building geometry.
         let flat_buildings = std::env::var_os("VERA_FP_FLAT_BUILDINGS")
             .is_some_and(|value| value == "1");
-        for actor in frame.objects() {
+        // Controlled vehicle gets its complete model first, then nearby
+        // actors; distant city scenery cannot exhaust its model budget.
+        let mut actors:Vec<_>=frame.objects().collect();
+        actors.sort_by(|a,b|{
+            let distance=|actor:&crate::app::presentation::frame::ObjectRecord|{
+                let p=crate::sim::movement::ground_pose::position_world_coord(&actor.position);
+                (p.x as f32/LEPTONS-eye[0]).hypot(p.y as f32/LEPTONS-eye[1])
+            };
+            (camera.actor!=Some(a.stable_id())).cmp(&(camera.actor!=Some(b.stable_id())))
+                .then_with(||distance(a).total_cmp(&distance(b)))
+        });
+        for actor in actors {
             if !actor.is_object_alive() || actor.in_limbo() || actor.inside_transport || actor.in_tube
                 || actor.seen.translucent_fog_concealed || actor.seen.visual_character==5 || actor.seen.disguised_to_observer
                 || !revealed(actor.position.rx(),actor.position.ry())
@@ -457,11 +505,13 @@ impl FirstPersonRenderer {
             let remap=(house!=NO_REMAP).then(||rules.house_color_ramps.ramp(house));
             let yaw=if structure {0.}else{voxels::yaw(actor.pose.body)};
             let can_fit=|n:usize|n>0 && voxel_count+n<=MAX_VOXEL_VERTICES
-                && vertices.len()+shadows.len()+sprite_count+glb_count+n<=MAX_VERTICES-24;
+                && vertices.len()+shadows.len()+sprite_count+glb_count+n<=MAX_VERTICES-EFFECT_RESERVE-24;
             // Explicit object ID first, then the ART Image alias. Both are
             // optional. A load/parse/budget failure leaves the ordinary path.
             let alias=kind.map(|k|k.image.as_str()).filter(|v|!v.is_empty()&&!v.eq_ignore_ascii_case(type_id));
-            let external=[Some(type_id),alias].into_iter().flatten().find_map(|id|{
+            let deployed=(actor.category()==EntityCategory::Infantry&&actor.is_fully_deployed())
+                .then(||format!("{type_id}_DEPLOYED"));
+            let external=[deployed.as_deref(),Some(type_id),alias].into_iter().flatten().find_map(|id|{
                 // Return only a key here; borrow the pack again for drawing.
                 self.pack.get(renderer,id).map(|(key,_)|key.to_owned())
             });
@@ -487,25 +537,47 @@ impl FirstPersonRenderer {
             }
             // Original VXL body, independently posed turret and barrel.
             // HVA frame zero is provisional; no mutation of animation state.
-            if actor.is_voxel() && let Some(units)=units {
-                let gun=actor.current_turret_index();
+            if actor.is_voxel() {
+                let gun=crate::rules::voxel_frame_catalog::object_voxel_turret_index(kind,actor.current_turret_index());
+                let draws_gun=crate::rules::voxel_frame_catalog::object_draws_turret_parts(kind,gun);
+                let catalog=rules.loaded_voxel_model(type_id);
                 let mut rendered_body=false;
+                let mut gun_center=model_center;
+                let (sin,cos)=yaw.sin_cos();
+                let offset=rules.art().get(type_id).map_or([0;3],|art|art.effective_turret_offset(rules.phobos()));
+                let [ox,oy,oz]=offset.map(|v|v as f32/LEPTONS);
+                gun_center[0]+=ox*cos+oy*sin;gun_center[1]+=ox*sin-oy*cos;gun_center[2]+=oz;
                 for (part,part_yaw,ground) in [(VxlLayer::Body,yaw,true),(VxlLayer::Turret,voxels::yaw(actor.pose.turret),false),(VxlLayer::Barrel,voxels::yaw(actor.pose.turret),false)] {
-                    if part!=VxlLayer::Body&&!rendered_body {break;}
-                    let key=format!("{type_id}:{gun}:{part:?}");
-                    if self.voxel_meshes.len()>=MAX_VOXEL_MODELS && !self.voxel_meshes.contains_key(&key){continue;}
+                    if part!=VxlLayer::Body&&(!rendered_body||!draws_gun){break;}
+                    let slot=if ground{0}else{gun};
+                    let key=format!("{type_id}:{slot}:{part:?}");
+                    if self.voxel_meshes.values().filter(|m|m.is_some()).count()>=MAX_VOXEL_MODELS && !self.voxel_meshes.contains_key(&key){continue;}
+                    if self.voxel_meshes.len()>=1024&&!self.voxel_meshes.contains_key(&key){continue;}
                     let mesh=self.voxel_meshes.entry(key).or_insert_with(||{
-                        let source=units.perspective_part(type_id,gun,part)?;
+                        let from_catalog=catalog.and_then(|m|{
+                            if ground{return m.main();}
+                            let (turret,barrel)=if crate::rules::voxel_frame_catalog::object_indexed_turret_count(kind)>0 {
+                                m.indexed_parts(usize::try_from(gun).ok()?)
+                            }else{(m.auxiliary(),m.barrel())};
+                            if part==VxlLayer::Turret{turret}else{barrel}
+                        });
+                        let owned=units.and_then(|u|u.perspective_part(type_id,gun,part));
+                        let source=from_catalog.or(owned.as_ref())?;
                         voxels::surface(source.vxl(),source.hva(),false,ground)
                     });
                     let Some(mesh)=mesh else{continue;};
                     let count=mesh.vertices.len();
-                    if voxel_count+count>MAX_VOXEL_VERTICES||vertices.len()+shadows.len()+sprite_count+glb_count+count>MAX_VERTICES-24{continue;}
+                    if voxel_count+count>MAX_VOXEL_VERTICES||vertices.len()+shadows.len()+sprite_count+glb_count+count>MAX_VERTICES-EFFECT_RESERVE-24{continue;}
                     let start=vertices.len();
-                    voxels::append_world(&mut vertices,mesh,model_center,part_yaw,self.unit_palette.as_ref(),remap);
+                    let pos=if ground{model_center}else{gun_center};
+                    let pitch=if part==VxlLayer::Barrel{
+                        let step=crate::render::vxl_raster::voxel_facing_step_u16(actor.pose.barrel) as i8-8;
+                        f32::from(step)*std::f32::consts::PI/16.
+                    } else {0.};
+                    voxels::append_posed(&mut vertices,mesh,pos,part_yaw,pitch,self.unit_palette.as_ref(),remap);
                     if camera.actor!=Some(actor.stable_id()){ray.geometry(&vertices[start..],Some(actor.stable_id()));}
                     voxel_count+=count;
-                    if part==VxlLayer::Body{rendered_body=true;}
+                    if ground{rendered_body=true;gun_center[2]+=mesh.ground_shift;}
                 }
                 if rendered_body{continue;}
             }
@@ -549,7 +621,7 @@ impl FirstPersonRenderer {
                 center[0] += (foundation[0] - 1.0) * 0.5;
                 center[1] += (foundation[1] - 1.0) * 0.5;
                 if flat_buildings {
-                    if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > MAX_VERTICES { continue; }
+                    if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > MAX_VERTICES-EFFECT_RESERVE-24 { continue; }
                     let card = math::billboard(center, eye, camera.yaw,
                         math::billboard_size(entry.pixel_size, logical_height.max(0) as f32 / LEPTONS));
                     let [[u0, v0], [u1, v1]] = uv;
@@ -588,7 +660,7 @@ impl FirstPersonRenderer {
                 sprite_count += page.len() - before;
                 contact_shadow(&mut shadows, center, foundation, grid);
             } else {
-                if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > MAX_VERTICES { continue; }
+                if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > MAX_VERTICES-EFFECT_RESERVE-24 { continue; }
                 let card = math::billboard(center, eye, camera.yaw,
                     math::billboard_size(entry.pixel_size, 0.0));
                 let [[u0, v0], [u1, v1]] = uv;
@@ -600,6 +672,70 @@ impl FirstPersonRenderer {
             }
         }
 
+        // Read only retained effects and the committed frame. Never evaluate
+        // owner-relative anim coordinates through the detached EntityStore.
+        let world=sim.simulation();
+        let effect_visible=|p:[f32;3]|p[0]>=0.&&p[1]>=0.&&p[0]<65536.&&p[1]<65536.
+            && (p[0]-eye[0]).hypot(p[1]-eye[1])<FAR
+            && revealed(p[0].floor() as u16,p[1].floor() as u16);
+        let mut remaining=EFFECT_RESERVE;
+        if let Some(atlas)=sprites {
+            let colors=state.match_presentation.effective_house_color_map();
+            let local_scheme=colors.get(sim.interner().resolve(viewer)).copied().unwrap_or(NO_REMAP);
+            for (_,bullet) in world.projectiles().iter() {
+                if remaining<6 {break;}
+                if world.display_layers().layer_of(bullet.id()).is_none()||bullet.awaiting_anim(){continue;}
+                let Some(id)=bullet.payload().projectile_type() else{continue;};
+                let Some(kind)=sim.interner().projectile_type(id,rules) else{continue;};
+                if kind.inviso {continue;}
+                // Conservative fog: a concealed or expired source is not
+                // allowed to reveal its firing location.
+                if !frame.object(bullet.source_id()).is_some_and(|o|!o.seen.translucent_fog_concealed
+                    && revealed(o.position.rx(),o.position.ry())){continue;}
+                let pos=bullet.position();let center=[pos.x,pos.y,pos.z].map(|p|p as f32/LEPTONS);
+                if !effect_visible(center){continue;}
+                let scheme=bullet.firer_house().and_then(|h|colors.get(sim.interner().resolve(h)).copied()).unwrap_or(local_scheme);
+                let index=crate::sim::projectile::projectile_shp_frame(bullet,kind,sim.session().binary_frame(),rules.ares_form());
+                if let Some(entry)=atlas.projectile_sprite(sim.interner().resolve(id),kind,index,scheme)
+                    && let Some(page)=pages.get_mut(usize::from(entry.page))
+                {effect_card(page,entry,center,eye,camera.yaw);remaining-=6;}
+            }
+            for (&id,anim) in world.anims() {
+                if remaining<6{break;}
+                if world.display_layers().layer_of(id).is_none()||anim.is_building_anim()
+                    ||anim.runtime().delay_remaining!=0||anim.hidden_for(Some(viewer))
+                    ||anim.draw_runtime().special_hidden||anim.completed()
+                    ||sim.fog().is_object_fogged(viewer,id){continue;}
+                if anim.owner_entity().is_some_and(|owner|!frame.object(owner).is_some_and(|o|
+                    !o.seen.translucent_fog_concealed&&revealed(o.position.rx(),o.position.ry()))){continue;}
+                let Some(pos)=frame.anim_coord(id) else{continue;};
+                let center=[pos.x,pos.y,pos.z].map(|p|p as f32/LEPTONS);
+                if !effect_visible(center){continue;}
+                let name=sim.interner().resolve(anim.type_id());
+                let config=rules.art().anim_runtime_config(name);
+                if config.is_some_and(|c|c.psi_warning||c.tiled||c.is_veins){continue;}
+                let Ok(index)=u16::try_from(anim.runtime().current_frame.wrapping_add(config.map_or(0,|c|c.start))) else{continue;};
+                let palette=crate::render::sprite_atlas::anim_palette_key(anim,config,sim.interner(),colors,Some(rules),local_scheme);
+                let (context,scheme)=palette.unwrap_or((ShpPaletteContext::GlobalAnim,crate::rules::house_colors::HouseColorIndex(0)));
+                let key=ShpSpriteKey{palette_context:context,type_id:name.to_ascii_uppercase().into(),facing:0,frame:index,house_color:scheme};
+                if let Some(entry)=atlas.get(&key)&&let Some(page)=pages.get_mut(usize::from(entry.page)){
+                    effect_card(page,entry,center,eye,camera.yaw);remaining-=6;
+                }
+            }
+        }
+        for laser in state.match_presentation.effects().lasers().draws() {
+            if remaining<6{break;}
+            if laser.duration<=0||laser.age>=laser.duration{continue;}
+            let from=[laser.from.x,laser.from.y,laser.from.z].map(|p|p as f32/LEPTONS);
+            let to=[laser.to.x,laser.to.y,laser.to.z].map(|p|p as f32/LEPTONS);
+            if !effect_visible(from)||!effect_visible(to){continue;}
+            // Do not expose a beam across cells outside revealed space.
+            let cells=crate::app::input::first_person::ray_cells([from[0],from[1]],[to[0],to[1]]);
+            if cells.is_empty()||!cells.into_iter().all(|(x,y)|revealed(x,y)){continue;}
+            let rgb=laser.color.inner().map(|c|f32::from(c)/255.);
+            beam_quad(&mut vertices,from,to,eye,(laser.width.max(1) as f32/85.).clamp(0.012,0.12),rgb);
+            remaining-=6;
+        }
         let voxel_end = vertices.len() as u32;
         vertices.extend(shadows);
         let shadow_end = vertices.len() as u32;
@@ -621,11 +757,12 @@ impl FirstPersonRenderer {
             let [x,y,_]=p.point;
             x>=0. && y>=0. && x<65536. && y<65536. && revealed(x.floor() as u16,y.floor() as u16)
         });
+        camera.aim_ready=true;
         // Only the home runtime owns live entities. The published copy is
         // intentionally detached; query a matching kept answer while lent.
         let decision = camera.preview_aim(state.sim_runtime);
         let hud_start=vertices.len() as u32;
-        if camera.actor.is_some(){crosshair(&mut vertices,*camera,eye,decision);}
+        if camera.actor.is_some(){crosshair(&mut vertices,*camera,eye,&camera_uniform,decision);}
         let hud_end=vertices.len() as u32;
         let device = renderer.gpu.device();
         if self.depth.as_ref().is_none_or(|(old, _)| *old != size) {
@@ -717,6 +854,9 @@ pub(super) fn draw_preview(
     }
     let size = renderer.composition_size(screen);
     if size.0 == 0 || size.1 == 0 { return; }
+    if camera.actor.is_some(){
+        camera.set_aim(match_state.input.cursor_position(),renderer.render_size(screen));
+    }
     let zoom = match_state.input.zoom_level().max(0.01);
     let tactical_center = [
         match_state.input.camera_x() + renderer.render_width(screen) as f32 / zoom * 0.5,
@@ -741,6 +881,13 @@ mod tests {
     use super::*;
     use crate::render::tile_atlas::TileUV;
 
+    #[test]
+    fn reticle_red_only_for_an_admitted_attack() {
+        use crate::sim::combat::TargetKind;
+        assert_eq!(aim_color(AimDecision::Attack(TargetKind::Entity(7))),[1.,0.12,0.12]);
+        assert_eq!(aim_color(AimDecision::OutOfRange),[0.15,1.,0.25]);
+        assert_eq!(aim_color(AimDecision::Forbidden),[0.15,1.,0.25]);
+    }
     #[test]
     fn picking_prefers_nearest_drawn_triangle_and_rejects_backwards_ray() {
         let triangle = |x| [[x, -1., -1.], [x, 1., -1.], [x, 0., 1.]];

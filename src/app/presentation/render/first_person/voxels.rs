@@ -20,6 +20,7 @@ pub(super) struct LocalVertex {
 pub(super) struct Mesh {
     pub vertices: Vec<LocalVertex>,
     pub palette: Option<Box<[[u8; 3]; 256]>>,
+    pub ground_shift: f32,
 }
 
 fn index(p: [usize; 3], dims: [usize; 3]) -> usize {
@@ -103,11 +104,9 @@ fn build(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, limit: usize) -> 
 
 pub(super) fn surface(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, ground: bool) -> Option<Mesh> {
     let mut vertices = [112,72,40].into_iter().find_map(|limit| build(model,hva,custom,limit))?;
-    if ground {
-        let z=vertices.iter().map(|v| v.pos[2]).fold(f32::INFINITY,f32::min);
-        for v in &mut vertices { v.pos[2]-=z; }
-    }
-    Some(Mesh { vertices, palette:None })
+    let ground_shift=if ground {-vertices.iter().map(|v|v.pos[2]).fold(f32::INFINITY,f32::min)}else{0.};
+    for v in &mut vertices{v.pos[2]+=ground_shift;}
+    Some(Mesh { vertices, palette:None, ground_shift })
 }
 
 /// VXL model +X faces east; native facing 0 points north.
@@ -116,9 +115,14 @@ pub(super) fn yaw(facing: u16) -> f32 {
 }
 
 pub(super) fn append_world(out:&mut Vec<Vertex>, model:&Mesh, center:[f32;3], yaw:f32, palette:Option<&Palette>, remap:Option<&[Color;16]>) {
+    append_posed(out,model,center,yaw,0.,palette,remap);
+}
+pub(super) fn append_posed(out:&mut Vec<Vertex>,model:&Mesh,center:[f32;3],yaw:f32,pitch:f32,palette:Option<&Palette>,remap:Option<&[Color;16]>) {
     let (sin,cos)=yaw.sin_cos();
+    let (sp,cp)=pitch.sin_cos();
     out.extend(model.vertices.iter().map(|v| {
         let [x,y,z]=v.pos;
+        let (x,z)=(x*cp-z*sp,x*sp+z*cp);
         let rgb=if (16..32).contains(&v.index) && remap.is_some() {
             let c=remap.unwrap()[usize::from(v.index-16)]; [c.r,c.g,c.b]
         } else if let Some(p)=model.palette.as_ref() {p[usize::from(v.index)]}
@@ -138,6 +142,14 @@ mod tests {
         assert!(rectangles(&mut m,3,3,|x,y,w,h,c| {r.push((x,y,w,h,c));true}));
         assert_eq!(r,vec![(0,0,2,2,1),(2,0,1,2,2),(1,2,2,1,3)]);
         assert!(m.iter().all(|&v| v==EMPTY));
+    }
+    #[test] fn gun_uses_grounded_body_pivot_and_raises_barrel() {
+        let mesh=Mesh{vertices:vec![LocalVertex{pos:[1.,0.,0.],index:0,shade:1.,uv:[0.;2]}],
+            palette:None,ground_shift:0.};
+        let mut out=vec![];
+        append_posed(&mut out,&mesh,[3.,4.,0.5],0.,std::f32::consts::FRAC_PI_2,None,None);
+        assert!((out[0].position[0]-3.).abs()<1e-5);
+        assert!((out[0].position[2]-1.5).abs()<1e-5);
     }
     #[test] fn native_yaw_cardinal() {
         assert!((yaw(0).sin()+1.0).abs()<1e-6);
