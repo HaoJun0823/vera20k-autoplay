@@ -1,4 +1,4 @@
-# Experimental authority server — round 5a
+# Experimental authority server — round 5b
 
 This native, GPU-free target is intentionally separate from the normal game.
 It owns a single ordinary offline-skirmish SimRuntime and progresses it without
@@ -134,3 +134,15 @@ The `authority_region_planning` line reports accumulated batches, region
 visits, jobs, actor visits, answered scans and building scans. These are
 submission/coverage counts, not proof of CPU parallelism or speedup. Grouping
 and scatter/sort introduce overhead; leave the flag off unless evaluating it.
+
+### Region-owned pure post-turn writes (Round 5b)
+
+`--region-post` (implies `--region-actors`, independent of `--region-planning`)
+stages pure Phase 3 infantry action/fear/firing-latch/facing and vehicle
+facing/rotation-latch edits. The original ordered walk still records wake,
+dirty and touch journals; jobs borrow disjoint real component rows grouped
+by current post-movement cell region. All writes finish before any deferred
+combat or world callbacks. Small batches and repeated resolved actor slots
+use the original ordered path; jumpjet facing edits are not staged.
+`authority_region_post` counts batches, multi-region worker submissions,
+jobs and actual infantry/facing edits. This is coverage, not a speed claim.

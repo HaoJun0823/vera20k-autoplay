@@ -122,27 +122,7 @@ impl EntityStore {
         stable_id: u64,
         write: crate::sim::world::unit_post_state::PureFacingWrite,
     ) {
-        let Some(slot) = self.resolve_slot(Some(slot), stable_id) else {
-            return;
-        };
-        let idx = slot.index();
-        if write.facing_changed() {
-            self.note_hand_out_without_expiry(stable_id, idx);
-            self.cols.rest.wake_preserving_steady(idx);
-            *self.cols.hot.body_facing_mut(idx) = write.hull();
-            if write.barrel().is_some()
-                && let Some(entity) = self.cols.entities[idx].as_mut()
-            {
-                entity.barrel_facing = write.barrel();
-            }
-        }
-        if write.latch_changed() {
-            self.cols.rest.wake_preserving_steady(idx);
-            self.cols
-                .hot
-                .turret_rotation_latch_mut(idx)
-                .record_arc_latch(write.latch());
-        }
+        self.apply_post_edit(slot, stable_id, super::RegionPostEdit::Facing(write));
     }
 
     /// Apply pure Phase 3 infantry deltas (fear decay, firing-latch clear,
@@ -160,42 +140,9 @@ impl EntityStore {
         snap_facing: Option<u8>,
         action: Option<(i32, i32)>,
     ) {
-        if !decrement_fear && !clear_firing_latch && snap_facing.is_none() && action.is_none() {
-            return;
-        }
-        let Some(slot) = self.resolve_slot(Some(slot), stable_id) else {
-            return;
-        };
-        let idx = slot.index();
-        self.note_hand_out_without_expiry(stable_id, idx);
-        self.cols.rest.wake_preserving_steady(idx);
-        let Some(entity) = self.cols.entities[idx].as_mut() else {
-            return;
-        };
-        if decrement_fear && let Some(infantry) = entity.infantry.as_mut() {
-            infantry.decrement_fear_level();
-        }
-        if clear_firing_latch {
-            entity.mission_leaf.set_foot_firing_sequence(0);
-        }
-        if let Some(facing) = snap_facing {
-            crate::sim::animation_state::snap_completion_facing(
-                self.cols.hot.body_facing_mut(idx),
-                facing,
-                binary_frame,
-            );
-        }
-        if let Some((new_doing, rate)) = action {
-            let ok = entity
-                .mission_leaf
-                .set_infantry_doing_verified(new_doing)
-                .is_ok();
-            debug_assert!(ok, "a pure infantry action wrote invalid Doing {new_doing}");
-            self.cols
-                .hot
-                .stage_mut(idx)
-                .restart(0, binary_frame as i32, rate);
-        }
+        self.apply_post_edit(slot, stable_id, super::RegionPostEdit::Infantry {
+            frame: binary_frame, decrement_fear, clear_firing_latch, snap_facing, action,
+        });
     }
 
     /// `TechnoClass::Flash @ 0x006F9DD0` for a building or aircraft: starts the

@@ -657,6 +657,73 @@ fn regional_ground_jobs_commit_the_same_authoritative_poses_as_dense_jobs() {
     assert_eq!(save(&ordinary), save(&regional));
 }
 
+#[cfg(feature = "region-authority")]
+#[test]
+fn regional_post_rows_match_ordered_turns_and_journals() {
+    use crate::sim::world::unit_post_state::PureFacingWrite;
+    use super::{RegionPostBatch, RegionPostEdit};
+    let mut ordinary = EntityStore::new();
+    for id in 1..=384u64 {
+        let category = if id % 2 == 0 { EntityCategory::Infantry } else { EntityCategory::Unit };
+        ordinary.insert(crate::sim::game_entity::GameEntity::test_default_of_category(
+            id, if id % 2 == 0 { "E1" } else { "MTNK" }, "Americans",
+            (5 + id % 3 * 64) as u16, 5, category,
+        ));
+    }
+    let mut regional = ordinary.clone();
+    regional.enable_region_actors(true);
+    regional.enable_region_post(true);
+    let ids: Vec<_> = (1..=384u64).rev().collect();
+    let candidates: Vec<_> = ids.iter().map(|&id| (regional.slot_of(id).unwrap(), id)).collect();
+    assert!(RegionPostBatch::new(&regional, 127, candidates.iter().copied()).is_none());
+    assert!(RegionPostBatch::new(&regional, 384, candidates.iter().copied().chain([candidates[0]])).is_none());
+
+    for frame in 40..43u32 {
+        ordinary.begin_pass();
+        regional.begin_pass();
+        let mut batch = RegionPostBatch::new(&regional, 384, candidates.iter().copied()).unwrap();
+        for &(slot, id) in &candidates {
+            let edit = if id % 2 == 0 {
+                ordinary.apply_pure_infantry_turn_at_slot(
+                    slot, id, frame, true, true, Some(3), Some((0, 3)),
+                );
+                RegionPostEdit::Infantry {
+                    frame, decrement_fear: true, clear_firing_latch: true,
+                    snap_facing: Some(3), action: Some((0, 3)),
+                }
+            } else {
+                let mut hull = ordinary.body_facing_at(slot);
+                hull.snap(0x3000, frame);
+                let write = PureFacingWrite::new(hull, Some(hull), true, true, true);
+                ordinary.apply_pure_unit_facing_at_slot(slot, id, write);
+                RegionPostEdit::Facing(write)
+            };
+            batch.stage(&mut regional, slot, id, edit);
+            if id % 2 == 0 {
+                let decision = Some((frame + 10, 1));
+                ordinary.record_sleep_after_turn_at_slot(slot, id, frame, decision);
+                regional.record_sleep_after_turn_at_slot(slot, id, frame, decision);
+            }
+        }
+        batch.publish(&mut regional);
+        assert_eq!(save(&ordinary), save(&regional));
+        assert_eq!(ordinary.hand_outs(), regional.hand_outs());
+        for &id in &ids {
+            assert_eq!(ordinary.sleeps_until(id), regional.sleeps_until(id));
+            assert_eq!(ordinary.written_this_pass(id), regional.written_this_pass(id));
+            assert_eq!(ordinary.is_steady(id), regional.is_steady(id));
+        }
+    }
+    let stats = regional.actor_region_stats().post;
+    assert_eq!(stats.worker_batches, 3);
+    assert_eq!(stats.jobs, 9);
+    assert_eq!(stats.infantry, 3 * 192);
+    assert_eq!(stats.facing, 3 * 192);
+    regional.enable_region_actors(false);
+    assert!(!regional.region_post_enabled());
+    assert_eq!(save(&ordinary), save(&regional));
+}
+
 #[test]
 fn hot_soa_columns_track_insert_compact_and_wire_roundtrip() {
     let mut store = store_of([1, 2, 3]);

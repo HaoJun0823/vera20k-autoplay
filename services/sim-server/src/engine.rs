@@ -42,6 +42,7 @@ pub struct LoadConfig {
     pub region_actors: bool,
     pub region_buildings: bool,
     pub region_planning: bool,
+    pub region_post: bool,
     pub region_occupancy: bool,
     pub region_claims: bool,
 }
@@ -124,9 +125,10 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
     sim.separate_turn_streams(true);
     sim.sleep_idle_objects(true);
     sim.enable_region_flights(config.region_flights);
-    sim.enable_region_actors(config.region_actors || config.region_buildings || config.region_planning);
+    sim.enable_region_actors(config.region_actors || config.region_buildings || config.region_planning || config.region_post);
     sim.enable_region_buildings(config.region_buildings);
     sim.enable_region_planning(config.region_planning);
+    sim.enable_region_post(config.region_post);
     sim.enable_region_occupancy(config.region_occupancy);
     sim.enable_region_claims(config.region_claims);
     sim.hash_state_every(NonZeroU64::new(15).expect("constant is nonzero"));

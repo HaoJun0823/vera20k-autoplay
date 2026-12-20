@@ -449,7 +449,60 @@ pub(super) struct HotComponents {
     selected: Vec<bool>,
 }
 
+/// The same narrow row kernel serves the ordered and regional commit paths.
+pub(super) struct PostRow<'a> {
+    core: &'a mut HotCore,
+    aux: &'a mut HotAux,
+}
+
+impl PostRow<'_> {
+    pub(super) fn apply(self, actor: Option<&mut super::GameEntity>, edit: super::RegionPostEdit) {
+        use super::RegionPostEdit;
+        match edit {
+            RegionPostEdit::Facing(write) => {
+                if write.facing_changed() {
+                    self.core.body_facing = write.hull();
+                    if write.barrel().is_some() && let Some(entity) = actor {
+                        entity.barrel_facing = write.barrel();
+                    }
+                }
+                if write.latch_changed() {
+                    self.core.turret_rotation_latch.record_arc_latch(write.latch());
+                }
+            }
+            RegionPostEdit::Infantry { frame, decrement_fear, clear_firing_latch, snap_facing, action } => {
+                let Some(entity) = actor else { return; };
+                if decrement_fear && let Some(infantry) = entity.infantry.as_mut() {
+                    infantry.decrement_fear_level();
+                }
+                if clear_firing_latch {
+                    entity.mission_leaf.set_foot_firing_sequence(0);
+                }
+                if let Some(facing) = snap_facing {
+                    crate::sim::animation_state::snap_completion_facing(
+                        &mut self.core.body_facing, facing, frame,
+                    );
+                }
+                if let Some((new_doing, rate)) = action {
+                    let ok = entity.mission_leaf.set_infantry_doing_verified(new_doing).is_ok();
+                    debug_assert!(ok, "a pure infantry action wrote invalid Doing {new_doing}");
+                    self.aux.stage.restart(0, frame as i32, rate);
+                }
+            }
+        }
+    }
+}
+
 impl HotComponents {
+    pub(super) fn post_row(&mut self, slot: usize) -> PostRow<'_> {
+        PostRow { core: &mut self.core[slot], aux: &mut self.aux[slot] }
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(super) fn post_rows(&mut self) -> impl Iterator<Item = PostRow<'_>> {
+        self.core.iter_mut().zip(&mut self.aux).map(|(core, aux)| PostRow { core, aux })
+    }
+
     #[inline]
     pub(super) fn animation(&self, slot: usize) -> Option<Animation> {
         self.events[slot].animation

@@ -49,6 +49,8 @@ mod layout;
 mod mut_views;
 mod records;
 mod region_missions;
+mod region_post;
+pub use region_post::{RegionPostBatch, RegionPostEdit, RegionPostStats};
 pub use region_missions::{ActorRegionStats, RegionMissionWork, RegionPlanningStats};
 mod rest;
 mod turn;
@@ -126,6 +128,8 @@ pub struct EntityStore {
     /// Transient diagnostic counts, not part of entity state or saves.
     #[cfg(feature = "region-authority")]
     region_ground_stats: ActorRegionStats,
+    #[cfg(feature = "region-authority")]
+    region_post_enabled: bool,
 }
 
 /// The stored entities by slot and the indexes derived from them.

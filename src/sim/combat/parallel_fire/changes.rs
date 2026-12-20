@@ -14,7 +14,7 @@ use super::{
     PostTurnPlan, PreparedShot, PureFacingWrite,
 };
 use crate::map::resolved_terrain::{DetachedRun, SharedCellDummy};
-use crate::sim::entity_store::EntityStore;
+use crate::sim::entity_store::{EntityStore, RegionPostBatch, RegionPostEdit};
 
 type Mask = u128;
 const WIDTH: usize = Mask::BITS as usize;
@@ -228,6 +228,7 @@ impl Page {
         candidates: &[MoveCandidate],
         frame: u32,
         sleep: bool,
+        mut regional: Option<&mut RegionPostBatch>,
     ) {
         // These counters touch only the actor's own auxiliary columns.
         // None of them enter the hand-out journals.
@@ -247,15 +248,20 @@ impl Page {
             let c = candidates[offset];
             if self.infantry >> offset & 1 != 0 {
                 let edit = actions.next().expect("one action per marked infantryman");
-                entities.apply_pure_infantry_turn_at_slot(
-                    c.slot,
-                    c.id,
-                    frame,
-                    edit.decrement_fear,
-                    edit.clear_latch,
-                    edit.snap,
-                    edit.action,
-                );
+                if let Some(batch) = regional.as_deref_mut() {
+                    batch.stage(entities, c.slot, c.id, RegionPostEdit::Infantry {
+                        frame,
+                        decrement_fear: edit.decrement_fear,
+                        clear_firing_latch: edit.clear_latch,
+                        snap_facing: edit.snap,
+                        action: edit.action,
+                    });
+                } else {
+                    entities.apply_pure_infantry_turn_at_slot(
+                        c.slot, c.id, frame, edit.decrement_fear, edit.clear_latch,
+                        edit.snap, edit.action,
+                    );
+                }
                 if sleep {
                     entities.record_sleep_after_turn_at_slot(c.slot, c.id, frame, edit.sleep);
                 }
@@ -265,7 +271,13 @@ impl Page {
                     entities.clear_ion_blast_lift_at_slot(c.slot, c.id);
                 }
                 if let Some(write) = edit.aim {
-                    entities.apply_pure_unit_facing_at_slot(c.slot, c.id, write);
+                    // Jumpjet edits use the ordinary actor hand-out and may
+                    // have additional dependencies; leave those visits intact.
+                    if let Some(batch) = regional.as_deref_mut().filter(|_| edit.jumpjet.is_none()) {
+                        batch.stage(entities, c.slot, c.id, RegionPostEdit::Facing(write));
+                    } else {
+                        entities.apply_pure_unit_facing_at_slot(c.slot, c.id, write);
+                    }
                 }
                 if let Some(facing) = edit.jumpjet
                     && let Some(loco) = entities.get_mut(c.id).and_then(|e| e.locomotor.as_mut())
@@ -341,6 +353,18 @@ impl Batch {
         sleep: bool,
         answers: &mut FireAnswers,
     ) {
+        let mut regional = if entities.region_post_enabled() {
+            let eligible = self.pages.iter().map(|page| {
+                let actions = page.actions.iter().filter(|a| {
+                    a.decrement_fear || a.clear_latch || a.snap.is_some() || a.action.is_some()
+                }).count();
+                let aims = page.units.iter().filter(|u| {
+                    u.jumpjet.is_none() && u.aim.is_some_and(|w| w.facing_changed() || w.latch_changed())
+                }).count();
+                actions + aims
+            }).sum();
+            RegionPostBatch::new(entities, eligible, candidates.iter().map(|c| (c.slot, c.id)))
+        } else { None };
         for (page, actors) in self.pages.iter().zip(candidates.chunks(WIDTH)) {
             answers.finished_loops += u64::from(page.loops);
             answers.blocked_men += u64::from(page.blocked);
@@ -349,8 +373,11 @@ impl Batch {
             if !page.tails.is_empty() {
                 answers.note_gattling_tails(&page.tails);
             }
-            page.apply_turns(entities, actors, frame, sleep);
+            page.apply_turns(entities, actors, frame, sleep, regional.as_mut());
         }
+        // Complete the real row writes before any sounds, Gattling tails,
+        // team latches or deferred shooters can read the post-turn world.
+        if let Some(batch) = regional { batch.publish(entities); }
     }
 
     pub(crate) fn tails(&self) -> impl Iterator<Item = GattlingTail> + '_ {
@@ -426,6 +453,62 @@ mod tests {
 
     fn events(sounds: &FrameChannel<SimSoundEvent>) -> Vec<String> {
         sounds.iter().map(|event| format!("{event:?}")).collect()
+    }
+
+    #[cfg(feature = "region-authority")]
+    #[test]
+    fn regional_post_batch_is_published_before_deferred_fire() {
+        use crate::map::entities::EntityCategory;
+        let mut ordered = EntityStore::new();
+        let mut actors = Vec::new();
+        for id in 1..=384u64 {
+            let category = if id % 2 == 0 { EntityCategory::Infantry } else { EntityCategory::Unit };
+            ordered.insert(crate::sim::game_entity::GameEntity::test_default_of_category(
+                id, if id % 2 == 0 { "E1" } else { "MTNK" }, "Americans",
+                (5 + (id % 3) * 64) as u16, 5, category,
+            ));
+            actors.push(MoveCandidate::new(id, ordered.slot_of(id).unwrap(), false));
+        }
+        let mut regional = ordered.clone();
+        regional.enable_region_actors(true);
+        regional.enable_region_post(true);
+        let dummy = SharedCellDummy::default();
+        let mut batch = Batch::default();
+        batch.build_into(&actors, &dummy, |_, index| {
+            let c = actors[index];
+            let turn = if index % 11 == 0 {
+                PostTurnPlan::Deferred
+            } else if c.id % 2 == 0 {
+                PostTurnPlan::PureInfantry {
+                    slot: c.slot, decrement_fear: true, clear_firing_latch: true,
+                    snap_facing: Some(2), action: Some((0, 3)),
+                    sleep: Some((100, 1)), loop_over: false, blocked: false, latch_team: false,
+                }
+            } else {
+                let mut hull = ordered.body_facing_at(c.slot);
+                hull.snap(0x4000, 40);
+                PostTurnPlan::PureUnit {
+                    slot: c.slot, clear_ion_lift: false, advance_turret_anim: true,
+                    facing_write: Some(PureFacingWrite::new(hull, Some(hull), true, true, true)),
+                    jumpjet_facing: None, gattling: None, disguiser: false,
+                }
+            };
+            (None, turn)
+        });
+        let mut a = FireAnswers::default();
+        let mut b = FireAnswers::default();
+        batch.apply_turns(&mut ordered, &actors, 40, true, &mut a);
+        batch.apply_turns(&mut regional, &actors, 40, true, &mut b);
+        let stats = regional.actor_region_stats().post;
+        assert_eq!(stats.worker_batches, 1);
+        assert_eq!(stats.jobs, 3);
+        assert_eq!(stats.infantry + stats.facing, 384 - 35);
+        assert_eq!(ordered.hand_outs(), regional.hand_outs());
+        for c in &actors {
+            assert_eq!(object_after(&ordered, c.id), object_after(&regional, c.id));
+        }
+        batch.collect_deferred();
+        assert_eq!(batch.deferred_mut().len(), 35);
     }
 
     #[test]

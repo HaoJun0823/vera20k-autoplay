@@ -44,6 +44,7 @@ pub struct ActorRegionStats {
     pub ground_jobs: u64,
     pub ground_steps: u64,
     pub planning: RegionPlanningStats,
+    pub post: super::RegionPostStats,
 }
 
 /// Counts of submitted spatial read jobs, not measurements of speedup.
@@ -487,7 +488,10 @@ impl EntityStore {
         }
         self.cols.hot.enable_region_missions(enabled, &self.cols.entities);
         #[cfg(feature = "region-authority")]
-        { self.region_ground_stats = ActorRegionStats::default(); }
+        {
+            self.region_ground_stats = ActorRegionStats::default();
+            if !enabled { self.region_post_enabled = false; }
+        }
     }
 
     pub fn region_actors_enabled(&self) -> bool {
@@ -543,6 +547,7 @@ impl EntityStore {
             stats.ground_batches = self.region_ground_stats.ground_batches;
             stats.ground_jobs = self.region_ground_stats.ground_jobs;
             stats.ground_steps = self.region_ground_stats.ground_steps;
+            stats.post = self.region_ground_stats.post;
             return stats;
         }
         #[cfg(not(feature = "region-authority"))]
