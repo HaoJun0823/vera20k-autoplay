@@ -161,6 +161,18 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
+    pub(crate) fn entity_cells(&self) -> Vec<crate::topology::EntityCell> {
+        self.runtime.simulation.entities().iter_sorted().map(|(stable_id, actor)| {
+            crate::topology::EntityCell {
+                stable_id,
+                cell: crate::topology::LocalCell {
+                    x: actor.position.rx(),
+                    y: actor.position.ry(),
+                },
+            }
+        }).collect()
+    }
+
     pub(crate) fn new(runtime: SimRuntime) -> Result<Self, String> {
         if runtime.simulation.session().game_mode() != ScenarioGameMode::Skirmish {
             return Err("authority round 1 only supports offline skirmish".into());

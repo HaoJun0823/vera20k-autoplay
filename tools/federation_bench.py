@@ -58,6 +58,49 @@ def collect(path, mode, n, computers, workers, ticks, warmup):
                 regions=results), signatures
 
 
+def collect_projection(path, cols, rows, size, viewport, regions):
+    """Validate real final owner records, not a synthetic timing comparison."""
+    pitch = 2 * size
+    expected = [(r, r % cols * pitch, r // cols * pitch, pitch, pitch, size)
+                for r in range(cols * rows)]
+    fields = ("region", "origin_u", "origin_v", "width", "height", "native_size")
+    tiles = [tuple(int(row[f]) for f in fields) for row in table(path / "topology.csv")]
+    if tiles != expected:
+        raise ValueError(f"{path}: topology mismatch")
+    view, = table(path / "viewport-bounds.csv")
+    if tuple(int(view[f]) for f in ("u", "v", "width", "height")) != viewport:
+        raise ValueError(f"{path}: viewport mismatch")
+    run = table(path / "regions.csv")
+    audits = table(path / "projection-audit.csv")
+    if len(audits) != len(expected):
+        raise ValueError(f"{path}: missing projection audits")
+    counts = [0] * len(expected)
+    seen, entity_rows = set(), []
+    u0, v0, width, height = viewport
+    for row in table(path / "viewport.csv"):
+        r, eid, tick, x, y, u, v = (int(row[f]) for f in (
+            "region", "local_id", "world_tick", "local_x", "local_y", "global_u", "global_v"))
+        if not 0 <= r < len(expected) or (r, eid) in seen or eid < 0:
+            raise ValueError(f"{path}: invalid or duplicate region-local identity")
+        _, ox, oy, _, _, _ = expected[r]
+        if not (0 < x < pitch and 0 < y < pitch and abs(x-y) < size
+                and size < x+y <= 3*size and u == ox+x-y+size
+                and v == oy+x+y-size-1 and u0 <= u < u0+width
+                and v0 <= v < v0+height and tick == int(run[r]["world_tick"])):
+            raise ValueError(f"{path}: invalid projected coordinate or tick")
+        seen.add((r, eid))
+        counts[r] += 1
+        entity_rows.append((r, eid, tick, x, y, u, v))
+    for r, audit in enumerate(audits):
+        total, projected, omitted, visible = (int(audit[f]) for f in (
+            "total_records", "projectable", "unprojectable", "in_viewport"))
+        if not (int(audit["region"]) == r and int(audit["world_tick"]) == int(run[r]["world_tick"])
+                and total == regions[r]["objects"] and total == projected+omitted
+                and 0 <= visible <= projected <= total and omitted >= 0 and counts[r] == visible):
+            raise ValueError(f"{path}: projection audit mismatch")
+    return (tiles, audits, sorted(entity_rows))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "ra2-dir", "out"):
@@ -71,6 +114,9 @@ def main():
     p.add_argument("--warmup", type=int, default=300)
     p.add_argument("--seed", type=int, default=24301)
     p.add_argument("--difficulty", choices=("mixed", "easy", "normal", "hard", "vera"), default="hard")
+    p.add_argument("--grid", help="logical region grid COLSxROWS")
+    p.add_argument("--tile-size", type=int, help="native square Map Size")
+    p.add_argument("--viewport", help="U,V,W,H, defaults to whole grid")
     p.add_argument("--parallel-first", action="store_true", help="reverse order for a repeat")
     a = p.parse_args()
     try:
@@ -82,6 +128,19 @@ def main():
                 and 0 <= a.seed <= 2**32-a.instances
                 and len(a.map) in (1, a.instances)):
             raise ValueError("invalid frame, map, seat or eight-thread budget")
+        grid = None
+        view = None
+        if a.grid is not None or a.tile_size is not None or a.viewport is not None:
+            if a.grid is None or a.tile_size is None:
+                raise ValueError("grid requires --grid and --tile-size")
+            cols, rows = map(int, a.grid.split("x"))
+            if not (cols > 0 and rows > 0 and cols*rows == a.instances and 16 <= a.tile_size <= 500):
+                raise ValueError("grid count or tile size invalid")
+            grid = (cols, rows, a.tile_size)
+            view = tuple(map(int, a.viewport.split(","))) if a.viewport else (
+                0, 0, 2*a.tile_size*cols, 2*a.tile_size*rows)
+            if len(view) != 4 or not all(0 <= v <= 2**32-1 for v in view) or min(view[2:]) == 0:
+                raise ValueError("invalid viewport")
         actual = pin(cpus)
         exe, retail, out = a.exe.resolve(), a.ra2_dir.resolve(), a.out.resolve()
         maps = [m.resolve() for m in a.map]
@@ -89,28 +148,36 @@ def main():
                         maps=[dict(path=str(m), sha256=sha256(m)) for m in maps],
                         instances=a.instances, computers=a.computers, workers=a.workers,
                         ticks=a.ticks, warmup=a.warmup, seed=a.seed, difficulty=a.difficulty)
+        metadata.update(grid=grid, viewport=view)
         out.mkdir()
         (out / "inputs.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-        summaries, signatures = {}, {}
+        summaries, signatures, projections = {}, {}, {}
         order = ("parallel", "serial") if a.parallel_first else ("serial", "parallel")
         for mode in order:
             command = [str(exe), "--ra2-dir", str(retail), "--out", str(out / mode),
                        "--instances", str(a.instances), "--computers", str(a.computers),
                        "--workers", str(a.workers), "--ticks", str(a.ticks),
                        "--seed", str(a.seed), "--difficulty", a.difficulty, "--mode", mode]
+            if grid:
+                command.extend(("--grid", a.grid, "--tile-size", str(a.tile_size),
+                                "--viewport", ",".join(map(str, view))))
             for m in maps:
                 command.extend(("--map", str(m)))
             with (out / f"{mode}.log").open("w", encoding="utf-8") as log:
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
             summaries[mode], signatures[mode] = collect(out / mode, mode, a.instances,
                 a.computers, a.workers, a.ticks, a.warmup)
+            if grid:
+                projections[mode] = collect_projection(out / mode, *grid, view, summaries[mode]["regions"])
         matched = signatures["serial"] == signatures["parallel"]
-        summary = dict(**metadata, workload_equal=matched, order=order, **summaries,
+        projection_equal = projections["serial"] == projections["parallel"] if grid else None
+        matched = matched and projection_equal is not False
+        summary = dict(**metadata, workload_equal=matched, projection_equal=projection_equal, order=order, **summaries,
                        speedup=summaries["serial"]["elapsed_ms"]/summaries["parallel"]["elapsed_ms"])
         (out / "comparison.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         print(json.dumps(summary, indent=2))
         if not matched:
-            raise ValueError("hash or per-frame world tick/object trajectory differs; speedup invalid")
+            raise ValueError("hash, object trajectory or projected entity records differ; speedup invalid")
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
         p.exit(1, f"federation benchmark: {error}\n")
 

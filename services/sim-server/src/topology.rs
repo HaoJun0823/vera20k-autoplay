@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
+
+//! Federation-only logical isometric lattice. No native coordinate widening.
+//! A region is a square Size=0,0,n,n map; logical extent is 2*n on each axis.
+//! Region rectangles are half-open; native diamond padding is not playable.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grid {
+    cols: u32,
+    rows: u32,
+    size: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorldCell {
+    pub u: u32,
+    pub v: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalCell {
+    pub x: u16,
+    pub y: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewport {
+    pub u: u32,
+    pub v: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Viewport {
+    pub fn contains(self, cell: WorldCell) -> bool {
+        cell.u.checked_sub(self.u).is_some_and(|d| d < self.width)
+            && cell.v.checked_sub(self.v).is_some_and(|d| d < self.height)
+    }
+}
+
+impl Grid {
+    pub fn new(cols: u32, rows: u32, size: u32) -> Result<Self, String> {
+        if cols == 0 || rows == 0 || cols.checked_mul(rows).is_none_or(|n| n > 32)
+            || !(16..=500).contains(&size)
+        {
+            return Err("grid requires 1..=32 regions and square native Size 16..=500".into());
+        }
+        Ok(Self { cols, rows, size })
+    }
+
+    pub fn size(self) -> u32 { self.size }
+    pub fn pitch(self) -> u32 { 2 * self.size }
+    pub fn count(self) -> usize { (self.cols * self.rows) as usize }
+    pub fn world(self) -> Viewport {
+        Viewport { u: 0, v: 0, width: self.cols * self.pitch(), height: self.rows * self.pitch() }
+    }
+
+    pub fn tile(self, region: usize) -> Option<Viewport> {
+        if region >= self.count() { return None; }
+        let n = region as u32;
+        Some(Viewport {
+            u: n % self.cols * self.pitch(), v: n / self.cols * self.pitch(),
+            width: self.pitch(), height: self.pitch(),
+        })
+    }
+
+    /// Half-open rectangular routing, even when a point is padding.
+    pub fn region_at(self, cell: WorldCell) -> Option<usize> {
+        if !self.world().contains(cell) { return None; }
+        Some((cell.v / self.pitch() * self.cols + cell.u / self.pitch()) as usize)
+    }
+
+    /// Convert a native cell to its global projected lattice. The allocation
+    /// diamond excludes |x-y| >= n and x+y <= n or > 3*n. This is NOT a
+    /// traversal/terrain/LocalSize test.
+    pub fn project(self, region: usize, cell: LocalCell) -> Option<WorldCell> {
+        let tile = self.tile(region)?;
+        let n = self.size as i32;
+        let x = i32::from(cell.x);
+        let y = i32::from(cell.y);
+        if !(1..2*n).contains(&x) || !(1..2*n).contains(&y)
+            || (x-y).abs() >= n || x+y <= n || x+y > 3*n
+        {
+            return None;
+        }
+        Some(WorldCell { u: tile.u + (x-y+n) as u32, v: tile.v + (x+y-n-1) as u32 })
+    }
+
+    /// Reject lattice holes and native padding, never round into another cell.
+    pub fn unproject(self, cell: WorldCell) -> Option<(usize, LocalCell)> {
+        let region = self.region_at(cell)?;
+        let tile = self.tile(region)?;
+        let u = cell.u - tile.u;
+        let v = cell.v - tile.v;
+        if (u+v) % 2 != 1 { return None; }
+        let local = LocalCell {
+            x: ((u+v+1)/2) as u16,
+            y: ((v as i32-u as i32+2*self.size as i32+1)/2) as u16,
+        };
+        (self.project(region, local) == Some(cell)).then_some((region, local))
+    }
+}
+
+/// Diagnostic snapshot only. Stable IDs are local to an instance; the pair
+/// (region, stable_id) identifies a row. This is not an authenticated view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntityCell {
+    pub stable_id: u64,
+    pub cell: LocalCell,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_every_allocated_cell_in_four_tiles() {
+        let grid = Grid::new(2, 2, 32).unwrap();
+        for region in 0..4 {
+            for x in 1..64 {
+                for y in 1..64 {
+                    let local = LocalCell { x, y };
+                    if let Some(world) = grid.project(region, local) {
+                        assert_eq!(grid.unproject(world), Some((region, local)));
+                        assert_eq!(grid.region_at(world), Some(region));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_seam_routes_right_but_padding_is_not_a_cell() {
+        let grid = Grid::new(2, 2, 32).unwrap();
+        assert_eq!(grid.region_at(WorldCell { u: 63, v: 1 }), Some(0));
+        assert_eq!(grid.region_at(WorldCell { u: 64, v: 1 }), Some(1));
+        assert_eq!(grid.unproject(WorldCell { u: 64, v: 1 }), None);
+        assert_eq!(grid.region_at(WorldCell { u: 128, v: 0 }), None);
+    }
+
+    #[test]
+    fn invalid_dimensions_and_viewport_overflow() {
+        assert!(Grid::new(u32::MAX, 2, 32).is_err());
+        assert!(Grid::new(2, 2, 512).is_err());
+        assert!(!Viewport { u: u32::MAX, v: 0, width: 2, height: 2 }
+            .contains(WorldCell { u: 0, v: 0 }));
+    }
+}

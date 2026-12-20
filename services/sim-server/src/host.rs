@@ -112,6 +112,15 @@ impl AuthorityHost {
         self.inner.run_sampled(config)
     }
 
+    /// Opt-in final offline diagnostic projection, captured on the owner.
+    /// Never used by the ordinary server or on every committed frame.
+    pub fn run_sampled_cells(mut self, config: RunConfig)
+        -> Result<(RunReport, Vec<FrameSample>, Vec<crate::topology::EntityCell>), String>
+    {
+        let (report, samples) = self.inner.sample_retained(config)?;
+        Ok((report, samples, self.inner.driver.entity_cells()))
+    }
+
     /// The integrated client can instead move the owner onto a dedicated
     /// thread. Dropping the client does not stop the host. Call request_stop
     /// then join when ending a local match; do not join on the render loop.
@@ -222,11 +231,15 @@ impl<D: Driver> Host<D> {
         }
     }
 
-    fn run(self, config: RunConfig) -> Result<RunReport, String> {
+    fn run(mut self, config: RunConfig) -> Result<RunReport, String> {
         self.run_inner(config, None)
     }
 
-    fn run_sampled(self, config: RunConfig) -> Result<(RunReport, Vec<FrameSample>), String> {
+    fn run_sampled(mut self, config: RunConfig) -> Result<(RunReport, Vec<FrameSample>), String> {
+        self.sample_retained(config)
+    }
+
+    fn sample_retained(&mut self, config: RunConfig) -> Result<(RunReport, Vec<FrameSample>), String> {
         let limit = config.max_frames.map(NonZeroU64::get)
             .filter(|&n| n <= MAX_SAMPLED_FRAMES)
             .ok_or("CSV sampling requires a finite limit of at most 1000000 frames")?;
@@ -236,7 +249,7 @@ impl<D: Driver> Host<D> {
         Ok((report, samples))
     }
 
-    fn run_inner(mut self, config: RunConfig, mut samples: Option<&mut Vec<FrameSample>>) -> Result<RunReport, String> {
+    fn run_inner(&mut self, config: RunConfig, mut samples: Option<&mut Vec<FrameSample>>) -> Result<RunReport, String> {
         let step = Duration::from_millis(u64::from(config.tick_ms.get()));
         let mut total = Duration::ZERO;
         let mut max = Duration::ZERO;

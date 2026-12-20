@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::topology::{EntityCell, Grid};
 use crate::{AuthorityHost, FrameSample, LoadConfig, RunConfig, RunReport, load_skirmish};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,12 +55,14 @@ pub struct RegionReport {
     pub elapsed: Duration,
     pub report: RunReport,
     pub samples: Vec<FrameSample>,
+    pub cells: Option<Vec<EntityCell>>,
 }
 
 pub struct Report {
     pub elapsed: Duration,
     pub seats: Vec<Seat>,
     pub regions: Vec<RegionReport>,
+    pub grid: Option<Grid>,
 }
 
 struct Pending<T> {
@@ -142,6 +145,17 @@ fn execute<T>(tasks: Vec<Pending<T>>, mode: Mode) -> Result<Vec<T>, String> {
 /// parallel. Region owners initialize on their own threads, serially at boot,
 /// so loader TLS remains on the owner and startup is excluded from timing.
 pub fn run(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode) -> Result<Report, String> {
+    run_with_grid(loads, config, mode, None)
+}
+
+/// Optional logical placement + final diagnostic cells. The grid must match
+/// the actual square map sizes from the loaded native playfield.
+pub fn run_with_grid(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode, grid: Option<Grid>)
+    -> Result<Report, String>
+{
+    if grid.is_some_and(|g| g.count() != loads.len()) {
+        return Err("grid region count differs from map count".into());
+    }
     if loads.is_empty() || loads.len() > 32 {
         return Err("expected 1..=32 independent regions".into());
     }
@@ -157,14 +171,28 @@ pub fn run(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode) -> Result<Repo
     let mut tasks = Vec::new();
     for (region, load) in loads.into_iter().enumerate() {
         let task = prepare(region, move || {
-            let (host, client) = AuthorityHost::new(load_skirmish(&load)?)?;
+            let runtime = load_skirmish(&load)?;
+            if let Some(grid) = grid {
+                let sim = &runtime.simulation;
+                let n = grid.size() as i32;
+                if sim.playfield_bounds().is_none_or(|b| b.base != n)
+                    || sim.playfield_size_height() != Some(n)
+                {
+                    return Err(format!("region {region}: loaded map does not match declared square Size {n}"));
+                }
+            }
+            let (host, client) = AuthorityHost::new(runtime)?;
             Ok(move || {
                 let begin = Instant::now();
-                let result = host.run_sampled(config);
+                let result = if grid.is_some() {
+                    host.run_sampled_cells(config).map(|(r, s, c)| (r, s, Some(c)))
+                } else {
+                    host.run_sampled(config).map(|(r, s)| (r, s, None))
+                };
                 let elapsed = begin.elapsed();
                 drop(client);
-                let (report, samples) = result?;
-                Ok(RegionReport { region, elapsed, report, samples })
+                let (report, samples, cells) = result?;
+                Ok(RegionReport { region, elapsed, report, samples, cells })
             })
         });
         match task {
@@ -177,7 +205,7 @@ pub fn run(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode) -> Result<Repo
     }
     let start = Instant::now();
     let regions = execute(tasks, mode)?;
-    Ok(Report { elapsed: start.elapsed(), seats, regions })
+    Ok(Report { elapsed: start.elapsed(), seats, regions, grid })
 }
 
 #[cfg(test)]

@@ -7,17 +7,21 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use vera20k_authority::federation::{self, Mode};
+use vera20k_authority::topology::{Grid, Viewport};
 use vera20k_authority::{Difficulty, LoadConfig, RunConfig, StopReason};
 use vera20k_core::headless_scenario::SIM_TICK_MS;
 
 const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DIR --out NEW_DIR
     [--instances N] [--computers N] [--workers N] [--ticks N]
+    [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
     [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel]
 One map can be replicated into N fully independent skirmishes, or specify N maps.
 All experimental region switches are off; every region has one passive local seat.
 Defaults: 4 instances (one map), 29 computers/instance, 4 shared workers,
 3000 committed frames, seed 24301 + region ID, hard, parallel.
-Output directory must not exist. No client, global-game or boundary migration yet.";
+Output directory must not exist. Optional grid places square native maps into
+one logical lattice and exports final offline diagnostic entity cells; no
+cross-region gameplay or authenticated view. Viewport defaults to whole grid.";
 
 fn run() -> Result<(), String> {
     let mut maps = Vec::new();
@@ -30,6 +34,9 @@ fn run() -> Result<(), String> {
     let mut seed = 24301u32;
     let mut difficulty = Difficulty::Hard;
     let mut mode = Mode::Parallel;
+    let mut shape: Option<(u32, u32)> = None;
+    let mut tile_size: Option<u32> = None;
+    let mut viewport: Option<Viewport> = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
@@ -54,6 +61,19 @@ fn run() -> Result<(), String> {
                 "vera" => Difficulty::Vera,
                 _ => return Err("invalid difficulty".into()),
             },
+            "--grid" => {
+                let (cols, rows) = value.split_once('x').ok_or("grid must be COLSxROWS")?;
+                shape = Some((cols.parse().map_err(|_| "invalid columns")?, rows.parse().map_err(|_| "invalid rows")?));
+            }
+            "--tile-size" => tile_size = Some(value.parse().map_err(|_| "invalid tile-size")?),
+            "--viewport" => {
+                let v: Vec<u32> = value.split(',').map(str::parse).collect::<Result<_, _>>()
+                    .map_err(|_| "viewport must be U,V,W,H")?;
+                if v.len() != 4 || v[2] == 0 || v[3] == 0 {
+                    return Err("viewport must be U,V,W,H with positive dimensions".into());
+                }
+                viewport = Some(Viewport { u: v[0], v: v[1], width: v[2], height: v[3] });
+            }
             "--mode" => mode = match value.as_str() {
                 "serial" => Mode::Serial,
                 "parallel" => Mode::Parallel,
@@ -62,7 +82,18 @@ fn run() -> Result<(), String> {
             _ => return Err(format!("unknown option {flag}")),
         }
     }
-    let n = instances.unwrap_or(if maps.len() <= 1 { 4 } else { maps.len() });
+    let grid = match (shape, tile_size) {
+        (Some((cols, rows)), Some(size)) => Some(Grid::new(cols, rows, size)?),
+        (None, None) => None,
+        _ => return Err("--grid and --tile-size must be supplied together".into()),
+    };
+    if viewport.is_some() && grid.is_none() {
+        return Err("--viewport requires a grid".into());
+    }
+    let n = instances.unwrap_or_else(|| grid.map(Grid::count).unwrap_or(if maps.len() <= 1 { 4 } else { maps.len() }));
+    if grid.is_some_and(|g| g.count() != n) {
+        return Err("grid count must match instances".into());
+    }
     if !(1..=32).contains(&n) || !(1..=119).contains(&computers)
         || !(1..=128).contains(&workers) || ticks.get() > 1_000_000
         || maps.is_empty() || (maps.len() != 1 && maps.len() != n)
@@ -92,7 +123,7 @@ fn run() -> Result<(), String> {
         max_frames: Some(ticks), paced: false,
     };
     println!("federation_start mode={mode:?} instances={n} computers_per_instance={computers} shared_workers={workers} ticks={ticks} seed={seed} difficulty={difficulty:?}");
-    let report = federation::run(loads, config, mode)?;
+    let report = federation::run_with_grid(loads, config, mode, grid)?;
     let elapsed = report.elapsed.as_secs_f64() * 1000.0;
     let total: u64 = report.regions.iter().map(|r| r.report.final_projection.committed_frames).sum();
     let all_completed = report.regions.iter().all(|r| {
@@ -123,6 +154,41 @@ fn run() -> Result<(), String> {
             csv.flush()?;
         }
         summary.flush()?;
+        if let Some(grid) = report.grid {
+            let view = viewport.unwrap_or_else(|| grid.world());
+            let mut tiles = BufWriter::new(std::fs::File::create(output.join("topology.csv"))?);
+            let mut entities = BufWriter::new(std::fs::File::create(output.join("viewport.csv"))?);
+            let mut audit = BufWriter::new(std::fs::File::create(output.join("projection-audit.csv"))?);
+            writeln!(tiles, "region,origin_u,origin_v,width,height,native_size")?;
+            writeln!(entities, "region,local_id,world_tick,local_x,local_y,global_u,global_v")?;
+            writeln!(audit, "region,world_tick,total_records,projectable,unprojectable,in_viewport")?;
+            for r in &report.regions {
+                let tile = grid.tile(r.region).expect("validated grid");
+                writeln!(tiles, "{},{},{},{},{},{}", r.region, tile.u, tile.v, tile.width, tile.height, grid.size())?;
+                let cells = r.cells.as_ref().expect("grid snapshot enabled");
+                let (mut projectable, mut visible) = (0, 0);
+                let tick = r.report.final_projection.tick;
+                for e in cells {
+                    if let Some(global) = grid.project(r.region, e.cell) {
+                        projectable += 1;
+                        if view.contains(global) {
+                            visible += 1;
+                            writeln!(entities, "{},{},{},{},{},{},{}", r.region, e.stable_id, tick,
+                                e.cell.x, e.cell.y, global.u, global.v)?;
+                        }
+                    }
+                }
+                writeln!(audit, "{},{},{},{},{},{}", r.region, tick, cells.len(),
+                    projectable, cells.len() - projectable, visible)?;
+            }
+            tiles.flush()?;
+            entities.flush()?;
+            audit.flush()?;
+            let mut bounds = BufWriter::new(std::fs::File::create(output.join("viewport-bounds.csv"))?);
+            writeln!(bounds, "u,v,width,height")?;
+            writeln!(bounds, "{},{},{},{}", view.u, view.v, view.width, view.height)?;
+            bounds.flush()?;
+        }
         // Write the manifest last: a missing manifest denotes an incomplete run.
         let mut manifest = BufWriter::new(std::fs::File::create(output.join("run.csv"))?);
         writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed")?;

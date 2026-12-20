@@ -12,3 +12,4 @@ pub use engine::{Difficulty, LoadConfig, load_skirmish};
 pub use host::{AuthorityHost, FrameSample, LocalClient, Projection, RunConfig, RunReport, StopReason};
 
 pub mod federation;
+pub mod topology;
