@@ -37,8 +37,13 @@ forbidden, no target, or an answer not yet available from the home runtime.
 A matched attackable entity gets a red dashed screen-space bracket around
 its rendered bounds; the targeted visible entity and controlled unit show
 actual health percentages. This bracket is not a geometric silhouette.
-FPS defaults to a 78-degree vertical FOV and centered raw mouse look on
+FPS defaults to a 78-degree vertical FOV and centered free mouse look on
 desktop; TPS defaults to 72 degrees and retains the free pointer.
+Infantry reads actual window mouse deltas, recenters near an edge and ignores
+the generated warp event. When native warping is unavailable, a supported
+relative grab can be used; the browser uses its Pointer Lock callback.
+Neither view movement nor cursor recentering issues unit commands. Move and
+Attack still cause turning through the original rules.
 It is not a reload/ready indicator. Click submits an existing Attack mission,
 not a per-shot FPS hit: release no longer immediately cancels a quick click.
 Space, a new movement goal, or exit can end the mission through ordinary
@@ -67,12 +72,15 @@ added; the view and direction helpers are platform-independent input seams.
 4. If none can be drawn, the object is not pickable by this geometry pass.
 
 Temporary vertex or cache pressure must not substitute an isometric SHP
-for an admitted external model. VXL selects a full, medium or coarse
-closed voxel surface from the same source, with a fair local allocation.
-The external cache now distinguishes deferred from missing/invalid,
-evicts only entries not referenced by the current frame, and bounds
-resident vertex count. At hard limits a far model may be omitted; GLB
-does not yet have lower-detail tiers. External VXL uses its embedded palette
+for an admitted external model. No model LOD/downsampling: VXL meshes retain
+the exact voxel grid and merge only same-color exposed faces. Full external
+meshes outside the camera frustum are conservatively culled by bounding
+spheres. The frame budget is the lower of six million vertices and the
+device's maximum buffer size (in vertices); cache and per-model parsing
+limits still guard pathological allocations. The cache distinguishes
+deferred from missing/invalid and evicts only entries not referenced by the
+current frame. At hard limits a model may be omitted, not coarsened.
+External VXL uses its embedded palette
 (6-bit expands by left shift), static
 frame-zero transform and bounded exposed-face/greedy meshes. A local pack is
 never added to the retail asset manager or rules. GLB supports static single
@@ -81,6 +89,21 @@ unsupported formats fall back. No external URLs or arbitrary relative paths
 are read. GLB is recentered in the horizontal plane and grounded. Each
 successfully rendered model uses the stable object identity for picking.
 Separate camera, asset/cache and input state never enter the simulation.
+
+## Live map scenery
+
+The perspective renderer additionally reads the retained OverlayGrid and
+TerrainObjectStore, not the static authored map-pack list or the detached
+EntityStore. Ore/gems use the native display-image selector, live density
+and atlas frame, laid as a slope-conforming textured decal. Walls/crates use
+the actual cell overlay frame, including wall connection/damage and house
+remap. Terrain objects use native live/death, stage, damage and crumble
+frame selection and their retained ground coordinate. Intact static trees
+prefer a matching named external VXL/GLB when available; otherwise native
+atlas cards are used. Sprite cards are approximate, not reconstructed 3D
+geometry. On a wall or tree hit the proxy can propose the native owning
+cell (not a fabricated actor ID), with the same live command admission.
+Bridge and rubble overlay coverage remains separate work.
 
 Community model source: RedShift-5D Assets,
 https://github.com/xcjk-tofuture/RedShift-5D-Assets . The external pack has
@@ -112,11 +135,12 @@ the assets in a patch or redistribute them just because they are public.
   art, particles, electric arcs, waves, attached building animations,
   native translucency and exact effect anchor alignment remain incomplete.
   Conservative visibility and a fixed budget may omit effects.
-* Actual pointer confinement, controller binding, original cursor-art
-  integration, special-action commands and network/campaign support are
-  deferred. The native relative pointer callback consumes motion, but does
-  not implement OS pointer locking. Do not expand the mode's eligibility
-  until the local tests and visibility review have passed.
+* Window recentering and fallback relative capture require OS/backend
+  testing; when both are denied, absolute look remains available inside the
+  window only. Relative capture is temporary, not a persistent RTS lock
+  setting. Controller binding, original cursor-art integration, special
+  actions and network/campaign support remain deferred. Do not expand the
+  mode's eligibility until local tests and visibility review pass.
 
 ## Focused verification
 

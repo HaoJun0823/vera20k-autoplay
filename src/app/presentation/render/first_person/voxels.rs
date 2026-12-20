@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Static mesh extraction, in preview cell coordinates (X,Y horizontal,Z up).
-//! Dense occupancy is bounded and high-resolution art is reduced before
-//! meshing. Faces of equal palette index merge into rectangles.
+//! Keep the exact source voxel grid. Only merge coplanar faces with the same
+//! palette index; never downsample the artwork to meet a frame budget.
 use super::Vertex;
 use crate::assets::{hva_file::HvaFile, pal_file::{Color, Palette}, vxl_file::VxlFile};
 
-const MAX_LOCAL_VERTICES: usize = 240_000;
+pub(super) const MAX_LOCAL_VERTICES: usize = 2_000_000;
 const MODEL_SCALE: f32 = 1.0 / (30.0 * std::f32::consts::SQRT_2);
 const EMPTY: u16 = 256;
 
@@ -21,6 +21,7 @@ pub(super) struct Mesh {
     pub vertices: Vec<LocalVertex>,
     pub palette: Option<Box<[[u8; 3]; 256]>>,
     pub ground_shift: f32,
+    pub radius:f32,
 }
 
 fn index(p: [usize; 3], dims: [usize; 3]) -> usize {
@@ -44,19 +45,18 @@ fn rectangles(mask: &mut [u16], width: usize, height: usize, mut emit: impl FnMu
     true
 }
 
-fn build(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, limit: usize, vertex_cap:usize) -> Option<Vec<LocalVertex>> {
+fn build(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, vertex_cap:usize) -> Option<Vec<LocalVertex>> {
     let mut out = Vec::new();
     let root_scale = model.limbs.first()?.scale;
     for (limb_index, limb) in model.limbs.iter().enumerate() {
         let original = [limb.size_x, limb.size_y, limb.size_z].map(usize::from);
         if original.contains(&0) || !limb.bounds.iter().all(|v| v.is_finite() && v.abs() < 8192.0) { return None; }
-        let stride = original.iter().copied().max()?.div_ceil(limit).max(1);
-        let dims = original.map(|d| d.div_ceil(stride));
+        let dims = original;
         let mut solid = vec![EMPTY; dims[0] * dims[1] * dims[2]];
         for v in &limb.voxels {
             let p = [v.x,v.y,v.z].map(usize::from);
             if (0..3).any(|i| p[i] >= original[i]) { return None; }
-            solid[index(p.map(|x| x / stride), dims)] = u16::from(v.color_index);
+            solid[index(p, dims)] = u16::from(v.color_index);
         }
         let steps: [f32; 3] = std::array::from_fn(|i| (limb.bounds[i+3]-limb.bounds[i]) / dims[i] as f32);
         if steps.iter().any(|v| *v <= 0.0 || !v.is_finite()) { return None; }
@@ -103,16 +103,12 @@ fn build(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, limit: usize, ver
 }
 
 pub(super) fn surface(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, ground: bool) -> Option<Mesh> {
-    surface_lod(model,hva,custom,ground,&[112,72,40],MAX_LOCAL_VERTICES)
-}
-
-/// A distinct closed voxel surface from the same source, not sampled
-/// triangle fragments. The render budget may select a lower resolution.
-pub(super) fn surface_lod(model:&VxlFile,hva:Option<&HvaFile>,custom:bool,ground:bool,limits:&[usize],vertex_cap:usize)->Option<Mesh>{
-    let mut vertices=limits.iter().find_map(|&limit|build(model,hva,custom,limit,vertex_cap))?;
+    let mut vertices=build(model,hva,custom,MAX_LOCAL_VERTICES)?;
     let ground_shift=if ground {-vertices.iter().map(|v|v.pos[2]).fold(f32::INFINITY,f32::min)}else{0.};
     for v in &mut vertices{v.pos[2]+=ground_shift;}
-    Some(Mesh { vertices, palette:None, ground_shift })
+    let radius=vertices.iter().map(|v|v.pos.iter().map(|x|x*x).sum::<f32>())
+        .fold(0.,f32::max).sqrt();
+    Some(Mesh { vertices, palette:None, ground_shift,radius })
 }
 
 /// VXL model +X faces east; native facing 0 points north.
@@ -139,9 +135,22 @@ pub(super) fn append_posed(out:&mut Vec<Vertex>,model:&Mesh,center:[f32;3],yaw:f
     }));
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_app_presentation_render))]
 mod tests {
     use super::*;
+    #[test] fn large_source_grid_keeps_adjacent_distinct_colors() {
+        use crate::assets::vxl_file::{VxlLimb,VxlVoxel};
+        let source=VxlFile{limb_count:1,body_size:0,palette:vec![[0;3];256],
+            limbs:vec![VxlLimb{name:"body".into(),scale:1.,bounds:[0.,0.,0.,200.,1.,1.],
+                transform:[1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.],
+                size_x:200,size_y:1,size_z:1,normals_mode:4,native_spans:None,
+                voxels:vec![VxlVoxel{x:100,y:0,z:0,color_index:20,normal_index:0},
+                    VxlVoxel{x:101,y:0,z:0,color_index:21,normal_index:0}]}]};
+        let mesh=surface(&source,None,false,true).unwrap();
+        assert!(mesh.vertices.iter().any(|v|v.index==20));
+        assert!(mesh.vertices.iter().any(|v|v.index==21));
+        assert_eq!(mesh.vertices.len(),60); // two touching voxels, 10 exposed faces
+    }
     #[test] fn rectangles_merge_only_equal_colors() {
         let mut m=vec![1,1,2,1,1,2,EMPTY,3,3];
         let mut r=Vec::new();
@@ -151,7 +160,7 @@ mod tests {
     }
     #[test] fn gun_uses_grounded_body_pivot_and_raises_barrel() {
         let mesh=Mesh{vertices:vec![LocalVertex{pos:[1.,0.,0.],index:0,shade:1.,uv:[0.;2]}],
-            palette:None,ground_shift:0.};
+            palette:None,ground_shift:0.,radius:1.};
         let mut out=vec![];
         append_posed(&mut out,&mesh,[3.,4.,0.5],0.,std::f32::consts::FRAC_PI_2,None,None);
         assert!((out[0].position[0]-3.).abs()<1e-5);

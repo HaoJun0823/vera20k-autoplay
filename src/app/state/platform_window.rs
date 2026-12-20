@@ -213,7 +213,7 @@ impl PlatformWindow {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     pub fn set_cursor_position(
         &self,
         position: impl Into<Position>,

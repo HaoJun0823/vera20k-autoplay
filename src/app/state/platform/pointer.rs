@@ -16,6 +16,8 @@ pub struct OsPointer {
     /// and `apply_cursor_confinement` re-applies it on every focus regain because
     /// the OS drops the clip on alt-tab.
     confined: bool,
+    // Temporary relative FPS capture, not the saved RTS cursor-lock choice.
+    fps_relative: bool,
     /// Whether the last confinement call actually holds the OS pointer in the
     /// client area: `ClipCursor` on Windows, an accepted Confined grab
     /// elsewhere. winit 0.30.12 refuses Confined on macOS and pure Wayland, so
@@ -61,6 +63,7 @@ impl Default for OsPointer {
     fn default() -> Self {
         Self {
             confined: false,
+            fps_relative: false,
             held: false,
             in_client: true,
             os_cursor_visible: None,
@@ -139,6 +142,41 @@ impl PlatformState {
         self.pointer.held && self.focus.window_active()
     }
 
+    /// Window-pixel FPS input uses recentering wherever possible. On a
+    /// compositor that refuses warping, use an actual relative grab; in the
+    /// browser this is Pointer Lock, whose raw motion is already delivered.
+    pub fn try_fps_relative(&mut self)->bool{
+        #[cfg(all(feature="wasm",target_arch="wasm32",target_os="unknown"))]
+        {
+            if !crate::web::pointer_lock::supported(){return false;}
+            self.pointer.fps_relative=true;
+            if !crate::web::pointer_lock::locked(){crate::web::pointer_lock::request();}
+            true
+        }
+        #[cfg(not(any(target_os="windows",all(feature="wasm",target_arch="wasm32",target_os="unknown"))))]
+        {
+            if self.pointer.fps_relative{return true;}
+            let locked=self.window.set_cursor_grab(winit::window::CursorGrabMode::Locked).is_ok();
+            self.pointer.fps_relative=locked;
+            if locked{self.pointer.held=true;}
+            locked
+        }
+        #[cfg(target_os="windows")]
+        {false}
+    }
+    pub fn fps_relative_active(&self)->bool{
+        #[cfg(all(feature="wasm",target_arch="wasm32",target_os="unknown"))]
+        {crate::web::pointer_lock::locked()}
+        #[cfg(not(all(feature="wasm",target_arch="wasm32",target_os="unknown")))]
+        {self.pointer.fps_relative}
+    }
+    pub fn end_fps_relative(&mut self){
+        if !self.pointer.fps_relative{return;}
+        self.pointer.fps_relative=false;
+        self.release_cursor_confinement();
+        self.apply_cursor_confinement();
+    }
+
     /// The Options page's Lock Cursor box: take the player's choice and
     /// apply it now.
     pub fn choose_cursor_lock(&mut self, on: bool) {
@@ -175,6 +213,12 @@ impl PlatformState {
     }
 
     fn apply_cursor_confinement_impl(&mut self, verbose: bool) {
+        #[cfg(not(all(feature="wasm",target_arch="wasm32",target_os="unknown")))]
+        if self.pointer.fps_relative {
+            if self.focus.window_active()&&self.pointer.in_match{return;}
+            self.pointer.fps_relative=false;
+            self.release_cursor_confinement();
+        }
         // Windows: clip to the client rectangle with the Win32 ClipCursor API.
         // winit's own grab path is deliberately not used here: `refresh_os_cursor`
         // clips a hidden cursor to a one-pixel box at the client centre
@@ -437,14 +481,14 @@ impl PlatformState {
         // tab) while the lock stays chosen; a click in the game, which the
         // browser accepts a lock from, asks again. No click, no recapture.
         #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-        if self.pointer.confined && !crate::web::pointer_lock::locked() && self.owns_pointer() {
+        if (self.pointer.confined||self.pointer.fps_relative) && !crate::web::pointer_lock::locked() && self.owns_pointer() {
             self.apply_cursor_confinement();
         }
     }
 
     /// Whether the player's lock applies now: chosen, and a match on screen.
     fn lock_applies(&self) -> bool {
-        self.pointer.confined && self.pointer.in_match
+        (self.pointer.confined || self.pointer.fps_relative) && self.pointer.in_match
     }
 
     /// Whether a match is in play (on screen, in-game menu closed), each frame

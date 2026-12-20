@@ -60,7 +60,7 @@ fn terrain_object_is_render_visible(
 /// `Crate=yes` overlays take a dedicated branch that hardcodes frame 0; every
 /// other overlay draws its cell overlay-data byte directly (ore density, wall
 /// `damage << 4 | connectivity`).
-fn overlay_body_frame(is_crate: bool, overlay_data: u8) -> u8 {
+pub(crate) fn overlay_body_frame(is_crate: bool, overlay_data: u8) -> u8 {
     if is_crate {
         CRATE_BODY_FRAME
     } else {
@@ -201,7 +201,7 @@ pub(super) fn overlay_render_identity(
 /// overlay identity/data as resource state but selects a coordinate-derived
 /// image for the resolved slope. Missing metadata/non-resource overlays keep
 /// the live identity. Native-invalid slope selectors are skipped safely.
-fn overlay_display_identity(
+pub(crate) fn overlay_display_identity(
     live_overlay_id: crate::rules::overlay_types::OverlayId,
     overlay_data: u8,
     rx: u16,
@@ -1219,7 +1219,7 @@ pub(super) fn translucent_fog_conceals_overlay(
 /// Stock rules always draw wall overlays in the local player's house colour.
 /// Under Ares, owned wall cells use their wall owner's house colour instead,
 /// falling back to the local player's colour when the cell has no wall owner.
-fn wall_remap_color(
+pub(crate) fn wall_remap_color(
     ares: bool,
     wall_owner: Option<crate::sim::intern::InternedId>,
     local_house: Option<crate::sim::intern::InternedId>,
@@ -1240,7 +1240,7 @@ fn wall_remap_color(
 
 /// Resolve the sprite entry for an ordinary overlay body, preferring a baked
 /// house-remapped wall sprite when available and falling back to the base key.
-fn lookup_overlay_body_sprite<'a>(
+pub(crate) fn lookup_overlay_body_sprite<'a>(
     get: impl Fn(&OverlaySpriteKey) -> Option<&'a crate::render::overlay_atlas::OverlaySpriteEntry>,
     name: &str,
     render_frame: u8,
@@ -1948,7 +1948,7 @@ fn terrain_draw_frame(stage: Option<i32>, health: i32) -> i32 {
 /// Animated: `frame = Stage + isDamaged * AnimationLength` normally, and
 /// `AnimationLength * (HasDamagedFrames + 1) + 1 + Stage` crumbling, where
 /// `AnimationLength` defaults to `Frames / (2 * (HasDamagedFrames + 1))`.
-fn terrain_draw_frame_with_phobos(
+pub(crate) fn terrain_draw_frame_with_phobos(
     stage: Option<i32>,
     health: i32,
     max_health: i32,

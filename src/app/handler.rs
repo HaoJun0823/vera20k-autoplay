@@ -747,6 +747,32 @@ impl App {
         state.match_state.try_schedule_command(&owner, command).is_some()
     }
 
+    /// Camera input is local: neither the cursor recenter nor relative grab
+    /// issues a facing, movement or attack command.
+    fn start_fps_mouse(state:&mut AppState){
+        if !state.match_state.input.first_person.is_some_and(|c|c.fps_look()){return;}
+        log::info!("Perspective infantry: free camera, window-pointer input (relative when captured)");
+        #[cfg(all(feature="wasm",target_arch="wasm32",target_os="unknown"))]
+        {state.platform.try_fps_relative();}
+        #[cfg(not(all(feature="wasm",target_arch="wasm32",target_os="unknown")))]
+        {
+            let size=state.platform.window.inner_size();
+            Self::warp_fps_mouse(state,(size.width as f32*0.5,size.height as f32*0.5));
+        }
+    }
+    #[cfg(not(all(feature="wasm",target_arch="wasm32",target_os="unknown")))]
+    fn warp_fps_mouse(state:&mut AppState,point:(f32,f32)){
+        if !state.platform.focus.window_active(){return;}
+        let Some(camera)=state.match_state.input.first_person.as_mut() else{return;};
+        camera.expect_fps_warp(point);
+        if state.platform.window.set_cursor_position(
+            winit::dpi::PhysicalPosition::new(point.0 as f64,point.1 as f64)).is_err(){
+            camera.cancel_fps_warp();
+            if state.platform.try_fps_relative(){
+                log::debug!("Perspective FPS input: relative mouse capture");
+            }
+        }
+    }
     fn exit_first_person(state: &mut AppState) {
         use crate::sim::command::Command;
         if let Some(camera) = state.match_state.input.first_person {
@@ -761,6 +787,7 @@ impl App {
             }
             state.match_state.input.exit_first_person();
         }
+        state.platform.end_fps_relative();
     }
 
     // Submit a native order once a ray for the current pointer has rendered.
@@ -844,10 +871,12 @@ impl App {
                     camera.attach(actor, third);
                     camera.yaw = yaw;
                 }
+                Self::start_fps_mouse(state);
             }
             return true;
         }
         let Some(mut camera) = state.match_state.input.first_person else { return false; };
+        let was_fps=camera.fps_look();
         let point=state.match_state.input.cursor_position();
         let size=state.renderer.render_size(state.frontend.chrome.screen());
         if matches!(input,Input::Move|Input::Button(MouseButton::Left,_)){
@@ -933,6 +962,7 @@ impl App {
             } else if !edge.is_pressed() {camera.trigger_held=false;}
         }
         state.match_state.input.first_person = Some(camera);
+        if !was_fps&&camera.fps_look(){Self::start_fps_mouse(state);}
         true
     }
 
@@ -3171,6 +3201,8 @@ impl ApplicationHandler for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {}
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(not(all(feature="wasm",target_arch="wasm32",target_os="unknown")))]
+        event_loop.listen_device_events(winit::event_loop::DeviceEvents::WhenFocused);
         if self.pending_initialization.is_some() {
             return;
         }
@@ -4593,6 +4625,7 @@ impl ApplicationHandler for App {
                 );
             }
             WindowEvent::CursorEntered { .. } => {
+                if let Some(camera)=state.match_state.input.first_person.as_mut(){camera.reset_fps_pointer();}
                 state.match_state.input.reset_window_cursor_motion();
                 // The pointer is back over the drawable region: mouse.shp owns it
                 // again and the OS arrow goes. Redraw so the cursor decision and the
@@ -4601,6 +4634,7 @@ impl ApplicationHandler for App {
                 state.platform.window.request_redraw();
             }
             WindowEvent::CursorLeft { .. } => {
+                if let Some(camera)=state.match_state.input.first_person.as_mut(){camera.reset_fps_pointer();}
                 // macOS's cursor lock, or the strip beside a camera housing:
                 // the pointer goes straight back in.
                 if crate::app::input::cursor::hold_pointer_in_window(
@@ -4639,6 +4673,23 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if !from_touch && Self::first_person_allowed(state)
+                    && state.platform.focus.window_active()
+                    && state.match_state.input.first_person.is_some_and(|c|c.fps_look()){
+                    // Do not feed FPS motion into the tactical cursor, nor
+                    // wait for the authoritative simulation or body facing.
+                    if !state.platform.fps_relative_active(){
+                        let size=state.platform.window.inner_size();
+                        let recenter=state.match_state.input.first_person.as_mut().and_then(|camera|
+                            camera.fps_window_motion((position.x as f32,position.y as f32),(size.width,size.height)));
+                        #[cfg(not(all(feature="wasm",target_arch="wasm32",target_os="unknown")))]
+                        if let Some(center)=recenter{Self::warp_fps_mouse(state,center);}
+                        #[cfg(all(feature="wasm",target_arch="wasm32",target_os="unknown"))]
+                        let _=recenter;
+                    }
+                    state.platform.window.request_redraw();
+                    return;
+                }
                 // The hardware pointer is back: edge auto-scroll may read the
                 // band again. A touch's synthetic move carries the parked
                 // cursor instead and keeps the inhibit up.
@@ -4771,7 +4822,8 @@ impl ApplicationHandler for App {
             && Self::first_person_allowed(state)
             && let Some(camera) = state.match_state.input.first_person.as_mut()
         {
-            if camera.actor.is_none()||camera.fps_look() {
+            if state.platform.focus.window_active()
+                && (camera.actor.is_none()||(camera.fps_look()&&state.platform.fps_relative_active())) {
                 camera.look(delta.0 as f32, delta.1 as f32);
                 state.platform.window.request_redraw();
             }
@@ -4793,6 +4845,14 @@ impl ApplicationHandler for App {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        if Self::first_person_allowed(state)&&state.platform.fps_relative_active()
+            && state.platform.focus.window_active()
+            && let Some(camera)=state.match_state.input.first_person.as_mut()
+            && camera.fps_look(){
+            camera.look(delta.0 as f32,delta.1 as f32);
+            state.platform.window.request_redraw();
+            return;
+        }
         let Some(position) = state.platform.move_locked_cursor(delta) else {
             return;
         };
@@ -4830,6 +4890,9 @@ impl ApplicationHandler for App {
         // For the performance panel's Ticks row.
         if let Some(state) = self.state.as_mut() {
             state.platform.frame_pacer.count_loop_turn();
+            if !state.match_state.input.first_person.is_some_and(|c|c.fps_look()){
+                state.platform.end_fps_relative();
+            }
             if state.match_state.input.first_person.is_some() {
                 if Self::first_person_allowed(state) {
                     Self::first_person_walk(state);

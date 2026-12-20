@@ -244,7 +244,7 @@ pub fn move_goal(rt:&SimRuntime,id:u64,yaw:f32,forward:f32,right:f32)->Option<(u
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_app_input_d_z))]
 mod tests{
     use super::*;
     #[test]fn route_refreshes_before_braking_but_not_every_tick(){

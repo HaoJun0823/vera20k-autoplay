@@ -8,21 +8,18 @@ use serde_json::Value;
 use std::{collections::HashMap, path::{Path, PathBuf}};
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_MODELS: usize = 128;
-const MAX_RESIDENT_VERTICES:usize=6_000_000;
+const MAX_MODELS: usize = 512;
+const MAX_RESIDENT_VERTICES:usize=16_000_000;
 const MAX_GLB_VERTICES: usize = 240_000;
 const MAX_TEXTURE: u32 = 2048;
 
 pub(super) enum Model {
-    Vxl{full:voxels::Mesh,medium:Option<voxels::Mesh>,low:Option<voxels::Mesh>},
-    Glb { mesh: Vec<([f32;3],[f32;2])>, texture: BatchTexture, tint: [f32;3] },
+    Vxl(voxels::Mesh),
+    Glb { mesh: Vec<([f32;3],[f32;2])>, texture: BatchTexture, tint: [f32;3],radius:f32 },
 }
 impl Model {
-    pub fn len(&self)->usize {match self {Self::Vxl{full,..}=>full.vertices.len(),Self::Glb{mesh,..}=>mesh.len()}}
-    pub fn resident_vertices(&self)->usize{match self{
-        Self::Vxl{full,medium,low}=>full.vertices.len()+medium.as_ref().map_or(0,|m|m.vertices.len())+low.as_ref().map_or(0,|m|m.vertices.len()),
-        Self::Glb{mesh,..}=>mesh.len(),
-    }}
+    pub fn len(&self)->usize {match self {Self::Vxl(mesh)=>mesh.vertices.len(),Self::Glb{mesh,..}=>mesh.len()}}
+    pub fn radius(&self)->f32{match self{Self::Vxl(m)=>m.radius,Self::Glb{radius,..}=>*radius}}
 }
 pub(super) struct Pack {
     root: Option<PathBuf>,
@@ -75,7 +72,7 @@ impl Pack {
     fn make_room(&mut self,extra:usize)->bool {
         loop {
             let count=self.cache.values().filter(|v|v.is_some()).count();
-            let vertices=self.cache.values().filter_map(|v|v.as_ref()).map(Model::resident_vertices).sum::<usize>();
+            let vertices=self.cache.values().filter_map(|v|v.as_ref()).map(Model::len).sum::<usize>();
             if count<MAX_MODELS&&vertices.saturating_add(extra)<=MAX_RESIDENT_VERTICES{return true;}
             let victim=self.last_used.iter().filter(|(_,at)|**at<self.frame)
                 .min_by(|(a,at),(b,bt)|at.cmp(bt).then_with(||a.cmp(b))).map(|(id,_)|id.clone());
@@ -96,7 +93,7 @@ impl Pack {
             }
             // Reserve bounded space up front so a model is not parsed on
             // every frame only to be discarded by a full cache.
-            if !self.make_room(MAX_GLB_VERTICES+18_000){
+            if !self.make_room(0){
                 self.deferred.insert(id);
                 return None;
             }
@@ -104,19 +101,16 @@ impl Pack {
                 .or_else(||read_file(&root,&base.with_extension("vxl")).and_then(|b|{
                     let vxl=VxlFile::from_bytes(&b).ok()?;
                     let hva=read_file(&root,&base.with_extension("hva")).and_then(|h|HvaFile::from_bytes(&h).ok());
-                    let palette=embedded_palette(&b);
-                    let mut full=voxels::surface(&vxl,hva.as_ref(),true,true)?;
-                    full.palette=palette.clone();
-                    let lod=|limits:&[usize],cap|{
-                        let mut mesh=voxels::surface_lod(&vxl,hva.as_ref(),true,true,limits,cap)?;
-                        mesh.palette=palette.clone();
-                        Some(mesh)
-                    };
-                    let medium=lod(&[28,16,8],15_000);
-                    let low=lod(&[8,4,2,1],3_000);
-                    Some(Model::Vxl{full,medium,low})
+                    let mut mesh=voxels::surface(&vxl,hva.as_ref(),true,true)?;
+                    mesh.palette=embedded_palette(&b);
+                    Some(Model::Vxl(mesh))
                 }));
             if let Some(m)=model.as_ref(){
+                // Admit actual full-resolution storage, not hypothetical LOD.
+                if !self.make_room(m.len()){
+                    self.deferred.insert(id);
+                    return None;
+                }
                 log::debug!("Perspective external model {id}: {} vertices",m.len());
             }else{log::debug!("No supported perspective model for {id}; using retail art");}
             self.cache.insert(id.clone(),model);
@@ -222,13 +216,14 @@ fn glb(renderer:&RendererState,bytes:&[u8])->Option<Model>{
     if let Some(f)=pbr.get("baseColorFactor").and_then(Value::as_array) {
         if f.len()!=4{return None;}for i in 0..3{tint[i]=f[i].as_f64()?.clamp(0.,1.) as f32;}
     }
-    Some(Model::Glb{mesh,texture,tint})
+    let radius=mesh.iter().map(|v|v.0.iter().map(|x|x*x).sum::<f32>()).fold(0.,f32::max).sqrt();
+    Some(Model::Glb{mesh,texture,tint,radius})
 }
 pub(super) fn append_glb(out:&mut Vec<Vertex>,mesh:&[([f32;3],[f32;2])],tint:[f32;3],center:[f32;3],yaw:f32){
     let (s,c)=yaw.sin_cos();
     out.extend(mesh.iter().map(|&(p,uv)|Vertex{position:[center[0]+p[0]*c-p[1]*s,center[1]+p[0]*s+p[1]*c,center[2]+p[2]],uv,color:tint,mode:3,palette:0}));
 }
-#[cfg(test)]
+#[cfg(all(test, tests_app_presentation_render))]
 mod tests{
     use super::*;
     #[test]fn safe_model_ids(){for id in ["GAWEAP","foo_SNO","AB-2"]{assert!(id_ok(id));}for id in ["","../GAWEAP","C:foo","a/b","a\\b"]{assert!(!id_ok(id));}}

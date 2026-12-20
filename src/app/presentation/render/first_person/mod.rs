@@ -8,6 +8,7 @@ mod buildings;
 mod math;
 mod assets;
 mod voxels;
+mod scenery;
 
 use crate::app::input::state::FirstPersonCamera;
 use crate::app::input::first_person::{AimPick,AimDecision};
@@ -27,8 +28,10 @@ use math::{FAR, LEPTONS, NEAR};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
-const MAX_VERTICES: usize = 600_000;
-const MAX_VOXEL_VERTICES: usize = 480_000;
+// No visual LOD: permit full meshes, bounded by actual device limits and
+// a deliberately generous safety ceiling for malformed/massive scenes.
+const MAX_VERTICES: usize = 6_000_000;
+const MAX_TERRAIN_VERTICES:usize=300_000;
 const MAX_VOXEL_MODELS: usize = 96;
 const EFFECT_RESERVE:usize=6000;
 const HUD_RESERVE:usize=4096;
@@ -70,6 +73,17 @@ impl CameraUniform {
             projection: [scale / aspect.max(0.01), scale, NEAR, FAR],
         }
     }
+    /// Conservative frustum rejection of a full-resolution model sphere.
+    /// Never changes the mesh or rejects geometry that intersects the view.
+    fn sphere_visible(&self,center:[f32;3],radius:f32)->bool{
+        let dot=|axis:[f32;4]|(0..3).map(|i|(center[i]-self.eye[i])*axis[i]).sum::<f32>();
+        let z=dot(self.forward);
+        if z+radius<NEAR||z-radius>FAR{return false;}
+        let plane=|axis:[f32;4],scale:f32|
+            dot(axis).abs()*scale-z<=radius*(1.+scale*scale).sqrt();
+        plane(self.right,self.projection[0])&&plane(self.up,self.projection[1])
+    }
+
 }
 
 /// Two triangles. All quads have the same texture orientation. CullMode=None
@@ -197,7 +211,7 @@ fn terrain_vertices(
         .map(|c| ((i32::from(c.rx), i32::from(c.ry)), c)).collect();
     // Iterate the grid in stable order; the map serves only as a point lookup.
     for cell in terrain.cells.iter().filter(local) {
-        if out.len() + 36 > MAX_VERTICES / 2 { break; }
+        if out.len() + 36 > MAX_TERRAIN_VERTICES { break; }
         let corners = tile_corners(cell, grid);
         if !revealed(cell.rx,cell.ry) {
             quad(out,corners.map(|mut p|{p[2]=0.;p}),[[0.;2];4],[0.;3],0,0);
@@ -325,6 +339,12 @@ impl WorldBounds{
 }
 struct PickRay {eye:[f32;3],dir:[f32;3],depth:f32,pick:Option<AimPick>,bounds:Option<WorldBounds>}
 impl PickRay {
+    fn sphere_intersects(&self,center:[f32;3],radius:f32)->bool{
+        let delta=glam::Vec3::from_array(center)-glam::Vec3::from_array(self.eye);
+        let direction=glam::Vec3::from_array(self.dir);
+        let closest=delta.dot(direction).clamp(0.,self.depth);
+        (delta-direction*closest).length_squared()<=radius*radius
+    }
     fn geometry(&mut self,verts:&[Vertex],target:Option<u64>){
         let mut updated=false;
         for t in verts.chunks_exact(3) {
@@ -398,11 +418,8 @@ fn health_percent(current:i32,strength:i32)->Option<u32>{
     Some(((i64::from(current.max(0))*100+i64::from(strength)/2)/i64::from(strength)).clamp(0,100) as u32)
 }
 
-/// Returns the first available preferred tier, otherwise the cheapest
-/// valid tier that fits. None is budget exhaustion, not an SHP decision.
-fn choose_lod(counts:[Option<usize>;3],preferred:usize,available:usize)->Option<usize>{
-    (0..3).find(|&i|counts[i].is_some_and(|n|n>0&&n<=preferred.min(available)))
-        .or_else(||(0..3).rev().find(|&i|counts[i].is_some_and(|n|n>0&&n<=available)))
+fn full_model_fits(vertices:usize,available:usize)->bool{
+    vertices>0 && vertices<=available
 }
 fn aim_color(decision:AimDecision)->[f32;3]{
     match decision{AimDecision::Attack(_)=>[1.,0.12,0.12],_=>[0.15,1.,0.25]}
@@ -575,9 +592,23 @@ impl FirstPersonRenderer {
         let mut shadows = Vec::new();
         let mut pages: Vec<Vec<Vertex>> = (0..sprites.map_or(0, |a| a.pages().len()))
             .map(|_| Vec::new()).collect();
-        let mut voxel_count = 0usize;
+        let max_vertices=MAX_VERTICES.min(
+            (renderer.gpu.device().limits().max_buffer_size / std::mem::size_of::<Vertex>() as u64) as usize);
+        let geometry_budget=max_vertices.saturating_sub(EFFECT_RESERVE+HUD_RESERVE);
         let mut glb_count = 0usize;
         let mut sprite_count = 0usize;
+        let mut scenery_vertices=Vec::new();
+        if let Some(overlay_atlas)=state.match_presentation.atlases().overlay_atlas(){
+            let scenery_budget=geometry_budget.saturating_sub(vertices.len());
+            scenery::append(&mut scenery_vertices,overlay_atlas,terrain,grid,
+                &mut self.pack,renderer,self.unit_palette.as_ref(),&mut vertices,&mut glb_draws,&mut glb_count,
+                &sim,rules,state.match_presentation.effective_house_color_map(),
+                state.match_presentation.house_color_map(),
+                state.match_presentation.effects().lighting().grid(),viewer,
+                eye,camera.yaw,&camera_uniform,revealed,&mut ray,
+                scenery_budget);
+            sprite_count+=scenery_vertices.len();
+        }
         // Developer A/B: keep corrected terrain while comparing the old
         // flat card against the new grounded building geometry.
         let flat_buildings = std::env::var_os("VERA_FP_FLAT_BUILDINGS")
@@ -599,9 +630,8 @@ impl FirstPersonRenderer {
             (camera.actor!=Some(a.stable_id())).cmp(&(camera.actor!=Some(b.stable_id())))
                 .then_with(||distance(a).total_cmp(&distance(b)))
         });
-        let actor_count=actors.len();
         let lod_debug=std::env::var_os("VERA_FP_LOD_DEBUG").is_some_and(|v|v=="1");
-        for (actor_index,actor) in actors.into_iter().enumerate() {
+        for actor in actors {
             if !actor.is_object_alive() || actor.in_limbo() || actor.inside_transport || actor.in_tube
                 || actor.seen.translucent_fog_concealed || actor.seen.visual_character==5 || actor.seen.disguised_to_observer
                 || !revealed(actor.position.rx(),actor.position.ry())
@@ -620,6 +650,9 @@ impl FirstPersonRenderer {
                 .get(owner).copied().unwrap_or(NO_REMAP);
 
             let structure=actor.category()==EntityCategory::Structure;
+            // Walls are CellClass overlays. Do not give a wall placeholder
+            // a second body or resurrect a removed overlay from an actor.
+            if structure&&kind.is_some_and(|k|k.wall){continue;}
             let mut model_center=center;
             if let Some(k)=kind.filter(|_|structure) {
                 let [w,d,_]=rules.building_dimensions(k);
@@ -629,12 +662,7 @@ impl FirstPersonRenderer {
             }
             let remap=(house!=NO_REMAP).then(||rules.house_color_ramps.ramp(house));
             let yaw=if structure {0.}else{voxels::yaw(actor.pose.body)};
-            let available=(MAX_VOXEL_VERTICES.saturating_sub(voxel_count))
-                .min((MAX_VERTICES-EFFECT_RESERVE-HUD_RESERVE).saturating_sub(vertices.len()+shadows.len()+sprite_count+glb_count));
-            // Keep some geometry for the remaining objects. A valid model
-            // can change its detail tier, never its representation class.
-            let remaining=actor_count.saturating_sub(actor_index+1);
-            let preferred=available.saturating_sub(remaining.saturating_mul(3_000)).max(available/(remaining+1));
+            let available=geometry_budget.saturating_sub(vertices.len()+shadows.len()+sprite_count+glb_count);
             let alias=kind.map(|k|k.image.as_str()).filter(|v|!v.is_empty()&&!v.eq_ignore_ascii_case(type_id));
             let deployed=(actor.category()==EntityCategory::Infantry&&actor.is_fully_deployed())
                 .then(||format!("{type_id}_DEPLOYED"));
@@ -656,28 +684,24 @@ impl FirstPersonRenderer {
             if deferred{report(&mut self.lod_debug,5);continue;}
             if let Some(key)=external{
                 if let Some((_,model))=self.pack.get(renderer,&key){
+                    if !camera_uniform.sphere_visible(model_center,model.radius()){continue;}
                     match model{
-                        assets::Model::Vxl{full,medium,low}=>{
-                            // Highest tier within the fair allocation, then
-                            // a compact closed surface if space still exists.
-                            let tiers=[Some(full),medium.as_ref(),low.as_ref()];
-                            let counts=tiers.map(|m|m.map(|m|m.vertices.len()));
-                            if let Some(tier)=choose_lod(counts,preferred,available)
-                                && let Some(m)=tiers[tier]{
-                                report(&mut self.lod_debug,tier as u8);
-                                let start=vertices.len();
-                                voxels::append_world(&mut vertices,m,model_center,yaw,self.unit_palette.as_ref(),remap);
-                                if camera.actor!=Some(actor.stable_id()){ray.geometry(&vertices[start..],Some(actor.stable_id()));}
-                                voxel_count+=m.vertices.len();
-                            }else{report(&mut self.lod_debug,4);}
+                        assets::Model::Vxl(m) if full_model_fits(m.vertices.len(),available)=>{
+                            report(&mut self.lod_debug,0);
+                            let start=vertices.len();
+                            voxels::append_world(&mut vertices,m,model_center,yaw,self.unit_palette.as_ref(),remap);
+                            if camera.actor!=Some(actor.stable_id())&&ray.sphere_intersects(model_center,m.radius){
+                                ray.geometry(&vertices[start..],Some(actor.stable_id()));
+                            }
                         }
                         assets::Model::Glb{mesh,tint,..} if mesh.len()<=available=>{
                             report(&mut self.lod_debug,3);
                             let mut data=Vec::with_capacity(mesh.len());
                             assets::append_glb(&mut data,mesh,*tint,model_center,yaw);
-                            if camera.actor!=Some(actor.stable_id()){ray.geometry(&data,Some(actor.stable_id()));}
+                            if camera.actor!=Some(actor.stable_id())&&ray.sphere_intersects(model_center,model.radius()){
+                                ray.geometry(&data,Some(actor.stable_id()));
+                            }
                             glb_count+=data.len();
-                            voxel_count+=data.len();
                             glb_draws.push((key,data));
                         }
                         _=>{report(&mut self.lod_debug,4);}
@@ -695,6 +719,7 @@ impl FirstPersonRenderer {
                 let draws_gun=crate::rules::voxel_frame_catalog::object_draws_turret_parts(kind,gun);
                 let catalog=rules.loaded_voxel_model(type_id);
                 let mut rendered_body=false;
+                let mut native_body_available=false;
                 let actor_start=vertices.len();
                 let mut gun_center=model_center;
                 let (sin,cos)=yaw.sin_cos();
@@ -720,25 +745,25 @@ impl FirstPersonRenderer {
                         voxels::surface(source.vxl(),source.hva(),false,ground)
                     });
                     let Some(mesh)=mesh else{continue;};
+                    if ground{native_body_available=true;}
                     let count=mesh.vertices.len();
-                    if voxel_count+count>MAX_VOXEL_VERTICES||vertices.len()+shadows.len()+sprite_count+glb_count+count>MAX_VERTICES-EFFECT_RESERVE-HUD_RESERVE{continue;}
+                    if vertices.len()+shadows.len()+sprite_count+glb_count+count>geometry_budget{continue;}
                     let pos=if ground{model_center}else{gun_center};
                     let pitch=if part==VxlLayer::Barrel{
                         let step=crate::render::vxl_raster::voxel_facing_step_u16(actor.pose.barrel) as i8-8;
                         f32::from(step)*std::f32::consts::PI/16.
                     } else {0.};
                     voxels::append_posed(&mut vertices,mesh,pos,part_yaw,pitch,self.unit_palette.as_ref(),remap);
-                    voxel_count+=count;
                     if ground{rendered_body=true;gun_center[2]+=mesh.ground_shift;}
                 }
                 if rendered_body{
                     if camera.actor!=Some(actor.stable_id()){ray.geometry(&vertices[actor_start..],Some(actor.stable_id()));}
                     continue;
                 }
+                if native_body_available{continue;}
             }
             let Some(sprites) = sprites else { continue; };
             let structure = actor.category() == EntityCategory::Structure;
-            if structure && kind.is_some_and(|k| k.wall) { continue; }
             let frame_index = if structure {
                 actor.structure_art().and_then(|art|
                     u16::try_from(art.gate_open_body_frame.unwrap_or(art.current_body_frame)).ok())
@@ -776,7 +801,7 @@ impl FirstPersonRenderer {
                 center[0] += (foundation[0] - 1.0) * 0.5;
                 center[1] += (foundation[1] - 1.0) * 0.5;
                 if flat_buildings {
-                    if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > MAX_VERTICES-EFFECT_RESERVE-HUD_RESERVE { continue; }
+                    if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > geometry_budget { continue; }
                     let card = math::billboard(center, eye, camera.yaw,
                         math::billboard_size(entry.pixel_size, logical_height.max(0) as f32 / LEPTONS));
                     let [[u0, v0], [u1, v1]] = uv;
@@ -804,7 +829,7 @@ impl FirstPersonRenderer {
                     fallback = buildings::Profile::new(entry.pixel_size, foundation, None);
                     &fallback
                 };
-                if vertices.len() + shadows.len() + sprite_count + glb_count + profile.max_vertices() + 6 > MAX_VERTICES-EFFECT_RESERVE-HUD_RESERVE {
+                if vertices.len() + shadows.len() + sprite_count + glb_count + profile.max_vertices() + 6 > geometry_budget {
                     continue;
                 }
                 let before = page.len();
@@ -815,7 +840,7 @@ impl FirstPersonRenderer {
                 sprite_count += page.len() - before;
                 contact_shadow(&mut shadows, center, foundation, grid);
             } else {
-                if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > MAX_VERTICES-EFFECT_RESERVE-HUD_RESERVE { continue; }
+                if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > geometry_budget { continue; }
                 let card = math::billboard(center, eye, camera.yaw,
                     math::billboard_size(entry.pixel_size, 0.0));
                 let [[u0, v0], [u1, v1]] = uv;
@@ -894,6 +919,9 @@ impl FirstPersonRenderer {
         let voxel_end = vertices.len() as u32;
         vertices.extend(shadows);
         let shadow_end = vertices.len() as u32;
+        let scenery_start=vertices.len() as u32;
+        vertices.extend(scenery_vertices);
+        let scenery_end=vertices.len() as u32;
         let mut draws = Vec::new();
         for (page, data) in pages.into_iter().enumerate() {
             if !data.is_empty() {
@@ -999,6 +1027,11 @@ impl FirstPersonRenderer {
                     pass.draw(range,0..1);
                 }
             }
+            if scenery_end>scenery_start
+                && let Some(overlay)=state.match_presentation.atlases().overlay_atlas(){
+                pass.set_bind_group(1,&overlay.texture.bind_group,&[]);
+                pass.draw(scenery_start..scenery_end,0..1);
+            }
             if let Some(sprites) = sprites {
                 for (page, range) in draws {
                     if let Some(page) = sprites.pages().get(page) {
@@ -1064,15 +1097,23 @@ mod tests {
     use crate::render::tile_atlas::TileUV;
 
     #[test]
-    fn temporary_budget_selects_only_a_voxel_detail_tier(){
-        let sizes=[Some(60_000),Some(8_000),Some(800)];
-        assert_eq!(choose_lod(sizes,70_000,100_000),Some(0));
-        assert_eq!(choose_lod(sizes,12_000,30_000),Some(1));
-        assert_eq!(choose_lod(sizes,1_000,2_000),Some(2));
-        assert_eq!(choose_lod(sizes,0,900),Some(2));
-        assert_eq!(choose_lod(sizes,4_000,600),None);
+    fn budget_never_substitutes_a_coarser_voxel_mesh(){
+        assert!(full_model_fits(60_000,100_000));
+        assert!(!full_model_fits(60_000,30_000));
+        assert!(full_model_fits(60_000,60_000));
+        assert!(!full_model_fits(0,60_000));
     }
 
+    #[test]
+    fn full_model_frustum_culling_keeps_intersecting_geometry(){
+        let mut camera=FirstPersonCamera::default();camera.yaw=0.;
+        let view=CameraUniform::new(camera,[0.;3],1.);
+        assert!(view.sphere_visible([4.,0.,0.],0.5));
+        assert!(!view.sphere_visible([-4.,0.,0.],0.5));
+        assert!(view.sphere_visible([-1.,0.,0.],2.));
+        assert!(!view.sphere_visible([4.,50.,0.],1.));
+        assert!(view.sphere_visible([4.,4.,0.],4.));
+    }
     #[test]
     fn health_percentage_and_projected_target_bracket(){
         assert_eq!(health_percent(73,100),Some(73));

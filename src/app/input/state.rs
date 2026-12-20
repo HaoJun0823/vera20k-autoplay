@@ -180,6 +180,9 @@ pub struct FirstPersonCamera {
     pub third_person: bool,
     pub aim_ndc: [f32;2],
     pub orbit_pointer: Option<(f32,f32)>,
+    // Actual window pixels, independent from the RTS cursor transform.
+    fps_pointer: Option<(f32,f32)>,
+    fps_warp: Option<(f32,f32)>,
     pub tps_distance: f32,
     pub fov_degrees:f32,
     pub last_move_dir: Option<[f32;2]>,
@@ -206,7 +209,7 @@ impl Default for FirstPersonCamera {
             pitch: 0.0,
             eye_height: 0.7,
             actor: None, third_person: false, pick: None, force: false,
-            aim_ndc:[0.;2],orbit_pointer:None,tps_distance:5.2,fov_degrees:65.,last_move_dir:None,
+            aim_ndc:[0.;2],orbit_pointer:None,fps_pointer:None,fps_warp:None,tps_distance:5.2,fov_degrees:65.,last_move_dir:None,
             follow_eye:None,follow_at:None,aim_ready:false,pending_fire:false,
             aim_preview: Default::default(),
             movement: [false;4], last_move: None, last_move_frame: None, attack_target: None, trigger_held: false,
@@ -220,7 +223,7 @@ impl FirstPersonCamera {
         self.pitch=if third_person {-0.22} else {0.};
         self.fov_degrees=if third_person{72.}else{78.};
         self.aim_ndc=[0.;2];self.last_move_dir=None;
-        self.follow_eye=None;self.follow_at=None;self.orbit_pointer=None;
+        self.follow_eye=None;self.follow_at=None;self.orbit_pointer=None;self.reset_fps_pointer();
         self.aim_ready=false;self.pending_fire=false;
         self.pick=None;self.aim_preview=Default::default();self.movement=[false;4];self.last_move=None;self.last_move_frame=None;self.attack_target=None;self.trigger_held=false;
     }
@@ -235,6 +238,39 @@ impl FirstPersonCamera {
     }
 
     pub fn fps_look(&self)->bool{self.actor.is_some()&&!self.third_person}
+    pub fn reset_fps_pointer(&mut self){
+        self.fps_pointer=None;
+        self.fps_warp=None;
+    }
+    pub fn expect_fps_warp(&mut self,point:(f32,f32)){
+        self.fps_warp=Some(point);
+        if self.fps_pointer.is_none(){self.fps_pointer=Some(point);}
+    }
+    pub fn cancel_fps_warp(&mut self){self.fps_warp=None;}
+    /// Absolute window movement is the default input source on desktop.
+    /// Recenter only near an edge, suppressing the synthetic warp event.
+    /// Returns an optional center to request; never changes unit facing.
+    pub fn fps_window_motion(&mut self,point:(f32,f32),size:(u32,u32))->Option<(f32,f32)>{
+        if !self.fps_look()||size.0==0||size.1==0
+            ||!point.0.is_finite()||!point.1.is_finite(){return None;}
+        let center=(size.0 as f32*0.5,size.1 as f32*0.5);
+        if let Some(warp)=self.fps_warp{
+            let near_warp=(point.0-warp.0).abs()<size.0 as f32*0.20
+                &&(point.1-warp.1).abs()<size.1 as f32*0.20;
+            if near_warp {
+                // The event can be coalesced with genuine motion: count
+                // only the movement from the requested center.
+                self.fps_pointer=Some(warp);
+                self.fps_warp=None;
+            }
+        }
+        if let Some(old)=self.fps_pointer.replace(point){
+            self.look(point.0-old.0,point.1-old.1);
+        }
+        let edge=point.0<size.0 as f32*0.20||point.0>size.0 as f32*0.80
+            ||point.1<size.1 as f32*0.20||point.1>size.1 as f32*0.80;
+        (edge&&self.fps_warp.is_none()).then_some(center)
+    }
     pub fn adjust_fov(&mut self,delta:f32){
         if delta.is_finite(){self.fov_degrees=(self.fov_degrees+delta).clamp(55.,90.);self.invalidate_aim();}
     }
@@ -256,7 +292,7 @@ impl FirstPersonCamera {
     }
 
     pub fn look(&mut self,dx:f32,dy:f32){
-        if !dx.is_finite()||!dy.is_finite(){return;}
+        if !dx.is_finite()||!dy.is_finite()||(dx==0.&&dy==0.){return;}
         self.yaw=(self.yaw+dx*0.0028).rem_euclid(std::f32::consts::TAU);
         self.pitch=(self.pitch-dy*0.0028).clamp(-1.35,1.35);
         self.invalidate_aim();
@@ -2242,7 +2278,7 @@ mod pause_resync_tests {
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, tests_app_input_d_z))]
 mod first_person_pointer_tests {
     use super::FirstPersonCamera;
     #[test]
@@ -2271,6 +2307,32 @@ mod first_person_pointer_tests {
         assert_eq!(camera.fov_degrees,78.);
         camera.adjust_fov(100.);
         assert_eq!(camera.fov_degrees,90.);
+    }
+    #[test]
+    fn first_person_window_motion_and_recenter_are_free_look(){
+        let mut camera=FirstPersonCamera::default();
+        camera.attach(1,false);
+        let original=camera.yaw;
+        camera.expect_fps_warp((500.,400.));
+        assert_eq!(camera.fps_window_motion((500.,400.),(1000,800)),None);
+        assert_eq!(camera.yaw,original);
+        assert_eq!(camera.fps_window_motion((600.,350.),(1000,800)),None);
+        assert!((camera.yaw-original-0.28).abs()<1e-5);
+        assert!((camera.pitch-0.14).abs()<1e-5);
+        let center=camera.fps_window_motion((900.,350.),(1000,800)).unwrap();
+        camera.expect_fps_warp(center);
+        let before=camera.yaw;
+        assert_eq!(camera.fps_window_motion(center,(1000,800)),None);
+        assert_eq!(camera.yaw,before);
+        assert_eq!(camera.fps_window_motion((510.,400.),(1000,800)),None);
+        assert!((camera.yaw-before-0.028).abs()<1e-5);
+        assert_eq!(camera.direction(),(0.,0.));
+        assert_eq!(camera.aim_ndc,[0.;2]);
+        assert!(camera.last_move.is_none()&&camera.attack_target.is_none());
+        camera.attach(2,true);
+        let before=camera.yaw;
+        assert_eq!(camera.fps_window_motion((950.,20.),(1000,800)),None);
+        assert_eq!(camera.yaw,before);
     }
     #[test]
     fn first_person_tps_zoom_clamps_and_fps_does_not_zoom() {
