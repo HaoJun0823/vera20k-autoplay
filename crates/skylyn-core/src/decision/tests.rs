@@ -613,3 +613,143 @@ fn regional_observation_reserves_existing_scout_without_buying_one(){
         assert!(!choose(f,&[]).iter().any(|n|n.goal==Goal::SurveyAsset(43)));
     }
 }
+
+fn ap069_supply(demand:DemandRef,n:Need,tick:Tick,usable:u32,pending:u32,external:u32,free:u32)->SupplyReport{
+    SupplyReport{demand,key:n.key,observed_at:tick,
+        progress:crate::demand::Progress{threshold:n.threshold,usable,pending,unallocated:free},external}
+}
+
+#[test]
+fn ap069_selected_first_step_is_exact_and_deferral_does_not_change_duty(){
+    let mut c=Council::new(32);
+    let n=reserve();
+    let p=proposal(n,0,vec![ready(1,100),ready(2,500)]);
+    let mut selected=BTreeMap::new();
+    c.reconcile_portfolio(0,full(),&[p.clone()],5000,&[],&BTreeMap::new(),&selected,&BTreeMap::new());
+    let d=c.demand(0,n.goal).unwrap();
+    let r=c.records().next().unwrap();
+    assert_eq!(r.need,n);assert_eq!(r.candidates.len(),2);
+    assert!(r.allowance.is_none());
+    assert!(!c.allows_product(0,d,1,100));
+    selected.insert(n.goal,2);
+    c.reconcile_portfolio(1,full(),&[p.clone()],5000,&[],&BTreeMap::new(),&selected,&BTreeMap::new());
+    let d=c.demand(1,n.goal).unwrap();
+    assert!(c.allows_product(1,d,2,500));assert!(!c.allows_product(1,d,1,100));
+    assert_eq!(c.records().next().unwrap().allowance.unwrap().quantity,1);
+    selected.clear();
+    assert!(c.reconcile_portfolio(2,full(),&[p],5000,&[],&BTreeMap::new(),&selected,&BTreeMap::new()).is_empty());
+    assert_eq!(c.demand(2,n.goal),Some(d));
+    assert_eq!(c.records().next().unwrap().need,n);
+    assert!(!c.allows_product(2,d,2,500));
+}
+
+#[test]
+fn ap069_hillbtwn_one_of_four_replenishes_only_after_exact_new_gap(){
+    let mut c=Council::new(32);
+    let n=need(Goal::Attack(943),Capability::LineCombat,Area::Target(943),
+        Purpose::ImmediateTask,4,1,90,Some(3762),true);
+    let p=proposal(n,0,vec![ready(134,100)]);
+    let selected=[(n.goal,134)].into_iter().collect();
+    c.reconcile_portfolio(6495,full(),&[p.clone()],5920,&[],&BTreeMap::new(),&selected,&BTreeMap::new());
+    let d=c.demand(6495,n.goal).unwrap();
+    assert_eq!(c.records().next().unwrap().allowance.unwrap().quantity,1);
+    let usage=[(d.decision,(1,100))].into_iter().collect();
+    let p=proposal(n,1,vec![ready(134,100)]);
+    let mut reports=BTreeMap::new();
+    reports.insert(n.goal,ap069_supply(d,n,6551,0,1,0,0));
+    // Native work still in flight: no auto-renew or lease churn.
+    assert!(c.reconcile_portfolio(6555,full(),&[p.clone()],6000,&[],&usage,&BTreeMap::new(),&reports).is_empty());
+    assert_eq!(c.demand(6555,n.goal),Some(d));
+    assert!(c.reconcile_portfolio(6556,full(),&[p.clone()],6000,&[],&usage,&selected,&reports).is_empty());
+    // The actual delivered actor, three still missing and no queued work.
+    reports.insert(n.goal,ap069_supply(d,n,6570,1,0,0,0));
+    let changes=c.reconcile_portfolio(6571,full(),&[p.clone()],6000,&[],&usage,&selected,&reports);
+    assert_eq!(changes.len(),1);
+    let next=c.demand(6571,n.goal).unwrap();
+    assert_ne!(next,d);
+    assert_eq!(c.records().next().unwrap().need.threshold,4);
+    assert_eq!(c.records().next().unwrap().allowance.unwrap().quantity,1);
+    assert!(!c.allows_product(6571,d,134,100));
+    assert!(c.allows_product(6571,next,134,100));
+    // Old report cannot be replayed against new revision.
+    let usage=[(next.decision,(1,100))].into_iter().collect();
+    assert!(c.reconcile_portfolio(6572,full(),&[p],6000,&[],&usage,&selected,&reports).is_empty());
+}
+
+#[test]
+fn ap069_gap_uses_real_stock_and_refuses_stale_or_covered_reports(){
+    let mut c=Council::new(32);
+    let n=reserve();let p=proposal(n,1,vec![ready(1,500)]);
+    let selected=[(n.goal,1)].into_iter().collect();
+    c.reconcile_portfolio(0,full(),&[p.clone()],2000,&[],&BTreeMap::new(),&selected,&BTreeMap::new());
+    let d=c.demand(0,n.goal).unwrap();
+    let usage=[(d.decision,(1,500))].into_iter().collect();
+    for (r,tick) in [
+        (ap069_supply(d,n,1,1,0,0,0),122), // too old
+        (ap069_supply(d,n,122,1,0,0,1),122), // available stock must be allocated
+        (ap069_supply(d,n,122,1,0,3,0),122), // exact held native/recovery coverage
+        (ap069_supply(d,n,122,1,1,0,0),122), // existing paid work
+    ]{
+        let reports=[(n.goal,r)].into_iter().collect();
+        assert!(c.reconcile_portfolio(tick,full(),&[p.clone()],12000,&[],&usage,&selected,&reports).is_empty());
+        assert_eq!(c.demand(tick,n.goal),Some(d));
+    }
+    // Explicit player/host production scope changed: never mint authority.
+    let reports=[(n.goal,ap069_supply(d,n,123,1,0,0,0))].into_iter().collect();
+    c.reconcile_portfolio(123,Scope{production:false,..full()},&[p],12000,&[],&usage,&selected,&reports);
+    let next=c.demand(123,n.goal).unwrap();
+    assert!(!c.allows_product(123,next,1,500));
+}
+
+#[test]
+fn ap069_missing_factory_remains_a_need_while_its_product_is_blocked(){
+    let f=Facts{infantry_factory:false,home_raiders:12,..base()};
+    let goals=choose(f,&[]);
+    let n=*goals.iter().find(|r|r.goal==Goal::Foundation(Capability::InfantryFactory)).unwrap();
+    let mut c=Council::new(32);
+    let blocked=proposal(n,0,vec![Product{readiness:Readiness::Prerequisites,..ready(4,500)}]);
+    c.reconcile_portfolio(17296,full(),&[blocked],24000,&[],&BTreeMap::new(),&BTreeMap::new(),&BTreeMap::new());
+    let d=c.demand(17296,n.goal).unwrap();
+    assert_eq!(c.records().next().unwrap().need.max_new,1);
+    assert!(!c.allows_product(17296,d,4,500));
+    let selected=[(n.goal,4)].into_iter().collect();
+    c.reconcile_portfolio(17400,full(),&[proposal(n,0,vec![ready(4,500)])],24000,&[],&BTreeMap::new(),&selected,&BTreeMap::new());
+    let next=c.demand(17400,n.goal).unwrap();
+    assert!(c.allows_product(17400,next,4,500));
+    assert!(goals.iter().any(|r|r.goal==Goal::Defense&&r.threshold>8));
+}
+
+#[test]
+fn ap069_independent_measured_muster_even_with_stock_front_or_siege(){
+    let f=Facts{offensive_target:Some(943),offensive_size:2,existing_line:2,
+        readiness_size:Some(6),home_raiders:10,..base()};
+    let goals=choose(f,&[]);
+    assert!(goals.iter().any(|r|r.goal==Goal::Attack(943)&&r.max_new==0));
+    assert!(goals.iter().any(|r|r.goal==Goal::Muster&&r.threshold==6&&r.max_new==1));
+    assert!(!choose(Facts{readiness_size:None,..f},&[]).iter().any(|r|r.goal==Goal::Muster&&r.max_new>0));
+    let siege=Facts{offensive_target:None,breach_target:Some(44),..f};
+    assert!(choose(siege,&[]).iter().any(|r|r.goal==Goal::Muster&&r.max_new==1));
+    assert!(!choose(Facts{emergency:true,..f},&[]).iter().any(|r|r.goal==Goal::Muster&&r.max_new>0));
+}
+
+#[test]
+fn ap069_expired_deferred_duty_can_renew_without_spending_authority(){
+    let mut c=Council::new(32);
+    let n=Need{window:Some(200),..reserve()};
+    let p=proposal(n,0,vec![ready(1,500)]);
+    let selected=[(n.goal,1)].into_iter().collect();
+    c.reconcile_portfolio(0,full(),&[p.clone()],5000,&[],&BTreeMap::new(),&selected,&BTreeMap::new());
+    let old=c.demand(0,n.goal).unwrap();
+    c.reconcile_portfolio(200,full(),&[p.clone()],5000,&[],&BTreeMap::new(),&BTreeMap::new(),&BTreeMap::new());
+    assert!(c.demand(200,n.goal).is_none());
+    let request=Review{expected:old.decision,reason:ReviewReason::Deadline,
+        actual_gap:4,pending:0,unallocated:0};
+    c.renew_duty(200,full(),&p,request).unwrap();
+    let current=c.demand(200,n.goal).unwrap();
+    assert_eq!(c.records().next().unwrap().need,n);
+    assert!(!c.allows_product(200,current,1,500));
+    let reports=[(n.goal,ap069_supply(current,n,201,0,0,0,0))].into_iter().collect();
+    c.reconcile_portfolio(201,full(),&[p],5000,&[],&BTreeMap::new(),&selected,&reports);
+    let next=c.demand(201,n.goal).unwrap();
+    assert!(c.allows_product(201,next,1,500));
+}

@@ -192,7 +192,9 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                 bootstrap_trace(obs,p.need,Some(product.key),"Portfolio","ExactTypeUnavailable");continue;
             };
             let line=category_for_object(ty);
-            let blocked=if !super::super::procurement::line_available(&brain.procurement,obs,line){
+            let blocked=if !brain.procurement.retry_allowed(now,p.need.key,product.key){
+                Some("NativeRefusalBackoff")
+            }else if !super::super::procurement::line_available(&brain.procurement,obs,line){
                 Some("LineUnavailable")
             }else if obs.intent_on_cooldown(&crate::sim::control::intent::Intent::QueueProduction{type_id:product.key.type_id}){
                 Some("IntentCooldown")
@@ -334,38 +336,33 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
     brain.director.l1.plans=plans;
     brain.director.l1.tail_hold=result.held;
     brain.director.l1.selected_purchases=chosen.clone();
-    // Keep actual commitments and existing units, not a fresh allowance for
-    // every candidate. The selected key also gates L2 even if an older tranche
-    // remains live. Exact quote restricts substitutes to the selected product.
+    // AP069: a deferred first step is not a different strategic duty.
+    // Preserve the L0 candidate set and the policy's max_new on unselected
+    // rows. The portable council gates *grants* on chosen, and the native
+    // broker additionally gates the exact product. The selection must not
+    // revoke L3 leases every time a production line becomes occupied.
     for p in proposals.iter_mut(){
         let goal=p.need.goal;
         let previous=brain.director.l1.council.records().find(|r|r.need.goal==goal);
         let live=brain.director.l1.council.demand(now,goal).is_some_and(|d|
             brain.procurement.has_commitment(d,p.need.key,obs));
-        let queued=p.products.iter().any(|c|obs.in_production(rules,c.key.type_id))
-            ||previous.is_some_and(|r|r.substitutes.iter().any(|s|obs.in_production(rules,s.product.type_id)));
-        if let Some((g,k))=chosen.iter().copied().find(|(g,_)|*g==goal){
-            debug_assert_eq!(g,goal);
-            p.products.retain(|c|c.key==k);
-            p.need.max_new=p.need.max_new.min(1);
-            // Keep contract priority stable if this precise project already
-            // has an actor or queued product; only its purchasing gate moves.
-            if let Some(r)=previous.filter(|_|live){p.need.priority=r.need.priority;}
-        }else if live&&queued{
-            if let Some(r)=previous{
-                p.need=r.need;
-                p.products.retain(|c|r.substitutes.iter().any(|s|s.product==c.key));
+        if let Some(r)=previous.filter(|_|live){
+            p.need.priority=r.need.priority;
+            // Preserve informational identity for a genuinely held product
+            // whose current quote disappeared (e.g. a long native build).
+            // It is not an additional selectable Ready substitute.
+            for c in &r.candidates{
+                if obs.in_production(rules,c.key.type_id)&&!p.products.iter().any(|v|v.key==c.key){
+                    p.products.push(Product{readiness:Readiness::Unavailable,..*c});
+                }
             }
-            // The committed line is allowed to finish, never issue again.
-        }else{
-            p.need.max_new=0;p.products.clear();
-            if let Some(r)=previous.filter(|_|live){p.need.priority=r.need.priority;}
         }
     }
-    // Keep stock-only goals even if the coarse stock hint is zero: L2 can
-    // prove a recall or qualifying unit that the L1 hint did not count.
+    // Only keep a prerequisite step if selected or physically committed.
+    // The root keeps its own unmet need for the next strategic review.
     proposals.retain(|p|!matches!(p.need.goal,Goal::Infrastructure{..}|Goal::Technology{..})
-        ||p.need.max_new>0||brain.director.l1.council.demand(now,p.need.goal).is_some_and(|d|
+        ||chosen.iter().any(|(goal,_)|*goal==p.need.goal)
+        ||brain.director.l1.council.demand(now,p.need.goal).is_some_and(|d|
             brain.procurement.has_commitment(d,p.need.key,obs)));
     let evidence:Vec<_>=projects.iter().enumerate().map(|(i,c)|{
         let p=&c.project;let e=&result.evaluations[i];

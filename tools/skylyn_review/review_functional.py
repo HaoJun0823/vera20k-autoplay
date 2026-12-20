@@ -13,6 +13,7 @@ from audit_ap065_engagement import analyze as local_engagement
 from audit_ap066_advantage import analyze as economic_advantage
 from audit_ap067_cohorts import analyze as cohort_continuity
 from audit_ap068_integrated import analyze as integrated_observations
+from audit_ap069_liveness import analyze as production_liveness
 
 def ferry_review(events, gains):
     """Separate boarding, delivery and owned income; never infer causation."""
@@ -119,6 +120,7 @@ def review(log, replay, house=0):
         "economic_advantage": economic_advantage(log.splitlines(), house),
         "cohort_continuity": cohort_continuity(log.splitlines(), house),
         "integrated_observations": integrated_observations(log.splitlines(), house),
+        "production_liveness": production_liveness(log.splitlines(), house),
         "functional_review_only": True,
     })
     return base

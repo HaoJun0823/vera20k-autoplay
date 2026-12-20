@@ -45,6 +45,21 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
             "suspended":f.as_ref().is_some_and(|v|v.suspended),"queued":f.as_ref().map(|v|v.queued),
             "assistant_available":super::procurement::line_available(&brain.procurement,obs,line)})
     }).collect();
+    // Presence of a sidebar product is not a factory census. Report the
+    // actual own producer footprint separately; operational eligibility
+    // remains product-specific (see AP069 L1 native quotes).
+    let mut producers:Vec<_>=obs.own_entities().filter_map(|e|{
+        let ty=obs.object_type(rules,e.type_id)?;
+        if e.health<=0||!ty.build_const_eligible()&&ty.factory_type().is_none(){return None;}
+        let cell=obs.observed_object_cell(e.entity_id)?;
+        Some((e.entity_id,serde_json::json!({"actor":e.entity_id,"type":e.type_id.index(),
+            "name":ty.id.as_str(),"cell":cell,"hp":e.health,"factory":ty.factory_type().map(|t|format!("{t:?}")),
+            "yard":ty.build_const_eligible(),"constructing":obs.building_under_construction(e.entity_id),
+            "manual":obs.owned_by_hand(e.entity_id)})))
+    }).collect();
+    producers.sort_by_key(|(actor,_)|*actor);
+    let producer_count=producers.len();producers.truncate(128);
+    let producers:Vec<_>=producers.into_iter().map(|(_,row)|row).collect();
     let ready:Vec<_>=obs.ready_buildings().map(|b|serde_json::json!({
         "line":format!("{:?}",b.category),"type":b.type_id.index(),"entity":b.entity_id,
         "placement_method":super::build::site_phase(brain,b.type_id)})).collect();
@@ -64,8 +79,8 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
     }
     let income_count=income.len();income.truncate(128);
     log::info!("auto play: ap068_snapshot {}",serde_json::json!({
-        "tick":now,"house":obs.house().index(),"version":"AP-068","forces":obs.forces_enabled(),
+        "tick":now,"house":obs.house().index(),"version":"AP-069","forces":obs.forces_enabled(),
         "production":obs.production_enabled(),"credits":obs.credits(),"unit_count":unit_count,
-        "actors":actors,"lines":lines,"ready":ready,"income_count":income_count,"income":income,
+        "actors":actors,"lines":lines,"producer_count":producer_count,"producers":producers,"ready":ready,"income_count":income_count,"income":income,
         "final_intent_count":out.intents.len(),"final_order_count":out.orders.len()}));
 }

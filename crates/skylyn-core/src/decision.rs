@@ -201,7 +201,7 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
         let area=if f.scope.forces{Area::Home}else{Area::Delivery};
         let ground=f.home_raiders.saturating_sub(f.air_threats);
         if ground>0||f.air_threats==0 {
-            let n=if ground<=2{4}else if ground<=5{6}else{8};
+            let n=if ground<=2{4}else if ground<=5{6}else{(ground.saturating_add(3)/2*2).clamp(8,16)};
             goals.push(need(Goal::Defense,C::Screen,area,Purpose::Defense,n,n.min(3),119,None,f.scope.forces));
         }
         if f.air_threats>0 {
@@ -371,6 +371,16 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
                         87,None,true));
                 }
             }
+            // A stock-only offensive or siege does not by itself meet the
+            // separately measured field-readiness requirement. L1 may
+            // authorize one incremental acquisition from uncommitted stock;
+            // the native portfolio still compares it against defense,
+            // income recovery and exact siege investment.
+            if (stock_front.is_some()||f.breach_target.is_some())
+                &&let Some(n)=f.readiness_size.filter(|&n|n>f.existing_line){
+                goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
+                    Purpose::ImmediateTask,n.clamp(1,16),u32::from(f.scope.production),87,None,true));
+            }
             // A second base is a competing project, not an obligation once
             // a viable stock opportunity is observed. The portfolio still
             // judges optional expansion when no immediate front is ready.
@@ -493,6 +503,32 @@ pub struct Review {
     pub actual_gap:u32,pub pending:u32,pub unallocated:u32,
 }
 
+/// Complete, post-allocation L2 evidence, never purchase authority. The
+/// reference and need key are part of the observation: an old actor count
+/// must not be replayed against a changed target or threshold.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct SupplyReport {
+    pub demand:DemandRef,pub key:NeedKey,pub observed_at:Tick,
+    pub progress:crate::demand::Progress,pub external:u32,
+}
+impl SupplyReport {
+    pub fn current(self,now:Tick,demand:DemandRef,need:Need)->bool {
+        self.demand==demand&&self.key==need.key&&self.progress.threshold==need.threshold
+            &&now>=self.observed_at&&now-self.observed_at<=120
+    }
+    pub fn covered(self)->u32 {
+        self.progress.usable.saturating_add(self.progress.pending)
+            .saturating_add(self.external).saturating_add(self.progress.unallocated)
+            .min(self.progress.threshold)
+    }
+    pub fn uncovered(self)->u32 {self.progress.threshold.saturating_sub(self.covered())}
+    // Wait for actual native output/recall before replenishing an exhausted
+    // tranche. A paid unit is not an excuse to restart another authorization.
+    pub fn can_replenish(self)->bool {
+        self.uncovered()>0&&self.progress.pending==0&&self.progress.unallocated==0
+    }
+}
+
 /// The L1 owner only. Runtime has one of these per strategy/director epoch.
 /// L2 receives &Mandates plus exact product permission; it cannot revise.
 #[derive(Debug)]
@@ -501,12 +537,15 @@ pub struct Council<K> {
     // Expired logical goals remain blocked until changed evidence or the
     // explicit review path. Store their last revision for review binding.
     expired:BTreeMap<Goal,DecisionRef>,
+    // None is the legacy non-portfolio API. Some is a current explicit
+    // L1 first-step choice, separate from persistent policy/stock duties.
+    portfolio:Option<BTreeMap<Goal,K>>,
 }
 impl<K:Copy+Ord> Default for Council<K> {fn default()->Self{Self::new(1024)}}
 impl<K:Copy+Ord> Council<K> {
     pub fn new(history_capacity:usize)->Self {
         Self{scope:Scope::default(),mandates:Mandates::new(history_capacity),
-            records:BTreeMap::new(),expired:BTreeMap::new()}
+            records:BTreeMap::new(),expired:BTreeMap::new(),portfolio:None}
     }
     pub fn mandates(&self)->&Mandates<NeedKey>{&self.mandates}
     pub fn records(&self)->impl Iterator<Item=&Record<K>>+'_ {self.records.values()}
@@ -531,6 +570,7 @@ impl<K:Copy+Ord> Council<K> {
         if !self.scope.production||d.slot!=0||self.mandates.requirement(now,d)
             .is_none_or(|r|r.production.is_none()){return false;}
         self.records.values().any(|r|r.decision==Some(d.decision)
+            &&self.portfolio.as_ref().is_none_or(|selected|selected.get(&r.need.goal)==Some(&product))
             && r.substitutes.iter().any(|s|s.product==product&&price<=s.max_price))
     }
     fn grant(p:&Proposal<K>,scope:Scope,funds:u64)->(Option<PurchaseAllowance>,Vec<Substitute<K>>) {
@@ -594,8 +634,25 @@ impl<K:Copy+Ord> Council<K> {
     }
     /// Explicit first-step authorizations across independent native lines.
     pub fn reconcile_batch(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
-        mut funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>,
+        funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>,
         purchases:&BTreeSet<Goal>)->Vec<Change>{
+        self.reconcile_inner(now,scope,proposals,funds,completed,usage,purchases,None)
+    }
+    /// AP069: an explicit portfolio selection authorizes one *current*
+    /// first step; deferral must not erase the policy need or churn its lease.
+    /// A spent tranche may be renewed only by a fresh same-demand L2 gap,
+    /// current L1 product selection, and the shared authorization envelope.
+    pub fn reconcile_portfolio(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
+        funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>,
+        purchases:&BTreeMap<Goal,K>,reports:&BTreeMap<Goal,SupplyReport>)->Vec<Change>{
+        let goals=purchases.keys().copied().collect();
+        self.reconcile_inner(now,scope,proposals,funds,completed,usage,&goals,Some((reports,purchases)))
+    }
+    fn reconcile_inner(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
+        mut funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>,
+        purchases:&BTreeSet<Goal>,portfolio:Option<(&BTreeMap<Goal,SupplyReport>,&BTreeMap<Goal,K>)>)->Vec<Change>{
+        self.portfolio=portfolio.map(|(_,selected)|(*selected).clone());
+        let reports=portfolio.map(|(reports,_)|reports);
         let previous_scope=self.scope;self.scope=scope;
         let scope_changed=previous_scope!=scope;
         let mut changes=Vec::new();
@@ -619,8 +676,23 @@ impl<K:Copy+Ord> Council<K> {
         }
         for p in rows {
             let g=p.need.goal;
-            let (allowance,subs)=Self::grant(p,scope,funds);
             let existing=self.records.get(&g);
+            let mut tranche=(*p).clone();
+            let selected=purchases.contains(&g);
+            let strict=reports.is_some();
+            let report=existing.and_then(|r|r.decision).and_then(|decision|
+                reports.and_then(|rows|rows.get(&g)).copied()
+                    .filter(|r|r.current(now,DemandRef{decision,slot:0},p.need)));
+            if strict {
+                tranche.need.max_new=if selected{tranche.need.max_new.min(1)}else{0};
+                tranche.products.retain(|c|self.portfolio.as_ref().and_then(|p|p.get(&g))==Some(&c.key));
+                // A current L2 allocation may cover more than the L1 quote,
+                // including actual in-flight supply. Never grant against it.
+                if let Some(r)=report {
+                    tranche.stock_hint=tranche.stock_hint.max(r.covered());
+                }
+            }
+            let (allowance,subs)=Self::grant(&tranche,scope,funds);
             let same=existing.is_some_and(|r|r.need==p.need);
             let authority_changed=previous_scope.production!=scope.production;
             let expired=existing.is_some_and(|r|r.deadline.is_some_and(|d|now>=d));
@@ -643,7 +715,14 @@ impl<K:Copy+Ord> Council<K> {
             // choice, not an L2 retry or a silent edit of an old allowance.
             let substitute_changed=purchases.contains(&g)&&existing.is_some_and(|r|r.granted&&allowance.is_some()
                 &&!subs.is_empty()&&!subs.iter().any(|s|r.substitutes.iter().any(|old|old.product==s.product)));
-            if !same||authority_changed||first_grant||substitute_changed {
+            let replenishment=strict&&selected&&allowance.is_some()
+                &&report.is_some_and(SupplyReport::can_replenish)
+                &&existing.is_some_and(|r|r.decision.is_some()&&r.granted
+                    &&(r.allowance.is_none()||r.allowance.is_some_and(|a|{
+                        let (n,c)=r.decision.and_then(|d|usage.get(&d).copied()).unwrap_or_default();
+                        n>=a.quantity||c.saturating_add(subs.first().map_or(0,|s|s.max_price))>a.total_cost
+                    })));
+            if !same||authority_changed||first_grant||substitute_changed||replenishment {
                 let old=existing.and_then(|r|r.decision);
                 let cause=if scope_changed {DecisionCause::AuthorizationChanged}
                     else if existing.is_none(){DecisionCause::StrategicChoice}else{DecisionCause::ChangedEvidence};
@@ -652,7 +731,7 @@ impl<K:Copy+Ord> Council<K> {
             // Do not confuse an unused authorization with actual cash debt.
             // Only count still-needed live ceilings against this epoch's
             // proposal envelope; AP032 reconciles real liabilities separately.
-            if p.stock_hint<p.need.threshold {
+            if p.stock_hint<p.need.threshold&&(!strict||selected) {
                 if let Some(r)=self.records.get(&g){
                     funds=funds.saturating_sub(remaining_ceiling(r,usage));
                 }
@@ -674,7 +753,8 @@ impl<K:Copy+Ord> Council<K> {
             return Err(Error::InvalidRequirement);
         }
         if old.deadline.is_none_or(|d|now<d)
-            ||(request.unallocated==0&&request.pending==0&&p.need.max_new!=0){
+            ||(request.unallocated==0&&request.pending==0&&p.need.max_new!=0
+                &&self.portfolio.as_ref().is_none_or(|selected|selected.contains_key(&p.need.goal))){
             return Err(Error::Unauthorized);
         }
         let active=old.decision;
@@ -691,7 +771,8 @@ impl<K:Copy+Ord> Council<K> {
     pub fn authorize_review(&mut self,now:Tick,scope:Scope,p:&Proposal<K>,request:Review,
         funds:u64)->Result<Change,Error>{
         if scope!=self.scope||!p.need.permitted(scope)||!scope.production
-            ||request.actual_gap<=request.pending||request.unallocated!=0 {
+            ||request.actual_gap<=request.pending||request.unallocated!=0
+            ||self.portfolio.as_ref().is_some_and(|selected|!selected.contains_key(&p.need.goal)) {
             return Err(Error::Unauthorized);
         }
         let old=self.records.get(&p.need.goal).ok_or(Error::StaleDecision)?;
@@ -709,6 +790,10 @@ impl<K:Copy+Ord> Council<K> {
         // Clamp the explicit review to the uncovered, unallocated gap.
         let uncovered=(request.actual_gap-request.pending).min(proposal.need.threshold);
         proposal.need.max_new=proposal.need.max_new.min(uncovered);
+        if let Some(selected)=&self.portfolio{
+            proposal.need.max_new=proposal.need.max_new.min(1);
+            proposal.products.retain(|c|selected.get(&p.need.goal)==Some(&c.key));
+        }
         proposal.stock_hint=proposal.need.threshold.saturating_sub(uncovered);
         let (allowance,subs)=Self::grant(&proposal,scope,funds);
         if allowance.is_none(){return Err(Error::NoFunds);}

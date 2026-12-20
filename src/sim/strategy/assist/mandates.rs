@@ -201,6 +201,7 @@ impl State {
         if !self.council.review_identity(goal,request.expected)
             ||(!self.reviews.contains_key(&goal)&&self.reviews.len()>=16){return false;}
         self.reviews.insert(goal,request);
+        self.task_review_dirty=true;
         true
     }
 }
@@ -277,7 +278,8 @@ fn stock_hint(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,need:Need,v
     // Coarse hint for authorizing a tranche only. L2 must qualify reachability,
     // task reservations, delivery and current human scope independently.
     count(brain.census.units.iter().filter(|u|{
-        if !obs.owns_object(u.entity_id)||obs.observed_object_cell(u.entity_id).is_none(){return false;}
+        if !obs.owns_object(u.entity_id)||obs.health(u.entity_id).is_none()
+            ||obs.observed_object_cell(u.entity_id).is_none(){return false;}
         let live=brain.tasking.goal(u.entity_id).and_then(|g|brain.director.l1.council().demand(obs.tick(),g));
         if brain.director.l1.actor_paused(obs.tick(),need.goal,u.entity_id)
             ||brain.tasking.review_holds_stock(u.entity_id,live)||brain.tasking.rotating(u.entity_id){return false;}
@@ -310,11 +312,14 @@ fn catalog<'r>(rules:&'r RuleSet,obs:&Observation<'_>)->Vec<Catalog<'r>>{
     // entire vehicle/infantry sample. No persisted rules pointers.
     let mut rows=Vec::new();
     for category in [ObjectCategory::Building,ObjectCategory::Infantry,ObjectCategory::Vehicle,ObjectCategory::Aircraft]{
-        for (ty,id) in build::all_class_types(rules,obs,category).take(192){
-            if !build::house_owns(rules,obs,ty)||ty.tech_level<0{continue;}
+        let mut admitted=0;
+        for (ty,id) in build::all_class_types(rules,obs,category).take(512){
+            if ty.tech_level<0||!build::house_owns(rules,obs,ty)
+                &&(obs.can_build(rules,ty,true)!=CanBuild::Yes||obs.current_producer(rules,ty).is_none()){continue;}
             let Ok(price)=u64::try_from(obs.cost_of(rules,ty))else{continue;};
             rows.push(Catalog{ty,key:Provider{category,type_id:id},traits:Traits::of(rules,ty),
                 price,reach:super::siege_counter::ground_reach(rules,ty)});
+            admitted+=1;if admitted>=192{break;}
         }
     }
     rows
@@ -338,7 +343,7 @@ fn read_product(key:Provider,score:u64,q:&PrerequisiteQuote)->Product<Provider>{
 /// is L0 evidence only; L1 still chooses, and L2 repeats admission/site checks.
 fn native_ready(rules:&RuleSet,obs:&Observation<'_>,key:Provider,score:u64)->Option<Product<Provider>>{
     let ty=super::supply::exact_type(rules,obs,key)?;
-    if !build::house_owns(rules,obs,ty)||obs.can_build(rules,ty,true)!=CanBuild::Yes{return None;}
+    if obs.can_build(rules,ty,true)!=CanBuild::Yes{return None;}
     let producer=obs.current_producer(rules,ty)?;
     if !obs.owns_object(producer)||obs.owned_by_hand(producer)
         ||obs.observed_object_cell(producer).is_none(){return None;}
@@ -347,7 +352,15 @@ fn native_ready(rules:&RuleSet,obs:&Observation<'_>,key:Provider,score:u64)->Opt
     Some(Product{key,price,base_ticks:Some(time),suitability:score,readiness:Readiness::Ready})
 }
 fn bootstrap_trace(obs:&Observation<'_>,need:Need,key:Option<Provider>,stage:&str,reason:&str){
-    if !matches!(need.goal,Goal::Foundation(_)|Goal::Infrastructure{..}){return;}
+    if !matches!(need.goal,Goal::Foundation(_)|Goal::Infrastructure{..}){
+        if obs.tick()%600<REVIEW_TICKS {
+            log::info!("auto play: ap069_offer_blocked {}",serde_json::json!({
+                "tick":obs.tick(),"house":obs.house().index(),"goal":format!("{:?}",need.goal),
+                "product":key.map(|k|k.type_id.index()),"stage":stage,"reason":reason
+            }));
+        }
+        return;
+    }
     log::info!("auto play: ap051_bootstrap_quote {}",serde_json::json!({
         "tick":obs.tick(),"house":obs.house().index(),"goal":format!("{:?}",need.goal),
         "product":key.map(|k|k.type_id.index()),"stage":stage,"reason":reason
@@ -716,6 +729,17 @@ fn support(rules:&RuleSet,obs:&Observation<'_>,p:&Proposal<Provider>,funds:u64)-
             bootstrap_trace(obs,p.need,Some(root.key),"Chain","UnresolvedOrNegativePrerequisite");continue;
         }
         let alternatives=report.ordinary.witnessed_missing_branches();
+        if foundation&&obs.tick()%600<REVIEW_TICKS{
+            log::info!("auto play: ap069_foundation_route {}",serde_json::json!({
+                "tick":obs.tick(),"house":obs.house().index(),"goal":format!("{:?}",p.need.goal),
+                "root":root.key.type_id.index(),"branches":alternatives.iter().map(|b|b.iter().map(|c|c.iter().map(|k|{
+                    let ty=super::supply::exact_type(rules,obs,*k);
+                    serde_json::json!({"type":k.type_id.index(),"name":ty.map(|t|t.id.as_str()),
+                        "native":ty.map(|t|format!("{:?}",obs.can_build(rules,t,true))),
+                        "producer":ty.and_then(|t|obs.current_producer(rules,t))})
+                }).collect::<Vec<_>>()).collect::<Vec<_>>()).collect::<Vec<_>>()
+            }));
+        }
         if alternatives.is_empty(){
             bootstrap_trace(obs,p.need,Some(root.key),"Chain","NoWitnessedMissingBranch");continue;
         }
@@ -745,11 +769,11 @@ fn support(rules:&RuleSet,obs:&Observation<'_>,p:&Proposal<Provider>,funds:u64)-
                 // Foreign or overridden alternatives can be unknown in the
                 // current tech state. They do not invalidate another path.
                 let ty=super::supply::exact_type(rules,obs,key)?;
-                if !build::house_owns(rules,obs,ty){return None;}
                 if let Some(product)=native_ready(rules,obs,key,1){
                     return Some(Acquisition::Modeled(Recipe{alternatives:vec![vec![]],
                         price:product.price,serial_ticks:product.base_ticks?}));
                 }
+                if !build::house_owns(rules,obs,ty){return None;}
                 let candidate=q.prerequisites_for(key).value?;
                 if candidate.negatives.iter().any(|c|c.observed!=Condition::Missing)
                     ||!foundation&&!candidate.ordinary.providers_complete(){return None;}
@@ -958,7 +982,10 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             .is_some_and(|d|brain.procurement.has_commitment(d,r.need.key,obs)));
     let stock_allowed=scope.forces&&!emergency
         &&(signals.field_without_builder||objective!=Objective::RecoverYard&&!brain.director.rebuilding_force());
-    let purchase_allowed=stock_allowed&&harmful==0&&scope.production&&economy_stable&&!recovery&&!signals.field_without_builder
+    // Nearby pressure may change portfolio priority, not prohibit every
+    // safe reinforcement for the rest of a match. Actual core emergency,
+    // recovery, current qualified route and the common wallet still govern.
+    let purchase_allowed=stock_allowed&&scope.production&&economy_stable&&!recovery&&!signals.field_without_builder
         &&!breach_commitment;
     let income_guards=if scope.forces&&!emergency{
         super::economic_control::protection_joint(brain,rules,obs,visible,|goal|
@@ -973,7 +1000,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let blocked_now=|goal|brain.director.l1.goal_paused(now,goal);
     let mut pressure_options=Vec::new();
     if scope.forces&&!emergency{
-        let paid_raid=purchase_allowed&&initiative_adapter::witnessed_income(brain,rules,obs,signals);
+        let paid_raid=purchase_allowed&&harmful==0&&initiative_adapter::witnessed_income(brain,rules,obs,signals);
         pressure_options.extend(super::economic_control::pressure_options(brain,rules,obs,visible,free,
             false,true,&protected,blocked_now).into_iter().map(|p|(Lane::Intercept,p)));
         pressure_options.extend(super::economic_control::pressure_options(brain,rules,obs,visible,free,
@@ -981,6 +1008,14 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }
     let mut front=initiative_adapter::review(brain,rules,obs,signals,visible,&catalog,&region_field,
         free,stock_allowed,purchase_allowed);
+    let abandoned=brain.director.l1.front.as_ref().filter(|old|old.preparing()
+        &&old.unquoted_since.is_some_and(|t|now.saturating_sub(t)>=360)
+        &&front.as_ref().is_none_or(|p|p.target!=old.target)).map(|old|old.target);
+    if let Some(target)=abandoned{
+        brain.director.l1.exhausted_front=Some((target,now.saturating_add(360)));
+        log::info!("auto play: ap069_assembly_replan {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"target":target,"reason":"NoFreshCompositionQuote"}));
+    }
     let front_key=pressure_options.len();
     let mut offers:Vec<_>=pressure_options.iter().enumerate().map(|(key,(lane,p))|Offer{
         key,lane:*lane,target:p.target,actors:p.actor.into_iter().collect(),
@@ -1050,9 +1085,9 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         brain.director.l1.support_purchase_window=None;
     }
     let power_plants=count(brain.census.units.iter().filter(|u|u.slot==Slot::Building&&obs.owns_object(u.entity_id)
-        &&obs.observed_object_cell(u.entity_id).is_some()&&obs.object_type(rules,u.type_id).is_some_and(|t|t.power>0)).count());
+        &&obs.health(u.entity_id).is_some()&&obs.observed_object_cell(u.entity_id).is_some()&&obs.object_type(rules,u.type_id).is_some_and(|t|t.power>0)).count());
     let factory=|kind|brain.census.units.iter().any(|u|u.slot==Slot::Building&&obs.owns_object(u.entity_id)
-        &&obs.observed_object_cell(u.entity_id).is_some()&&obs.object_type(rules,u.type_id).is_some_and(|t|t.factory_type()==Some(kind)&&!t.naval));
+        &&obs.health(u.entity_id).is_some()&&obs.observed_object_cell(u.entity_id).is_some()&&obs.object_type(rules,u.type_id).is_some_and(|t|t.factory_type()==Some(kind)&&!t.naval));
     let protect_income=brain.director.l1.income_guards.iter().next()
         .map(|(&site,stock)|(site,count(stock.len())));
     let raid_target=raid.map(|r|r.target);
@@ -1095,21 +1130,23 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 .max_by_key(|&(score,id)|(score,Reverse(id))).map(|(_,id)|id))
             .filter(|&id|!blocked(Goal::BridgeRepair(id)))
     }else{None};
-    let line_stock=|u:&&super::census::Unit|u.controllable()
+    let line_stock=|u:&&super::census::Unit|super::regional_advantage::usable(brain,obs,u)
         &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat));
     let existing_total=count(brain.census.units.iter().filter(line_stock).count());
     let reserved_line=count(brain.census.units.iter().filter(line_stock).filter(|u|
-        brain.director.l1.income_reserved(u.entity_id)||brain.director.l1.pressure_reserved(u.entity_id)).count());
+        brain.director.l1.income_reserved(u.entity_id)||brain.director.l1.pressure_reserved(u.entity_id)
+        ||brain.director.l1.front.as_ref().is_some_and(|p|p.stock.contains(&u.entity_id))
+        ||brain.tasking.goal(u.entity_id).is_some_and(|g|matches!(g,Goal::Defense|Goal::AirDefense|Goal::ProtectIncome(_)|Goal::SupportFront(_)|Goal::Breach(_)|Goal::Attack(_)))).count());
     let existing_line=existing_total.saturating_sub(reserved_line);
     let existing_support=count(brain.census.units.iter().filter(|u|u.controllable()
         &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::CombatSupport)
             ||super::advantage::parasite_stock(rules,ty,u.traits))).count());
-    let reserve_allowed=scope.production&&economy_stable&&!recovery&&!emergency&&harmful==0
+    let reserve_allowed=scope.production&&economy_stable&&!recovery&&!emergency
         &&!brain.director.rebuilding_force()&&!signals.field_without_builder;
-    let readiness_size=if reserve_allowed&&offensive.is_none()&&breach.is_none()
+    let readiness_size=if reserve_allowed
+        &&brain.director.l1.front.as_ref().is_none_or(|p|!p.preparing())
         &&raid.is_none_or(|p|p.product.is_none()){
-        initiative_adapter::readiness(brain,rules,obs,signals,visible,&catalog,free,existing_total)
-            .map(|n|n.saturating_sub(reserved_line)).filter(|&n|n>existing_line)
+        initiative_adapter::readiness(brain,rules,obs,signals,visible,&catalog,free,existing_line)
     }else{None};
     let garrison=if scope.forces&&!emergency&&!recovery{
         super::field_service::opportunity(brain,rules,obs,visible).filter(|(id,_)|!blocked(Goal::Garrison(*id)))
@@ -1132,7 +1169,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         expand:objective==Objective::ExpandOre,rebuild_force:brain.director.rebuilding_force(),
         offensive_target:offensive.filter(|&id|!blocked(Goal::Attack(id))),
         offensive_size:brain.director.l1.front.as_ref().map_or_else(||count(brain.campaign.wanted()),|p|p.required),
-        offensive_preparation:brain.director.l1.front.as_ref().is_some_and(|p|p.buy()),
+        offensive_preparation:brain.director.l1.front.as_ref().is_some_and(|p|p.preparing()),
         offensive_window:brain.director.l1.front.as_ref().map(|p|p.window.until.saturating_sub(p.window.started).max(1)),
         readiness_size,
         existing_engineers,existing_scouts,mobile_control:0,bridge_target,existing_line,existing_support,garrison,preferred_asset,
@@ -1345,7 +1382,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let mut support_steps=Vec::new();
     let funds=u64::try_from(free.max(0)).unwrap_or(0);
     for need in goals{
-        let p=if let Goal::Attack(id)=need.goal{
+        let mut p=if let Goal::Attack(id)=need.goal{
             let plan=brain.director.l1.front.as_ref().filter(|p|p.target==id);
             Proposal{need,stock_hint:plan.map_or(0,|p|count(p.stock.len())),
                 products:if need.max_new>0{plan.and_then(|p|p.product).into_iter().collect()}else{Vec::new()}}
@@ -1380,6 +1417,13 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 products(rules,obs,need,facts.opening,&catalog,primary.map(|t|t.1),air.map(|t|t.1))}
                 else{Vec::new()}}
         };
+        if matches!(p.need.goal,Goal::Defense|Goal::AirDefense|Goal::Muster|Goal::Rebuild|Goal::Reserve){
+            if let Some(report)=brain.director.l1.council.demand(now,p.need.goal)
+                .and_then(|d|brain.procurement.supply_report(p.need.goal)
+                    .filter(|r|r.current(now,d,p.need))){
+                p.stock_hint=report.covered();
+            }
+        }
         if scope.production {
             if p.need.max_new>0&&p.products.is_empty(){
                 bootstrap_trace(obs,p.need,None,"Catalog","NoProductQuote");
@@ -1451,21 +1495,50 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     proposals.retain(|p|p.need.threshold>0&&!brain.director.l1.goal_paused(now,p.need.goal));
     brain.director.l1.support.retain(|_,p|p.required>0);
     let usage=brain.procurement.authorization_usage();
-    let chosen_goals=brain.director.l1.selected_purchases.iter().map(|&(goal,_)|goal).collect();
-    let mut changes=brain.director.l1.council.reconcile_batch(now,scope,&proposals,funds,&complete,&usage,&chosen_goals);
+    let chosen_products:BTreeMap<Goal,Provider>=brain.director.l1.selected_purchases.iter().copied().collect();
+    let chosen_goals:BTreeSet<Goal>=chosen_products.keys().copied().collect();
+    if now%600<REVIEW_TICKS||!brain.director.l1.reviews.is_empty(){
+        for p in &proposals{
+            if p.need.max_new==0||p.stock_hint>=p.need.threshold{continue;}
+            log::info!("auto play: ap069_l1_need {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"goal":format!("{:?}",p.need.goal),
+                "threshold":p.need.threshold,"stock_hint":p.stock_hint,"policy_max_new":p.need.max_new,
+                "selected":chosen_goals.contains(&p.need.goal),"candidates":p.products.iter().map(|c|
+                    serde_json::json!({"type":c.key.type_id.index(),"readiness":format!("{:?}",c.readiness),
+                        "cost":c.price,"producer":producer_rows.get(&(p.need.goal,c.key))})).collect::<Vec<_>>()
+            }));
+        }
+    }
+    let reports=brain.procurement.supply_reports();
+    let mut changes=brain.director.l1.council.reconcile_portfolio(now,scope,&proposals,funds,&complete,&usage,&chosen_products,reports);
     let mut requests=std::mem::take(&mut brain.director.l1.reviews);
     let mut priorities:Vec<_>=proposals.iter().collect();
     priorities.sort_by_key(|p|(Reverse(p.need.priority),p.need.goal));
     for p in priorities{
         let Some(request)=requests.remove(&p.need.goal)else{continue;};
-        // Authorize only from this review's still-valid L1 proposal. Keep
-        // other currently needed tranches within the authorization envelope;
-        // actual cash/debt remains owned by native L2 and its shared Budget.
+        // Revisions are never silently rebased. A changed mandate is
+        // immediately observed by L2; the new post-allocation report can
+        // reopen a still-live acquisition on its own exact authority.
+        if !brain.director.l1.council.review_identity(p.need.goal,request.expected){
+            log::info!("auto play: ap069_review {}",
+                serde_json::json!({"tick":now,"house":obs.house().index(),"goal":format!("{:?}",p.need.goal),
+                    "reason":format!("{:?}",request.reason),"outcome":"ReobserveCurrent",
+                    "expected":[request.expected.id.0,request.expected.revision]}));
+            continue;
+        }
+        // Ordinary exhaustion/blocked requests already woke the fresh L1
+        // portfolio and supplied current L2 coverage. Never mint a second
+        // allowance by replaying the same escalation after reconciliation.
+        if request.reason!=decision::ReviewReason::Deadline{
+            log::info!("auto play: ap069_review {}",serde_json::json!({"tick":now,"house":obs.house().index(),
+                "goal":format!("{:?}",p.need.goal),"reason":format!("{:?}",request.reason),
+                "outcome":if chosen_goals.contains(&p.need.goal){"ReconsideredSelected"}else{"ReconsideredDeferred"}}));
+            continue;
+        }
         let other=brain.director.l1.council.records().filter(|r|r.need.goal!=p.need.goal
-            &&r.stock_hint<r.need.threshold)
+            &&chosen_goals.contains(&r.need.goal)&&r.stock_hint<r.need.threshold)
             .fold(0u64,|sum,r|sum.saturating_add(decision::remaining_ceiling(r,&usage)));
-        let renewed=if request.reason==decision::ReviewReason::Deadline
-            &&(request.unallocated>0||request.pending>0||p.need.max_new==0){
+        let renewed=if request.unallocated>0||request.pending>0||p.need.max_new==0||!chosen_goals.contains(&p.need.goal){
             brain.director.l1.council.renew_duty(now,scope,p,request)
         }else{
             brain.director.l1.council.authorize_review(now,scope,p,request,funds.saturating_sub(other))
@@ -1512,7 +1585,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let record=brain.director.l1.council.records().find(|r|r.need.goal==change.goal&&r.decision==change.current);
         let detail=record.map(|r|serde_json::json!({
             "need":format!("{:?}",r.need.key),"threshold":r.need.threshold,"purpose":format!("{:?}",r.need.purpose),
-            "priority":r.need.priority,"deadline":r.deadline,"stock_hint":r.stock_hint,
+            "priority":r.need.priority,"deadline":r.deadline,"stock_hint":r.stock_hint,"max_new":r.need.max_new,
             "allowance":r.allowance.map(|a|serde_json::json!({"quantity":a.quantity,"total_cost":a.total_cost})),
             "substitutes":r.substitutes.iter().map(|s|serde_json::json!({
                 "type_id":s.product.type_id.index(),"category":format!("{:?}",s.product.category),

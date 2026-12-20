@@ -8,7 +8,7 @@ use crate::sim::{command::Command,command_feedback::{Admission,Execution,Executi
         observation::{EnemyEntity,Observation}},intern::InternedId,
     production::{CanBuild,ProductionCategory,category_for_object}};
 use vera20k_skylyn_core::{budget::Budget,contracts::{DecisionRef,DemandRef,PurchaseId},
-    decision::{self,Goal,NeedKey,Record,Readiness,Review,ReviewReason},
+    decision::{self,Goal,NeedKey,Record,Readiness,Review,ReviewReason,SupplyReport},
     demand::{self,Attempt,StockRelease},procurement::{Broker,Delivery,Effect,Quote}};
 use super::{AssistBrain,build,mandates::MaintenanceGrant,supply};
 
@@ -36,6 +36,9 @@ pub(super) struct State{
     decisions:Vec<DemandRef>,
     dirty:bool,
     review_after:BTreeMap<Goal,(DecisionRef,u64)>,
+    reports:BTreeMap<Goal,SupplyReport>,
+    outcomes:BTreeMap<Goal,(DecisionRef,&'static str,u64)>,
+    refused_until:BTreeMap<(NeedKey,Provider),u64>,
     primary_pending:BTreeMap<ProductionCategory,Switch>,
     primary_next:BTreeMap<ProductionCategory,u64>,
     arrivals:BTreeMap<u64,Arrival>,
@@ -48,6 +51,16 @@ pub(super) struct State{
 }
 
 impl State{
+    pub(super) fn retry_allowed(&self,now:u64,key:NeedKey,product:Provider)->bool{
+        self.refused_until.get(&(key,product)).is_none_or(|&until|now>=until)
+    }
+    fn refused(&mut self,now:u64,id:PurchaseId){
+        if let (Some(p),Some(t))=(self.ledger.book().purchase(id),self.ledger.ticket(id)){
+            self.refused_until.insert((p.key,t.quote.product),now.saturating_add(REVIEW_DELAY));
+        }
+    }
+    pub(super) fn supply_reports(&self)->&BTreeMap<Goal,SupplyReport>{&self.reports}
+    pub(super) fn supply_report(&self,goal:Goal)->Option<SupplyReport>{self.reports.get(&goal).copied()}
     pub(super) fn authorization_usage(&self)->BTreeMap<DecisionRef,(u32,u64)>{
         self.decisions.iter().map(|d|(d.decision,self.ledger.book().approved_usage(*d))).collect()
     }
@@ -59,7 +72,8 @@ impl State{
     /// An actual reserved actor or admitted/executing exact purchase is
     /// continuity evidence; a bare authorization is not.
     pub(super) fn has_commitment(&self,demand:DemandRef,key:NeedKey,obs:&Observation<'_>)->bool{
-        self.stock_leases().any(|l|l.demand==demand)
+        self.stock_leases().any(|l|l.demand==demand&&obs.owns_object(l.actor)
+            &&obs.health(l.actor).is_some()&&!obs.owned_by_hand(l.actor))
             ||self.ledger.tickets().any(|t|t.attempt.is_some()
                 &&self.ledger.book().purchase(t.id).is_some_and(|p|p.beneficiary==demand))
             ||self.arrivals.iter().any(|(&actor,a)|a.key==key&&obs.owns_object(actor)
@@ -107,7 +121,8 @@ impl State{
     pub(super) fn scope_changed(&mut self,now:u64){
         let leases:Vec<_>=self.ledger.book().stock_leases().collect();
         for lease in leases{self.ledger.release_stock(now,lease,StockRelease::ScopeReleased);}
-        self.primary_pending.clear();self.primary_next.clear();self.recent_delivery.clear();self.dirty=true;
+        self.primary_pending.clear();self.primary_next.clear();self.recent_delivery.clear();
+        self.reports.clear();self.outcomes.clear();self.refused_until.clear();self.dirty=true;
         // Keep a submitted maintenance token for exact late feedback.
         // Accepted native production is not a cancellable L2 reservation.
     }
@@ -121,6 +136,7 @@ impl State{
         let Intent::QueueProduction{type_id}=r.intent else{return;};
         if r.status!=AdmissionStatus::Queued{
             if let Some(id)=self.proposal_for(r.tick,type_id){
+                self.refused(r.tick,id);
                 let _=self.ledger.refuse_proposal(r.tick,id);
                 self.dirty=true;
                 log::info!("auto play: ap032_queue_refused tick={} purchase={} status={:?}",r.tick,id.0,r.status);
@@ -159,7 +175,8 @@ impl State{
         let Command::QueueProduction{type_id}=r.command else{return None;};
         let id=self.ledger.attempt_ticket(a)?;
         if !self.ledger.ticket(id).is_some_and(|t|t.quote.product.type_id==type_id){return None;}
-        let effect=if r.status==ExecutionStatus::Applied{Effect::Applied(r.product)}else{Effect::Refused};
+        let effect=if r.status==ExecutionStatus::Applied{Effect::Applied(r.product)}else{
+            self.refused(r.tick,id);Effect::Refused};
         match self.ledger.execute(r.tick,a,effect){
             Ok(_)=>log::info!("auto play: ap032_purchase_execution tick={} purchase={} attempt={} effect={effect:?}",r.tick,id.0,a.id),
             Err(err)=>log::warn!("auto play: ap032_execution_mismatch tick={} purchase={} error={err:?}",r.tick,id.0),
@@ -174,6 +191,7 @@ impl State{
             *self=Self::default();
         }
         self.owner=Some(obs.house());
+        self.refused_until.retain(|_,until|now<*until);
         self.arrivals.retain(|actor,a|obs.owns_object(*actor)&&!obs.owned_by_hand(*actor)
             &&obs.observed_object_cell(*actor).is_some()
             &&(now.saturating_sub(a.at)<(if a.key.capability==decision::Capability::CombatSupport{360}else{EXIT_GRACE})
@@ -557,6 +575,37 @@ pub(super) fn line_available(state:&State,obs:&Observation<'_>,line:ProductionCa
     supply::idle_line(obs,line)&&!state.ledger.line_pending(line)&&!state.primary_pending.contains_key(&line)
 }
 
+/// Post-allocation coverage belongs to the actual L2 ledger. Publish a
+/// bounded current view even when the portfolio deliberately defers buying.
+fn report_supply(state:&mut State,brain:&AssistBrain,now:u64,rows:&[Row],complete:bool){
+    state.reports.clear();
+    if !complete{return;}
+    for row in rows{
+        let Ok(progress)=state.ledger.book().progress(now,brain.director.l1.council().mandates(),
+            row.demand,&row.usable)else{continue;};
+        state.reports.insert(row.goal(),SupplyReport{demand:row.demand,key:row.key(),
+            observed_at:now,progress,external:row.external});
+    }
+    state.outcomes.retain(|goal,_|state.reports.contains_key(goal));
+}
+fn outcome(state:&mut State,obs:&Observation<'_>,row:&Row,status:&'static str,free:i32){
+    let now=obs.tick();let id=row.demand.decision;
+    if state.outcomes.get(&row.goal()).is_some_and(|&(old,reason,at)|
+        old==id&&reason==status&&now.saturating_sub(at)<600){return;}
+    state.outcomes.insert(row.goal(),(id,status,now));
+    let Some(r)=state.reports.get(&row.goal())else{return;};
+    let (used,cost)=state.ledger.book().approved_usage(row.demand);
+    log::info!("auto play: ap069_supply {}",serde_json::json!({
+        "tick":now,"house":obs.house().index(),"goal":format!("{:?}",row.goal()),
+        "decision":[id.id.0,id.revision,u32::from(row.demand.slot)],
+        "threshold":r.progress.threshold,"usable":r.progress.usable,"pending":r.progress.pending,
+        "external":r.external,"unallocated":r.progress.unallocated,"uncovered":r.uncovered(),
+        "policy_max_new":row.record.need.max_new,"free":free,
+        "allowance":row.record.allowance.map(|a|(a.quantity,a.total_cost)),
+        "used":[u64::from(used),cost],"status":status
+    }));
+}
+
 /// L1 decided on this precise alternate producer. Request only the native
 /// selector; buy after observing its actual selection at a later epoch.
 fn switch_primary(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
@@ -584,28 +633,47 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
             let c=brain.director.l1.council();
             let Ok(p)=state.ledger.book().progress(now,c.mandates(),row.demand,&row.usable)else{continue;};p
         };
-        if progress.procurement_gap()<=row.external||progress.unallocated!=0||row.record.need.max_new==0{continue;}
+        if progress.procurement_gap()<=row.external{
+            outcome(state,obs,row,if progress.actual_gap()==0{"Covered"}else{"PendingOrRecovery"},budget.free);continue;
+        }
+        if progress.unallocated!=0{
+            outcome(state,obs,row,"AllocateBeforePurchase",budget.free);continue;
+        }
+        if row.record.need.max_new==0{
+            outcome(state,obs,row,"PolicyStockOnly",budget.free);continue;
+        }
         if brain.director.l1.replacement_paused(now,row.goal()){
             log::info!("auto play: ap064_replacement_hold {}",serde_json::json!({
                 "tick":now,"house":obs.house().index(),"goal":format!("{:?}",row.goal()),
                 "decision":[row.demand.decision.id.0,u64::from(row.demand.decision.revision),u64::from(row.demand.slot)]
             }));
-            continue;
+            outcome(state,obs,row,"ReplacementHold",budget.free);continue;
         }
         if let Goal::SupportFront(front)=row.goal(){
             // run() temporarily owns the broker in state; never read the
             // empty AssistBrain procurement slot as if it were actual stock.
-            let Some(plan)=brain.director.l1.support_plan(front,now)else{continue;};
-            let Some(parent)=brain.director.l1.council().demand(now,plan.parent)else{continue;};
+            let Some(plan)=brain.director.l1.support_plan(front,now)else{
+                outcome(state,obs,row,"SupportPlanUnavailable",budget.free);continue;};
+            let Some(parent)=brain.director.l1.council().demand(now,plan.parent)else{
+                outcome(state,obs,row,"SupportParentUnavailable",budget.free);continue;};
             let ids=state.ledger.book().stock_leases().filter(|l|l.demand==parent&&plan.primary.contains(&l.actor))
                 .map(|l|l.actor).collect();
-            let Some(a)=super::front_support::anchor(brain,rules,obs,&ids,front)else{continue;};
+            let Some(a)=super::front_support::anchor(brain,rules,obs,&ids,front)else{
+                outcome(state,obs,row,"SupportAnchorUnavailable",budget.free);continue;};
             if !super::front_support::opponents(brain,rules,obs,&a,front,visible).iter().any(|e|
                 Some(e.quote.target)==plan.purchase_target&&e.quote.hp.saturating_sub(e.quote.responding90.saturating_mul(2))>=e.quote.hp.div_ceil(3)){
-                continue;
+                outcome(state,obs,row,"SupportThreatChanged",budget.free);continue;
             }
         }
-        if !row.record.candidates.iter().any(|c|brain.director.l1.purchase_selected(row.goal(),c.key)){continue;}
+        if !row.record.candidates.iter().any(|c|brain.director.l1.purchase_selected(row.goal(),c.key)){
+            let status=if row.record.candidates.is_empty(){"NoProductQuote"}
+                else if !row.record.candidates.iter().any(|c|c.readiness==Readiness::Ready){"NoReadyProduct"}
+                else if !row.record.candidates.iter().any(|c|c.readiness==Readiness::Ready
+                    &&state.retry_allowed(now,row.key(),c.key)){"NativeRetryBackoff"}
+                else{"PortfolioDeferred"};
+            outcome(state,obs,row,status,budget.free);
+            request(state,brain,now,row,progress,ReviewReason::Blocked);continue;
+        }
         let settling=matches!(row.goal(),Goal::Capture(_)|Goal::Survey|Goal::SurveyAsset(_))
             .then(||brain.census.units.iter().take(MAX_STOCK_SCAN)
                 .filter(|u|state.ledger.book().stock_lease(u.entity_id).is_none()&&!row.usable.contains(&u.entity_id))
@@ -615,13 +683,16 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
             log::info!("auto play: ap064_handoff_purchase_hold {}",serde_json::json!({
                 "tick":now,"house":obs.house().index(),"actor":actor,"old_task":task.0,
                 "goal":format!("{:?}",row.goal()),"actual_stock":false}));
-            continue;
+            outcome(state,obs,row,"ActorHandoff",budget.free);continue;
         }
         let mut made=false;let mut busy=false;let mut switched=false;let mut route_blocked=false;
         let mut no_cash=false;let mut exhausted=false;let mut wait=false;
+        let mut native_blocked=false;let mut missing_producer=false;let mut deadline=false;
+        let mut placement=false;let mut grant_mismatch=false;let mut backoff=false;
         let (approved_n,approved_cost)=state.ledger.book().approved_usage(row.demand);
         for sub in &row.record.substitutes{
             if !brain.director.l1.purchase_selected(row.goal(),sub.product){continue;}
+            if !state.retry_allowed(now,row.key(),sub.product){backoff=true;continue;}
             let Some(ty)=supply::exact_type(rules,obs,sub.product)else{continue;};
             let line=category_for_object(ty);
             if !line_available(state,obs,line)||super::plan::line_proposed(rules,obs,out,line){
@@ -629,7 +700,7 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
             }
             let price=obs.cost_of(rules,ty);
             let Ok(price_u)=u64::try_from(price)else{continue;};
-            if !brain.director.l1.council().allows_product(now,row.demand,sub.product,price_u){continue;}
+            if !brain.director.l1.council().allows_product(now,row.demand,sub.product,price_u){grant_mismatch=true;continue;}
             if row.record.allowance.is_none_or(|a|approved_n>=a.quantity
                 ||approved_cost.saturating_add(price_u)>a.total_cost){exhausted=true;continue;}
             if price>budget.free{no_cash=true;continue;}
@@ -637,14 +708,18 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
             // prior tick. In particular a captured/removed prerequisite
             // and a producer's loss invalidate the purchase.
             if obs.can_build(rules,ty,true)!=CanBuild::Yes
-                ||!super::composition::air_stock_allows(rules,obs,ty){continue;}
+                ||!super::composition::air_stock_allows(rules,obs,ty){native_blocked=true;continue;}
             if obs.in_production(rules,sub.product.type_id)
                 ||obs.intent_on_cooldown(&Intent::QueueProduction{type_id:sub.product.type_id}){
                 wait=true;continue;
             }
-            if row.record.deadline.is_some_and(|end|
-                now.saturating_add(obs.base_build_ticks(rules,ty).max(0) as u64)>=end){continue;}
-            let Some(producer)=obs.current_producer(rules,ty)else{continue;};
+            let finish=now.saturating_add(obs.base_build_ticks(rules,ty).max(0) as u64);
+            // A renewed tranche never extends the original L1 assault window.
+            let front_expired=if let Goal::Attack(target)=row.goal(){
+                brain.director.l1.front_assembly(target,now).is_none_or(|(end,_)|finish>=end)
+            }else{false};
+            if front_expired||row.record.deadline.is_some_and(|end|finish>=end){deadline=true;continue;}
+            let Some(producer)=obs.current_producer(rules,ty)else{missing_producer=true;continue;};
             if !supply::producer_appropriate(brain,rules,obs,row.record.need,ty,producer,visible){
                 if switch_primary(state,brain,rules,obs,out,row,sub.product,line,producer,visible){
                     switched=true;break;
@@ -652,10 +727,10 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
                 route_blocked=true;continue;
             }
             if ty.category==ObjectCategory::Building{
-                if !build::available_structure(brain,rules,obs,ty,sub.product.type_id){continue;}
+                if !build::available_structure(brain,rules,obs,ty,sub.product.type_id){placement=true;continue;}
                 let mut focus=None;
                 if !build::preflight_site(brain,rules,obs,ty,sub.product.type_id,&mut focus){
-                    route_blocked=true;continue;
+                    placement=true;continue;
                 }
             }
             let quote=Quote{product:sub.product,line,producer,cost:price};
@@ -688,12 +763,20 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
                 Err(_)=>{},
             }
         }
+        let status=if made{"Proposed"}else if switched{"PrimarySwitch"}
+            else if row.record.allowance.is_none()||exhausted{"AllowanceMissingOrExhausted"}
+            else if grant_mismatch{"ProductNotAuthorized"}else if busy{"LineBusy"}
+            else if no_cash{"Funds"}else if backoff{"NativeRetryBackoff"}else if wait{"NativeCooldown"}else if deadline{"Deadline"}
+            else if missing_producer{"NoProducer"}else if placement{"PlacementBlocked"}
+            else if route_blocked{"ProducerRouteBlocked"}else if native_blocked{"NativeNotReady"}
+            else{"NoExecutableSubstitute"};
+        outcome(state,obs,row,status,budget.free);
         if made||switched{continue;}
         if exhausted||row.record.allowance.is_none(){
             request(state,brain,now,row,progress,if exhausted{ReviewReason::AllowanceExhausted}else{ReviewReason::Blocked});
-        }else if route_blocked{
+        }else if route_blocked||placement{
             request(state,brain,now,row,progress,ReviewReason::ResourceConflict);
-        }else if !busy&&!no_cash&&!wait{
+        }else if !busy&&!no_cash&&!wait&&!backoff{
             request(state,brain,now,row,progress,ReviewReason::Blocked);
         }
         // A saving hold derives ONLY from an explicit high-priority L1
@@ -791,6 +874,7 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         state.review_after.retain(|goal,_|brain.director.l1.council().review_reference(*goal).is_some());
         let complete=brain.census.units.len()<=MAX_STOCK_SCAN;
         let rows=allocate(&mut state,brain,rules,obs,visible,complete);
+        report_supply(&mut state,brain,now,&rows,complete);
         if brain.director.l1.maintenance(now).is_some_and(|g|g.urgent){
             maintenance(&mut state,brain,rules,obs,&mut budget,out);
         }
@@ -804,6 +888,13 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         }else if complete&&obs.production_enabled()&&!obs.has_pending_production_commands()
             &&!obs.has_pending_primary_commands(){
             procure(&mut state,brain,rules,obs,visible,&rows,&mut budget,out);
+        }
+        if now%600<PERIOD {
+            log::info!("auto play: ap069_procurement_gate {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"complete":complete,"production":obs.production_enabled(),
+                "per_factory":rules.general.per_factory_queues,"pending_native":obs.has_pending_production_commands(),
+                "pending_primary":obs.has_pending_primary_commands(),"free":budget.free,"rows":rows.len()
+            }));
         }
         if complete&&(obs.production_enabled()||obs.forces_enabled()){
             review_expired(&mut state,brain,rules,obs,visible);
@@ -835,7 +926,9 @@ pub(super) fn filter_output(brain:&mut AssistBrain,obs:&Observation<'_>,out:&mut
                 let Some(t)=state.ledger.ticket(id)else{return false;};
                 let Some(p)=state.ledger.book().purchase(id)else{return false;};
                 p.state==demand::PurchaseState::Proposed&&u64::try_from(t.quote.cost).ok().is_some_and(|cost|
-                    council.allows_product(now,p.origin,t.quote.product,cost))&&accepted.insert(id)
+                    council.allows_product(now,p.origin,t.quote.product,cost))
+                    &&council.records().any(|r|r.decision==Some(p.origin.decision)
+                        &&l1.purchase_selected(r.need.goal,t.quote.product))&&accepted.insert(id)
             });
             if !legal{log::warn!("auto play: ap032_legacy_queue_blocked tick={now} product={type_id}");}
             legal

@@ -25,6 +25,8 @@ pub(super) struct Front{
     pub(super) score:u64,
     pub(super) paid:u32,
     pub(super) last_seen:u64,
+    // A temporary missing route/quote is not a permanent stock-only front.
+    pub(super) unquoted_since:Option<u64>,
 }
 impl Front{
     pub(super) fn qualified(&self,target:u64,actor:u64,product:Provider)->bool{
@@ -141,7 +143,8 @@ fn assembly_quote(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,e:Enemy
             super::super::regional_advantage::POLICY,16).map(|m|(m,at)))
         .min_by_key(|(m,at)|(m.future,m.useful,m.exposed_value,m.distance,*at))?;
     let n=count(plan.physical.len()).saturating_add(plan.future);
-    if old.is_some_and(|p|p.preparing()&&p.target==e.entity_id&&p.provider==Some(row.key)&&n>p.required){return None;}
+    // Re-quote a changed effective composition inside the existing
+    // absolute window. A stronger/repaired target can need more actors.
     let stock=plan.physical;
     let paid=u32::from(old.filter(|p|p.provider==Some(row.key)&&p.target==e.entity_id)
         .and_then(|p|brain.director.l1.council.demand(obs.tick(),Goal::Attack(p.target)).map(|d|(p,d)))
@@ -166,7 +169,7 @@ fn assembly_quote(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,e:Enemy
     let window=same.map_or_else(||Window::new(now,
         quote.time.latest().saturating_add(300).min(PREP_HORIZON)),|p|p.window);
     Some(Front{target:e.entity_id,phase:Phase::Assemble,required:n,stock,provider:Some(row.key),
-        product:Some(catalog_product),quote:Some(quote),window,value:val,score:quote.score,paid,last_seen:now})
+        product:Some(catalog_product),quote:Some(quote),window,value:val,score:quote.score,paid,last_seen:now,unquoted_since:None})
 }
 
 /// Read all opportunity evidence without selecting a second purchase owner.
@@ -262,7 +265,7 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
             }
         }
         let candidate=Front{target:e.entity_id,phase:Phase::Exploit,required:count(eligible.len()),
-            stock:eligible,provider:None,product:None,quote:None,window,value:val,score,paid:0,last_seen:now};
+            stock:eligible,provider:None,product:None,quote:None,window,value:val,score,paid:0,last_seen:now,unquoted_since:None};
         if best.as_ref().is_none_or(|p|(score,Reverse(e.entity_id))>(p.score,Reverse(p.target))){best=Some(candidate);}
     }
     log::info!("auto play: ap043_offensive_review {}",serde_json::json!({
@@ -317,8 +320,15 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
         // temporarily missing. This is stock-only: do not authorize purchase
         // and do not move the absolute window.
         if let Some(old)=held.filter(|p|p.preparing()){
+            let in_flight=old.provider.and_then(|key|
+                brain.director.l1.council.demand(now,Goal::Attack(old.target)).map(|d|
+                    brain.procurement.purchase_progress(d,key,old.window.started,obs).0)).unwrap_or(false);
+            // Quoted assembly becomes a deliberate bounded wait, not a
+            // frozen one-unit "army". A real paid delivery can continue
+            // inside the original window; no speculative extension.
+            let since=model::unquoted_wait(old.window,old.unquoted_since,now,in_flight)?;
             let mut p=old.clone();p.stock=retained_stock(brain,obs,old);
-            p.product=None;p.quote=None;return Some(p);
+            p.product=None;p.quote=None;p.unquoted_since=Some(since);return Some(p);
         }
     }
     best

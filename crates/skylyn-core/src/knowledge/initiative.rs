@@ -117,6 +117,17 @@ impl Window{
     pub fn live(self,now:Tick)->bool{now>=self.started&&now<self.until}
 }
 
+/// A live preparation can wait briefly for a new quote or for an exact paid
+/// product. Repeated absence of a quote is not progress and must free the
+/// strategic slot for other L1 options. The original deadline always wins.
+pub fn unquoted_wait(window:Window,since:Option<Tick>,now:Tick,in_flight:bool)->Option<Tick>{
+    if !window.live(now){return None;}
+    // Real paid work may take longer than the normal quote retry interval.
+    // Start a fresh absence interval once that actual flight ends.
+    let since=if in_flight{now}else{since.filter(|&at|at>=window.started&&at<=now).unwrap_or(now)};
+    (in_flight||now.saturating_sub(since)<360).then_some(since)
+}
+
 /// L3 measures physical assembly, not repeated accepted orders or
 /// hypothetical deliveries. The absolute L1 window cannot be renewed.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -194,6 +205,15 @@ mod tests{
     fn v()->Value{Value{replacement:2000,service:1000,conditional_denial:500}}
     fn p()->Preparation{Preparation{required:4,physical:1,paid:1,unit_cost:700,
         unit_ticks:150,line_wait:150,travel:200,useful:90,horizon:2700}}
+    #[test]fn ap069_unquoted_assembly_releases_without_renewing_original_deadline(){
+        let w=Window::new(6495,3762);
+        assert_eq!(unquoted_wait(w,None,6555,false),Some(6555));
+        assert_eq!(unquoted_wait(w,Some(6555),6914,false),Some(6555));
+        assert_eq!(unquoted_wait(w,Some(6555),6915,false),None);
+        assert_eq!(unquoted_wait(w,Some(6555),7500,true),Some(7500));
+        assert_eq!(unquoted_wait(w,Some(7500),7501,false),Some(7500));
+        assert_eq!(unquoted_wait(w,Some(7500),10257,true),None);
+    }
     #[test]fn stock_is_not_future_purchase_and_lone_remote_actor_is_not_a_cohort(){
         let a=Stock{count:1,in_range:0,travel:100,useful:50,exposure_value:0};
         assert!(stock_score(v(),a).is_none());
