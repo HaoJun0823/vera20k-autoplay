@@ -318,8 +318,8 @@ fn run() -> Result<(), String> {
         let report=prepared.run()?;
         let audit=client.audit()?;
         let mut file=BufWriter::new(std::fs::File::create(output.join("playable-audit.csv")).map_err(|e|e.to_string())?);
-        writeln!(file,"global_committed,actors,native_admitted,native_refused").map_err(|e|e.to_string())?;
-        writeln!(file,"{},{},{},{}",audit.committed,audit.actors,audit.admitted,audit.refused).map_err(|e|e.to_string())?;
+        writeln!(file,"global_committed,actors,native_admitted,native_refused,crossed,travel_rejected").map_err(|e|e.to_string())?;
+        writeln!(file,"{},{},{},{},{},{}",audit.committed,audit.actors,audit.admitted,audit.refused,audit.crossed,audit.travel_rejected).map_err(|e|e.to_string())?;
         file.flush().map_err(|e|e.to_string())?;
         report
     } else { federation::run_with_grid(loads, config, mode, grid)? };

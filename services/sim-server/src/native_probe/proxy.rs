@@ -7,7 +7,7 @@
 use vera20k_core::sim::{house_state::HouseState, intern::InternedId, runtime::SimRuntime};
 
 #[derive(Debug, Clone)]
-pub(super) struct HomeProfile {
+pub(crate) struct HomeProfile {
     pub name: String,
     pub country: String,
     pub side: i32,
@@ -15,7 +15,7 @@ pub(super) struct HomeProfile {
 }
 
 impl HomeProfile {
-    pub(super) fn read(runtime: &SimRuntime) -> Result<Self, String> {
+    pub(crate) fn read(runtime: &SimRuntime) -> Result<Self, String> {
         let sim = &runtime.simulation;
         let owner = sim.session().current_house().ok_or("missing source home")?;
         let house = sim.houses().get(&owner).ok_or("missing source House")?;
@@ -33,7 +33,7 @@ impl HomeProfile {
 }
 
 #[derive(Debug)]
-pub(super) struct NativeProxy {
+pub(crate) struct NativeProxy {
     pub foreign: bool,
     pub id: InternedId,
     pub name: String,
@@ -43,7 +43,7 @@ pub(super) struct NativeProxy {
 }
 
 impl NativeProxy {
-    pub(super) fn provision(runtime: &mut SimRuntime, player: usize, profile: HomeProfile, foreign: bool) -> Result<Self, String> {
+    pub(crate) fn provision(runtime: &mut SimRuntime, player: usize, profile: HomeProfile, foreign: bool) -> Result<Self, String> {
         let name = format!("VERA_FED_PROXY_{player}");
         let sim = &mut runtime.simulation;
         let local = sim.session().current_house().ok_or("missing destination home")?;
@@ -75,7 +75,7 @@ impl NativeProxy {
         Ok(proxy)
     }
 
-    pub(super) fn verify(&self, runtime: &SimRuntime) -> Result<(), String> {
+    pub(crate) fn verify(&self, runtime: &SimRuntime) -> Result<(), String> {
         let sim = &runtime.simulation;
         let local = sim.session().current_house().ok_or("missing destination home")?;
         let house = sim.houses().get(&self.id).ok_or("missing native proxy")?;

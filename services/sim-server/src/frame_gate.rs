@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 struct State {
     committed: u64,
     arrived: u32,
+    phase: u8,
+    phase_arrived: u32,
     failure: Option<String>,
 }
 
@@ -36,13 +38,15 @@ impl Controller {
         let shared = Arc::new(Shared {
             mask: u32::MAX >> (32 - owners),
             limit,
-            state: Mutex::new(State { committed: 0, arrived: 0, failure: None }),
+            state: Mutex::new(State { committed: 0, arrived: 0, phase: 0, phase_arrived: 0, failure: None }),
             changed: Condvar::new(),
         });
         let tickets = (0..owners).map(|region| Owner {
             shared: Arc::clone(&shared),
             region,
             committed: 0,
+            phase: 0,
+            phase_wait: Duration::ZERO,
             finished: false,
         }).collect();
         Ok((Self(shared), tickets))
@@ -81,6 +85,8 @@ pub(crate) struct Owner {
     shared: Arc<Shared>,
     region: usize,
     committed: u64,
+    phase: u8,
+    phase_wait: Duration,
     finished: bool,
 }
 
@@ -100,6 +106,33 @@ impl Owner {
             drop(state);
             return Err(self.fail(format!("invalid frame permit {frame}")));
         }
+        Ok(())
+    }
+
+    /// Conditional pre-step rendezvous. All owners must use the same phase
+    /// plan, fixed at the previous committed frame. No public tick advances.
+    pub(crate) fn phase(&mut self, frame:u64, phase:u8) -> Result<(),String> {
+        let started=Instant::now();
+        let mut state=self.shared.lock();
+        let bit=1u32 << self.region;
+        if let Some(error)=&state.failure {return Err(error.clone());}
+        if self.finished || self.committed!=state.committed
+            || self.committed.checked_add(1)!=Some(frame) || frame>self.shared.limit
+            || self.phase.checked_add(1)!=Some(phase) || state.phase.checked_add(1)!=Some(phase)
+            || state.arrived!=0 || state.phase_arrived & bit!=0 {
+            drop(state);return Err(self.fail("invalid regional pre-step phase"));
+        }
+        state.phase_arrived|=bit;
+        if state.phase_arrived==self.shared.mask{
+            state.phase=phase;state.phase_arrived=0;self.shared.changed.notify_all();
+        }
+        while state.phase<phase {
+            if let Some(error)=&state.failure{return Err(error.clone());}
+            state=self.shared.changed.wait(state).unwrap_or_else(|e|e.into_inner());
+        }
+        if let Some(error)=&state.failure{return Err(error.clone());}
+        self.phase=phase;
+        self.phase_wait+=started.elapsed();
         Ok(())
     }
 
@@ -123,6 +156,7 @@ impl Owner {
         let bit = 1u32 << self.region;
         if self.finished || self.committed != state.committed
             || self.committed.checked_add(1) != Some(frame) || frame > self.shared.limit
+            || self.phase!=state.phase || state.phase_arrived!=0
             || state.arrived & bit != 0
         {
             drop(state);
@@ -136,6 +170,7 @@ impl Owner {
             }
             state.committed = frame;
             state.arrived = 0;
+            state.phase = 0;
             self.shared.changed.notify_all();
         }
         // A subsequent failure cannot invalidate an already committed frame.
@@ -147,7 +182,8 @@ impl Owner {
             state = self.shared.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         self.committed = frame;
-        Ok(started.elapsed())
+        self.phase = 0;
+        Ok(started.elapsed()+std::mem::take(&mut self.phase_wait))
     }
 
     pub(crate) fn finish(&mut self) -> Result<(), String> {
@@ -172,6 +208,23 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
+
+    #[test]
+    fn conditional_pre_step_phases_do_not_publish_ticks() {
+        let(control,owners)=Controller::new(3,2).unwrap();
+        let tasks:Vec<_>=owners.into_iter().map(|mut owner|{
+            let control=control.clone();
+            thread::spawn(move||{
+                owner.check_next(1).unwrap();
+                for phase in 1..=3{owner.phase(1,phase).unwrap();assert_eq!(control.committed(),0);}
+                owner.arrive(1).unwrap();
+                owner.check_next(2).unwrap();
+                owner.arrive(2).unwrap();owner.finish().unwrap();
+            })
+        }).collect();
+        for task in tasks{task.join().unwrap();}
+        assert_eq!(control.committed(),2);
+    }
 
     #[test]
     fn fast_owner_cannot_advance_past_slow_owner() {

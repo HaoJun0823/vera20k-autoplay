@@ -575,6 +575,25 @@ impl Simulation {
     pub fn take_federation_lifecycle(&mut self) -> Option<crate::sim::Touched> {
         self.substrate.entities.take_federation_lifecycle()
     }
+
+    /// Restore transferable fields on a newly constructed, isolated native
+    /// vehicle before Unlimbo. Never modify an active object's damage state.
+    pub fn federation_restore_limbo_vehicle(&mut self,id:u64,health:i32,
+        veterancy:crate::sim::combat::veterancy::Veterancy)->bool {
+        if self.in_logic_vector(id)||self.object_is_pending_delete(id){return false;}
+        let entities=&mut self.substrate.entities;
+        if health<=0 || !entities.in_limbo(id) || entities.is_live_on_map(id)
+            || entities.get(id).is_none_or(|a|a.category()!=crate::map::entities::EntityCategory::Unit) {
+            return false;
+        }
+        let Some(actual)=entities.health_mut(id) else{return false;};
+        actual.set(health);
+        let Some(estimate)=entities.estimated_health_mut(id) else{return false;};
+        estimate.reset(health);
+        let Some(entity)=entities.get_mut(id) else{return false;};
+        entity.veterancy=veterancy;
+        true
+    }
 }
 
 /// The objects that may draw differently since the last take, leaving

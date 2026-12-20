@@ -235,7 +235,7 @@ impl AuthorityHost {
 }
 
 pub(crate) trait CoordinatedHooks<D> {
-    fn begin(&mut self,driver:&mut D,frame:u64)->Result<(),String>;
+    fn begin(&mut self,driver:&mut D,frame:u64,gate:&mut crate::frame_gate::Owner)->Result<(),String>;
     fn stage(&mut self,driver:&mut D,frame:u64)->Result<(),String>;
     fn commit(&mut self,frame:u64)->Result<(),String>;
 }
@@ -408,10 +408,10 @@ impl<D: Driver> Host<D> {
 
             let start = Instant::now();
             let next_frame = self.projection.committed_frames + 1;
-            if let Some(owner) = gate.as_ref() {
+            if let Some(owner) = gate.as_mut() {
                 owner.check_next(next_frame)?;
                 if let Some(hooks)=hooks.as_mut(){
-                    hooks.begin(&mut self.driver,next_frame).map_err(|e|owner.fail(e))?;
+                    hooks.begin(&mut self.driver,next_frame,owner).map_err(|e|owner.fail(e))?;
                 }
             } else {
                 if let Some(pump)=boundary.as_mut() {pump(&mut self.driver,self.projection)?;}

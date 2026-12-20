@@ -19,7 +19,8 @@ use crate::federation::{prepare_with_ready, cancel, finish, validate_grid};
 
 pub mod asynchronous;
 pub mod joint;
-mod proxy;
+pub(crate) mod proxy;
+pub(crate) mod transfer;
 use vera20k_core::sim::intern::InternedId;
 
 pub const DEPTH: u32 = 32;
@@ -90,7 +91,7 @@ pub fn pair(grid:Grid, source:&[Candidate], destination:&[Candidate])->Option<Ga
     best.map(|(_,p)|p)
 }
 
-fn accepts(runtime:&SimRuntime, cell:LocalCell)->bool {
+pub(crate) fn accepts(runtime:&SimRuntime, cell:LocalCell)->bool {
     let sim=&runtime.simulation;
     let (x,y)=(cell.x,cell.y);
     if !sim.playfield_bounds().is_some_and(|b|b.contains_geometry_packed(i32::from(x),i32::from(y))) {
