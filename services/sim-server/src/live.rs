@@ -400,6 +400,12 @@ impl LiveFederation {
         self.view.subscribe(rect)
     }
 
+    /// Bounded native cell-list and AircraftTracker view, not all stored
+    /// entities. A large rectangle must be narrowed or use stored scope.
+    pub fn subscribe_indexed_viewport(&mut self, rect: Viewport) -> Result<battle_view::Query, String> {
+        self.view.subscribe_scope(rect, battle_view::Scope::Indexed)
+    }
+
     pub fn clear_viewport(&mut self) -> Result<(), String> { self.view.clear() }
 
     pub fn operator_view(&mut self) -> Option<battle_view::Snapshot> {

@@ -201,38 +201,81 @@ def collect_economy_smoke(path, n, computers, ticks, reports):
                 regions=timings)
 
 
-def collect_view_smoke(path, grid, computers, ticks, reports):
-    """Check live/final independent observations, including explicit partial coverage."""
+def collect_view_smoke(path, grid, computers, ticks, reports, expected_scope=None):
+    """Check indexed/physical scope, bounded work and independent stamps."""
     cols, rows, size = grid
     n, pitch = cols*rows, 2*size
-    result = {}
+    query, = table(path/"view-query.csv")
+    generation, u0, v0, width, height = (int(query[k]) for k in ("generation","u","v","width","height"))
+    scope = query["scope"]
+    if (generation != 2 or scope not in ("Stored","Indexed")
+            or (expected_scope is not None and scope != expected_scope)
+            or not (0 <= u0 < u0+width <= cols*pitch and 0 <= v0 < v0+height <= rows*pitch)):
+        raise ValueError("invalid viewport query")
+    def clip(r):
+        u,v = r%cols*pitch,r//cols*pitch
+        return (max(u,u0),max(v,v0),min(u+pitch,u0+width),min(v+pitch,v0+height))
+    areas = {r:max(0,x1-x0)*max(0,y1-y0) for r in range(n) for x0,y0,x1,y1 in [clip(r)]}
+    selected = {r for r in areas if areas[r]}
+    def allocated_cells(r):
+        x0,y0,x1,y1 = clip(r)
+        ubase,vbase = r%cols*pitch,r//cols*pitch
+        count = 0
+        for v in range(y0,y1):
+            for u in range(x0,x1):
+                a,b = u-ubase,v-vbase
+                if (a+b)%2 != 1:
+                    continue
+                x,y = (a+b+1)//2,(b-a+2*size+1)//2
+                if 1 <= x < pitch and 1 <= y < pitch and abs(x-y) < size and size < x+y <= 3*size:
+                    count += 1
+        return count
+    if scope == "Indexed" and any(a > 4096 for a in areas.values()):
+        raise ValueError("oversized indexed viewport")
+    native_cells = {r:allocated_cells(r) for r in selected} if scope == "Indexed" else {}
+    result = dict(scope=scope,query=dict(u=u0,v=v0,width=width,height=height),selected_regions=sorted(selected))
     for phase in ("live", "final"):
         summaries = table(path/f"view-{phase}-regions.csv")
         entities = table(path/f"view-{phase}-entities.csv")
         by_region = {}
         for row in summaries:
-            r, generation, frame, tick, total, scanned, matched, count = (
+            r, gen, frame, tick, total, scanned, matched, count = (
                 int(row[k]) for k in ("region","generation","frame","tick","total_slots","scanned","matched","rows"))
-            if (r in by_region or not 0 <= r < n or generation != 2
+            lattice, cells, ground, air = (int(row[k]) for k in
+                ("lattice_positions","cell_queries","cell_members","air_members"))
+            caps = (row["cell_cap"],row["air_cap"])
+            if (r in by_region or r not in selected or gen != generation
                     or not 0 < frame <= ticks or (frame != ticks and frame % 6)
                     or not 0 <= tick <= int(reports[r]["tick"])
-                    or total < 0 or scanned != min(total,16384)
-                    or not 0 <= matched <= scanned or count != min(matched,2048)
-                    or row["partial"] != str(scanned < total or matched > count).lower()):
+                    or total < 0 or not 0 <= matched <= scanned or count != min(matched,2048)
+                    or any(c not in ("true","false") for c in caps)):
+                raise ValueError(f"invalid {phase} viewport sample: {row}")
+            if scope == "Stored":
+                valid = scanned == min(total,16384) and (lattice,cells,ground,air) == (0,0,0,0) and caps == ("false","false")
+                partial = scanned < total or matched > count
+            else:
+                valid = (0 <= cells <= lattice <= areas[r] <= 4096
+                         and 0 <= ground <= 8192 and 0 <= air <= 4096
+                         and scanned == ground+air
+                         and (caps[0] == "true" and ground == 8192 or caps[0] == "false" and lattice == areas[r] and cells == native_cells[r])
+                         and (caps[1] == "false" or air == 4096))
+                partial = "true" in caps or matched > count
+            if not valid or row["partial"] != str(partial).lower():
                 raise ValueError(f"invalid {phase} viewport sample: {row}")
             if phase == "final" and (frame != ticks or tick != int(reports[r]["tick"])):
                 raise ValueError("stale final viewport sample")
-            by_region[r] = (count, frame, row["partial"] == "true")
-        if not by_region or (phase == "final" and set(by_region) != set(range(n))):
+            by_region[r] = (count, frame, partial)
+        if not by_region or (phase == "final" and set(by_region) != selected):
             raise ValueError("missing final viewport region")
         counts, seen = {r:0 for r in by_region}, set()
         for row in entities:
             r, gen, entity, x, y, u, v, type_index = (
                 int(row[k]) for k in ("region","generation","local_id","x","y","u","v","type_index"))
-            if (r not in by_region or gen != 2 or (r,entity) in seen
+            if (r not in by_region or gen != generation or (r,entity) in seen
                     or not 0 <= entity < 2**64 or not 0 <= type_index < 2**32
                     or not (1 <= x < pitch and 1 <= y < pitch and abs(x-y) < size and size < x+y <= 3*size)
                     or (u,v) != (r%cols*pitch+x-y+size, r//cols*pitch+x+y-size-1)
+                    or not (u0 <= u < u0+width and v0 <= v < v0+height)
                     or (row["local_slot"] and not 0 <= int(row["local_slot"]) <= computers)):
                 raise ValueError(f"invalid {phase} viewport entity: {row}")
             seen.add((r,entity))
@@ -250,16 +293,27 @@ def collect_view_smoke(path, grid, computers, ticks, reports):
     for r,row in enumerate(stats_rows):
         captures, missed, skipped, scanned, published = (int(row[k]) for k in
             ("captures","skipped_reads","skipped_publishes","scanned","published_rows"))
+        indexed,lattice,cells,ground,air,partial = (int(row[k]) for k in
+            ("indexed_captures","lattice_positions","cell_queries","cell_members","air_members","partial_captures"))
         total, maximum = float(row["total_capture_ms"]), float(row["max_capture_ms"])
-        if (int(row["region"]) != r or captures != expected_captures or missed != 0
-                or not 0 <= skipped <= captures or not 0 <= scanned <= captures*16384
+        if scope == "Indexed":
+            valid = (indexed == captures and 0 <= cells <= lattice <= captures*areas[r]
+                     and 0 <= ground <= captures*8192 and 0 <= air <= captures*4096 and scanned == ground+air)
+        else:
+            valid = (indexed,lattice,cells,ground,air) == (0,0,0,0,0) and 0 <= scanned <= captures*16384
+        if (int(row["region"]) != r or captures != (expected_captures if r in selected else 0) or missed != 0
+                or not valid or not 0 <= partial <= captures or not 0 <= skipped <= captures
                 or not 0 <= published <= min(scanned,(captures-skipped)*2048)
-                or not (math.isfinite(total) and math.isfinite(maximum) and 0 <= maximum <= total)):
+                or not (math.isfinite(total) and math.isfinite(maximum) and 0 <= maximum <= total)
+                or (captures == 0 and total != 0)):
             raise ValueError("invalid viewport capture statistics")
         timings.append(dict(region=r,captures=captures,skipped_publishes=skipped,
             scanned=scanned,published_rows=published,total_capture_ms=total,max_capture_ms=maximum,
+            indexed_captures=indexed,lattice_positions=lattice,cell_queries=cells,
+            cell_members=ground,air_members=air,partial_captures=partial,
             amortized_capture_ms_per_frame=total/ticks))
     result["timing"] = timings
+    result["nonempty_observation"] = bool(result["live"]["entities"] or result["final"]["entities"])
     return result
 
 
@@ -284,6 +338,8 @@ def main():
     p.add_argument("--viewport", help="U,V,W,H, defaults to whole grid")
     p.add_argument("--control-smoke-only", action="store_true",
                    help="short active local control test, no timing comparison")
+    p.add_argument("--stored-view-smoke", action="store_true",
+                   help="with --control-smoke-only, use old whole-grid physical scan")
     p.add_argument("--parallel-first", action="store_true", help="reverse order for a repeat")
     a = p.parse_args()
     try:
@@ -328,6 +384,8 @@ def main():
                 0, 0, 2*a.tile_size*cols, 2*a.tile_size*rows)
             if len(view) != 4 or not all(0 <= v <= 2**32-1 for v in view) or min(view[2:]) == 0:
                 raise ValueError("invalid viewport")
+        if a.stored_view_smoke and not a.control_smoke_only:
+            raise ValueError("--stored-view-smoke requires --control-smoke-only")
         if a.control_smoke_only and (grid is None or a.instances < 2 or a.source_map or a.viewport):
             raise ValueError("control smoke requires a grid, >=2 regions, no source-map or viewport")
         actual = pin(cpus)
@@ -350,6 +408,8 @@ def main():
                        "--workers", str(a.workers), "--ticks", str(a.ticks),
                        "--seed", str(a.seed), "--difficulty", a.difficulty,
                        "--grid", a.grid, "--tile-size", str(a.tile_size), "--control-smoke"]
+            if a.stored_view_smoke:
+                command.append("--stored-view-smoke")
             for m in maps:
                 command.extend(("--map", str(m)))
             log_path = out/"control.log"
@@ -359,7 +419,8 @@ def main():
                 raise ValueError("missing coordinator control smoke success marker")
             reports = collect_control_smoke(out/"control", a.instances, a.computers, a.ticks)
             economy = collect_economy_smoke(out/"control", a.instances, a.computers, a.ticks, reports)
-            viewport = collect_view_smoke(out/"control", grid, a.computers, a.ticks, reports)
+            viewport = collect_view_smoke(out/"control", grid, a.computers, a.ticks, reports,
+                                          "Stored" if a.stored_view_smoke else "Indexed")
             summary = dict(**metadata, control_smoke_passed=True, economy_projection_passed=True,
                            viewport_projection_passed=True, regions=reports, economy=economy, live_view=viewport)
             (out/"control-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")

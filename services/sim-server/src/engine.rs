@@ -191,21 +191,31 @@ impl Engine {
     ) -> crate::battle_view::Sample {
         use crate::topology::LocalCell;
         let sim = &self.runtime.simulation;
-        // Cap physical slot visits, including holes in a long-running match.
+        use crate::battle_view::{self, Scope};
         let store = sim.entities();
-        let records = (0..store.slot_count()).map(|index| {
-            let slot = store.live_slot(index)?;
-            let actor = slot.entity()?;
-            let local_id = slot.id();
+        let row_for = |local_id, actor: &vera20k_core::sim::game_entity_state::GameEntity| {
             let cell = LocalCell { x: actor.position.rx(), y: actor.position.ry() };
             let world = grid.project(region, cell)?;
             if !query.rect.contains(world) { return None; }
-            Some(crate::battle_view::Row { local_id, cell, world,
+            Some(battle_view::Row { local_id, cell, world,
                 type_index: actor.type_ref().index(),
                 local_slot: house_ids.iter().position(|&id| id == actor.owner()),
             })
+        };
+        if query.scope == Scope::Indexed {
+            let occupancy = sim.occupancy();
+            return battle_view::collect_indexed(grid, region, query, frame, sim.session().tick(), store.slot_count(),
+                move |cell| occupancy.get(cell.x, cell.y).into_iter().flat_map(|occupants| occupants.iter())
+                    .map(|member| member.entity_id),
+                store.airborne_ids(),
+                |id| store.get(id).and_then(|actor| row_for(id, actor)));
+        }
+        // Cap physical slot visits, including holes in a long-running match.
+        let records = (0..store.slot_count()).map(|index| {
+            let slot = store.live_slot(index)?;
+            row_for(slot.id(), slot.entity()?)
         });
-        crate::battle_view::collect(region, query, frame, sim.session().tick(), records)
+        battle_view::collect(region, query, frame, sim.session().tick(), records)
     }
 
     pub(crate) fn entity_cells(&self) -> Vec<crate::topology::EntityCell> {

@@ -33,6 +33,17 @@ pub struct Viewport {
 }
 
 impl Viewport {
+    /// Half-open clipping. Checked endpoints also reject malformed input.
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let u = self.u.max(other.u);
+        let v = self.v.max(other.v);
+        let end_u = self.u.checked_add(self.width)?.min(other.u.checked_add(other.width)?);
+        let end_v = self.v.checked_add(self.height)?.min(other.v.checked_add(other.height)?);
+        if end_u <= u || end_v <= v { return None; }
+        Some(Self { u, v, width: end_u-u, height: end_v-v })
+    }
+
+
     pub fn contains(self, cell: WorldCell) -> bool {
         cell.u.checked_sub(self.u).is_some_and(|d| d < self.width)
             && cell.v.checked_sub(self.v).is_some_and(|d| d < self.height)

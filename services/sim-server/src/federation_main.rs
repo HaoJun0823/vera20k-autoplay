@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use vera20k_authority::federation::{self, Mode};
+use vera20k_authority::battle_view::{self, Scope};
 use vera20k_authority::topology::{Grid, Viewport};
 use vera20k_authority::live::{Intent, LiveFederation, PlayerEconomy, Presence, Refusal};
 use vera20k_authority::federation::SeatKind;
@@ -16,7 +17,7 @@ use vera20k_core::headless_scenario::SIM_TICK_MS;
 const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DIR --out NEW_DIR
     [--instances N] [--computers N] [--workers N] [--ticks N]
     [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
-    [--control-smoke]
+    [--control-smoke] [--stored-view-smoke]
     [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel]
 One map can be replicated into N fully independent skirmishes, or specify N maps.
 All experimental region switches are off; every region has one passive local seat.
@@ -27,6 +28,7 @@ one logical lattice and exports final offline diagnostic entity cells; no
 cross-region gameplay or authenticated view. Viewport defaults to whole grid.
 --control-smoke uses active local seats, verifies trusted in-process routing
 and owner admission, detaches clients, then waits for a bounded paced run.
+Uses a small indexed view by default; --stored-view-smoke selects the old whole-grid view.
 Requires a grid of at least two regions; use --ticks 60 for a short check.";
 
 fn run() -> Result<(), String> {
@@ -41,6 +43,7 @@ fn run() -> Result<(), String> {
     let mut difficulty = Difficulty::Hard;
     let mut mode = Mode::Parallel;
     let mut control_smoke = false;
+    let mut stored_view_smoke = false;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
     let mut viewport: Option<Viewport> = None;
@@ -52,6 +55,10 @@ fn run() -> Result<(), String> {
         }
         if flag == "--control-smoke" {
             control_smoke = true;
+            continue;
+        }
+        if flag == "--stored-view-smoke" {
+            stored_view_smoke = true;
             continue;
         }
         let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
@@ -112,6 +119,7 @@ fn run() -> Result<(), String> {
     {
         return Err("invalid map count, instances, computers, workers, ticks or seed".into());
     }
+    if stored_view_smoke && !control_smoke { return Err("--stored-view-smoke requires --control-smoke".into()); }
     if control_smoke && (grid.is_none() || n < 2 || mode != Mode::Parallel || viewport.is_some()) {
         return Err("--control-smoke requires a grid of >=2 regions, parallel mode and no viewport".into());
     }
@@ -137,7 +145,7 @@ fn run() -> Result<(), String> {
         max_frames: Some(ticks), paced: control_smoke,
     };
     if control_smoke {
-        return run_control_smoke(loads, config, grid.ok_or("grid required")?, &output);
+        return run_control_smoke(loads, config, grid.ok_or("grid required")?, &output, stored_view_smoke);
     }
     println!("federation_start mode={mode:?} instances={n} computers_per_instance={computers} shared_workers={workers} ticks={ticks} seed={seed} difficulty={difficulty:?}");
     let report = federation::run_with_grid(loads, config, mode, grid)?;
@@ -240,11 +248,13 @@ fn write_economy(path: &Path, rows: &[PlayerEconomy]) -> std::io::Result<()> {
 fn write_view(output: &Path, label: &str, view: &vera20k_authority::battle_view::Snapshot) -> std::io::Result<()> {
     let mut regions = BufWriter::new(std::fs::File::create(output.join(format!("view-{label}-regions.csv")))?);
     let mut entities = BufWriter::new(std::fs::File::create(output.join(format!("view-{label}-entities.csv")))?);
-    writeln!(regions, "region,generation,frame,tick,total_slots,scanned,matched,rows,partial")?;
+    writeln!(regions, "region,generation,frame,tick,total_slots,scanned,matched,rows,partial,lattice_positions,cell_queries,cell_members,air_members,cell_cap,air_cap")?;
     writeln!(entities, "region,generation,local_id,x,y,u,v,type_index,local_slot")?;
     for sample in &view.regions {
-        writeln!(regions, "{},{},{},{},{},{},{},{},{}", sample.region, sample.query.generation,
-            sample.frame, sample.tick, sample.total_slots, sample.scanned, sample.matched, sample.rows.len(), sample.partial())?;
+        let index = sample.index.unwrap_or_default();
+        writeln!(regions, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}", sample.region, sample.query.generation,
+            sample.frame, sample.tick, sample.total_slots, sample.scanned, sample.matched, sample.rows.len(), sample.partial(),
+            index.lattice_positions, index.cell_queries, index.cell_members, index.air_members, index.cell_cap, index.air_cap)?;
         for row in &sample.rows {
             writeln!(entities, "{},{},{},{},{},{},{},{},{}", sample.region, sample.query.generation,
                 row.local_id, row.cell.x, row.cell.y, row.world.u, row.world.v, row.type_index,
@@ -257,7 +267,7 @@ fn write_view(output: &Path, label: &str, view: &vera20k_authority::battle_view:
 
 /// One deterministic pre-start ingress check followed by a detached run.
 /// Distinguish coordinator refusal from actual owner admission counters.
-fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, output: &Path) -> Result<(), String> {
+fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, output: &Path, stored_view: bool) -> Result<(), String> {
     let mut live = LiveFederation::prepare(loads, config, grid)?;
     let initial_economy = live.operator_economy()?;
     write_economy(&output.join("economy-start.csv"), &initial_economy).map_err(|e| e.to_string())?;
@@ -291,8 +301,10 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
         return Err("player economy binding mismatch".into());
     }
     let initial = live.initial_entities(&first).map_err(|e| format!("{e:?}"))?;
-    let owned = initial.iter().find(|e| matches!(e.type_name.as_str(), "AMCV" | "SMCV" | "PCV"))
-        .or_else(|| initial.first()).ok_or("no starting local entity")?.key;
+    let starting = initial.iter().find(|e| matches!(e.type_name.as_str(), "AMCV" | "SMCV" | "PCV"))
+        .or_else(|| initial.first()).ok_or("no starting local entity")?;
+    let owned = starting.key;
+    let focus = grid.project(owned.region, starting.cell).ok_or("starting entity is outside native lattice")?;
     let other = live.initial_entities(&second).map_err(|e| format!("{e:?}"))?
         .first().ok_or("no starting entity in region 1")?.key;
     if live.try_submit(&first, Intent::Stop { entity: other }) != Err(Refusal::WrongRegion) {
@@ -322,9 +334,20 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
         }
     }
     let first_view = live.subscribe_viewport(grid.tile(0).ok_or("missing tile")?)?;
-    let query = live.subscribe_viewport(grid.world())?;
+    // Small camera around a real starting unit. Clip to that region so
+    // the other owner threads demonstrably perform zero viewport scans.
+    let tile = grid.tile(owned.region).ok_or("missing starting tile")?;
+    let small = tile.intersection(Viewport { u: focus.u.saturating_sub(24), v: focus.v.saturating_sub(24),
+        width: 49, height: 49 }).ok_or("empty starting camera")?;
+    let query = if stored_view { live.subscribe_viewport(grid.world())? }
+        else { live.subscribe_indexed_viewport(small)? };
+    let expected_regions: Vec<_> = (0..grid.count()).filter(|&r| grid.tile(r)
+        .and_then(|t| t.intersection(query.rect)).is_some()).collect();
+    std::fs::write(output.join("view-query.csv"), format!(
+        "generation,scope,u,v,width,height\n{},{:?},{},{},{},{}\n", query.generation, query.scope,
+        query.rect.u, query.rect.v, query.rect.width, query.rect.height)).map_err(|e| e.to_string())?;
     let pending = live.operator_view().ok_or("missing viewport")?;
-    if query.generation <= first_view.generation || !pending.regions.is_empty() || pending.pending.len() != grid.count() {
+    if query.generation <= first_view.generation || !pending.regions.is_empty() || pending.pending != expected_regions {
         return Err("viewport generation/pending mismatch".into());
     }
     live.start()?;
@@ -343,7 +366,7 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
     write_view(output, "live", &observed).map_err(|e| e.to_string())?;
     write_view(output, "final", &final_view).map_err(|e| e.to_string())?;
     let mut view_stats = BufWriter::new(std::fs::File::create(output.join("view-stats.csv")).map_err(|e| e.to_string())?);
-    writeln!(view_stats, "region,captures,skipped_reads,skipped_publishes,scanned,published_rows,total_capture_ms,max_capture_ms")
+    writeln!(view_stats, "region,captures,skipped_reads,skipped_publishes,scanned,published_rows,total_capture_ms,max_capture_ms,indexed_captures,lattice_positions,cell_queries,cell_members,air_members,partial_captures")
         .map_err(|e| e.to_string())?;
     let final_economy = live.operator_economy()?;
     write_economy(&output.join("economy-final.csv"), &final_economy).map_err(|e| e.to_string())?;
@@ -368,14 +391,21 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
             eco.captures, eco.skipped, eco.total_work.as_secs_f64()*1000.0,
             eco.max_work.as_secs_f64()*1000.0).map_err(|e| e.to_string())?;
         let view = &report.view;
-        let view_pass = view.last.as_ref().is_some_and(|sample| sample.region == region
-            && sample.query == query && sample.frame == expected && sample.tick == p.tick)
-            && view.captures == expected / vera20k_authority::battle_view::INTERVAL
-                + if expected % vera20k_authority::battle_view::INTERVAL != 0 { 1 } else { 0 }
-            && view.skipped_reads == 0;
-        writeln!(view_stats, "{},{},{},{},{},{},{:.6},{:.6}", region, view.captures, view.skipped_reads,
+        let expected_captures = expected / battle_view::INTERVAL
+            + if expected % battle_view::INTERVAL != 0 { 1 } else { 0 };
+        let selected = expected_regions.contains(&region);
+        let view_pass = if selected {
+            view.last.as_ref().is_some_and(|sample| sample.region == region
+                && sample.query == query && sample.frame == expected && sample.tick == p.tick
+                && sample.index.is_some() == (query.scope == Scope::Indexed))
+                && view.captures == expected_captures && view.skipped_reads == 0
+        } else {
+            view.last.is_none() && view.captures == 0 && view.scanned == 0 && view.skipped_reads == 0
+        };
+        writeln!(view_stats, "{},{},{},{},{},{},{:.6},{:.6},{},{},{},{},{},{}", region, view.captures, view.skipped_reads,
             view.skipped_publishes, view.scanned, view.published_rows, view.total_work.as_secs_f64()*1000.0,
-            view.max_work.as_secs_f64()*1000.0).map_err(|e| e.to_string())?;
+            view.max_work.as_secs_f64()*1000.0, view.indexed_captures, view.lattice_positions, view.cell_queries,
+            view.cell_members, view.air_members, view.partial_captures).map_err(|e| e.to_string())?;
         let expected_admitted = if region == 0 { 1 } else { 0 };
         let expected_rejected = if region == 1 { 1 } else { 0 };
         let pass = report.run.reason == StopReason::Limit && p.committed_frames == expected
