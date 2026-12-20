@@ -420,6 +420,44 @@ def collect_migration_smoke(path):
     return dict(scope="mock_only",cases=list(MIGRATION_CASES),fault_schedule_count=64)
 
 
+def collect_native_probe(path, grid):
+    """Validate the disposable lifecycle receipt, not gameplay migration."""
+    cols, rows, size = grid
+    pitch = 2*size
+    peer = 1 if cols > 1 else cols
+    reports = table(path/"native-probe.csv")
+    if len(reports) != 2:
+        raise ValueError("native probe requires exactly two receipts")
+    parsed = []
+    for row, region, other, retired in zip(reports, (0, peer), (peer, 0), (True, False)):
+        if (row["scope"] != "disposable" or int(row["region"]) != region
+                or int(row["peer"]) != other or row["retired"] != str(retired).lower()
+                or row["active_after_frame"] != str(not retired).lower()
+                or not row["native_owner"]):
+            raise ValueError("native probe receipt roles or lifecycle flags")
+        vals = {k:int(row[k]) for k in ("tangent","depth","u","v","x","y","candidates",
+                                         "native_id","tick","initial_health","after_health")}
+        t,d,x,y = (vals[k] for k in ("tangent","depth","x","y"))
+        u,v = x-y+size, x+y-size-1
+        normal = pitch-1-d if retired else d
+        expected = (normal,t) if cols > 1 else (t,normal)
+        if (not (0 <= t < pitch and 0 <= d < min(32,pitch)
+                 and 1 <= x < pitch and 1 <= y < pitch
+                 and abs(x-y) < size and size < x+y <= 3*size)
+                or (u,v) != expected
+                or (vals["u"],vals["v"]) != (region%cols*pitch+u,region//cols*pitch+v)
+                or not 1 <= vals["candidates"] <= pitch):
+            raise ValueError("native probe gate projection invalid")
+        if (vals["native_id"] <= 0 or vals["tick"] <= 0 or vals["initial_health"] <= 0
+                or (vals["after_health"] != 0 if retired else vals["after_health"] <= 0)):
+            raise ValueError("native probe health or tick receipt invalid")
+        parsed.append(dict(row, **vals))
+    if any(parsed[0][k] != parsed[1][k] for k in ("tangent","initial_health")):
+        raise ValueError("native probe paired gate or type health mismatch")
+    return dict(scope="disposable", source_retired=True, destination_active=True,
+                gameplay_transfer=False, performance_comparison=False, regions=parsed)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "ra2-dir", "out"):
@@ -441,13 +479,15 @@ def main():
     p.add_argument("--viewport", help="U,V,W,H, defaults to whole grid")
     p.add_argument("--control-smoke-only", action="store_true",
                    help="short active local control test, no timing comparison")
+    p.add_argument("--native-transfer-probe-only", action="store_true",
+                   help="two disposable native worlds; no timing comparison or live handoff")
     p.add_argument("--stored-view-smoke", action="store_true",
                    help="with --control-smoke-only, use old whole-grid physical scan")
     p.add_argument("--parallel-first", action="store_true", help="reverse order for a repeat")
     a = p.parse_args()
     try:
-        a.ticks = (60 if a.control_smoke_only else 3000) if a.ticks is None else a.ticks
-        a.warmup = (0 if a.control_smoke_only else 300) if a.warmup is None else a.warmup
+        a.ticks = (1 if a.native_transfer_probe_only else 60 if a.control_smoke_only else 3000) if a.ticks is None else a.ticks
+        a.warmup = (0 if a.control_smoke_only or a.native_transfer_probe_only else 300) if a.warmup is None else a.warmup
         layout = None
         if a.layout:
             layout, a.map, starts = compiled_layout(a.layout.resolve())
@@ -491,6 +531,9 @@ def main():
             raise ValueError("--stored-view-smoke requires --control-smoke-only")
         if a.control_smoke_only and (grid is None or a.instances < 2 or a.source_map or a.viewport):
             raise ValueError("control smoke requires a grid, >=2 regions, no source-map or viewport")
+        if a.native_transfer_probe_only and (a.control_smoke_only or grid is None
+                or a.instances < 2 or a.source_map or a.viewport or a.ticks != 1 or a.warmup != 0):
+            raise ValueError("native probe requires grid >=2 regions, one frame, no control smoke/source-map/viewport")
         actual = pin(cpus)
         exe, retail, out = a.exe.resolve(), a.ra2_dir.resolve(), a.out.resolve()
         maps = [m.resolve() for m in a.map]
@@ -505,6 +548,24 @@ def main():
             metadata["source_map"] = dict(path=str(a.source_map.resolve()),sha256=sha256(a.source_map))
         out.mkdir()
         (out / "inputs.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        if a.native_transfer_probe_only:
+            command = [str(exe), "--ra2-dir", str(retail), "--out", str(out/"native"),
+                       "--instances", str(a.instances), "--computers", str(a.computers),
+                       "--workers", str(a.workers), "--ticks", "1", "--seed", str(a.seed),
+                       "--difficulty", a.difficulty, "--grid", a.grid, "--tile-size", str(a.tile_size),
+                       "--native-transfer-probe"]
+            for m in maps:
+                command.extend(("--map", str(m)))
+            log_path = out/"native-probe.log"
+            with log_path.open("w", encoding="utf-8") as log:
+                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+            if "native_probe_finished source_retired=true destination_active=true scope=disposable" not in log_path.read_text(encoding="utf-8"):
+                raise ValueError("missing native probe success marker")
+            report = collect_native_probe(out/"native", grid)
+            summary = dict(**metadata, native_probe=report)
+            (out/"native-probe-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+            print(json.dumps(summary,indent=2))
+            return
         if a.control_smoke_only:
             command = [str(exe), "--ra2-dir", str(retail), "--out", str(out/"control"),
                        "--instances", str(a.instances), "--computers", str(a.computers),

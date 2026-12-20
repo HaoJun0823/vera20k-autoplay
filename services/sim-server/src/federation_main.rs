@@ -17,7 +17,7 @@ use vera20k_core::headless_scenario::SIM_TICK_MS;
 const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DIR --out NEW_DIR
     [--instances N] [--computers N] [--workers N] [--ticks N]
     [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
-    [--control-smoke] [--stored-view-smoke]
+    [--control-smoke] [--stored-view-smoke] [--native-transfer-probe]
     [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel]
 One map can be replicated into N fully independent skirmishes, or specify N maps.
 All experimental region switches are off; every region has one passive local seat.
@@ -30,7 +30,8 @@ cross-region gameplay or authenticated view. Viewport defaults to whole grid.
 and owner admission, detaches clients, then waits for a bounded paced run.
 Uses a small indexed view by default; --stored-view-smoke selects the old whole-grid view.
 Requires a grid of at least two regions; use --ticks 60 for a short check.
---migration-smoke-only runs the mock state machine without retail assets.";
+--migration-smoke-only runs the mock state machine without retail assets.
+--native-transfer-probe loads just two disposable owner worlds (no performance comparison).";
 
 fn run() -> Result<(), String> {
     if std::env::args().skip(1).eq(["--migration-smoke-only".to_string()]) {
@@ -51,6 +52,7 @@ fn run() -> Result<(), String> {
     let mut mode = Mode::Parallel;
     let mut control_smoke = false;
     let mut stored_view_smoke = false;
+    let mut native_probe = false;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
     let mut viewport: Option<Viewport> = None;
@@ -62,6 +64,10 @@ fn run() -> Result<(), String> {
         }
         if flag == "--control-smoke" {
             control_smoke = true;
+            continue;
+        }
+        if flag == "--native-transfer-probe" {
+            native_probe = true;
             continue;
         }
         if flag == "--stored-view-smoke" {
@@ -126,6 +132,9 @@ fn run() -> Result<(), String> {
     {
         return Err("invalid map count, instances, computers, workers, ticks or seed".into());
     }
+    if native_probe && (control_smoke || stored_view_smoke || grid.is_none() || n<2 || mode!=Mode::Parallel || viewport.is_some()) {
+        return Err("--native-transfer-probe needs grid of >=2 regions, no control smoke or viewport, parallel mode".into());
+    }
     if stored_view_smoke && !control_smoke { return Err("--stored-view-smoke requires --control-smoke".into()); }
     if control_smoke && (grid.is_none() || n < 2 || mode != Mode::Parallel || viewport.is_some()) {
         return Err("--control-smoke requires a grid of >=2 regions, parallel mode and no viewport".into());
@@ -151,6 +160,24 @@ fn run() -> Result<(), String> {
         tick_ms: NonZeroU32::new(SIM_TICK_MS).ok_or("invalid native tick")?,
         max_frames: Some(ticks), paced: control_smoke,
     };
+    if native_probe {
+        let report=vera20k_authority::native_probe::run(loads,grid.ok_or("grid required")?)?;
+        let mut file=BufWriter::new(std::fs::File::create(output.join("native-probe.csv")).map_err(|e|e.to_string())?);
+        writeln!(file,"scope,region,peer,tangent,depth,u,v,x,y,candidates,native_owner,native_id,tick,initial_health,after_health,retired,active_after_frame").map_err(|e|e.to_string())?;
+        for (gate,peer,count,owner,id,tick,health_after,retired,active) in [
+            (report.pair.source,report.pair.destination.region,report.source_candidates,&report.source_owner,
+                report.source_id,report.source_tick,0,true,false),
+            (report.pair.destination,report.pair.source.region,report.destination_candidates,&report.destination_owner,
+                report.destination_id,report.destination_tick,report.destination_health_after_frame,false,true)
+        ] {
+            writeln!(file,"disposable,{},{},{},{},{},{},{},{},{},\"{}\",{},{},{},{},{},{}", gate.region,peer,
+                gate.tangent,gate.depth,gate.world.u,gate.world.v,gate.local.x,gate.local.y,count,
+                owner.replace('"', "\"\""),id,tick,report.health,health_after,retired,active).map_err(|e|e.to_string())?;
+        }
+        file.flush().map_err(|e|e.to_string())?;
+        println!("native_probe_finished source_retired=true destination_active=true scope=disposable");
+        return Ok(());
+    }
     if control_smoke {
         return run_control_smoke(loads, config, grid.ok_or("grid required")?, &output, stored_view_smoke);
     }

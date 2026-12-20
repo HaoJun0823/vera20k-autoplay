@@ -20,3 +20,5 @@ pub mod battle_view;
 pub mod border;
 
 pub mod migration;
+
+pub mod native_probe;
