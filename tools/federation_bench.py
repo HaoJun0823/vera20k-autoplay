@@ -501,6 +501,44 @@ def collect_native_staging(path, lifecycle):
     return dict(row, **values)
 
 
+def collect_native_async(path, grid, frame_limit):
+    """Cross-check independently ticking native disposable transfer receipts."""
+    lifecycle = collect_native_probe(path, grid)
+    rows = table(path/"native-async.csv")
+    if len(rows) != 1:
+        raise ValueError("native async requires exactly one receipt")
+    row, = rows
+    if row["scope"] != "disposable" or row["cancelled"] != "true" or row["committed"] != "true":
+        raise ValueError("native async missing terminal results")
+    fields = ("source_id","restored_id","destination_id","discarded_id",
+              "source_frozen_tick","source_restored_tick","source_retired_tick",
+              "destination_staged_tick","destination_active_tick","source_frames",
+              "destination_frames","first_wait_frames","destination_before_poll_frames",
+              "source_full","destination_full","health","facing","rank")
+    v = {k:int(row[k]) for k in fields}
+    a,b = lifecycle["regions"]
+    if (v["source_id"] != a["native_id"] or v["restored_id"] != a["native_id"]
+            or v["destination_id"] != b["native_id"] or v["discarded_id"] <= 0
+            or v["discarded_id"] == v["destination_id"]
+            or v["source_retired_tick"] != a["tick"] or v["destination_active_tick"] != b["tick"]):
+        raise ValueError("native async identity mismatch")
+    if (not 0 <= v["source_frozen_tick"] < v["source_restored_tick"] < v["source_retired_tick"]
+            or not 0 < v["destination_staged_tick"] < v["destination_active_tick"]
+            or not 3 <= v["first_wait_frames"] <= v["source_frames"] <= frame_limit
+            or not 1 <= v["destination_before_poll_frames"] < v["destination_frames"] <= frame_limit
+            or v["source_restored_tick"]-v["source_frozen_tick"] < v["first_wait_frames"]
+            or v["source_retired_tick"]-v["source_frozen_tick"] > v["source_frames"]
+            or v["destination_active_tick"]-v["destination_staged_tick"] > v["destination_frames"]
+            or v["source_full"] < 1 or v["destination_full"] < 0):
+        raise ValueError("native async frame progress or saturation mismatch")
+    if (v["health"] != a["initial_health"] or v["health"] != b["after_health"]
+            or v["facing"] != 64 or v["rank"] != 0):
+        raise ValueError("native async narrow snapshot mismatch")
+    return dict(scope="disposable_native_async", lifecycle=lifecycle,
+                transfer=dict(row, **v), gameplay_transfer=False,
+                performance_comparison=False)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "ra2-dir", "out"):
@@ -524,13 +562,15 @@ def main():
                    help="short active local control test, no timing comparison")
     p.add_argument("--native-transfer-probe-only", action="store_true",
                    help="two disposable native worlds; no timing comparison or live handoff")
+    p.add_argument("--native-async-probe-only", action="store_true",
+                   help="two independently ticking disposable native worlds; cancel and commit")
     p.add_argument("--stored-view-smoke", action="store_true",
                    help="with --control-smoke-only, use old whole-grid physical scan")
     p.add_argument("--parallel-first", action="store_true", help="reverse order for a repeat")
     a = p.parse_args()
     try:
-        a.ticks = (2 if a.native_transfer_probe_only else 60 if a.control_smoke_only else 3000) if a.ticks is None else a.ticks
-        a.warmup = (0 if a.control_smoke_only or a.native_transfer_probe_only else 300) if a.warmup is None else a.warmup
+        a.ticks = (256 if a.native_async_probe_only else 2 if a.native_transfer_probe_only else 60 if a.control_smoke_only else 3000) if a.ticks is None else a.ticks
+        a.warmup = (0 if a.control_smoke_only or a.native_transfer_probe_only or a.native_async_probe_only else 300) if a.warmup is None else a.warmup
         layout = None
         if a.layout:
             layout, a.map, starts = compiled_layout(a.layout.resolve())
@@ -577,6 +617,10 @@ def main():
         if a.native_transfer_probe_only and (a.control_smoke_only or grid is None
                 or a.instances < 2 or a.source_map or a.viewport or a.ticks != 2 or a.warmup != 0):
             raise ValueError("native probe requires grid >=2 regions, two frames, no control smoke/source-map/viewport")
+        if a.native_async_probe_only and (a.control_smoke_only or a.native_transfer_probe_only
+                or grid is None or a.instances < 2 or a.source_map or a.viewport
+                or not 16 <= a.ticks <= 1024 or a.warmup != 0):
+            raise ValueError("native async probe needs exclusive grid mode, frame limit 16..1024, no source-map/viewport")
         actual = pin(cpus)
         exe, retail, out = a.exe.resolve(), a.ra2_dir.resolve(), a.out.resolve()
         maps = [m.resolve() for m in a.map]
@@ -591,6 +635,24 @@ def main():
             metadata["source_map"] = dict(path=str(a.source_map.resolve()),sha256=sha256(a.source_map))
         out.mkdir()
         (out / "inputs.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        if a.native_async_probe_only:
+            command = [str(exe), "--ra2-dir", str(retail), "--out", str(out/"native"),
+                       "--instances", str(a.instances), "--computers", str(a.computers),
+                       "--workers", str(a.workers), "--ticks", str(a.ticks), "--seed", str(a.seed),
+                       "--difficulty", a.difficulty, "--grid", a.grid, "--tile-size", str(a.tile_size),
+                       "--native-async-probe"]
+            for m in maps:
+                command.extend(("--map", str(m)))
+            log_path = out/"native-async.log"
+            with log_path.open("w", encoding="utf-8") as log:
+                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+            if "native_async_finished cancelled=true committed=true source_retired=true destination_active=true scope=disposable" not in log_path.read_text(encoding="utf-8"):
+                raise ValueError("missing native async success marker")
+            report = collect_native_async(out/"native", grid, a.ticks)
+            summary = dict(**metadata, native_async=report)
+            (out/"native-async-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+            print(json.dumps(summary,indent=2))
+            return
         if a.native_transfer_probe_only:
             command = [str(exe), "--ra2-dir", str(retail), "--out", str(out/"native"),
                        "--instances", str(a.instances), "--computers", str(a.computers),

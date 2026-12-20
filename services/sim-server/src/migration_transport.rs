@@ -36,11 +36,14 @@ struct Link {
     counters: Counters,
 }
 
-fn send(tx:&SyncSender<Message>, message:Message, counters:&mut Counters) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SendStatus { Sent, Full, Disconnected }
+
+pub(crate) fn send<T>(tx:&SyncSender<T>, message:T, counters:&mut Counters)->SendStatus {
     match tx.try_send(message) {
-        Ok(()) => inc(&mut counters.sent),
-        Err(TrySendError::Full(_)) => inc(&mut counters.full),
-        Err(TrySendError::Disconnected(_)) => inc(&mut counters.disconnected),
+        Ok(()) => {inc(&mut counters.sent); SendStatus::Sent},
+        Err(TrySendError::Full(_)) => {inc(&mut counters.full); SendStatus::Full},
+        Err(TrySendError::Disconnected(_)) => {inc(&mut counters.disconnected); SendStatus::Disconnected},
     }
 }
 
@@ -97,7 +100,7 @@ impl Owner {
                     Ok(message) => {
                         inc(&mut link.counters.received);
                         match self.node.receive(link.peer,message) {
-                            Ok(Some(reply)) => send(&link.replies_out,reply,&mut link.counters),
+                            Ok(Some(reply)) => {send(&link.replies_out,reply,&mut link.counters);},
                             Ok(None) => {},
                             Err(_) => inc(&mut link.counters.protocol_errors),
                         }

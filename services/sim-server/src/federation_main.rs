@@ -17,7 +17,7 @@ use vera20k_core::headless_scenario::SIM_TICK_MS;
 const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DIR --out NEW_DIR
     [--instances N] [--computers N] [--workers N] [--ticks N]
     [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
-    [--control-smoke] [--stored-view-smoke] [--native-transfer-probe]
+    [--control-smoke] [--stored-view-smoke] [--native-transfer-probe] [--native-async-probe]
     [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel]
 One map can be replicated into N fully independent skirmishes, or specify N maps.
 All experimental region switches are off; every region has one passive local seat.
@@ -31,7 +31,8 @@ and owner admission, detaches clients, then waits for a bounded paced run.
 Uses a small indexed view by default; --stored-view-smoke selects the old whole-grid view.
 Requires a grid of at least two regions; use --ticks 60 for a short check.
 --migration-smoke-only runs the mock state machine and threaded transport smoke without retail assets.
---native-transfer-probe loads two disposable owner worlds; freeze/thaw and staged admission (no performance comparison).";
+--native-transfer-probe loads two disposable owner worlds; freeze/thaw and staged admission (no performance comparison).
+--native-async-probe runs cancel/commit in two independently ticking disposable native owners; --ticks is a 16..1024 per-owner frame limit.";
 
 fn run() -> Result<(), String> {
     if std::env::args().skip(1).eq(["--migration-smoke-only".to_string()]) {
@@ -56,6 +57,7 @@ fn run() -> Result<(), String> {
     let mut control_smoke = false;
     let mut stored_view_smoke = false;
     let mut native_probe = false;
+    let mut native_async = false;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
     let mut viewport: Option<Viewport> = None;
@@ -67,6 +69,10 @@ fn run() -> Result<(), String> {
         }
         if flag == "--control-smoke" {
             control_smoke = true;
+            continue;
+        }
+        if flag == "--native-async-probe" {
+            native_async = true;
             continue;
         }
         if flag == "--native-transfer-probe" {
@@ -135,6 +141,11 @@ fn run() -> Result<(), String> {
     {
         return Err("invalid map count, instances, computers, workers, ticks or seed".into());
     }
+    if native_async && (native_probe || control_smoke || stored_view_smoke || grid.is_none() || n<2
+        || mode!=Mode::Parallel || viewport.is_some()
+        || !(vera20k_authority::native_probe::asynchronous::MIN_FRAMES..=vera20k_authority::native_probe::asynchronous::MAX_FRAMES).contains(&ticks.get())) {
+        return Err("--native-async-probe requires exclusive parallel grid mode, >=2 regions, --ticks 16..1024, no viewport".into());
+    }
     if native_probe && (control_smoke || stored_view_smoke || grid.is_none() || n<2 || mode!=Mode::Parallel || viewport.is_some()) {
         return Err("--native-transfer-probe needs grid of >=2 regions, no control smoke or viewport, parallel mode".into());
     }
@@ -163,6 +174,33 @@ fn run() -> Result<(), String> {
         tick_ms: NonZeroU32::new(SIM_TICK_MS).ok_or("invalid native tick")?,
         max_frames: Some(ticks), paced: control_smoke,
     };
+    if native_async {
+        let report=vera20k_authority::native_probe::asynchronous::run(loads,grid.ok_or("grid required")?,ticks.get())?;
+        let mut file=BufWriter::new(std::fs::File::create(output.join("native-probe.csv")).map_err(|e|e.to_string())?);
+        writeln!(file,"scope,region,peer,tangent,depth,u,v,x,y,candidates,native_owner,native_id,tick,initial_health,after_health,retired,active_after_frame").map_err(|e|e.to_string())?;
+        for (gate,peer,count,owner,id,tick,after,retired,active) in [
+            (report.pair.source,report.pair.destination.region,report.source_candidates,&report.source_owner,
+                report.source_id,report.source_retired_tick,0,true,false),
+            (report.pair.destination,report.pair.source.region,report.destination_candidates,&report.destination_owner,
+                report.destination_id,report.destination_active_tick,report.health,false,true)
+        ] {
+            writeln!(file,"disposable,{},{},{},{},{},{},{},{},{},\"{}\",{},{},{},{},{},{}",gate.region,peer,
+                gate.tangent,gate.depth,gate.world.u,gate.world.v,gate.local.x,gate.local.y,count,
+                owner.replace('"', "\"\""),id,tick,report.health,after,retired,active).map_err(|e|e.to_string())?;
+        }
+        file.flush().map_err(|e|e.to_string())?;
+        let mut receipt=BufWriter::new(std::fs::File::create(output.join("native-async.csv")).map_err(|e|e.to_string())?);
+        writeln!(receipt,"scope,source_id,restored_id,destination_id,discarded_id,source_frozen_tick,source_restored_tick,source_retired_tick,destination_staged_tick,destination_active_tick,source_frames,destination_frames,first_wait_frames,destination_before_poll_frames,source_full,destination_full,health,facing,rank,cancelled,committed").map_err(|e|e.to_string())?;
+        writeln!(receipt,"disposable,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},true,true",
+            report.source_id,report.restored_id,report.destination_id,report.discarded_id,
+            report.source_frozen_tick,report.source_restored_tick,report.source_retired_tick,
+            report.destination_staged_tick,report.destination_active_tick,report.source_frames,report.destination_frames,
+            report.first_wait_frames,report.destination_before_poll_frames,report.source_full,report.destination_full,
+            report.health,report.facing,report.rank).map_err(|e|e.to_string())?;
+        receipt.flush().map_err(|e|e.to_string())?;
+        println!("native_async_finished cancelled=true committed=true source_retired=true destination_active=true scope=disposable");
+        return Ok(());
+    }
     if native_probe {
         let report=vera20k_authority::native_probe::run(loads,grid.ok_or("grid required")?)?;
         let mut file=BufWriter::new(std::fs::File::create(output.join("native-probe.csv")).map_err(|e|e.to_string())?);

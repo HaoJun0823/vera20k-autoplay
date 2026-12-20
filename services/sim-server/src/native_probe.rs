@@ -16,6 +16,8 @@ use crate::{LoadConfig, load_skirmish};
 use crate::topology::{Grid, LocalCell, WorldCell};
 use crate::federation::{prepare_with_ready, cancel, finish, validate_grid};
 
+pub mod asynchronous;
+
 pub const DEPTH: u32 = 32;
 pub const PROBE_TYPE: &str = "MTNK";
 const WAIT: Duration = Duration::from_secs(120);
