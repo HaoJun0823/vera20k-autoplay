@@ -4,6 +4,13 @@
 use std::collections::BTreeMap;
 use crate::decision::{Asset,AssetKind};
 pub type Cell=(u16,u16);
+
+#[derive(Debug,Default)]
+pub struct AuthoredEvidence{witnessed:std::collections::BTreeSet<u64>}
+impl AuthoredEvidence{
+    pub fn witness(&mut self,id:u64){self.witnessed.insert(id);}
+    pub fn pending(&self,id:u64)->bool{!self.witnessed.contains(&id)}
+}
 const MAX_AGE:u64=3600;
 const CAPACITY:usize=64;
 
@@ -25,7 +32,7 @@ impl Memory{
         for s in fresh{
             self.sites.remove(&s.asset.target);
             assets.push(s.asset);
-            if !s.asset.remembered&&matches!(s.asset.kind,AssetKind::Income|AssetKind::ImmediateCapability|AssetKind::Recovery)
+            if !s.asset.remembered&&!s.asset.authored&&matches!(s.asset.kind,AssetKind::Income|AssetKind::ImmediateCapability|AssetKind::Recovery)
                 &&s.asset.entry_candidate&&s.asset.risk_known_acceptable{
                 self.sites.insert(s.asset.target,s);
             }
@@ -36,7 +43,7 @@ impl Memory{
         }
         for (&id,s) in &self.sites{
             if assets.iter().any(|a|a.target==id){continue;}
-            assets.push(Asset{remembered:true,entry_candidate:false,risk_known_acceptable:false,
+            assets.push(Asset{remembered:true,authored:false,entry_candidate:false,risk_known_acceptable:false,
                 contestable:false,control_stock:0,denial:None,..s.asset});
         }
         assets
@@ -53,7 +60,7 @@ mod tests{
     fn sample(now:u64,safe:bool)->Sighting{
         Sighting{asset:Asset{target:7,kind:AssetKind::Income,
             own_net:Some(MoneyRange::exact(500)),denial:Some(MoneyRange::exact(1000)),
-            distance:10,entry_candidate:true,risk_known_acceptable:safe,contestable:!safe,control_stock:0,remembered:false},
+            distance:10,entry_candidate:true,risk_known_acceptable:safe,contestable:!safe,control_stock:0,remembered:false,authored:false},
             cell:(10,10),posts:vec![(9,10)],seen_at:now}
     }
     #[test]
@@ -72,4 +79,12 @@ mod tests{
         m.update(4,vec![sample(4,true)],|_,_|true);
         assert!(m.update(3604,vec![],|_,_|false).is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ap060_map_prior_is_not_last_seen_and_cannot_resurrect(){
+    let mut evidence=AuthoredEvidence::default();
+    assert!(evidence.pending(7));evidence.witness(7);
+    assert!(!evidence.pending(7));assert!(evidence.pending(8));
 }

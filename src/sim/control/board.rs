@@ -680,6 +680,7 @@ impl ControlBoard {
                 .with_control_scope(&self.player_groups, self.domains.grouped_only)
                 .with_manual_scope(self.player_authority.active())
                 .with_work_scope(effective.production, effective.forces, effective.abilities)
+                .with_visibility_rules(rules)
                 .with_decision_context(&self.recent_intents);
             self.brain.think(rules, &obs, &mut out);
         }

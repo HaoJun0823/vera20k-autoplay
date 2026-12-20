@@ -17,7 +17,8 @@ pub(super) struct Opponent{pub contact:EnemyEntity,pub quote:Threat,pub deadline
 pub(super) fn anchor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,ids:&BTreeSet<u64>,target:u64)->Option<Anchor>{
     let to=obs.observed_object_cell(target)?;
     let positions:Vec<_>=ids.iter().filter_map(|&id|brain.census.unit(id))
-        .filter(|u|regional_advantage::usable(brain,obs,u)&&obs.is_cell_visible(u.cell.0,u.cell.1))
+        .filter(|u|regional_advantage::usable(brain,obs,u)&&!brain.tasking.rotating(u.entity_id)
+            &&obs.is_cell_visible(u.cell.0,u.cell.1))
         .map(|u|Position{actor:u.entity_id,cell:u.cell}).take(24).collect();
     formation::pods(&positions,5).into_iter().filter_map(|mut p|{
         p.members.retain(|&id|brain.census.unit(id).is_some_and(|u|
@@ -241,8 +242,15 @@ pub(super) fn live_anchor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }else{obs.visible_enemy_contains(front)&&obs.is_hostile(front)};
     if !obs.forces_enabled()||!target_live{return None;}
     let parent=brain.director.l1.council().demand(obs.tick(),plan.parent)?;
-    let ids=brain.procurement.stock_leases().filter(|l|l.demand==parent&&plan.primary.contains(&l.actor))
+    let ids:BTreeSet<_>=brain.procurement.stock_leases().filter(|l|l.demand==parent&&plan.primary.contains(&l.actor))
         .map(|l|l.actor).collect();
+    // Follow the same real pod as the assault adapter when that group
+    // still exists. Recompute positions; never expose its previous cell
+    // as a current ally or assume withdrawn actors remain in the line.
+    if let Some(pod)=brain.tasking.active_pod(parent,front){
+        let selected=ids.intersection(&pod.members).copied().collect();
+        if let Some(a)=anchor_for(brain,rules,obs,&selected,plan.parent,front).filter(|a|a.members.len()>=2){return Some(a);}
+    }
     anchor_for(brain,rules,obs,&ids,plan.parent,front)
 }
 

@@ -13,6 +13,10 @@ impl Motion{
     pub fn new(task:TaskId,now:Tick,from:Cell,waypoint:Cell,estimate:TickRange)->Self{
         Self{task,waypoint,best:distance(from,waypoint),last:now,grace:estimate.latest().saturating_add(30).clamp(60,300)}
     }
+    /// Caller has verified the same objective and that the actual native
+    /// destination still matches. Transfer only physical progress, never
+    /// a request, receipt or authority from the previous task.
+    pub fn rebind(mut self,task:TaskId)->Self{self.task=task;self}
     /// Progress is a measured position improvement, never a fresh command.
     /// Safety suspension isn't itself progress or a permanent path failure.
     pub fn observe(&mut self,now:Tick,at:Cell,paused:bool)->Progress{
@@ -27,6 +31,7 @@ impl Motion{
 pub struct Recovery{pub task:TaskId,first:Tick,attempts:u8}
 impl Recovery{
     pub fn new(task:TaskId,now:Tick)->Self{Self{task,first:now,attempts:0}}
+    pub fn rebind(mut self,task:TaskId)->Self{self.task=task;self}
     pub fn retry(&mut self){self.attempts=self.attempts.saturating_add(1);}
     pub fn exhausted(self,now:Tick)->bool{self.attempts>=3||now.saturating_sub(self.first)>=240}
 }
@@ -188,4 +193,18 @@ mod approach_tests{
         assert_eq!(a.observe(103,(2,1),1,false,false),Progress::Moving);
         assert_eq!(a.observe(105,(2,1),1,true,false),Progress::Reached);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ap068_physical_progress_rebind_preserves_failure_clocks(){
+    use crate::knowledge::time::TickRange;
+    let mut m=Motion::new(TaskId(1),0,(0,0),(3,0),TickRange::exact(30));
+    assert_eq!(m.observe(15,(1,0),false),Progress::Moving);
+    let mut m=m.rebind(TaskId(2));
+    assert_eq!(m.task,TaskId(2));
+    assert_eq!(m.observe(75,(1,0),false),Progress::Stalled);
+    let mut r=Recovery::new(TaskId(1),0);r.retry();r.retry();
+    let mut r=r.rebind(TaskId(2));r.retry();
+    assert_eq!(r.task,TaskId(2));assert!(r.exhausted(60));
 }

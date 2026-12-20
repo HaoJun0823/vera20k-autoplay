@@ -271,9 +271,6 @@ pub(super) fn initial_public_post(
             || super::advance::cell_distance(from,site.cell)>max_trip {continue;}
         let Some(ty)=obs.object_type(rules,site.type_id) else{continue;};
         if !orders::strategic_public_asset(ty) || ty.can_be_occupied || !worthwhile_public(rules,obs,ty) {continue;}
-        let (w,h)=ty.foundation.dimensions();
-        let w=i32::from(w.max(1));
-        let h=i32::from(h.max(1));
         let value=if super::tempo_enabled() && immediate_public(rules,ty) {30+ty.produce_cash_startup.clamp(0,2000)/100}
         else if super::commitment_enabled() && ty.produce_cash_startup>0 {
             // Initial map prior is only a survey preference, not a present
@@ -281,23 +278,13 @@ pub(super) fn initial_public_post(
             9+ty.produce_cash_startup.min(1500)/100
         }else if ty.super_weapon.is_some() || ty.super_weapon2.is_some(){12}
             else if ty.produce_cash_amount>0 {9}else{4};
-        // A real perimeter, not the blocked building anchor.
-        for dy in -1..=h {
-            for dx in -1..=w {
-                if dx>=0 && dx<w && dy>=0 && dy<h {continue;}
-                let (Ok(x),Ok(y))=(u16::try_from(i32::from(site.cell.0)+dx),
-                    u16::try_from(i32::from(site.cell.1)+dy)) else{continue;};
-                let post=(x,y);
-                if !obs.is_cell_in_playfield(x,y)
-                    || !obs.is_ground_walkable(x,y)
-                    || !obs.can_reach(zone,from,post)
-                    || !accepts(&site,post) {continue;}
-                let d=super::advance::cell_distance(from,post);
-                let rank=(d-value,d,site.entity_id,post);
-                if best.as_ref().is_none_or(|(old,_,_)|rank<*old) {
-                    best=Some((rank,site,post));
-                }
-            }
+        // Exact initial movement row. The caller independently checks
+        // observed risk and the native waypoint admission.
+        for post in obs.authored_perimeter_for(rules,site,zone){
+            if !obs.authored_reachable(zone,from,post)||!accepts(&site,post){continue;}
+            let d=super::advance::cell_distance(from,post);
+            let rank=(d-value,d,site.entity_id,post);
+            if best.as_ref().is_none_or(|(old,_,_)|rank<*old){best=Some((rank,site,post));}
         }
     }
     best.map(|(_,site,post)|(site,post))

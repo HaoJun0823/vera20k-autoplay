@@ -5,7 +5,8 @@ use std::collections::{BTreeMap,BTreeSet};
 use crate::{rules::{object_type::{ObjectCategory,ObjectType},ruleset::RuleSet},
     sim::control::observation::{EnemyEntity,Observation}};
 use vera20k_skylyn_core::{decision::{Capability,Goal},
-    knowledge::leverage::{self,Pressure,Protection}};
+    knowledge::{leverage::{self,Protection},economic_advantage::{self as model,Pressure,Services},economy::Periodic}};
+use crate::sim::control::knowledge_query::{Query,QueryBudget};
 use super::{AssistBrain,advance::cell_distance,census::Unit,orders,safety};
 
 type Cell=(u16,u16);
@@ -218,75 +219,112 @@ pub(super) fn contested_income(rules:&RuleSet,obs:&Observation<'_>,at:Cell)->u64
         .take(32).max().unwrap_or(0)
 }
 
-#[derive(Debug,Clone,Copy)]
-pub(super) struct Raid<'r>{
-    pub target:u64,pub stock:usize,pub stock_only:bool,
-    pub product:Option<(&'r ObjectType,crate::sim::intern::InternedId)>,
+/// Shared visible economic value for ordinary fronts and specialist pressure.
+pub(super) fn target_value(rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity)
+    ->vera20k_skylyn_core::knowledge::initiative::Value{
+    let Some(ty)=obs.object_type(rules,e.type_id)else{return Default::default();};
+    let operational=ty.category!=ObjectCategory::Building||obs.visible_enemy_building_operational(rules,e.entity_id);
+    let recurring=if operational&&ty.produce_cash_amount>0{
+        let mut q=Query::new(obs,rules,QueryBudget::new(3));
+        q.capture_income(e.entity_id).value.and_then(|terms|match terms.if_operating{
+            Periodic::Known{amount,period,..} if amount>0&&period>0=>Some((amount as u64,period)),
+            _=>None})
+    }else{None};
+    model::target_value(Services{replacement:obs.cost_of(rules,ty).max(0) as u64,operational,
+        worker:ty.resource_gatherer,refinery:ty.resource_destination,production:ty.factory_type().is_some(),
+        construction:ty.build_const_eligible(),power:ty.power>0,recurring})
 }
 
-/// Select actual qualified raiders first; an economy-funded new parasite
-/// remains optional, with its own legal and safe producer-to-target witness.
-pub(super) fn pressure<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>,
+#[derive(Debug,Clone,Copy)]
+pub(super) struct Raid<'r>{
+    pub target:u64,pub actor:Option<u64>,pub stock:usize,pub stock_only:bool,
+    pub product:Option<(&'r ObjectType,crate::sim::intern::InternedId)>,
+    pub quote:Pressure,pub committed:bool,
+}
+
+/// Enumerate qualified exact actor alternatives and separately quote a new
+/// parasite. L1 will compare these with the front; L2 is still the lease owner.
+pub(super) fn pressure_options<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>,
     visible:&[EnemyEntity],free:i32,allow_purchase:bool,intercept:bool,
-    blocked:impl Fn(Goal)->bool)->Option<Raid<'r>>{
-    if visible.len()>MAX_CONTACTS{return None;}
+    protected:&BTreeSet<u64>,blocked:impl Fn(Goal)->bool)->Vec<Raid<'r>>{
+    if visible.len()>MAX_CONTACTS{return Vec::new();}
+    let goal_for=|target|if intercept{Goal::Intercept(target)}else{Goal::Raid(target)};
+    let committed_for=|goal|brain.director.l1.council().records().find(|r|r.need.goal==goal)
+        .and_then(|r|brain.director.l1.council().demand(obs.tick(),goal)
+            .filter(|&d|brain.procurement.has_commitment(d,r.need.key,obs)).map(|d|(r,d)));
     let mut candidates:Vec<_>=visible.iter().copied().filter(|e|{
-        let goal=if intercept{Goal::Intercept(e.entity_id)}else{Goal::Raid(e.entity_id)};
-        !blocked(goal)&&obs.visible_enemy_contains(e.entity_id)&&obs.is_hostile(e.entity_id)
+        !blocked(goal_for(e.entity_id))&&obs.visible_enemy_contains(e.entity_id)&&obs.is_hostile(e.entity_id)
             &&!obs.visible_enemy_invulnerable(e.entity_id)&&obs.object_type(rules,e.type_id).is_some_and(|ty|
                 if intercept{ty.category==ObjectCategory::Infantry
                     &&(ty.engineer||contested_income(rules,obs,e.cell)>0)}
                 else{ty.resource_gatherer&&ty.category==ObjectCategory::Vehicle&&!obs.has_parasite(e.entity_id)})
     }).collect();
-    // Sort by actual nearby flexible assets, not distance from our yard.
-    // Limit cost of actor/route qualification in large team battles.
-    let units:Vec<_>=brain.census.units.iter().filter(|u|super::regional_advantage::usable(brain,obs,u)
-        &&(u.traits.combat||u.traits.scout)).take(MAX_ACTORS).collect();
-    let distance=|e:&EnemyEntity|units.iter().map(|u|cell_distance(u.cell,e.cell)).min().unwrap_or(i32::MAX);
-    candidates.sort_by_key(|e|{
-        let goal=if intercept{Goal::Intercept(e.entity_id)}else{Goal::Raid(e.entity_id)};
-        let live=brain.director.l1.council().records().any(|r|r.need.goal==goal
-            &&brain.director.l1.council().demand(obs.tick(),goal).is_some_and(|d|
-                brain.procurement.has_commitment(d,r.need.key,obs)));
-        (!live,distance(e),e.entity_id)
-    });
+    let units:Vec<_>=brain.census.units.iter().filter(|u|!protected.contains(&u.entity_id)
+        &&super::regional_advantage::usable(brain,obs,u)&&(u.traits.combat||u.traits.scout
+            ||obs.object_type(rules,u.type_id).is_some_and(|t|super::advantage::parasite_stock(rules,t,u.traits))))
+        .take(MAX_ACTORS).collect();
+    candidates.sort_by_cached_key(|e|(!committed_for(goal_for(e.entity_id)).is_some(),
+        units.iter().map(|u|cell_distance(u.cell,e.cell)).min().unwrap_or(i32::MAX),e.entity_id));
     let mut rows=Vec::new();
-    let mut offers=Vec::new();
     for e in candidates.into_iter().take(12){
-        let goal=if intercept{Goal::Intercept(e.entity_id)}else{Goal::Raid(e.entity_id)};
-        let Some(ty)=obs.object_type(rules,e.type_id)else{continue;};
-        let d=super::advantage::raid_witness_for(brain,rules,obs,e.entity_id);
-        let stock=usize::from(d.is_some());
-        let committed_record=brain.director.l1.council().records().find(|r|r.need.goal==goal)
-            .filter(|r|brain.director.l1.council().demand(obs.tick(),goal).is_some_and(|d|
-                brain.procurement.has_commitment(d,r.need.key,obs)));
-        let committed=committed_record.is_some();
-        let product=if stock==0&&!intercept&&allow_purchase&&!committed{
-            super::advantage::raid_purchase_for(brain,rules,obs,free,e.entity_id).filter(|(ty,_)|
-                obs.current_producer(rules,ty).is_some_and(|producer|
-                    super::regional_production::ground_route(rules,obs,ty,producer,e.cell,None,visible,true)))
-        }else{None};
-        let actual_distance=d.or_else(||product.and_then(|(ty,_)|obs.current_producer(rules,ty)
-            .and_then(|id|obs.observed_object_cell(id)).map(|p|cell_distance(p,e.cell).max(0) as u32)));
-        let p=Pressure{target:e.entity_id,value:obs.cost_of(rules,ty).max(1) as u64,
-            contested_receipts:if intercept{contested_income(rules,obs,e.cell)}else{0},
-            distance:actual_distance.unwrap_or(u32::MAX),
-            cost:product.map_or(0,|(ty,_)|obs.cost_of(rules,ty).max(0) as u64),
-            committed,qualified:actual_distance.is_some()&&(stock>0||product.is_some())};
-        let stock_only=intercept||committed_record.map_or(stock>0,|r|r.need.max_new==0);
-        offers.push(p);rows.push(Raid{target:e.entity_id,stock,stock_only,product});
+        let goal=goal_for(e.entity_id);
+        let commitment=committed_for(goal);
+        let committed=commitment.is_some();
+        let stock_only=intercept||commitment.is_some_and(|(r,_)|r.need.max_new==0);
+        let val=target_value(rules,obs,e);
+        let contested=if intercept{contested_income(rules,obs,e.cell)}else{0};
+        let mut exact=BTreeSet::new();
+        if let Some((r,d))=commitment{
+            exact.extend(brain.procurement.stock_leases().filter(|l|l.demand==d&&obs.owns_object(l.actor)
+                &&!obs.owned_by_hand(l.actor)).map(|l|l.actor));
+            if exact.is_empty(){exact.extend(brain.procurement.pressure_arrivals(d,r.need.key,obs));}
+        }
+        let mut usable=0;
+        for u in super::advantage::raid_witnesses_for(brain,rules,obs,e.entity_id,protected,committed.then_some(&exact)){
+            // Do not replace an admitted purchase or a recovering exact
+            // member with an unrelated flexible actor before handoff.
+            if committed&&!exact.contains(&u.entity_id){continue;}
+            let Some(ty)=obs.object_type(rules,u.type_id)else{continue;};
+            let arrival=if obs.engage(rules,u.entity_id,e.entity_id)==crate::sim::control::observation::Engage::Ready{Some(0)}
+                else{super::action_tools::travel_time(ty,u.cell,e.cell).map(|t|t.latest())};
+            let Some(arrival)=arrival else{continue;};
+            let quote=Pressure{value:val,contested,arrival,cost:0,
+                actor_value:obs.cost_of(rules,ty).max(0) as u64,qualified:true};
+            rows.push(Raid{target:e.entity_id,actor:Some(u.entity_id),stock:1,
+                stock_only:true,product:None,quote,committed});
+            usable+=1;
+        }
+        if usable==0&&committed{
+            // Held physical or paid pipeline is not ready stock.
+            rows.push(Raid{target:e.entity_id,actor:exact.iter().copied().next(),stock:0,stock_only,
+                product:None,quote:Pressure{value:val,contested,arrival:0,cost:0,actor_value:0,qualified:false},committed:true});
+        }
+        if usable==0&&!committed&&!intercept&&allow_purchase{
+            if let Some((ty,id))=super::advantage::raid_purchase_for(brain,rules,obs,free,e.entity_id){
+                let arrival=obs.current_producer(rules,ty).filter(|&producer|
+                    super::regional_production::ground_route(rules,obs,ty,producer,e.cell,None,visible,true))
+                    .and_then(|producer|obs.observed_object_cell(producer))
+                    .and_then(|at|super::action_tools::travel_time(ty,at,e.cell))
+                    .and_then(|t|u64::try_from(obs.base_build_ticks(rules,ty)).ok().map(|b|
+                        t.latest().saturating_add(b.max(1).saturating_mul(3)/2)))
+                    .and_then(|t|super::action_tools::production_wait(rules,obs,ty).map(|wait|t.saturating_add(wait)));
+                if let Some(arrival)=arrival.filter(|&t|t<=1200){
+                    let cost=obs.cost_of(rules,ty).max(0) as u64;
+                    let quote=Pressure{value:val,contested,arrival,cost,actor_value:cost,qualified:true};
+                    rows.push(Raid{target:e.entity_id,actor:None,stock:0,stock_only:false,
+                        product:Some((ty,id)),quote,committed:false});
+                }
+            }
+        }
     }
-    // A live compatible committed appointment survives cheaper alternatives.
-    let selected=offers.iter().filter(|p|p.committed).max_by_key(|p|(p.score(),std::cmp::Reverse(p.target)))
-        .copied().or_else(||leverage::pressure(&offers));
-    if !offers.is_empty(){log::info!("auto play: ap044_pressure_review {}",serde_json::json!({
-        "tick":obs.tick(),"house":obs.house().index(),"intercept":intercept,"selected":selected.map(|p|p.target),
-        "options":offers.iter().map(|p|serde_json::json!({"target":p.target,"value":p.value,
-            "contested":p.contested_receipts,"distance":p.distance,"cost":p.cost,"qualified":p.qualified,
-            "committed":p.committed,"score":p.score()})).collect::<Vec<_>>()
+    if !rows.is_empty(){log::info!("auto play: ap066_pressure_options {}",serde_json::json!({
+        "tick":obs.tick(),"house":obs.house().index(),"intercept":intercept,
+        "options":rows.iter().map(|r|serde_json::json!({"target":r.target,"actor":r.actor,"stock":r.stock,
+            "utility":r.quote.utility(),"arrival":r.quote.arrival,"cost":r.quote.cost,"contested":r.quote.contested,
+            "qualified":r.quote.qualified,"committed":r.committed,"score":r.quote.score()})).collect::<Vec<_>>()
     }));}
-    let selected=selected?;
-    rows.into_iter().find(|r|r.target==selected.target)
+    // The old per-lane diagnostics are retained by the joint chooser.
+    rows
 }
 
 /// Cheap bounded trigger for a new visible economic threat or its departure.

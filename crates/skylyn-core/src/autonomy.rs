@@ -141,6 +141,7 @@ impl<A: Ord, M: Ord, G: Ord> TaskContract<A, M, G> {
             EndReason::NoProgress | EndReason::RefusalsExhausted | EndReason::SafetyBlocked => FallbackTrigger::Blocked,
             EndReason::Unconfirmed => FallbackTrigger::Unconfirmed,
             EndReason::Released | EndReason::Superseded | EndReason::Transferred => return Continuation::DefaultDuty,
+            EndReason::ActorUnavailable | EndReason::ScopeReleased => return Continuation::RetireActor,
         };
         if let Some(fallback) = self.fallback.iter().find(|f|
             f.trigger == trigger && self.delegation.local_goals.allows(&f.local_goal) && eligible(&f.local_goal))

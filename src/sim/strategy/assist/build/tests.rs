@@ -1175,3 +1175,26 @@ fn a_superweapon_plot_grants_a_strike_and_a_power_plant_does_not() {
     let lab = rules.object("GATECH").expect("the lab");
     assert!(!grants_a_strike(&rules, lab), "and neither is the lab");
 }
+
+#[test]
+fn ap068_exact_native_placement_refusal_advances_without_losing_paid_identity(){
+    use crate::sim::{command::Command,command_feedback::{Attempt,AttemptId,Execution,ExecutionStatus},
+        control::intent::AdmissionStatus};
+    let mut job=SiteJob::default();
+    job.product_entity=Some(77);
+    let cell=(18,22);
+    job.propose_placement(cell,100);
+    job.placement_admission(cell,100,AdmissionStatus::Queued);
+    let attempt=Attempt{id:AttemptId(1),owner:InternedId::from_index(1),issued_at:100,authority:0};
+    job.bind_attempt(cell,attempt);
+    let mut receipt=Execution{attempt:Attempt{id:AttemptId(2),..attempt},tick:101,
+        command:Command::PlaceReadyBuilding{type_id:InternedId::from_index(22),rx:18,ry:22},
+        status:ExecutionStatus::Refused,product:None};
+    job.native_execution(&receipt);
+    assert_eq!(job.attempt,0);
+    receipt.attempt=attempt;
+    job.native_execution(&receipt);
+    assert_eq!(job.attempt,1);assert_eq!(job.product_entity,Some(77));
+    assert!(matches!(job.phase,SitePhase::Search));
+    assert!(!job.ready(101));assert!(job.ready(101+SITE_PLACEMENT_SETTLE_FRAMES));
+}

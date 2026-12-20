@@ -233,9 +233,11 @@ impl SiteJob {
         log::info!("auto play: skylyn_placement tick={} attempt={} applied={} product={:?} exact={exact_product}",
             receipt.tick, receipt.attempt.id.0, receipt.status == ExecutionStatus::Applied, receipt.product);
         if receipt.status == ExecutionStatus::Refused {
-            // Keep the paid product. Retry through the same candidate owner,
-            // with its existing settle interval rather than a new purchase.
-            self.phase = SitePhase::Search;
+            // The exact admitted native attempt was refused. Try another
+            // qualified footprint after a bounded settle interval, never
+            // buy or cancel the already paid structure.
+            self.advance(receipt.tick);
+            self.retry_at=self.retry_at.max(receipt.tick.saturating_add(SITE_PLACEMENT_SETTLE_FRAMES));
         }
     }
 
@@ -1198,13 +1200,35 @@ fn v89_development(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
 /// Send a building-clear request through the same ranked order arbiter as the
 /// combat layers. The unit may still take a more urgent dodge or engagement.
 /// Scatter is a Forces action, never a side effect of a production-only toggle.
-fn scatter_blockers(obs: &Observation<'_>, out: &mut Outbox, blockers: &[u64]) {
-    if !obs.forces_enabled() {
-        return;
-    }
-    for &unit in blockers {
-        if !obs.owned_by_hand(unit) {
-            out.want(unit, SITE_CLEAR_RANK, Goal::Scatter);
+/// Final duty arbitration may delegate a single native Scatter only for a
+/// real blocker of an existing paid, still-ready construction job. Active
+/// harvesting, service, human ownership and movement are not interrupted.
+fn clearable_unit(brain:&AssistBrain,obs:&Observation<'_>,actor:u64)->bool{
+    if !obs.production_enabled()||!obs.forces_enabled()||obs.owned_by_hand(actor){return false;}
+    let Some(u)=brain.census.unit(actor)else{return false;};
+    u.controllable()&&!u.in_service()&&!u.traits.harvester&&!u.traits.yard_maker
+        &&!brain.tasking.rotating(actor)&&!brain.census.factory_handoffs.contains_key(&actor)
+        &&obs.attack_target(actor).is_none()&&obs.own_destination_object(actor).is_none()
+        &&obs.destination(actor).is_none_or(|at|at==u.cell)
+}
+pub(super) fn clearing_blocker(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,actor:u64)->bool{
+    if !clearable_unit(brain,obs,actor){return false;}
+    brain.site_jobs.iter().any(|(&id,job)|{
+        let SitePhase::Clearing{cell,since}=job.phase else{return false;};
+        obs.tick().saturating_sub(since)<SITE_CLEAR_TIMEOUT_FRAMES
+            &&obs.ready_buildings().any(|b|b.type_id==id&&job.product_entity.is_none_or(|p|b.entity_id==Some(p)))
+            &&own_units_on_foundation(obs,rules,id,cell).contains(&actor)
+    })
+}
+pub(super) fn site_phase(brain:&AssistBrain,id:InternedId)->Option<String>{
+    brain.site_jobs.get(&id).map(|j|format!("{:?}",j.phase))
+}
+fn scatter_blockers(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,blockers:&[u64]){
+    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    for &unit in blockers{
+        if clearable_unit(brain,obs,unit)&&brain.census.unit(unit).is_some_and(|u|
+            super::safety::safe_attack_leg(rules,obs,u,u.cell,&visible)){
+            out.want(unit,SITE_CLEAR_RANK,Goal::Scatter);
         }
     }
 }
@@ -1396,14 +1420,14 @@ fn place_finished(
                         // building consumed the space while it was moving.
                         job.advance(now);
                     }
-                } else if blockers.iter().any(|&unit| obs.owned_by_hand(unit))
+                } else if blockers.iter().any(|&unit| !clearable_unit(brain,obs,unit))
                     || now.saturating_sub(since) >= SITE_CLEAR_TIMEOUT_FRAMES
                 {
                     // The player has taken a blocker back, or the mover never
                     // left. Respect ownership and try another footprint.
                     job.advance(now);
                 } else if job.ready(now) {
-                    scatter_blockers(obs, out, &blockers);
+                    scatter_blockers(brain,rules,obs,out,&blockers);
                     job.retried_clear(now);
                 }
                 brain.site_jobs.insert(type_id, job);
@@ -1439,7 +1463,7 @@ fn place_finished(
                 &&obs.forces_enabled()
                 &&let Some((blocked,units))=placement.site_blocked_by_own_units(type_id,|at|
                     at==plot&&allowed(at,&brain.census)){
-                scatter_blockers(obs,out,&units);
+                scatter_blockers(brain,rules,obs,out,&units);
                 job.clear(blocked,now);
                 brain.site_jobs.insert(type_id,job);
                 continue;
@@ -1470,7 +1494,7 @@ fn place_finished(
                     "auto play: site {blocked:?} for {type_id} blocked by {} owned units; clearing before placement",
                     units.len()
                 );
-                scatter_blockers(obs, out, &units);
+                scatter_blockers(brain,rules,obs,out,&units);
                 job.clear(blocked, now);
             } else {
                 if pinned.is_some(){
@@ -1494,7 +1518,7 @@ fn place_finished(
         let blockers = own_units_on_foundation(obs, rules, type_id, cell);
         if !blockers.is_empty() {
             if !is_wall && blockers.iter().all(|&unit| !obs.owned_by_hand(unit)) && obs.forces_enabled() {
-                scatter_blockers(obs, out, &blockers);
+                scatter_blockers(brain,rules,obs,out,&blockers);
                 job.clear(cell, now);
             } else {
                 // A player-group unit (or a production-only host) cannot be

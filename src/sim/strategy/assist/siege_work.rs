@@ -59,6 +59,16 @@ pub(super) fn ready(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,id:u64,visible:&
     u.health_permille>=550&&actor_ring(rules,obs,u,id).is_some()&&obs.engage(rules,u.entity_id,id)==Engage::Ready
         &&safe_here(rules,obs,u,visible)
 }
+/// Only a stationary launcher in the known safe annulus may wait for its
+/// own pool. Out-of-range is not a reload and never bypasses native range.
+pub(super) fn waiting_at_post(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,id:u64)->bool{
+    missile_launcher(rules,obs,u.entity_id)
+        &&obs.engage(rules,u.entity_id,id)==Engage::Cannot
+        &&obs.observed_object_cell(id).is_some_and(|at|
+            actor_ring(rules,obs,u,id).is_some_and(|r|r.contains(u.cell,at)))
+        &&matches!(obs.own_missile_activity(u.entity_id,id),
+            vera20k_skylyn_core::knowledge::effects::Activity::Missile{..})
+}
 pub(super) fn post(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,id:u64,visible:&[EnemyEntity],excluded:Option<Cell>)->Option<Cell>{
     let ring=actor_ring(rules,obs,u,id)?;
     let at=obs.observed_object_cell(id)?;

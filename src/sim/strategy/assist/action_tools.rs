@@ -49,3 +49,14 @@ pub(super) fn travel_cells(ty:&crate::rules::object_type::ObjectType,cells:u32)
     let speed=crate::util::fixed_math::ra2_speed_to_leptons_per_frame(ty.speed).max(0) as u64;
     vera20k_skylyn_core::knowledge::time::conditional_leg(distance,distance.saturating_mul(2),speed)
 }
+
+/// Known line occupancy; not a promised native completion date.
+pub(super) fn production_wait(rules:&RuleSet,obs:&Observation<'_>,ty:&crate::rules::object_type::ObjectType)->Option<u64>{
+    let line=crate::sim::production::category_for_object(ty);
+    let Some(f)=obs.factory_line(line)else{return Some(0);};
+    if f.suspended{return None;}
+    let Some(id)=f.product else{return (f.queued==0).then_some(0);};
+    let product=obs.object_type(rules,id)?;
+    let ticks=u64::try_from(obs.base_build_ticks(rules,product)).ok()?.max(1);
+    Some(ticks.saturating_mul(1u64.saturating_add(f.queued as u64)))
+}

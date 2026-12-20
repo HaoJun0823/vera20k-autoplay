@@ -15,11 +15,14 @@ fn worker_follows(rules:&RuleSet,obs:&Observation<'_>,catalog:&[Catalog<'_>],bay
     -> Option<(u64,u64)>{
     // FreeUnit/Enslaves is a rule declaration; verify that it supplies a
     // worker, not just a free scout or infantry in an arbitrary mod.
-    if bay.ty.produce_cash_amount>0||[bay.ty.free_unit.as_deref(),bay.ty.enslaves.as_deref()]
-        .into_iter().flatten().any(|name|catalog.iter().any(|r|
-            r.traits.harvester&&r.ty.id.eq_ignore_ascii_case(name))){
-        return Some((0,0));
-    }
+    // FreeUnit is spawned by the native construction path, not purchased
+    // through the player's build catalog. Do not require that the free
+    // worker itself is buildable or belongs to the owner's purchase roster.
+    let free_worker=bay.ty.free_unit.as_deref().and_then(|name|rules.object(name))
+        .is_some_and(|ty|ty.resource_gatherer);
+    let enslaved=bay.ty.slaves_number>0&&bay.ty.enslaves.as_deref()
+        .and_then(|name|rules.object(name)).is_some_and(|ty|ty.slaved||ty.resource_gatherer);
+    if bay.ty.produce_cash_amount>0||free_worker||enslaved{return Some((0,0));}
     let mut q=Query::new(obs,rules,QueryBudget::new(100));
     let mut workers:Vec<_>=catalog.iter().filter(|r|r.traits.harvester).collect();
     workers.sort_by_key(|r|(r.price,r.key));
@@ -65,14 +68,20 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
         Goal::Capture(id)=>{
             let asset=assets.iter().find(|a|a.target==id&&!a.remembered&&a.entry_candidate&&a.risk_known_acceptable)?;
             let mut query=Query::new(obs,rules,QueryBudget::new(24));
-            let terms=query.capture_income(id).value?;
+            let terms=if asset.authored{query.authored_capture_income(id)}else{query.capture_income(id)}.value?;
             renewable=matches!(terms.base_terms.periodic,Periodic::Known{amount,..} if amount>0)
                 ||matches!(terms.if_operating,Periodic::Known{amount,..} if amount>0);
             conditional=true;
             net=asset.own_net.map(|m|m.low().saturating_sub(i64::try_from(cost.saturating_sub(product.price)).unwrap_or(i64::MAX)));
             ticks=ticks.saturating_add(u64::from(asset.distance).saturating_mul(20)).saturating_add(90);
             (if asset.kind==AssetKind::Income||asset.kind==AssetKind::Recovery{Intent::CaptureIncome}else{Intent::Service},
-                match asset.kind{AssetKind::Income=>900,AssetKind::Recovery=>1300,AssetKind::ImmediateCapability=>650,AssetKind::NeededService=>150})
+                match asset.kind{
+                    // A neutral startup receipt is a one-time time-sensitive
+                    // opportunity. Do not book possible enemy denial as cash.
+                    AssetKind::Income=>900+if terms.passive{
+                        terms.base_terms.startup.unwrap_or(0).max(0) as u64
+                    }else{0},
+                    AssetKind::Recovery=>1300,AssetKind::ImmediateCapability=>650,AssetKind::NeededService=>150})
         }
         Goal::Foundation(C::PowerPlant) if facts.power_short=>(Intent::Protect,800),
         Goal::Foundation(C::YardMaker)=>(Intent::Protect,1200),
@@ -83,7 +92,8 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
         Goal::Foundation(C::VehicleFactory)=>(Intent::EnableProduction,if facts.offensive_target.is_some()||facts.breach_target.is_some(){1000}else{650}),
         Goal::Defense|Goal::AirDefense=>(Intent::Protect,if facts.emergency{2500}else{950}),
         Goal::Survey|Goal::SurveyAsset(_)=>{
-            if facts.existing_scouts>0{return None;}
+            if matches!(root,Goal::Survey)&&facts.existing_scouts>=facts.mobile_control.max(u32::from(facts.survey_needed))
+                ||matches!(root,Goal::SurveyAsset(_))&&facts.existing_scouts>0{return None;}
             (Intent::Information,if matches!(root,Goal::SurveyAsset(_)){1800}else if facts.survey_needed{1800/u64::from(facts.observed_opponents.max(1).min(4))}else{250})
         }
         Goal::Contest(_)|Goal::Raid(_)|Goal::Intercept(_)=>(Intent::Force,900),
@@ -97,6 +107,34 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
     let time=TickRange::new(ticks.max(1),ticks.max(1).saturating_mul(3)/2+1)?;
     Some(Project{first,first_cost:first_price,total_cost:cost,time,intent,utility,
         net_receipts:net,renewable,conditional})
+}
+
+/// Conditional replacement capital for a currently threatened last ore
+/// link. Only a currently quoteable product supplies a price. This is a
+/// reserve for reviewing discretionary projects, not a purchase order.
+fn income_contingency(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,
+    catalog:&[Catalog<'_>],working_income:bool)->(bool,bool,Option<u64>){
+    if !working_income||facts.emergency||facts.alternate_income{return (false,false,None);}
+    let mut worker=false;let mut bay=false;
+    for &(site,threat) in &brain.director.l1.income_threats{
+        if !obs.owns_object(site)||!obs.visible_enemy_contains(threat)||!obs.is_hostile(threat){continue;}
+        let Some(ty)=obs.entity_type(rules,site)else{continue;};
+        worker|=facts.active_miners<=1&&ty.resource_gatherer;
+        bay|=facts.refineries<=1&&ty.resource_destination;
+    }
+    if !worker&&!bay{return (false,false,None);}
+    let ready=|r:&&Catalog<'_>|obs.can_build(rules,r.ty,true)==CanBuild::Yes
+        &&obs.current_producer(rules,r.ty).is_some();
+    let worker_price=||catalog.iter().filter(|r|r.traits.harvester).filter(ready).map(|r|r.price).min();
+    let hold=if bay{
+        catalog.iter().filter(|r|r.traits.refinery).filter(ready).filter_map(|r|{
+            if worker{
+                let (cost,_)=worker_follows(rules,obs,catalog,r)?;
+                Some(r.price.saturating_add(cost))
+            }else{Some(r.price)}
+        }).min()
+    }else{worker_price()};
+    (worker,bay,hold)
 }
 
 pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,
@@ -122,25 +160,61 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
         recovery_in_flight|=review.recovery;
         review.keep
     });
+    // A completed refinery with a witnessed first native mining trip is
+    // beyond the construction phase but not yet measured income. Protect
+    // replacement capital; allow other explicit L1 projects from surplus
+    // cash without treating an anticipated ore receipt as money.
+    let startup_hold=if !working_income&&!facts.emergency&&!facts.recovery
+        &&facts.refineries>0&&facts.active_miners>0&&brain.mining.startup_progress(now){
+        catalog.iter().filter(|r|r.traits.refinery).filter_map(|r|
+            worker_follows(rules,obs,catalog,r).map(|(worker,_)|r.price.saturating_add(worker)))
+            .filter(|&cost|cost>0).min().and_then(|cost|
+                vera20k_skylyn_core::knowledge::continuity::startup_hold(true,true,
+                    super::super::advantage::mining_stalled(brain),funds,cost))
+    }else{None};
+    if let Some(hold)=startup_hold{
+        tail_hold=tail_hold.max(hold);
+        recovery_in_flight=true;
+        log::info!("auto play: ap052_income_startup tick={now} hold={hold} free={funds}");
+    }
     let mut projects:Vec<CandidateRow>=Vec::new();
     let mut tails=Vec::new();
     let mut full_costs=Vec::new();
     let mut phased=Vec::new();
     for p in proposals.iter(){
-        if !facts.scope.production||p.need.max_new==0||p.stock_hint>=p.need.threshold
-            ||p.products.iter().any(|c|obs.in_production(rules,c.key.type_id)){continue;}
+        if !facts.scope.production||p.need.max_new==0||p.stock_hint>=p.need.threshold{continue;}
+        // A different candidate on an occupied infantry line must not
+        // suppress a viable vehicle/structure alternative. Exact per-line
+        // ownership and one-root batch admission remain below.
         for product in p.products.iter().filter(|c|c.readiness==Readiness::Ready).take(4){
             if obs.in_production(rules,product.key.type_id){continue;}
-            let Some(ty)=super::super::supply::exact_type(rules,obs,product.key)else{continue;};
+            let Some(ty)=super::super::supply::exact_type(rules,obs,product.key)else{
+                bootstrap_trace(obs,p.need,Some(product.key),"Portfolio","ExactTypeUnavailable");continue;
+            };
             let line=category_for_object(ty);
-            if !super::super::procurement::line_available(&brain.procurement,obs,line)
-                ||obs.intent_on_cooldown(&crate::sim::control::intent::Intent::QueueProduction{type_id:product.key.type_id})
-                ||!super::super::composition::air_stock_allows(rules,obs,ty)
-                ||ty.category==ObjectCategory::Building&&!build::available_structure(brain,rules,obs,ty,product.key.type_id){continue;}
-            let Some(ticks)=product.base_ticks else{continue;};
-            if p.need.window.is_some_and(|w|ticks>=w){continue;}
+            let blocked=if !super::super::procurement::line_available(&brain.procurement,obs,line){
+                Some("LineUnavailable")
+            }else if obs.intent_on_cooldown(&crate::sim::control::intent::Intent::QueueProduction{type_id:product.key.type_id}){
+                Some("IntentCooldown")
+            }else if !super::super::composition::air_stock_allows(rules,obs,ty){
+                Some("AirStockLimit")
+            }else if ty.category==ObjectCategory::Building&&!build::available_structure(brain,rules,obs,ty,product.key.type_id){
+                Some("StructureUnavailable")
+            }else{None};
+            if let Some(reason)=blocked{
+                bootstrap_trace(obs,p.need,Some(product.key),"Portfolio",reason);continue;
+            }
+            let Some(ticks)=product.base_ticks else{
+                bootstrap_trace(obs,p.need,Some(product.key),"Portfolio","UnknownBuildTime");continue;
+            };
+            if p.need.window.is_some_and(|w|ticks>=w){
+                bootstrap_trace(obs,p.need,Some(product.key),"Portfolio","WindowTooShort");continue;
+            }
             let first=(p.need.goal,product.key);
-            let quantity=if facts.emergency&&matches!(p.need.goal,Goal::Defense|Goal::AirDefense){1}
+            let incremental_readiness=matches!(p.need.goal,Goal::Muster|Goal::Reserve)
+                &&facts.readiness_size.is_some();
+            if incremental_readiness&&product.price.saturating_mul(2)>funds{continue;}
+            let quantity=if incremental_readiness||matches!(p.need.goal,Goal::Survey|Goal::SurveyAsset(_))||facts.emergency&&matches!(p.need.goal,Goal::Defense|Goal::AirDefense){1}
                 else{u64::from(p.need.threshold.saturating_sub(p.stock_hint).max(1))};
             // Pure support rows cannot become stand-alone speculation.
             if !matches!(p.need.goal,Goal::Infrastructure{..}|Goal::Technology{..})&&!in_flight_roots.contains(&p.need.goal){
@@ -150,7 +224,12 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                     // Match prospective weapons/known targets from the L0
                     // product query; do not make lowest sticker price the only
                     // criterion for a real combat requirement.
-                    x.utility=x.utility.saturating_add(product.suitability.min(240));
+                    x.utility=if incremental_readiness{
+                        // Quality is a bounded broad-response estimate, not
+                        // cash or guaranteed combat outcome. Preserve capital
+                        // and build-time costs in the portfolio denominator.
+                        product.suitability.max(1).min(4000)
+                    }else{x.utility.saturating_add(product.suitability.min(240))};
                     let root=p.need.goal;
                     let remaining=product.price.saturating_mul(quantity.saturating_sub(1));
                     let mut tail=x.total_cost.saturating_sub(x.first_cost).saturating_sub(remaining);
@@ -165,6 +244,14 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                         x.utility=600u64.saturating_add(front.value.useful().min(2400))
                             .saturating_add(product.suitability.min(240));
                         tail=q.tail_hold.min(x.total_cost.saturating_sub(x.first_cost));
+                    }
+                    if let Goal::Raid(_)=root{
+                        let Some(plan)=brain.director.l1.pressure_plan(root).filter(|p|
+                            p.product==Some(product.key)&&p.quote.qualified&&p.quote.cost==product.price)else{continue;};
+                        let Some(time)=TickRange::new(ticks.max(1),plan.quote.arrival.saturating_add(60).max(ticks.max(1)))else{continue;};
+                        x.time=time;
+                        x.utility=plan.quote.utility().saturating_mul(2).min(2400).max(1);
+                        x.net_receipts=None;x.conditional=true;
                     }
                     if let Goal::SupportFront(id)=root{
                         let Some(plan)=brain.director.l1.support_plan(id,now).filter(|p|!p.paid
@@ -185,6 +272,8 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                     tails.push(tail);
                     projects.push(Candidate{project:x,root,authority:first.0,line,
                         continuing:plans.get(&root).is_some_and(|p|p.executed)});
+                }else{
+                    bootstrap_trace(obs,p.need,Some(product.key),"Portfolio","ProjectEvidenceUnavailable");
                 }
             }
             for &(g,k,parent,root,cost,time) in chains{
@@ -198,7 +287,7 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                     x.utility=x.utility.saturating_add(root.suitability.min(240));
                     let extra=root.price.saturating_mul(remainder);
                     let tail=x.total_cost.saturating_sub(x.first_cost).saturating_sub(extra);
-                    let staged=working_income&&measured&&remainder>0&&matches!(x.intent,Intent::Force|Intent::Protect);
+                    let staged=working_income&&measured&&remainder>0&&matches!(x.intent,Intent::Force|Intent::Protect|Intent::Information);
                     full_costs.push(x.total_cost);phased.push(staged);
                     if staged{
                         x.total_cost=x.total_cost.saturating_sub(extra);
@@ -208,13 +297,23 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                     tails.push(tail);
                     projects.push(Candidate{project:x,root:parent,authority:first.0,line,
                         continuing:plans.get(&parent).is_some_and(|p|p.executed)});
+                }else{
+                    bootstrap_trace(obs,p.need,Some(product.key),"Portfolio","ChainProjectEvidenceUnavailable");
                 }
             }
         }
     }
     let measured_rate=signals.income_per_minute.and_then(|v|u64::try_from(v).ok()).map(|v|(v,900));
-    let result=portfolio::select_batch(Situation{free:funds,working_income,core_danger:facts.emergency,measured_rate},
-        &projects,portfolio::Commitment{tail:tail_hold,recovery_in_flight},6);
+    let (worker_risk,bay_risk,contingency)=income_contingency(brain,rules,obs,facts,catalog,working_income);
+    let result=portfolio::select_batch_with_contingency(Situation{free:funds,working_income,core_danger:facts.emergency,measured_rate},
+        &projects,portfolio::Commitment{tail:tail_hold,recovery_in_flight},contingency.unwrap_or(0),6);
+    if worker_risk||bay_risk{log::info!("auto play: ap066_income_contingency {}",serde_json::json!({
+        "tick":now,"house":obs.house().index(),"worker_risk":worker_risk,"bay_risk":bay_risk,
+        "quote":contingency,"free":funds,"existing_tail":result.held,
+        "chain_cost":result.chain_cost,"selected":result.indices.iter().map(|&i|{
+            let p=&projects[i].project;serde_json::json!({"intent":format!("{:?}",p.intent),"cost":p.total_cost})
+        }).collect::<Vec<_>>()
+    }));}
     let chosen:BTreeSet<Choice>=result.indices.iter().map(|&i|projects[i].project.first).collect();
     for &i in &result.indices{
         let row=&projects[i];let p=&row.project;

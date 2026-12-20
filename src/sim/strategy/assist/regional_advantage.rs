@@ -85,6 +85,7 @@ impl Field{
 
 pub(super) fn usable(brain:&AssistBrain,obs:&Observation<'_>,u:&Unit)->bool{
     u.controllable()&&!obs.owned_by_hand(u.entity_id)&&u.health_permille>=550&&!u.in_service()
+        &&!brain.tasking.rotating(u.entity_id)
         &&!brain.census.factory_handoffs.contains_key(&u.entity_id)&&!obs.out_of_ammo(u.entity_id)
 }
 

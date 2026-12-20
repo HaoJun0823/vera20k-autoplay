@@ -3,7 +3,7 @@
 //! Time is simulation ticks; cargo is bales, NEVER credits.
 pub type Cell=(u16,u16);
 const SAMPLE_GAP:u64=15;
-const IDLE_TERM:u64=150;
+const IDLE_TERM:u64=60;
 const STALL_TERM:u64=900;
 const EFFECT_TERM:u64=1800;
 const RECEIPT_TERM:u64=2700;
@@ -42,6 +42,7 @@ pub struct Watch {
     since:u64,
     effect:u64,
     progress:u64,
+    physical_progress:bool,
     // Distance-based slack for a long native leg, never a precise ETA.
     route_slack:u64,
     leg:Option<(Cell,u16)>,
@@ -52,15 +53,16 @@ pub struct Watch {
     retry_until:u64,
     no_route_until:u64,
     scanned_without_effect:bool,
+    scan_bays:[Option<u64>;3],
     failed:[Option<(Cell,u64)>;3],
     failed_cursor:usize,
 }
 impl Watch {
     pub fn new(s:Sample)->Self{
-        Self{last:s,since:s.tick,effect:s.tick,progress:s.tick,
+        Self{last:s,since:s.tick,effect:s.tick,progress:s.tick,physical_progress:false,
             route_slack:s.target.map_or(0,|p|u64::from(distance(s.cell,p))*30).min(1800),
             leg:s.target.map(|at|(at,distance(s.cell,at))),delivery:None,
-            collected:0,unloaded:0,unexplained:0,retry_until:0,no_route_until:0,scanned_without_effect:false,
+            collected:0,unloaded:0,unexplained:0,retry_until:0,no_route_until:0,scanned_without_effect:false,scan_bays:[None;3],
             failed:[None;3],failed_cursor:0}
     }
     pub fn observe(&mut self,s:Sample){
@@ -73,25 +75,26 @@ impl Watch {
             let retry=self.retry_until;
             let failed=self.failed;
             let cursor=self.failed_cursor;
-            let scanned=self.scanned_without_effect;
+            let scanned=self.scanned_without_effect;let scan_bays=self.scan_bays;
             *self=Self::new(s);
             self.retry_until=retry;self.failed=failed;self.failed_cursor=cursor;
-            self.scanned_without_effect=scanned;
+            self.scanned_without_effect=scanned;self.scan_bays=scan_bays;
             return;
         }
         if s.activity!=before.activity {self.since=s.tick;}
         if let (Some(old),Some(new))=(before.cargo,s.cargo){
             if new>old{
                 self.collected=self.collected.saturating_add(new-old);
+                self.physical_progress=true;
                 self.effect=s.tick;self.progress=s.tick;self.no_route_until=0;
-                self.route_slack=0;self.scanned_without_effect=false;
+                self.route_slack=0;self.scanned_without_effect=false;self.scan_bays=[None;3];
                 self.failed=[None;3];
             }else if new<old{
                 if matches!(before.activity,Activity::Dock)||matches!(s.activity,Activity::Dock){
                     self.unloaded=self.unloaded.saturating_add(old-new);
                     self.delivery=Some(s.tick);
                     self.effect=s.tick;self.progress=s.tick;self.no_route_until=0;
-                    self.route_slack=0;self.scanned_without_effect=false;
+                    self.route_slack=0;self.scanned_without_effect=false;self.scan_bays=[None;3];
                     self.failed=[None;3];
                 }else{
                     self.unexplained=self.unexplained.saturating_add(old-new);
@@ -105,6 +108,7 @@ impl Watch {
             let d=distance(s.cell,at);
             if let Some((old,best))=self.leg{
                 if old==at&&d<best{
+                    self.physical_progress=true;
                     self.progress=s.tick;
                     self.route_slack=self.route_slack.max((u64::from(best)*30).min(1800));
                     self.leg=Some((at,d));
@@ -114,7 +118,7 @@ impl Watch {
         // A safety suspension is not a productive leg or a failure. Allow
         // one observation window on resumption, without inventing delivery.
         if before.activity==Activity::Suspended&&s.activity!=Activity::Suspended{
-            self.effect=s.tick;self.progress=s.tick;self.since=s.tick;self.route_slack=0;
+            self.effect=s.tick;self.progress=s.tick;self.since=s.tick;self.route_slack=0;self.physical_progress=false;
         }
         self.last=s;
     }
@@ -154,13 +158,38 @@ impl Watch {
     pub fn failed_near(&self,now:u64,at:Cell)->bool{
         self.failed.iter().flatten().any(|&(bad,end)|now<end&&distance(bad,at)<=2)
     }
+    /// A live first mining trip is not a delivered load, but can justify
+    /// protecting actual current capital while the native cycle finishes.
+    /// Cursor changes, idle observation, and a proposed command never count.
+    pub fn startup_progress(&self,now:u64)->bool{
+        self.physical_progress&&now.saturating_sub(self.last.tick)<=30
+            &&now.saturating_sub(self.progress)<=180
+            &&matches!(self.diagnosis(now),Diagnosis::Outbound|Diagnosis::Collect|Diagnosis::Return|Diagnosis::Dock)
+    }
     /// Only real observed failure may blacklist a field. Rejected requests
     /// are not route evidence; mere acceptance does not clear a failure.
     pub fn scan_available(&self)->bool{!self.scanned_without_effect}
+    /// A materially different compatible service berth permits another
+    /// bounded native-first probe. Repeatedly switching A/B/A is not a
+    /// new route witness. Actual cargo progress resets the budget.
+    pub fn scan_available_for(&self,bay:u64)->bool{
+        self.scan_available()||self.scan_bays.iter().any(Option::is_some)
+            &&!self.scan_bays.contains(&Some(bay))&&self.scan_bays.contains(&None)
+    }
+    pub fn attempted_at_bay(&mut self,now:u64,failed_field:Option<Cell>,bay:Option<u64>){
+        self.attempted(now,failed_field,bay.is_some());
+        if let Some(bay)=bay{
+            if !self.scan_bays.contains(&Some(bay)){
+                if let Some(slot)=self.scan_bays.iter_mut().find(|b|b.is_none()){*slot=Some(bay);}
+            }
+        }
+    }
     pub fn attempted(&mut self,now:u64,failed_field:Option<Cell>,native_scan:bool){
         self.remember_failure(now,failed_field);
         self.scanned_without_effect|=native_scan;
-        self.retry_until=now.saturating_add(RETRY_TERM);
+        // A native restart gets a short observation window. Explicit
+        // reroutes retain the longer anti-churn cooldown.
+        self.retry_until=now.saturating_add(if native_scan{180}else{RETRY_TERM});
     }
     fn remember_failure(&mut self,now:u64,field:Option<Cell>){
         if let Some(at)=field{
@@ -229,6 +258,20 @@ mod tests{
     use super::*;
     fn s(tick:u64,cell:Cell,cargo:u32,activity:Activity,target:Option<Cell>)->Sample{
         Sample{tick,cell,cargo:Some(cargo),activity,target}
+    }
+    #[test]
+    fn ap052_startup_needs_recent_physical_progress_not_a_cursor(){
+        let mut w=Watch::new(s(0,(0,0),0,Activity::Outbound,Some((20,0))));
+        assert!(!w.startup_progress(0));
+        w.observe(s(15,(0,0),0,Activity::Outbound,Some((20,0))));
+        assert!(!w.startup_progress(15));
+        w.observe(s(30,(1,0),0,Activity::Outbound,Some((20,0))));
+        assert!(w.startup_progress(30));
+        assert!(!w.delivered_recently(30));
+        w.observe(s(45,(1,0),0,Activity::Suspended,None));
+        assert!(!w.startup_progress(45));
+        w.observe(s(60,(1,0),0,Activity::Outbound,Some((20,0))));
+        assert!(!w.startup_progress(60));
     }
     #[test]
     fn loop_and_changing_targets_are_not_income(){
@@ -329,4 +372,19 @@ mod tests{
         w.observe(Sample{cargo:None,..s(1830,(0,0),0,Activity::Idle,None)});
         assert_eq!(w.diagnosis(1830),Diagnosis::Unknown);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ap068_native_restart_requires_distinct_service_witness(){
+    let mut w=Watch::new(Sample{tick:0,cell:(0,0),cargo:Some(0),activity:Activity::Idle,target:None});
+    assert!(w.scan_available_for(10));w.attempted_at_bay(0,None,Some(10));
+    assert!(!w.scan_available_for(10));
+    for tick in (15..=180).step_by(15){w.observe(Sample{tick,cell:(0,0),cargo:Some(0),activity:Activity::Idle,target:None});}
+    assert!(w.scan_available_for(11));w.attempted_at_bay(180,None,Some(11));
+    assert!(!w.scan_available_for(10));assert!(!w.scan_available_for(11));
+    for tick in (195..=360).step_by(15){w.observe(Sample{tick,cell:(0,0),cargo:Some(0),activity:Activity::Idle,target:None});}
+    w.attempted_at_bay(360,None,Some(12));assert!(!w.scan_available_for(13));
+    w.observe(Sample{tick:375,cell:(0,0),cargo:Some(1),activity:Activity::Collect,target:None});
+    assert!(w.scan_available_for(10));
 }

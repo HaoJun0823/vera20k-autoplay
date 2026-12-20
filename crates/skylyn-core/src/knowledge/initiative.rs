@@ -16,7 +16,7 @@ impl Value {
     /// Never credit an entire destroyed building or predicted cash.
     pub fn useful(self)->u64{
         (self.replacement/4).saturating_add(self.service/2)
-            .saturating_add(self.conditional_denial.min(self.replacement)/4).max(1)
+            .saturating_add(self.conditional_denial.min(4_000)/4).max(1)
     }
 }
 /// Current free cash after the host's actual native commitments. A witnessed
@@ -160,6 +160,8 @@ impl AssemblyWatch{
 pub struct Readiness{
     pub sites:u32,pub threats:u32,pub existing:u32,pub unit_cost:u64,
     pub working_income:bool,pub measured_income:bool,pub funding:Funding,
+    /// Real missing mobile response with a feasible, affordable provider.
+    pub mobility_gap:bool,
 }
 pub fn readiness(r:Readiness)->Option<u32>{
     if !r.working_income||!r.measured_income||r.unit_cost==0
@@ -167,7 +169,22 @@ pub fn readiness(r:Readiness)->Option<u32>{
     // Retain funds for at least one more ordinary response rather than
     // consuming all currently available liquidity on a general reserve.
     if r.funding.free<r.unit_cost.saturating_mul(2){return None;}
-    let need=r.threats.min(6).saturating_add(r.sites.min(2)).clamp(1,8);
+    // One isolated soldier per income site is not a response group. Protect
+    // at least a pair where there is an economic commitment; add observed
+    // threats, but keep the reserve finite and auditable. Price is a
+    // representative feasible line product, not the cheapest recruit.
+    let local_need=r.threats.min(6).saturating_add(r.sites.min(3).saturating_mul(2));
+    // L1 invests a bounded share of *surplus* liquid capital and witnessed
+    // income into a mobile field force even when enemy intelligence is sparse.
+    // Keep three representative units worth of capital outside the
+    // investment calculation. The exact portfolio still protects economy.
+    let surplus=r.funding.free.saturating_sub(r.unit_cost.saturating_mul(3))/2;
+    let replenishment=r.funding.income_per_900.unwrap_or(0).min(r.funding.free/4);
+    let investment=surplus.saturating_add(replenishment)/r.unit_cost;
+    let gap=if r.mobility_gap{r.existing.saturating_add(1)}else{0};
+    let desired=local_need.max(gap).max(u32::try_from(investment).unwrap_or(u32::MAX)).clamp(1,16);
+    let affordable=(r.funding.free/r.unit_cost).saturating_sub(1);
+    let need=desired.min(r.existing.saturating_add(u32::try_from(affordable).unwrap_or(u32::MAX)));
     (need>r.existing).then_some(need)
 }
 
@@ -229,10 +246,27 @@ mod tests{
     }
     #[test]fn reserve_is_bounded_by_actual_need_and_free_cash(){
         let r=Readiness{sites:1,threats:2,existing:0,unit_cost:500,
-            working_income:true,measured_income:true,funding:Funding{free:1000,income_per_900:Some(1000)}};
-        assert_eq!(readiness(r),Some(3));assert_eq!(readiness(Readiness{existing:3,..r}),None);
+            working_income:true,measured_income:true,mobility_gap:false,funding:Funding{free:1000,income_per_900:Some(1000)}};
+        assert_eq!(readiness(r),Some(1));assert_eq!(readiness(Readiness{existing:4,..r}),None);
+        assert_eq!(readiness(Readiness{sites:2,threats:0,existing:2,funding:Funding{free:4000,..r.funding},..r}),Some(4));
         assert_eq!(readiness(Readiness{measured_income:false,..r}),None);
         assert_eq!(readiness(Readiness{funding:Funding{free:999,..r.funding},..r}),None);
         assert_eq!(readiness(Readiness{sites:0,threats:0,..r}),None);
+        // AP052 HillBtwn: four units, two income sites, free cash above
+        // 11k and measured receipts; '4 already exist' must not stop L1.
+        let mature=Readiness{sites:2,threats:0,existing:4,unit_cost:700,
+            funding:Funding{free:11550,income_per_900:Some(1180)},..r};
+        assert_eq!(readiness(mature),Some(8));
+        assert_eq!(readiness(Readiness{existing:8,..mature}),None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ap060_real_mobility_gap_is_not_raw_headcount(){
+    let r=Readiness{sites:2,threats:0,existing:12,unit_cost:700,
+        working_income:true,measured_income:true,mobility_gap:true,
+        funding:Funding{free:8500,income_per_900:Some(800)}};
+    assert_eq!(readiness(r),Some(13));
+    assert_eq!(readiness(Readiness{mobility_gap:false,..r}),None);
 }

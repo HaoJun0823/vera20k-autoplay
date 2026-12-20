@@ -1,0 +1,131 @@
+//! AP066: economic opportunity and exclusive strategic stock comparison.
+//! All values are advisory utility proxies, not wallet receipts or leases.
+//! No native ids other than caller-supplied opaque actor/candidate keys.
+use std::{cmp::Reverse,collections::BTreeSet};
+use crate::{ActorId,Tick};
+use super::initiative::Value;
+
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+pub struct Services{
+    pub replacement:u64,pub operational:bool,
+    pub worker:bool,pub refinery:bool,pub production:bool,
+    pub construction:bool,pub power:bool,
+    /// Known current rule terms, not a sampled rival income stream.
+    /// Startup is deliberately absent: that past receipt cannot be denied.
+    pub recurring:Option<(u64,Tick)>,
+}
+pub fn target_value(s:Services)->Value{
+    let base=s.replacement.max(200);
+    let service=if !s.operational{0}else{
+        // The biggest actual capability matters; do not add the same
+        // building's value again for every role that it happens to have.
+        [if s.worker{base.saturating_mul(3)/4}else{0},
+         if s.refinery{base.saturating_mul(3)/4}else{0},
+         if s.production{base/3}else{0},
+         if s.construction{base/2}else{0},
+         if s.power{base/4}else{0}].into_iter().max().unwrap_or(0)
+    };
+    let denial=if s.operational{s.recurring.filter(|&(a,p)|a>0&&p>0)
+        .map_or(0,|(a,p)|a.saturating_mul(900)/p)}else{0};
+    Value{replacement:s.replacement,service,conditional_denial:denial.min(4_000)}
+}
+
+/// Conditional useful disruption, on the same score scale as a stock
+/// exchange; no assumption that a bite, parasite or shot will complete.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Pressure{
+    pub value:Value,pub contested:u64,pub arrival:Tick,pub cost:u64,
+    pub actor_value:u64,pub qualified:bool,
+}
+impl Pressure{
+    pub fn utility(self)->u64{
+        // A potential oil race is a one-time preference; never two receipts.
+        self.value.useful().saturating_add(self.contested.min(4000)/2)
+    }
+    pub fn score(self)->Option<u64>{
+        if !self.qualified{return None;}
+        let time=self.arrival.saturating_add(60);
+        let friction=time.saturating_add(self.cost/4).saturating_add(self.actor_value/8);
+        Some(self.utility().saturating_mul(4096)/friction.max(1))
+    }
+}
+
+/// Timelier opportunities beat equal conditional returns requiring longer
+/// travel. Preserve the caller's economic/service class and method gates.
+pub fn capture_density(gain:i64,distance:u32)->i64{
+    gain.saturating_mul(96)/(64i64.saturating_add(i64::from(distance).saturating_mul(4)))
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+pub enum Lane{Intercept,Raid,Front}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Offer{
+    pub key:usize,pub lane:Lane,pub target:ActorId,pub actors:BTreeSet<ActorId>,
+    pub score:u64,pub committed:bool,pub new_investment:bool,
+}
+/// Choose at most one per lane, with disjoint exact physical actors, and
+/// at most one fresh optional destructive investment per review. Existing
+/// commitments are not competing speculative projects. Alternate offers
+/// can fill a lane when its highest-scoring actor was already selected.
+pub fn select(offers:&[Offer],protected:&BTreeSet<ActorId>)->Vec<usize>{
+    let mut candidates:Vec<_>=offers.iter().filter(|o|o.committed||o.score>0
+        &&(!o.actors.is_empty()||o.new_investment)).collect();
+    candidates.sort_by_key(|o|(!o.committed,Reverse(o.score),o.lane,o.target,o.key));
+    let mut used=protected.clone();let mut lanes=BTreeSet::new();let mut targets=BTreeSet::new();
+    let mut buying=false;let mut result=Vec::new();
+    for o in candidates{
+        if lanes.contains(&o.lane)||!o.actors.is_disjoint(&used)||o.new_investment&&buying
+            ||!o.committed&&targets.contains(&o.target){continue;}
+        lanes.insert(o.lane);targets.insert(o.target);used.extend(o.actors.iter().copied());
+        buying|=o.new_investment;result.push(o.key);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn offer(key:usize,lane:Lane,actors:&[u64],score:u64)->Offer{
+        Offer{key,lane,target:100+key as u64,actors:actors.iter().copied().collect(),
+            score,committed:false,new_investment:false}
+    }
+    #[test]fn same_actor_not_two_plans_and_alternative_fills_lane(){
+        let rows=[offer(0,Lane::Front,&[1,2],100),offer(1,Lane::Raid,&[1],90),
+            offer(2,Lane::Raid,&[3],70),offer(3,Lane::Intercept,&[4],80)];
+        assert_eq!(select(&rows,&BTreeSet::from([4])),vec![0,2]);
+    }
+    #[test]fn paid_or_leased_commitment_beats_speculation(){
+        let rows=[offer(0,Lane::Front,&[1,2],999),
+            Offer{committed:true,..offer(1,Lane::Raid,&[1],0)}];
+        assert_eq!(select(&rows,&BTreeSet::new()),vec![1]);
+    }
+    #[test]fn no_second_fresh_destructive_investment(){
+        let rows=[Offer{new_investment:true,..offer(0,Lane::Raid,&[],50)},
+            Offer{new_investment:true,..offer(1,Lane::Front,&[2],100)},
+            offer(2,Lane::Intercept,&[3],20)];
+        assert_eq!(select(&rows,&BTreeSet::new()),vec![1,2]);
+    }
+    #[test]fn fresh_front_and_raid_do_not_duplicate_same_target(){
+        let a=offer(0,Lane::Front,&[1,2],100);
+        let b=Offer{target:a.target,..offer(1,Lane::Raid,&[3],90)};
+        assert_eq!(select(&[a,b],&BTreeSet::new()),vec![0]);
+    }
+    #[test]fn no_fictional_stock_or_zero_score(){
+        assert!(select(&[offer(0,Lane::Front,&[],99),offer(1,Lane::Raid,&[2],0)],&BTreeSet::new()).is_empty());
+    }
+    #[test]fn workers_and_recurring_income_are_not_just_replacement_cost(){
+        let b=Services{replacement:800,operational:true,..Default::default()};
+        assert!(target_value(Services{worker:true,..b}).useful()>target_value(b).useful());
+        let oil=Services{replacement:0,recurring:Some((100,90)),..b};
+        assert!(target_value(oil).useful()>1);
+        assert_eq!(target_value(Services{operational:false,..oil}).conditional_denial,0);
+    }
+    #[test]fn opportunity_time_and_stock_reuse_matter(){
+        let p=Pressure{value:Value{replacement:800,service:800,conditional_denial:0},
+            contested:0,arrival:30,cost:0,actor_value:500,qualified:true};
+        assert!(p.score()>Pressure{cost:500,arrival:300,..p}.score());
+        assert!(Pressure{contested:1000,..p}.score()>p.score());
+        assert_eq!(Pressure{qualified:false,..p}.score(),None);
+        assert!(capture_density(600,4)>capture_density(800,30));
+    }
+}

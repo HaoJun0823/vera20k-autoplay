@@ -12,7 +12,7 @@ fn proposal(need:Need,stock_hint:u32,products:Vec<Product<u8>>)->Proposal<u8>{
 }
 fn oil(id:u64,net:i64,entry:bool,safe:bool)->Asset{Asset{target:id,kind:AssetKind::Income,
     own_net:Some(MoneyRange::exact(net)),denial:None,distance:8,entry_candidate:entry,
-    risk_known_acceptable:safe,contestable:!safe,control_stock:if safe{0}else{3},remembered:false}}
+    risk_known_acceptable:safe,contestable:!safe,control_stock:if safe{0}else{3},remembered:false,authored:false}}
 
 #[test]
 fn first_income_is_a_requirement_not_infinite_building() {
@@ -44,6 +44,15 @@ fn oil_priority_is_not_service_value_and_contest_is_not_capture() {
     assert!(!plans.iter().any(|n|n.goal==Goal::Capture(1)));
     let plans=choose(base(),&[Asset{contestable:false,..oil(1,600,false,false)}]);
     assert!(plans.iter().any(|n|n.goal==Goal::SurveyAsset(1)));
+}
+#[test]
+fn ap066_timely_positive_oil_wins_over_distant_larger_nominal_return(){
+    let f=Facts{existing_engineers:1,..base()};
+    let near=Asset{distance:4,..oil(1,600,true,true)};
+    let far=Asset{distance:30,..oil(2,800,true,true)};
+    let chosen=choose(f,&[far,near]);
+    let first=chosen.iter().find(|n|matches!(n.goal,Goal::Capture(_))).unwrap();
+    assert_eq!(first.goal,Goal::Capture(1));
 }
 #[test]
 fn active_asset_survives_minor_reordering_but_material_gain_can_change_choice() {
@@ -212,7 +221,7 @@ fn ambiguous_goal_is_not_an_extra_grant() {
 fn full_autoplay_requests_a_coherent_group_and_does_not_stockpile_as_reserve() {
     let f=Facts{offensive_size:9,existing_line:9,..base()};
     let rows=choose(f,&[]);
-    assert!(rows.iter().any(|n|n.goal==Goal::Muster&&n.threshold==16&&n.max_new==0));
+    assert!(rows.iter().any(|n|n.goal==Goal::Muster&&n.threshold==f.existing_line.clamp(1,16)&&n.max_new==0));
     assert!(!rows.iter().any(|n|n.goal==Goal::Reserve));
     let f=Facts{scope:Scope{production:true,..Scope::default()},..f};
     let rows=choose(f,&[]);
@@ -317,7 +326,7 @@ fn ap033_existing_scout_can_continue_without_new_production(){
 
 #[test]
 fn ap034_opening_scout_and_stock_only_garrison_are_explicit(){
-    let f=Facts{opening:true,existing_line:7,garrison:Some((33,3)),..base()};
+    let f=Facts{opening:true,mobile_control:1,existing_line:7,garrison:Some((33,3)),..base()};
     let plans=choose(f,&[]);
     let scout=plans.iter().find(|n|n.goal==Goal::Survey).unwrap();
     assert_eq!((scout.threshold,scout.max_new),(1,1));
@@ -326,7 +335,7 @@ fn ap034_opening_scout_and_stock_only_garrison_are_explicit(){
     assert_eq!(g.key.capability,Capability::Occupier);
     let standby=plans.iter().find(|n|n.goal==Goal::MobileStandby).unwrap();
     assert_eq!(standby.max_new,0);
-    assert!(!choose(Facts{opening:false,..f},&[]).iter().any(|n|n.goal==Goal::Survey));
+    assert!(!choose(Facts{opening:false,mobile_control:0,..f},&[]).iter().any(|n|n.goal==Goal::Survey));
     assert!(!choose(Facts{emergency:true,..f},&[]).iter().any(|n|n.goal==Goal::Garrison(33)));
 }
 
@@ -341,7 +350,7 @@ fn ap049_siege_does_not_purchase_a_fixed_screen(){
 
 #[test]
 fn ap041_foundation_candidates_not_fixed_order_and_expand_on_pressure(){
-    let f=Facts{scope:full(),yard:true,opening:true,power_short:true,..Facts::default()};
+    let f=Facts{scope:full(),yard:true,opening:true,power_short:true,mobile_control:1,..Facts::default()};
     let plans=choose(f,&[]);
     let power=*plans.iter().find(|n|n.goal==Goal::Foundation(Capability::PowerPlant)).unwrap();
     let barracks=*plans.iter().find(|n|n.goal==Goal::Foundation(Capability::InfantryFactory)).unwrap();
@@ -360,7 +369,7 @@ fn ap041_foundation_candidates_not_fixed_order_and_expand_on_pressure(){
 
 #[test]
 fn ap035_paid_capture_survives_fog_and_no_speculative_repurchase(){
-    let remembered=Asset{remembered:true,entry_candidate:false,risk_known_acceptable:false,
+    let remembered=Asset{remembered:true,authored:false,entry_candidate:false,risk_known_acceptable:false,
         contestable:false,..oil(7,1000,true,true)};
     let f=Facts{committed_capture:Some((7,1)),preferred_asset:Some(7),..base()};
     let prior=choose(f,&[oil(7,1000,true,true)]).into_iter().find(|n|n.goal==Goal::Capture(7)).unwrap();
@@ -389,7 +398,7 @@ fn ap035_stock_only_pool_sizes_do_not_revise_on_count_flicker(){
 #[test]
 fn ap035_opening_asset_survey_can_recall_general_scout_without_extra_purchase(){
     let f=Facts{opening:true,existing_scouts:1,..base()};
-    let goals=choose(f,&[Asset{remembered:true,entry_candidate:false,risk_known_acceptable:false,
+    let goals=choose(f,&[Asset{remembered:true,authored:false,entry_candidate:false,risk_known_acceptable:false,
         contestable:false,..oil(9,1000,true,true)}]);
     let general=*goals.iter().find(|n|n.goal==Goal::Survey).unwrap();
     let exact=*goals.iter().find(|n|n.goal==Goal::SurveyAsset(9)).unwrap();
@@ -546,4 +555,61 @@ fn ap048_pure_support_stock_has_a_no_purchase_standby(){
     assert!(recall_allowed(*standby,support));
     assert!(!recall_allowed(support,*standby));
     assert!(!goals.iter().any(|n|matches!(n.goal,Goal::SupportFront(_))));
+}
+
+#[test]
+fn ap053_capture_projects_are_independent_and_retain_paid_targets(){
+    let sites=[oil(1,1100,true,true),oil(2,1000,true,true),oil(3,900,true,true),oil(4,800,true,true)];
+    let plans=choose(base(),&sites);
+    assert_eq!(plans.iter().filter(|n|matches!(n.goal,Goal::Capture(_))&&n.max_new==1).count(),4);
+    let fog=Asset{remembered:true,authored:false,entry_candidate:false,risk_known_acceptable:false,..sites[1]};
+    let actual=[sites[0],fog,sites[2],sites[3]];
+    let plans=choose_with_commitments(base(),&actual,&[(2,1)]);
+    assert!(plans.iter().any(|n|n.goal==Goal::Capture(2)&&n.max_new==1&&n.priority==112));
+    let plans=choose(Facts{scope:Scope{forces:true,..Scope::default()},existing_engineers:0,..base()},&sites);
+    assert_eq!(plans.iter().filter(|n|matches!(n.goal,Goal::Capture(_))).count(),1);
+}
+
+
+#[test]
+fn ap060_authored_opportunity_is_conditional_and_multiple_scouts_are_not_a_script(){
+    let a=Asset{authored:true,..oil(11,700,true,true)};
+    let f=Facts{scope:full(),yard:true,opening:true,mobile_control:3,..Facts::default()};
+    let goals=choose(f,&[a]);
+    assert!(goals.iter().any(|n|n.goal==Goal::Capture(11)&&n.max_new==1));
+    assert!(goals.iter().any(|n|n.goal==Goal::Survey&&n.threshold==3&&n.max_new==1));
+    assert!(!choose(Facts{mobile_control:0,..f},&[]).iter().any(|n|n.goal==Goal::Survey));
+}
+#[test]
+fn ap060_stock_can_work_before_income_but_no_new_army_is_authorized(){
+    let f=Facts{scope:full(),existing_line:5,economy_stable:false,yard:true,..Facts::default()};
+    assert!(choose(f,&[]).iter().any(|n|n.goal==Goal::Muster&&n.threshold==5&&n.max_new==0));
+}
+
+#[test]
+fn ferry_is_a_stock_only_pair_under_forces_authority(){
+    let f=Facts{ferry_target:Some(42),..base()};
+    let ferry=choose(f,&[]).into_iter().filter(|n|matches!(n.goal,Goal::FerryPassenger(_)|Goal::FerryCarrier(_))).collect::<Vec<_>>();
+    assert_eq!(ferry.len(),2);
+    assert!(ferry.iter().all(|n|n.max_new==0&&n.threshold==1&&n.requires_forces));
+    assert!(ferry.iter().any(|n|n.goal==Goal::FerryPassenger(42)&&n.key.capability==Capability::Engineer));
+    assert!(ferry.iter().any(|n|n.goal==Goal::FerryCarrier(42)&&n.key.capability==Capability::Transport));
+    for f in [Facts{emergency:true,..f},Facts{scope:Scope{production:true,forces:false,abilities:true},..f}]{
+        assert!(!choose(f,&[]).iter().any(|n|matches!(n.goal,Goal::FerryPassenger(_)|Goal::FerryCarrier(_))));
+    }
+}
+
+#[test]
+fn regional_observation_reserves_existing_scout_without_buying_one(){
+    let f=Facts{existing_scouts:2,mobile_control:2,regional_survey:Some(43),..base()};
+    let goals=choose(f,&[]);
+    let exact=goals.iter().find(|n|n.goal==Goal::SurveyAsset(43)).unwrap();
+    assert_eq!((exact.threshold,exact.max_new),(1,0));
+    let general=goals.iter().find(|n|n.goal==Goal::Survey).unwrap();
+    assert_eq!((general.threshold,general.max_new),(1,0));
+    assert!(recall_allowed(*general,*exact));
+    for f in [Facts{existing_scouts:0,..f},Facts{emergency:true,..f},Facts{recovery:true,..f},
+        Facts{scope:Scope{production:true,forces:false,abilities:true},..f}]{
+        assert!(!choose(f,&[]).iter().any(|n|n.goal==Goal::SurveyAsset(43)));
+    }
 }

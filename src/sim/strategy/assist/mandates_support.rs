@@ -92,13 +92,13 @@ fn purchase(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,catalog:&[Cat
 /// The parent demand is the live revision which actually owns the anchor.
 pub(super) fn review_all(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity],
     catalog:&[Catalog<'_>],field:&Field,free:i32,buy_allowed:bool,goals:&[Need],assets:&[Asset],
-    income_reserved:&BTreeSet<u64>)->BTreeMap<u64,host::Plan>{
+    reserved_primary:&BTreeSet<u64>)->BTreeMap<u64,host::Plan>{
     let now=obs.tick();
     let council=brain.director.l1.council();
     let mut drafts=Vec::new();
     // Do not borrow actual members of any selected primary, nor a newly
     // modeled attack actor or an exact planned income guard.
-    let mut reserved=income_reserved.clone();
+    let mut reserved=reserved_primary.clone();
     if let Some(f)=brain.director.l1.front.as_ref(){reserved.extend(f.stock.iter().copied());}
     let primary_demands:BTreeSet<_>=council.records().filter(|r|
         !matches!(r.need.goal,Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Rebuild
@@ -106,7 +106,7 @@ pub(super) fn review_all(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         .filter_map(|r|council.demand(now,r.need.goal)).collect();
     reserved.extend(brain.procurement.stock_leases().filter(|l|primary_demands.contains(&l.demand)
         &&!matches!(brain.tasking.goal(l.actor),Some(Goal::ProtectIncome(_)))
-        ||income_reserved.contains(&l.actor)).map(|l|l.actor));
+        ||reserved_primary.contains(&l.actor)).map(|l|l.actor));
     for need in goals.iter().filter(|n|matches!(n.goal,Goal::Breach(_))){
         let mut stock:Vec<_>=brain.census.units.iter().filter(|u|
             super::super::supply::stock_qualified(brain,rules,obs,*need,u,visible)).collect();
@@ -134,7 +134,7 @@ pub(super) fn review_all(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             let until=record.deadline?;
             (until.saturating_sub(record.need.window.unwrap_or(360)),until)
         };
-        if now>=until||brain.director.l1.task_blocked.get(&Goal::SupportFront(site)).is_some_and(|&t|now<t){return None;}
+        if now>=until||brain.director.l1.goal_paused(now,Goal::SupportFront(site)){return None;}
         Some((Reverse(n.priority),site,n.goal,parent,started,until))
     }).collect();
     // Parent order bounds work, not allocation priority.

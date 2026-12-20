@@ -435,6 +435,23 @@ impl<'a, 'world> Query<'a, 'world> {
         let passive=self.obs.visible_passive_structure(actor);
         let hostile=self.obs.is_hostile(actor);
         if !passive&&!hostile{return self.answer(e,Coverage::Unknown,None);}
+        self.capture_terms(ty,passive,hostile)
+    }
+
+    /// Rule-only quote for a map-authored passive site not yet witnessed.
+    /// The caller must invalidate it when current observation supersedes it.
+    pub(crate) fn authored_capture_income(&mut self,site:u64)->Answer<CaptureIncomeQuote>{
+        let e=Evidence::Model;
+        if !self.budget.take(3){return self.answer(e,Coverage::BudgetExhausted,None);}
+        let Some(row)=self.obs.initial_map_intel().and_then(|m|m.buildings.iter()
+            .find(|b|b.site.entity_id==site&&b.initially_passive))else{return self.answer(e,Coverage::Unknown,None);};
+        let Some(ty)=self.obs.object_type(self.rules,row.site.type_id)else{return self.answer(e,Coverage::Unknown,None);};
+        if !ty.capturable||ty.can_be_occupied{return self.answer(e,Coverage::Unknown,None);}
+        self.capture_terms(ty,true,false)
+    }
+
+    fn capture_terms(&self,ty:&crate::rules::object_type::ObjectType,passive:bool,hostile:bool)->Answer<CaptureIncomeQuote>{
+        let e=Evidence::Model;
         let ares=self.rules.ares_form();
         let startup=if passive{i64::from(ty.produce_cash_startup)}else{0};
         let delay=ty.produce_cash_delay;

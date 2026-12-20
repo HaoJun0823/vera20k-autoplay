@@ -30,12 +30,18 @@ impl Annulus {
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Method { Fire, Stage, Withdraw, Review }
+pub enum Method { Fire, Hold, Stage, Withdraw, Review }
 pub fn method(visible:bool,compatible:bool,safe_here:bool,ready:bool,
     reachable_post:bool,no_effect:bool)->Method{
+    specialist_method(visible,compatible,safe_here,ready,false,reachable_post,no_effect)
+}
+/// A known payload cycle may keep the current safe firing post.
+pub fn specialist_method(visible:bool,compatible:bool,safe_here:bool,ready:bool,
+    waiting_at_post:bool,reachable_post:bool,review:bool)->Method{
     if !safe_here{return Method::Withdraw;}
-    if !visible||!compatible||no_effect{return Method::Review;}
+    if !visible||!compatible||review{return Method::Review;}
     if ready{return Method::Fire;}
+    if waiting_at_post{return Method::Hold;}
     if reachable_post{return Method::Stage;}
     Method::Review
 }
@@ -51,39 +57,16 @@ mod tests{
         assert!(a.posts((2,2)).all(|p|a.contains(p,(2,2))));
         assert!(Annulus::from_range(7*256,7*256,256).is_none());
     }
+    #[test] fn reload_hold_never_overrides_safety_or_review(){
+        assert_eq!(specialist_method(true,true,true,false,true,true,false),Method::Hold);
+        assert_eq!(specialist_method(true,true,false,false,true,true,false),Method::Withdraw);
+        assert_eq!(specialist_method(true,true,true,false,true,true,true),Method::Review);
+    }
     #[test] fn safety_before_fire_or_stage(){
         assert_eq!(method(true,true,false,true,true,false),Method::Withdraw);
         assert_eq!(method(true,true,true,true,false,false),Method::Fire);
         assert_eq!(method(true,true,true,false,true,false),Method::Stage);
         assert_eq!(method(true,true,true,true,true,true),Method::Review);
         assert_eq!(method(false,true,true,true,true,false),Method::Review);
-    }
-}
-
-/// Continuous witnessed firing opportunity with no meaningful HP decline.
-/// This is a timeout of opportunity, not a fabricated count of shots.
-#[derive(Debug,Clone,Copy)]
-pub struct EffectWatch { start:u64, hp:i32 }
-impl EffectWatch {
-    pub fn new(now:u64,hp:i32)->Self{Self{start:now,hp}}
-    pub fn observe(&mut self,now:u64,hp:i32)->bool{
-        if hp<=0||now<self.start{return false;}
-        if self.hp.saturating_sub(hp)>1.max(self.hp/50){
-            *self=Self::new(now,hp);return false;
-        }
-        now.saturating_sub(self.start)>=900
-    }
-}
-#[cfg(test)]
-mod effect_tests{
-    use super::*;
-    #[test] fn repaired_target_is_not_infinite_work(){
-        let mut w=EffectWatch::new(0,1000);
-        assert!(!w.observe(899,1000));
-        assert!(w.observe(900,1000));
-        let mut w=EffectWatch::new(0,1000);
-        assert!(!w.observe(900,970));
-        assert!(!w.observe(1799,970));
-        assert!(w.observe(1800,970));
     }
 }

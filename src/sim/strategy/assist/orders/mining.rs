@@ -12,7 +12,7 @@ use vera20k_skylyn_core::knowledge::mining::{self as model,Activity,Diagnosis,Fl
 #[derive(Debug, Default)]
 pub(in crate::sim::strategy::assist) struct Director {
     native_watch: BTreeMap<u64,Watch>,
-    pending:BTreeMap<u64,(u64,Goal,Option<Cell>,bool)>,
+    pending:BTreeMap<u64,(u64,Goal,Option<Cell>,Option<u64>)>,
     fleet:Fleet,
     last_sample:Option<u64>,
     bay_customers:BTreeMap<u64,u32>,
@@ -59,7 +59,7 @@ impl Director {
             if tick!=now||request!=goal{continue;}
             self.pending.remove(&actor);
             if let Some(w)=self.native_watch.get_mut(&actor){
-                if matches!(receipt,Receipt::Queued|Receipt::Standing){w.attempted(now,failed,scan);}
+                if matches!(receipt,Receipt::Queued|Receipt::Standing){w.attempted_at_bay(now,failed,scan);}
                 else{w.refused(now);}
             }
             log::info!("auto play: ap045_miner_receipt {}",serde_json::json!({
@@ -79,6 +79,9 @@ impl Director {
     }
 
     pub(in crate::sim::strategy::assist) fn fleet(&self)->Fleet{self.fleet}
+    pub(in crate::sim::strategy::assist) fn startup_progress(&self,now:u64)->bool{
+        self.native_watch.values().any(|w|w.startup_progress(now))
+    }
     pub(in crate::sim::strategy::assist) fn worker_growth(&self)->bool{
         self.fleet.workers==0||self.fleet.more_workers()
             &&self.last_sample.zip(self.spare_route_at).is_some_and(|(now,at)|
@@ -526,7 +529,6 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         let phase=obs.own_miner_phase(id).unwrap_or(255);
         let native=u.mission.known()==Some(MissionType::Harvest);
         let failed=diagnosis.field_stalled().then_some(sample.target).flatten();
-        let scan_available=w.scan_available();
         if !due || u.in_service() || obs.is_deployed(id) || out.ordered_this_frame(id)
             || brain.census.factory_handoffs.contains_key(&id)
             || brain.mining.pending.contains_key(&id)
@@ -585,7 +587,7 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             let goal=Goal::Enter{target:bay};
             if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
                 TrackedKind::Enter,Some(bay),Some(at),goal){
-                brain.mining.pending.insert(id,(now,goal,None,false));
+                brain.mining.pending.insert(id,(now,goal,None,None));
                 log::info!("auto play: ap045_miner_recovery {}",serde_json::json!({
                     "tick":now,"house":obs.house().index(),"actor":id,"state":format!("{diagnosis:?}"),
                     "phase":phase,"cargo":cargo,"native":native,"cell":at,"projected_bay":bay,
@@ -594,8 +596,16 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             }else if let Some(w)=brain.mining.native_watch.get_mut(&id){w.refused(now);}
             continue;
         }
-        let mut native_scan=false;
-        let target=if cargo>0 && full{
+        let mut native_scan=None;
+        let scan_bay=projected_bay(u.cell).map(|b|b.id).filter(|&b|
+            brain.mining.native_watch.get(&id).is_some_and(|w|w.scan_available_for(b)));
+        let target=if cargo==0&&diagnosis==Diagnosis::Idle&&scan_bay.is_some()
+            &&safe(u.cell)&&return_distance(u.cell).is_some()
+            &&!brain.mining.raid_at(u.cell)
+            &&brain.mining.native_watch.get(&id).is_some_and(|w|!w.failed_near(now,u.cell)){
+            native_scan=scan_bay;
+            Some(u.cell)
+        }else if cargo>0 && full{
             (safe(u.cell)&&return_distance(u.cell).is_some()).then_some(u.cell)
         }else if matches!(diagnosis,Diagnosis::StalledReturn|Diagnosis::StalledTransit)&&cargo>0{
             // Native Harvest at a field cannot promise to unload a partial
@@ -629,14 +639,6 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                     obs.house().index(),q.cell,q.stage,q.outbound,q.returning,q.competitors,fields.len(),actions::mining_score(q));
             }
             chosen
-                // A fresh idle miner can defer to the native ore scanner
-                // only from a verified local return region.
-                .or_else(||{
-                    let possible=!native&&diagnosis==Diagnosis::Idle&&scan_available&&safe(u.cell)
-                        &&return_distance(u.cell).is_some()
-                        &&brain.mining.native_watch.get(&id).is_some_and(|w|!w.failed_near(now,u.cell));
-                    native_scan=possible;possible.then_some(u.cell)
-                })
         };
         let Some(at)=target else{
             if let Some(w)=brain.mining.native_watch.get_mut(&id){w.no_route(now,failed);}
@@ -655,7 +657,7 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             log::info!("auto play: ap045_miner_recovery {}",serde_json::json!({
                 "tick":now,"house":obs.house().index(),"actor":id,"state":format!("{diagnosis:?}"),
                 "phase":phase,"cargo":cargo,"native":native,"cell":at,"projected_bay":bay_hint,
-                "failed_field":failed,"method":"Harvest","native_scan":native_scan
+                "failed_field":failed,"method":"Harvest","native_scan":native_scan.is_some(),"native_scan_bay":native_scan
             }));
         }else if let Some(w)=brain.mining.native_watch.get_mut(&id){w.refused(now);}
     }
@@ -676,7 +678,7 @@ mod field_feedback_tests {
         let s=Sample{tick:0,cell:(3,3),cargo:Some(5),activity:Activity::Idle,target:None};
         d.native_watch.insert(7,Watch::new(s));
         let goal=Goal::Enter{target:22};
-        d.pending.insert(7,(150,goal,None,false));
+        d.pending.insert(7,(150,goal,None,None));
         assert!(d.pending_service(150,7,22));
         assert!(!d.pending_service(149,7,22));
         assert!(!d.pending_service(150,7,23));

@@ -1,0 +1,71 @@
+//! AP068 bounded read-only research witness. A native order/queue proposal
+//! is not an admission, and an authored income asset is not actual cash.
+use std::collections::BTreeMap;
+use crate::{rules::ruleset::RuleSet,sim::{control::{brain::Outbox,observation::Observation},
+    production::ProductionCategory}};
+use super::{AssistBrain,census::Slot};
+
+pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&Outbox){
+    let now=obs.tick();
+    if now%120!=0{return;}
+    let orders:BTreeMap<_,_>=out.orders.iter().map(|o|(o.actor,o.goal)).collect();
+    let mut units:Vec<_>=brain.census.units.iter().filter(|u|u.slot!=Slot::Building&&obs.owns_object(u.entity_id)).collect();
+    units.sort_by_key(|u|(!(u.traits.engineer||u.traits.scout||u.traits.harvester),u.entity_id));
+    let unit_count=units.len();
+    let actors:Vec<_>=units.into_iter().take(128).map(|u|{
+        let id=u.entity_id;let lease=brain.procurement.stock_lease(id);
+        let duty=brain.tasking.duty_snapshot(id);
+        let dest=obs.destination(id);let object=obs.own_destination_object(id);let target=obs.attack_target(id);
+        let service=u.in_service()||u.traits.harvester&&obs.own_miner_service(rules,id).1;
+        let handoff=brain.census.factory_handoffs.contains_key(&id);
+        let rotating=brain.tasking.rotating(id);
+        let manual=obs.owned_by_hand(id)||u.hand;
+        let phase=if u.traits.harvester{obs.own_miner_phase(id)}else{None};
+        let idle=obs.forces_enabled()&&u.controllable()&&!manual&&!service&&!handoff&&!rotating
+            &&dest.is_none_or(|at|at==u.cell)&&object.is_none()&&target.is_none()
+            &&!phase.is_some_and(|p|matches!(p,0|1|2|3));
+        let role=if u.traits.engineer{"Engineer"}else if u.traits.scout{"Scout"}
+            else if u.traits.harvester{"Harvester"}else if u.traits.combat{"Combat"}else{"Other"};
+        serde_json::json!({"actor":id,"role":role,"cell":u.cell,"hp":u.health_permille,
+            "lease":lease.map(|l|l.id),"task":duty.map(|(t,_,_)|t.0),
+            "task_lease":duty.map(|(_,s,_)|s.lease.id),
+            "goal":duty.map(|(_,s,_)|format!("{:?}",s.goal)),
+            "phase":duty.map(|(_,_,p)|format!("{p:?}")),
+            "manual":manual,"controllable":u.controllable(),"service":service,"handoff":handoff,
+            "rotating":rotating,"idle_sample":idle,"native_mission":format!("{:?}",u.mission),
+            "mining_phase":phase,"destination":dest,"object":object,"target":target,
+            "final_proposal":orders.get(&id).map(|g|format!("{g:?}"))})
+    }).collect();
+    use ProductionCategory::*;
+    let lines:Vec<_>=[Building,Defense,Infantry,Vehicle,Aircraft,Ship].into_iter().map(|line|{
+        let f=obs.factory_line(line);
+        serde_json::json!({"line":format!("{line:?}"),"known":f.is_some(),
+            "product":f.as_ref().and_then(|v|v.product).map(|t|t.index()),
+            "entity":f.as_ref().and_then(|v|v.product_entity),
+            "suspended":f.as_ref().is_some_and(|v|v.suspended),"queued":f.as_ref().map(|v|v.queued),
+            "assistant_available":super::procurement::line_available(&brain.procurement,obs,line)})
+    }).collect();
+    let ready:Vec<_>=obs.ready_buildings().map(|b|serde_json::json!({
+        "line":format!("{:?}",b.category),"type":b.type_id.index(),"entity":b.entity_id,
+        "placement_method":super::build::site_phase(brain,b.type_id)})).collect();
+    let mut income=Vec::new();
+    if let Some(map)=obs.initial_map_intel(){
+        for b in map.buildings.iter().filter(|b|b.initially_passive){
+            let e=b.site;
+            let Some(ty)=obs.object_type(rules,e.type_id).filter(|ty|ty.capturable
+                &&(ty.produce_cash_startup>0||ty.produce_cash_amount>0))else{continue;};
+            let owned=obs.owns_object(e.entity_id);
+            let contact=obs.current_contact(rules,e.entity_id).is_some();
+            let status=if owned{"Own"}else if contact&&obs.is_hostile(e.entity_id){"HostileVisible"}
+                else if contact{"OtherVisible"}else{"Unconfirmed"};
+            income.push(serde_json::json!({"site":e.entity_id,"cell":e.cell,"status":status,
+                "authored_startup":ty.produce_cash_startup,"authored_periodic":ty.produce_cash_amount}));
+        }
+    }
+    let income_count=income.len();income.truncate(128);
+    log::info!("auto play: ap068_snapshot {}",serde_json::json!({
+        "tick":now,"house":obs.house().index(),"version":"AP-068","forces":obs.forces_enabled(),
+        "production":obs.production_enabled(),"credits":obs.credits(),"unit_count":unit_count,
+        "actors":actors,"lines":lines,"ready":ready,"income_count":income_count,"income":income,
+        "final_intent_count":out.intents.len(),"final_order_count":out.orders.len()}));
+}

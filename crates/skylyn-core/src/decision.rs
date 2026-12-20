@@ -9,7 +9,7 @@ use crate::{ActorId,Tick,contracts::{DecisionRef,DemandRef},
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Capability {
     YardMaker,PowerPlant,Refinery,Harvester,InfantryFactory,VehicleFactory,
-    Screen,AntiAir,Scout,Engineer,LineCombat,Siege,Raider,Naval,Technology,Occupier,Escort,CombatSupport,
+    Screen,AntiAir,Scout,Engineer,LineCombat,Siege,Raider,Naval,Technology,Occupier,Escort,CombatSupport,Transport,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Area { Home,Delivery,Target(ActorId),Field,Support{target:ActorId,step:u64},Infrastructure{capability:Capability,step:u64} }
@@ -21,9 +21,11 @@ pub struct NeedKey { pub capability:Capability,pub area:Area }
 pub enum Goal {
     Foundation(Capability),Defense,AirDefense,Reserve,Survey,
     Capture(ActorId),Contest(ActorId),SurveyAsset(ActorId),Intercept(ActorId),Raid(ActorId),Breach(ActorId),Attack(ActorId),
+    /// Recurring field readiness: assemble physical stock, then bounded
+    /// safe local patrol. Purchasing and exact remote attacks stay separate.
     Muster,Rebuild,Expansion,Technology{target:ActorId,step:u64},
     Infrastructure{capability:Capability,step:u64},
-    EngineerStandby,BridgeRepair(ActorId),MobileStandby,Garrison(ActorId),ScreenBreach(ActorId),ProtectIncome(ActorId),SupportFront(ActorId),
+    EngineerStandby,BridgeRepair(ActorId),MobileStandby,Garrison(ActorId),ScreenBreach(ActorId),ProtectIncome(ActorId),SupportFront(ActorId),FerryPassenger(ActorId),FerryCarrier(ActorId),
 }
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
 pub struct Scope { pub production:bool,pub forces:bool,pub abilities:bool }
@@ -77,9 +79,14 @@ pub struct Asset {
     /// Previously observed, currently out of sight. This licenses a bounded
     /// investigation/approach, never a new hidden native Capture or spending.
     pub remembered:bool,
+    /// Static map conditional opportunity, not a current observation.
+    pub authored:bool,
 }
 impl Asset {
     fn rank(self,recovery:bool)->Option<(u8,u8,i64,std::cmp::Reverse<u32>,std::cmp::Reverse<ActorId>)> {
+        // An unreachable authored site is still known geography, but it
+        // cannot justify a ground engineer or an exact survey purchase.
+        if self.authored&&!self.entry_candidate{return None;}
         let relative=self.own_net.and_then(|own| {
             self.denial.map_or(Some(own),|denied|own.checked_add(denied))
         });
@@ -100,7 +107,8 @@ impl Asset {
         let method=if self.entry_candidate&&self.risk_known_acceptable{3}
             else if self.contestable&&self.control_stock>0{2}
             else if self.remembered{1}else{0};
-        Some((class,method,preference,std::cmp::Reverse(self.distance),std::cmp::Reverse(self.target)))
+        Some((class,method,crate::knowledge::economic_advantage::capture_density(preference,self.distance),
+            std::cmp::Reverse(self.distance),std::cmp::Reverse(self.target)))
     }
 }
 
@@ -118,7 +126,7 @@ pub struct Facts {
     pub infantry_factory:bool,pub vehicle_factory:bool,
     pub home_raiders:u32,pub air_threats:u32,pub economy_stable:bool,
     pub survey_needed:bool,pub expand:bool,pub rebuild_force:bool,
-    pub existing_engineers:u32,pub existing_scouts:u32,pub bridge_target:Option<ActorId>,
+    pub existing_engineers:u32,pub existing_scouts:u32,pub mobile_control:u32,pub bridge_target:Option<ActorId>,
     pub existing_line:u32,pub existing_support:u32,pub garrison:Option<(ActorId,u32)>,
     pub preferred_asset:Option<ActorId>,
     pub committed_capture:Option<(ActorId,u32)>,pub committed_contest:Option<(ActorId,u32)>,
@@ -130,6 +138,8 @@ pub struct Facts {
     pub readiness_size:Option<u32>,
     pub breach_target:Option<ActorId>,pub raid_target:Option<ActorId>,pub intercept_target:Option<ActorId>,
     pub protect_income:Option<(ActorId,u32)>,pub raid_stock_only:bool,
+    pub ferry_target:Option<ActorId>,
+    pub regional_survey:Option<ActorId>,
 }
 fn need(goal:Goal,capability:Capability,area:Area,purpose:Purpose,threshold:u32,
         max_new:u32,priority:u16,window:Option<Tick>,requires_forces:bool)->Need {
@@ -144,6 +154,11 @@ fn foundation(c:Capability,threshold:u32,priority:u16)->Need {
 /// ore survey is not an order for unlimited harvesters. Phases and capacities
 /// are policy inputs from the host, not wall-clock or named stock rules.
 pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
+    choose_with_commitments(f,assets,&[])
+}
+/// Every paid/allocated exact asset project remains independent. The host
+/// supplies only current commitments; this is not hidden site discovery.
+pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u32)])->Vec<Need> {
     use Capability as C;
     let mut goals=Vec::new();
     if f.scope.production&&!f.field_only {
@@ -177,7 +192,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                 }
             }
         }
-    } else if f.scope.forces&&!f.field_only&&!f.alternate_income&&f.refineries>0 {
+    } else if f.scope.forces&&!f.field_only&&f.refineries>0 {
         // Existing workers can remain a coherent economic duty with
         // production disabled; no purchase allowance can be issued.
         goals.push(foundation(C::Harvester,1,114));
@@ -208,17 +223,31 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
             goals.push(need(Goal::Intercept(target),C::Raider,Area::Target(target),
                 Purpose::Defense,1,0,115,Some(450),true));
         }
-        let opening_scout=f.opening&&f.yard; // capability gap, quoted before purchase
-        if f.survey_needed||f.existing_scouts>0||opening_scout {
-            // Existing dogs continue to explore even when the first box or
-            // initial intelligence goal is gone. Only buy for a real gap.
-            let scouts=f.existing_scouts.clamp(1,4);
+        if let Some(target)=f.ferry_target{
+            goals.push(need(Goal::FerryPassenger(target),C::Engineer,Area::Target(target),
+                Purpose::AssetControl,1,0,116,None,true));
+            goals.push(need(Goal::FerryCarrier(target),C::Transport,Area::Target(target),
+                Purpose::AssetControl,1,0,116,None,true));
+        }
+        let regional=f.regional_survey.filter(|_|!f.recovery&&f.existing_scouts>0);
+        if let Some(target)=regional{
+            // A specific observed-capable existing scout, not a purchase
+            // or an order to traverse an inaccessible island perimeter.
+            goals.push(need(Goal::SurveyAsset(target),C::Scout,Area::Target(target),
+                Purpose::AssetControl,1,0,114,Some(600),true));
+        }
+        let opening_scout=f.opening&&f.yard&&f.survey_needed;
+        let reserved=u32::from(regional.is_some());
+        let scouts=f.mobile_control.max(f.existing_scouts).max(u32::from(f.survey_needed)).min(4).saturating_sub(reserved);
+        if scouts>0{
+            // Each purchased scout corresponds to outstanding field work.
+            // Existing dogs retain bounded work after the last reveal.
             goals.push(need(Goal::Survey,C::Scout,Area::Field,Purpose::ImmediateTask,
-                scouts,u32::from(f.existing_scouts==0&&(f.survey_needed||opening_scout)),
+                scouts,u32::from(f.scope.production&&scouts>f.existing_scouts.saturating_sub(reserved)),
                 if opening_scout{113}else{81},None,true));
         }
-        // At most one new capture project; the stock reservation must be
-        // qualified by L2 for THIS target, never a universal engineer quota.
+        // Select the best control/survey project. Additional profitable
+        // paths below compete for independent exact engineer allocations.
         let best=assets.iter().copied().filter_map(|a|a.rank(f.recovery).map(|r|(r,a)))
             .max_by_key(|(r,_)|*r);
         let preferred=assets.iter().copied().find(|a|Some(a.target)==f.preferred_asset)
@@ -236,6 +265,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
         let selected=committed.or(committed_control).or_else(||match (best,preferred) {
             (Some((best_rank,best)),Some((old_rank,old))) if best_rank.0==old_rank.0&&best_rank.1==old_rank.1
                 &&best_rank.2.saturating_sub(old_rank.2)<500
+                &&best_rank.2<=old_rank.2.saturating_add(old_rank.2.max(0)/2).saturating_add(100)
                 &&old.distance<=best.distance.saturating_add(8)=>Some(old),
             (best,_)=>best.map(|(_,a)|a),
         });
@@ -254,25 +284,40 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                     .map_or(asset.control_stock,|(_,n)|n);
                 goals.push(need(Goal::Contest(asset.target),C::Screen,Area::Target(asset.target),
                     Purpose::AssetControl,cohort.min(4),0,111,Some(1800),true));
-            }else{
+            }else if (asset.remembered||f.existing_scouts==0)
+                &&regional!=Some(asset.target){
+                // Already-visible unsafe sites do not consume the only
+                // general surveyor indefinitely. L0 keeps their evidence;
+                // the existing survey/field cohort can seek alternatives.
                 goals.push(need(Goal::SurveyAsset(asset.target),C::Scout,Area::Target(asset.target),
                     Purpose::AssetControl,1,u32::from(f.existing_scouts==0),if opening_scout{114}else{96},Some(1200),true));
             }
         }
-        // A surplus engineer may receive another exact *stock-only* capture
-        // directive. L3 cannot pick a hospital or repair depot on its own.
-        // Select positive-value safe targets through the same L1 ordering.
-        let used=u32::from(selected.is_some_and(|a|a.entry_candidate&&a.risk_known_acceptable
-            ||committed.is_some()||a.remembered&&f.existing_engineers>0));
-        let extra=f.existing_engineers.saturating_sub(used).min(3);
+        // Preserve every live exact commitment, including a previously
+        // observed site in fog. No new purchase for a remembered target.
+        for &(target,max_new) in commitments{
+            if goals.iter().any(|n|n.goal==Goal::Capture(target)){continue;}
+            if assets.iter().any(|a|a.target==target&&a.rank(f.recovery).is_some()){
+                goals.push(need(Goal::Capture(target),C::Engineer,Area::Target(target),
+                    Purpose::AssetControl,1,max_new,112,Some(1800),true));
+            }
+        }
+        // Independent positive-return capture projects compete for the
+        // same protected budget/infantry line. A four-well map is not a
+        // one-engineer script; neither is it a quota of four engineers.
         let mut alternatives:Vec<_>=assets.iter().copied()
             .filter(|a|selected.is_none_or(|first|first.target!=a.target)
-                &&a.entry_candidate&&a.risk_known_acceptable)
+                &&a.entry_candidate&&a.risk_known_acceptable&&!a.remembered)
             .filter_map(|a|a.rank(f.recovery).map(|rank|(rank,a))).collect();
         alternatives.sort_by_key(|(rank,_)|std::cmp::Reverse(*rank));
-        for (_,a) in alternatives.into_iter().take(extra as usize){
+        for (_,a) in alternatives{
+            let used=goals.iter().filter(|n|matches!(n.goal,Goal::Capture(_))).count() as u32;
+            if used>=4||goals.iter().any(|n|n.goal==Goal::Capture(a.target)){continue;}
+            let paying=used>=f.existing_engineers&&f.scope.production&&!f.field_only
+                &&!f.recovery&&a.kind==AssetKind::Income;
+            if !paying&&used>=f.existing_engineers{continue;}
             goals.push(need(Goal::Capture(a.target),C::Engineer,Area::Target(a.target),
-                Purpose::AssetControl,1,0,109,Some(1800),true));
+                Purpose::AssetControl,1,u32::from(paying),112,Some(1800),true));
         }
         // Use existing qualified raiders even before the first stable
         // income loop; only paid expansion of the raid needs spare economy.
@@ -296,6 +341,11 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                 Purpose::ImmediateTask,f.offensive_size.clamp(1,16),0,90,
                 f.offensive_window.or(Some(2700)),true));
         }
+        if stock_front.is_none()&&f.breach_target.is_none()&&f.existing_line>0
+            &&(!f.economy_stable||f.field_only||f.recovery)&&(!f.recovery||f.field_only){
+            goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
+                Purpose::ImmediateTask,f.existing_line.min(16),0,87,None,true));
+        }
         if f.economy_stable&&!f.recovery&&!f.field_only {
             if stock_front.is_none(){
                 if let Some(target)=f.breach_target {
@@ -314,7 +364,8 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
                     // readiness gap is the only reason to buy without a
                     // concrete counter/assault target.
                     let n=f.readiness_size.unwrap_or(0);
-                    let threshold=if n>0{n.max(f.existing_line).clamp(1,16)}else{16};
+                    // Stock-only assembly can only require stock that actually exists.
+                    let threshold=n.max(f.existing_line).clamp(1,16);
                     goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
                         Purpose::ImmediateTask,threshold,u32::from(f.scope.production&&n>f.existing_line),
                         87,None,true));
@@ -351,7 +402,7 @@ pub fn choose(f:Facts,assets:&[Asset])->Vec<Need> {
         if !f.emergency&&!f.recovery {
             if let Some((site,count))=f.garrison.filter(|(_,n)|*n>0){
                 goals.push(need(Goal::Garrison(site),C::Occupier,Area::Target(site),
-                    Purpose::ImmediateTask,count.min(4),0,75,Some(900),true));
+                    Purpose::ImmediateTask,count.min(4),0,88,Some(900),true));
             }
         }
     }
@@ -404,12 +455,12 @@ pub fn protect_income_need(site:ActorId,n:u32)->Need{
 pub fn recall_allowed(from:Need,to:Need)->bool{
     if from.priority>=to.priority||from.goal==to.goal{return false;}
     match from.goal{
-        Goal::EngineerStandby=>matches!(to.goal,Goal::Capture(_)|Goal::BridgeRepair(_)),
+        Goal::EngineerStandby=>matches!(to.goal,Goal::Capture(_)|Goal::BridgeRepair(_)|Goal::FerryPassenger(_)),
         Goal::Survey=>matches!(to.goal,Goal::Intercept(_)|Goal::SurveyAsset(_)|Goal::SupportFront(_)),
         Goal::MobileStandby|Goal::Reserve=>matches!(to.goal,Goal::Defense|Goal::AirDefense|
             Goal::Attack(_)|Goal::Breach(_)|Goal::Contest(_)|Goal::Muster|Goal::Rebuild|
-            Goal::Garrison(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::ScreenBreach(_)|Goal::SupportFront(_)|Goal::ProtectIncome(_)),
-        Goal::Muster|Goal::Rebuild=>matches!(to.goal,Goal::Defense|Goal::AirDefense|Goal::Contest(_)|Goal::Breach(_)|Goal::ScreenBreach(_)|Goal::SupportFront(_)|Goal::ProtectIncome(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::Attack(_)),
+            Goal::Garrison(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::ScreenBreach(_)|Goal::SupportFront(_)|Goal::ProtectIncome(_)|Goal::FerryCarrier(_)),
+        Goal::Muster|Goal::Rebuild=>matches!(to.goal,Goal::Garrison(_)|Goal::Defense|Goal::AirDefense|Goal::Contest(_)|Goal::Breach(_)|Goal::ScreenBreach(_)|Goal::SupportFront(_)|Goal::ProtectIncome(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::Attack(_)),
         Goal::ProtectIncome(_)|Goal::SupportFront(_)=>matches!(to.goal,Goal::Defense|Goal::AirDefense),
         _=>false,
     }

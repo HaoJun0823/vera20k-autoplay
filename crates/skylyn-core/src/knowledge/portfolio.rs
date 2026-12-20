@@ -144,7 +144,7 @@ pub struct Candidate<K,G,L>{
     pub continuing:bool,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum BatchReject{Individual(Reject),NoUtility,Conflict,CurrentCash,ChainCash,RecoveryReserve,Limit}
+pub enum BatchReject{Individual(Reject),NoUtility,Conflict,CurrentCash,ChainCash,RecoveryReserve,IncomeContingency,Limit}
 #[derive(Debug,Clone)]
 pub struct Batch<K>{
     pub indices:Vec<usize>,
@@ -171,10 +171,20 @@ pub struct Commitment{
 pub fn select_batch<K:Copy+Ord,G:Copy+Ord,L:Copy+Ord>(
     situation:Situation,candidates:&[Candidate<K,G,L>],commitment:Commitment,limit:usize
 )->Batch<K>{
+    select_batch_with_contingency(situation,candidates,commitment,0,limit)
+}
+/// A threatened remaining income channel may require a real replacement
+/// quote. Protect the aggregate discretionary batch, not just each
+/// individual product. Income creation and protection may use that capital.
+pub fn select_batch_with_contingency<K:Copy+Ord,G:Copy+Ord,L:Copy+Ord>(
+    situation:Situation,candidates:&[Candidate<K,G,L>],commitment:Commitment,contingency:u64,limit:usize
+)->Batch<K>{
     let held=if situation.core_danger{0}else{commitment.tail.min(situation.free)};
     let protected_recovery=!situation.core_danger&&commitment.recovery_in_flight
         &&commitment.tail<=situation.free;
     let s=Situation{free:situation.free-held,..situation};
+    let contingency=if s.core_danger{0}else{contingency.min(s.free)};
+    let discretionary=|p:&Project<K>|!matches!(p.intent,Intent::RestoreIncome|Intent::CaptureIncome|Intent::ExpandIncome|Intent::Protect);
     let projects:Vec<_>=candidates.iter().map(|c|c.project).collect();
     let single=select_inner(s,&projects,protected_recovery);
     let mut rejected=vec![None;candidates.len()];
@@ -184,7 +194,7 @@ pub fn select_batch<K:Copy+Ord,G:Copy+Ord,L:Copy+Ord>(
     order.sort_by_key(|&i|{
         let c=&candidates[i];let score=single.evaluations[i].score;
         let bonus=if c.continuing{(score%1_000_000)/8}else{0};
-        (std::cmp::Reverse(score.saturating_add(bonus)),c.project.first,c.root,i)
+        (contingency>0&&discretionary(&c.project),std::cmp::Reverse(score.saturating_add(bonus)),c.project.first,c.root,i)
     });
     let mut indices:Vec<usize>=Vec::new();
     let mut first_cost=0u64;let mut chain_cost=0u64;let mut horizon=0u64;let mut forecast=0u64;
@@ -207,6 +217,8 @@ pub fn select_batch<K:Copy+Ord,G:Copy+Ord,L:Copy+Ord>(
             }){Some(BatchReject::Conflict)}
             else if first>s.free{Some(BatchReject::CurrentCash)}
             else if chain>s.free.saturating_add(future){Some(BatchReject::ChainCash)}
+            else if contingency>0&&discretionary(p)&&s.free.saturating_sub(chain)<contingency{
+                Some(BatchReject::IncomeContingency)}
             else if !s.working_income&&!protected_recovery&&!rec&&!emergency&&single.reserve.is_some_and(|r|
                 r<=s.free&&s.free.saturating_sub(chain)<r){Some(BatchReject::RecoveryReserve)}
             else{None};
@@ -276,6 +288,24 @@ mod tests{
         let r=select_batch(s,&items,Commitment::default(),6);
         assert_eq!(r.indices,vec![1,0]);
         assert_eq!(r.rejected[2],Some(BatchReject::RecoveryReserve));
+    }
+    #[test]
+    fn last_income_contingency_is_aggregate_and_not_extra_cash(){
+        let s=Situation{free:1000,working_income:true,core_danger:false,measured_rate:Some((1000,900))};
+        let a=c(p(1,300,100,Intent::Force,false,false,None),1,1);
+        let b=c(p(2,300,100,Intent::Force,false,false,None),2,2);
+        let result=select_batch_with_contingency(s,&[a,b],Commitment::default(),500,6);
+        assert_eq!(result.indices.len(),1);
+        assert_eq!(result.rejected[1],Some(BatchReject::IncomeContingency));
+    }
+    #[test]
+    fn protection_and_income_creation_can_use_contingency(){
+        let s=Situation{free:1000,working_income:true,core_danger:false,measured_rate:None};
+        let a=c(p(1,600,100,Intent::Protect,false,false,None),1,1);
+        let b=c(p(2,100,30,Intent::Force,false,false,None),2,2);
+        let result=select_batch_with_contingency(s,&[b,a],Commitment::default(),500,6);
+        assert_eq!(result.indices,vec![1]);
+        assert_eq!(result.rejected[0],Some(BatchReject::IncomeContingency));
     }
     #[test]
     fn active_protected_recovery_can_use_other_lines_without_forecasting_cash(){

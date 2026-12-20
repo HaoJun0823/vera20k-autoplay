@@ -150,3 +150,81 @@ fn explicit_risk_tolerance_and_unknown_exposure() {
     assert_eq!(risk_fit(exposure(Fire{unknown:true,..shot},TickRange::exact(90)),5000),RiskFit::Unknown);
     assert_eq!(super::risk::damage(Fire{per90:u64::MAX,..shot},u64::MAX),None);
 }
+
+#[test]
+fn ap051_known_branch_survives_unknown_alternatives(){
+    let r=Report{branches:vec![
+        Branch{clauses:vec![Clause{observed:Condition::Missing,providers:vec![2,3],
+            providers_complete:false},Clause{observed:Condition::Met,providers:vec![],providers_complete:false}]},
+        Branch{clauses:vec![Clause{observed:Condition::Unknown,providers:vec![4],providers_complete:true}]},
+    ]};
+    assert_eq!(r.condition(),Condition::Unknown);
+    assert!(!r.providers_complete());
+    assert_eq!(r.witnessed_missing_branches(),vec![vec![vec![2,3]]]);
+    let q=routes(&[1],&mut QueryBudget::new(128),4,|k|match k{
+        1=>recipe(r.witnessed_missing_branches(),2000),
+        2=>Acquisition::Unknown, // e.g. unavailable foreign plant
+        3=>recipe(vec![vec![]],800),
+        _=>Acquisition::Unknown
+    });
+    assert_eq!(q.coverage,Coverage::Partial);
+    let paths:Vec<_>=q.affordable_witnesses(1,2800,None).collect();
+    assert_eq!(paths.len(),1);
+    assert_eq!(paths[0].steps,vec![3,1]);
+    assert_eq!(paths[0].quoted_cost,2800);
+    assert_eq!(q.affordable_witnesses(1,2799,None).count(),0);
+    assert_eq!(q.affordable_witnesses(1,2800,Some(2800)).count(),0);
+    assert_eq!(q.affordable_witnesses(3,2800,None).count(),0);
+}
+
+#[test]
+fn ap051_completed_route_is_usable_when_other_work_is_truncated(){
+    let q=routes(&[1],&mut QueryBudget::new(256),1,|k|match k{
+        1=>recipe(vec![vec![vec![2,3]]],100),
+        2=>recipe(vec![vec![]],50),
+        3=>recipe(vec![vec![]],60),
+        _=>Acquisition::Unknown
+    });
+    assert_eq!(q.coverage,Coverage::BudgetExhausted);
+    assert_eq!(q.affordable_witnesses(1,150,None).count(),1);
+    let none=routes(&[1],&mut QueryBudget::new(1),1,|_|recipe(vec![vec![]],100));
+    assert_eq!(none.affordable_witnesses(1,1000,None).count(),0);
+}
+
+#[test]
+fn ap051_unexplained_or_already_satisfied_branch_is_not_a_purchase(){
+    let unknown=Branch{clauses:vec![Clause{observed:Condition::Missing,providers:vec![2],
+        providers_complete:true},Clause{observed:Condition::Unknown,providers:vec![3],providers_complete:true}]};
+    let empty=Branch{clauses:vec![Clause{observed:Condition::Missing,providers:vec![],providers_complete:false}]};
+    assert!(Report{branches:vec![unknown,empty]}.witnessed_missing_branches().is_empty());
+    let met=Branch{clauses:vec![Clause{observed:Condition::Met,providers:vec![2],providers_complete:true}]};
+    let missing=Branch{clauses:vec![Clause{observed:Condition::Missing,providers:vec![3],providers_complete:true}]};
+    assert!(Report{branches:vec![met,missing]}.witnessed_missing_branches().is_empty());
+}
+
+#[test]
+fn ap051_income_route_protects_the_remaining_capital() {
+    use super::portfolio::{Intent,Project,Situation,Candidate,Commitment,select_batch};
+    let search=routes(&[1],&mut QueryBudget::new(128),4,|k|match k{
+        1=>recipe(vec![vec![vec![2,3]]],2000),
+        2=>Acquisition::Unknown,
+        3=>recipe(vec![vec![]],800),
+        _=>Acquisition::Unknown,
+    });
+    let route=search.affordable_witnesses(1,2800,None).next().unwrap();
+    let income=Project{first:route.steps[0],first_cost:800,total_cost:route.quoted_cost,
+        time:TickRange::exact(route.serial_ticks),intent:Intent::RestoreIncome,
+        utility:1500,net_receipts:None,renewable:true,conditional:false};
+    let barracks=Project{first:4,first_cost:500,total_cost:500,time:TickRange::exact(500),
+        intent:Intent::EnableProduction,utility:500,net_receipts:None,renewable:false,conditional:false};
+    let candidates=[
+        Candidate{project:income,root:1,authority:3,line:1,continuing:false},
+        Candidate{project:barracks,root:4,authority:4,line:1,continuing:false},
+    ];
+    let s=Situation{free:2800,working_income:false,core_danger:false,measured_rate:None};
+    let batch=select_batch(s,&candidates,Commitment::default(),2);
+    assert_eq!(batch.indices,vec![0]);
+    assert_eq!(batch.first_cost,800);
+    assert_eq!(batch.chain_cost,2800);
+    assert!(select_batch(Situation{free:2799,..s},&candidates,Commitment::default(),2).indices.is_empty());
+}

@@ -51,9 +51,18 @@ pub(super) fn route_from(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             // Known perimeter coordinates can qualify a survey route or
             // the arrival of already purchased stock. Actual new Capture
             // procurement separately requires a current visible contact.
+            if let Some(prior)=brain.asset_intel.prior(obs,target){
+                if matches!(need.goal,Goal::SurveyAsset(_)){
+                    return super::regional_knowledge::observation_post(rules,obs,ty,from,prior.cell,&[],|_|true).is_some();
+                }
+                if matches!(need.goal,Goal::Capture(_)){
+                    return obs.authored_perimeter_for(rules,prior,zone).into_iter().any(|post|
+                        obs.authored_reachable(zone,from,post)&&obs.has_zone_grid()&&obs.can_reach(zone,from,post));
+                }
+            }
             return matches!(need.goal,Goal::SurveyAsset(_)|Goal::Capture(_))
-                &&brain.asset_intel.remembered(obs,target).is_some_and(|s|
-                    zone==MovementZone::Fly||obs.has_zone_grid()&&s.posts.iter().any(|&(x,y)|
+                &&brain.asset_intel.hypothesis(rules,obs,target).is_some_and(|(_,posts)|
+                    zone==MovementZone::Fly||obs.has_zone_grid()&&posts.iter().any(|&(x,y)|
                         obs.is_ground_walkable(x,y)&&obs.can_reach(zone,from,(x,y))));
         };
         if contact.own{return false;}
@@ -105,17 +114,66 @@ fn matching_task(brain:&AssistBrain,need:Need,u:&Unit)->Option<bool>{
     })
 }
 
+/// A previous exact duty has ended at L1 but L3 has not yet removed its
+/// native context. This is a one-allocation-pass reason to wait for stock,
+/// NOT available stock, a new lease, or a reason to dispatch an engineer.
+pub(super) fn settling_candidate(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    need:Need,u:&Unit,visible:&[EnemyEntity])->Option<vera20k_skylyn_core::contracts::TaskId>{
+    let actor=u.entity_id;
+    if !matches!(need.goal,Goal::Capture(_)|Goal::Survey|Goal::SurveyAsset(_))
+        ||!u.controllable()||!obs.owns_object(actor)||obs.owned_by_hand(actor)
+        ||u.health_permille<600||obs.observed_object_cell(actor).is_none()
+        ||obs.inside_transport(actor).is_some()||obs.own_warp_in_progress(actor)
+        ||brain.joint_ops.reserves(actor)||brain.census.factory_handoffs.contains_key(&actor)
+        ||brain.tracked.held(obs.tick(),actor)||brain.safety.specialist_returning(actor)
+        ||obs.attack_target(actor).is_some()||visible.len()>512{return None;}
+    let live=brain.tasking.goal(actor).and_then(|g|brain.director.l1.council().demand(obs.tick(),g));
+    let (old,task)=brain.tasking.settling_duty(actor,live)?;
+    if old==need.goal||brain.director.l1.actor_paused(obs.tick(),need.goal,actor)
+        ||brain.tracked.tasks.get(actor).is_some_and(|j|j.duty!=Some(task))
+        ||!super::safety::safe_attack_leg(rules,obs,u,u.cell,visible){return None;}
+    let ty=obs.object_type(rules,u.type_id)?;
+    if !super::mandates::fits(rules,ty,u.traits,need.key.capability){return None;}
+    if let Goal::Capture(target)=need.goal{
+        let site=obs.current_contact(rules,target)?;
+        if !super::site_risk::capture_site_safe(&brain.census,rules,obs,target,visible)
+            ||super::site_risk::engineer_route_risk(rules,obs,ty,visible,u.cell,site.cell)>2
+            ||!route_from(brain,rules,obs,ty,need,u.cell){return None;}
+    }else if need.goal!=Goal::Survey&&!route_from(brain,rules,obs,ty,need,u.cell){return None;}
+    Some(task)
+}
+
 /// On-map currently qualified, distinguish exclusive native work from
 /// unrelated idle stock. An exact matching existing task is evidence for the
 /// *same* goal only. No movement orders are authorized by this predicate.
 pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     need:Need,u:&Unit,visible:&[EnemyEntity])->bool{
+    let live=brain.tasking.goal(u.entity_id).and_then(|g|
+        brain.director.l1.council().demand(obs.tick(),g));
+    if brain.director.l1.actor_paused(obs.tick(),need.goal,u.entity_id)
+        ||brain.tasking.review_holds_stock(u.entity_id,live)||brain.tasking.rotating(u.entity_id){return false;}
+    if super::ferry_work::is_ferry(need.goal){
+        return brain.director.l1.ferry().is_some_and(|p|super::ferry_work::stock(obs,p,need.goal,u.entity_id));
+    }
+    if brain.director.l1.ferry().is_some_and(|p|u.entity_id==p.passenger||u.entity_id==p.carrier){
+        return false;
+    }
+    if brain.director.l1.ferry_handoff(obs.tick()).is_some_and(|(site,actor)|actor==u.entity_id&&need.goal!=Goal::Capture(site)){
+        return false;
+    }
     if !obs.owns_object(u.entity_id)||obs.observed_object_cell(u.entity_id).is_none()
         ||obs.health(u.entity_id).is_none_or(|hp|hp<=0){return false;}
     let Some(ty)=obs.object_type(rules,u.type_id)else{return false;};
     if brain.director.l1.income_reserved(u.entity_id)&&!matches!(need.goal,Goal::ProtectIncome(_)|Goal::Defense|Goal::AirDefense){
         return false;
     }
+    if brain.director.l1.pressure_reserved_elsewhere(need.goal,u.entity_id)
+        &&!matches!(need.goal,Goal::Defense|Goal::AirDefense)
+        // Keep the still-live flexible donor qualified until the recipient
+        // is actually validated; L2 releases before reserving the same ID.
+        &&!(brain.tasking.matches(u.entity_id,need.goal)&&matches!(need.goal,
+            Goal::Survey|Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Rebuild)){return false;}
+
     if let Area::Support{step,..}|Area::Infrastructure{step,..}=need.key.area{
         return u.slot==Slot::Building&&provider_step(Provider{category:ty.category,type_id:u.type_id})==step;
     }
@@ -138,7 +196,10 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     if let Goal::Raid(id)|Goal::Intercept(id)=need.goal{
         return obs.forces_enabled()&&super::advantage::raid_actor_eligible(brain,rules,obs,u,id);
     }
-    if !super::mandates::fits(rules,ty,u.traits,need.key.capability){return false;}
+    if !(super::mandates::fits(rules,ty,u.traits,need.key.capability)
+        ||need.goal==Goal::MobileStandby&&super::advantage::parasite_stock(rules,ty,u.traits)){
+        return false;
+    }
     if u.slot==Slot::Building{
         // A standing commissioned/constructing footprint is actual
         // infrastructure. Native CanBuild remains the operational gate.
@@ -146,6 +207,15 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
     }
     if !u.controllable()||obs.owned_by_hand(u.entity_id)
         ||brain.census.factory_handoffs.contains_key(&u.entity_id){return false;}
+    if let Goal::SurveyAsset(target)=need.goal{
+        if brain.director.l1.regional_survey(obs.tick())==Some(target){
+            let Some(prior)=brain.asset_intel.prior(obs,target)else{return false;};
+            if super::regional_knowledge::observation_post(rules,obs,ty,u.cell,prior.cell,visible,|post|
+                obs.has_zone_grid()&&obs.can_reach(ty.movement_zone,u.cell,post)).is_none(){
+                return false;
+            }
+        }
+    }
     if let Goal::SupportFront(front)=need.goal{
         let Some(plan)=brain.director.l1.support_plan(front,obs.tick())else{return false;};
         if !plan.stock_or_product(u.entity_id,Provider{category:ty.category,type_id:u.type_id}){return false;}
@@ -212,7 +282,13 @@ pub(super) fn stock_qualified(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
             ||super::siege_work::ready(rules,obs,u,target,visible)
             ||super::siege_work::post(rules,obs,u,target,visible,None).is_some());
     }
-    if !(native_mining||survey||route_from(brain,rules,obs,ty,need,u.cell))
+    // Stock-only staging can happen on a currently safe field/island
+    // without proving a route to the primary base. Never grants a purchase.
+    let local_standby=matches!(need.goal,Goal::EngineerStandby|Goal::MobileStandby)
+        &&need.max_new==0&&super::tasking::safe_standby_position(brain,rules,obs,u,visible);
+    let local_survey=need.goal==Goal::Survey&&u.traits.scout
+        &&super::tasking::safe_standby_position(brain,rules,obs,u,visible);
+    if !(native_mining||survey||local_standby||local_survey||route_from(brain,rules,obs,ty,need,u.cell))
         ||!target_combat_compatible(rules,obs,need,u){return false;}
     if let Goal::BridgeRepair(id)=need.goal{
         if !obs.can_take_building(rules,u.entity_id,id)
@@ -274,8 +350,19 @@ pub(super) fn producer_appropriate(brain:&AssistBrain,rules:&RuleSet,obs:&Observ
             producer,contact.cell,None,visible,true);
     }
     if let Goal::Capture(id)=need.goal{
-        if visible.len()>512||!super::site_risk::capture_site_safe(&brain.census,rules,obs,id,visible){return false;}
-        let Some(site)=obs.current_contact(rules,id)else{return false;};
+        if visible.len()>512{return false;}
+        let Some(site)=obs.current_contact(rules,id)else{
+            // Only an unrefuted authored opportunity can buy new stock;
+            // last-seen memory is approach-only. Real producer exit + actual
+            // route pressure are independently checked before purchasing.
+            let Some(prior)=brain.asset_intel.prior(obs,id)else{return false;};
+            let posts=obs.authored_perimeter_for(rules,prior,ty.movement_zone);
+            return super::orders::building_perimeter(rules,obs,producer).into_iter().any(|from|
+                posts.iter().any(|&post|obs.authored_reachable(ty.movement_zone,from,post)
+                    &&obs.has_zone_grid()&&obs.can_reach(ty.movement_zone,from,post)
+                    &&super::site_risk::prospective_ground_leg(rules,obs,ty,visible,from,post)));
+        };
+        if !super::site_risk::capture_site_safe(&brain.census,rules,obs,id,visible){return false;}
         if !obs.object_type(rules,site.type_id).is_some_and(|t|t.capturable)
             ||(!obs.visible_passive_structure(id)&&!obs.is_hostile(id)){return false;}
         return super::regional_production::ground_route(rules,obs,ty,producer,site.cell,Some(id),visible,true);

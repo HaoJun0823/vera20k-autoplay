@@ -53,21 +53,7 @@ fn funding(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signal
 }
 
 fn value(rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity)->Value{
-    let Some(ty)=obs.object_type(rules,e.type_id)else{return Value::default();};
-    let price=obs.cost_of(rules,ty).max(0) as u64;
-    let operational=ty.category!=ObjectCategory::Building||obs.visible_enemy_building_operational(rules,e.entity_id);
-    let service=if !operational{0}else if ty.resource_destination{price/2}
-        else if ty.factory_type().is_some()||ty.produce_cash_amount>0{price/3}
-        else if ty.power>0||ty.build_const_eligible(){price/4}else{0};
-    let denial=if operational&&ty.produce_cash_amount>0{
-        let mut q=Query::new(obs,rules,QueryBudget::new(3));
-        q.capture_income(e.entity_id).value.map_or(0,|terms|match terms.if_operating{
-            Periodic::Known{amount,period,..} if amount>0&&period>0=>
-                (900/period).saturating_mul(u64::try_from(amount).unwrap_or(0)),
-            _=>0
-        })
-    }else{0};
-    Value{replacement:price,service,conditional_denial:denial}
+    super::super::economic_control::target_value(rules,obs,e)
 }
 
 fn available(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&super::super::census::Unit,target:u64)->bool{
@@ -97,12 +83,12 @@ fn building_target(rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity)->bool{
 fn local_target(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity,field_only:bool)->bool{
     let ground=obs.object_type(rules,e.type_id).is_some_and(|t|
         matches!(t.category,ObjectCategory::Vehicle|ObjectCategory::Infantry)
-            &&!flying(t)&&!t.naval&&super::super::orders::is_combat_unit(rules,t));
+            &&!flying(t)&&!t.naval&&(t.resource_gatherer||super::super::orders::is_combat_unit(rules,t)));
     ground&&(field_only||near_home(brain,e.cell)||brain.census.units.iter().take(256).any(|u|
         available(brain,rules,obs,u,e.entity_id)&&cell_distance(u.cell,e.cell)<=14))
 }
 
-fn committed(brain:&AssistBrain,obs:&Observation<'_>,target:u64)->bool{
+pub(super) fn committed(brain:&AssistBrain,obs:&Observation<'_>,target:u64)->bool{
     let goal=Goal::Attack(target);
     brain.director.l1.council.demand(obs.tick(),goal).is_some_and(|d|
         brain.director.l1.council.records().find(|r|r.need.goal==goal)
@@ -119,15 +105,6 @@ fn retained_stock(brain:&AssistBrain,obs:&Observation<'_>,front:&Front)->BTreeSe
     stock
 }
 
-fn line_wait(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType)->Option<u64>{
-    let line=crate::sim::production::category_for_object(ty);
-    let Some(f)=obs.factory_line(line)else{return Some(0);};
-    if f.suspended{return None;}
-    let Some(id)=f.product else{return (f.queued==0).then_some(0);};
-    let product=obs.object_type(rules,id)?;
-    let ticks=u64::try_from(obs.base_build_ticks(rules,product)).ok()?.max(1);
-    Some(ticks.saturating_mul(1u64.saturating_add(f.queued as u64)))
-}
 
 /// Conditional time until the slowest selected physical contributor can
 /// reach its quoted position. Ready local actors have no travel charge.
@@ -176,7 +153,7 @@ fn assembly_quote(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,e:Enemy
     let travel=cohort_travel(brain,rules,obs,existing,&stock)?
         .max(super::super::action_tools::travel_time(row.ty,from,e.cell)?.latest());
     let p=Preparation{required:n,physical:count(stock.len()),paid,unit_cost:catalog_product.price,
-        unit_ticks:catalog_product.base_ticks?,line_wait:line_wait(rules,obs,row.ty)?,
+        unit_ticks:catalog_product.base_ticks?,line_wait:super::super::action_tools::production_wait(rules,obs,row.ty)?,
         travel,useful:plan.useful,horizon:time};
     let val=value(rules,obs,e);
     let mut quote=model::preparation(val,p,f).ok()?;
@@ -199,7 +176,7 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
     let now=obs.tick();
     if !stock_allowed{return None;}
     let past=brain.director.l1.front.as_ref();
-    let blocked=|id|brain.director.l1.task_blocked.get(&Goal::Attack(id)).is_some_and(|&until|now<until);
+    let blocked=|id|brain.director.l1.goal_paused(now,Goal::Attack(id));
     let held=past.filter(|p|p.window.live(now)&&!blocked(p.target)&&!obs.owns_object(p.target)
         &&committed(brain,obs,p.target)
         &&!visible.iter().find(|e|e.entity_id==p.target).is_some_and(|e|
@@ -217,10 +194,13 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
         &&brain.tasking.goal(u.entity_id).is_none_or(|g|matches!(g,Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Attack(_)))
         &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat)))
         .map(|u|u.cell).take(64).collect();
-    candidates.sort_by_key(|e|(held.is_none_or(|p|p.target!=e.entity_id),
-        mobile.iter().map(|&at|cell_distance(at,e.cell)).min().unwrap_or_else(||
-            base.map_or(i32::MAX,|at|cell_distance(at,e.cell))),
-        Reverse(value(rules,obs,*e).useful()),e.entity_id));
+    candidates.sort_by_cached_key(|e|{
+        let distance=mobile.iter().map(|&at|cell_distance(at,e.cell)).min().unwrap_or_else(||
+            base.map_or(i32::MAX,|at|cell_distance(at,e.cell))).max(0) as u64;
+        (held.is_none_or(|p|p.target!=e.entity_id),
+            Reverse(value(rules,obs,*e).useful().saturating_mul(64)/(32+distance)),
+            distance,e.entity_id)
+    });
     candidates.truncate(TARGET_LIMIT);
     let mut stock_options=Vec::new();
     let mut physical_rows=BTreeMap::new();
@@ -357,9 +337,24 @@ pub(super) fn readiness(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,s
             matches!(ty.category,ObjectCategory::Infantry|ObjectCategory::Vehicle)&&!ty.naval&&!flying(ty)
             &&super::super::orders::is_combat_unit(rules,ty))
         &&brain.census.home_cells.iter().any(|&at|cell_distance(at,e.cell)<=36)).take(6).count());
-    let price=catalog.iter().filter(|r|r.price>0&&fits(rules,r.ty,r.traits,C::LineCombat)
+    let mut prices:Vec<_>=catalog.iter().filter(|r|r.price>0&&fits(rules,r.ty,r.traits,C::LineCombat)
         &&obs.can_build(rules,r.ty,true)==CanBuild::Yes&&obs.current_producer(rules,r.ty).is_some())
-        .map(|r|r.price).min()?;
+        .map(|r|r.price).collect();
+    prices.sort_unstable();
+    let price=*prices.get(prices.len()/2)?;
+    let (foot,mobile)=brain.census.units.iter().filter(|u|u.controllable()&&u.health_permille>=550)
+        .filter_map(|u|{
+            let t=obs.object_type(rules,u.type_id)?;
+            if !fits(rules,t,u.traits,C::LineCombat){return None;}
+            let (soft,hard,_)=super::response_profile(rules,t);
+            Some((u32::from(t.category==ObjectCategory::Infantry),u32::from(super::mobile_response(rules,t,soft,hard))))
+        }).fold((0u32,0u32),|(f,m),(a,b)|(f.saturating_add(a),m.saturating_add(b)));
+    let mobility_gap=foot>=3&&mobile.saturating_mul(2)<foot&&catalog.iter().any(|r|{
+        let (soft,hard,_)=super::response_profile(rules,r.ty);
+        r.price.saturating_mul(3)<=f.free&&super::mobile_response(rules,r.ty,soft,hard)
+            &&fits(rules,r.ty,r.traits,C::LineCombat)&&obs.can_build(rules,r.ty,true)==CanBuild::Yes
+            &&obs.current_producer(rules,r.ty).is_some()
+    });
     model::readiness(model::Readiness{sites,threats,existing,unit_cost:price,
-        working_income:witnessed_income(brain,rules,obs,signals),measured_income:f.income_per_900.is_some(),funding:f})
+        working_income:witnessed_income(brain,rules,obs,signals),measured_income:f.income_per_900.is_some(),funding:f,mobility_gap})
 }

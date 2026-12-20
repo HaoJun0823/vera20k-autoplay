@@ -24,6 +24,20 @@ class SpecialistAudit(unittest.TestCase):
         self.assertFalse(analyze([row("siege_step", **data)])["issues"])
         self.assertTrue(analyze([row("siege_step", **(data | {"post":None}))])["issues"])
 
+    def test_ap063_hold_and_effect_receipts(self):
+        data = dict(method="Hold", safe_here=True, ready=False, compatible=True,
+                    no_effect=False, post=None, waiting_at_post=True, assessment="Waiting")
+        self.assertFalse(analyze([row("siege_step", **data)])["issues"])
+        for changed in ({"waiting_at_post": False}, {"safe_here": False}, {"ready": True}):
+            self.assertTrue(analyze([row("siege_step", **(data | changed))])["issues"])
+        review = data | {"method": "Review", "assessment": "NoNetEffect",
+                         "no_effect": True, "window_cycles": 2}
+        self.assertFalse(analyze([row("siege_step", **review)])["issues"])
+        self.assertTrue(analyze([row("siege_step", **(review | {"window_cycles": 1}))])["issues"])
+        unknown = review | {"assessment": "Unconfirmed", "no_effect": False, "window_cycles": 0}
+        self.assertFalse(analyze([row("siege_step", **unknown)])["issues"])
+        self.assertTrue(analyze([row("siege_step", **(unknown | {"no_effect": True}))])["issues"])
+
     def test_escort_never_paid_or_double_counted(self):
         data = dict(primary=[1], protected=[1], stock=[2], threats=[9], purchase=False, until=200)
         self.assertFalse(analyze([row("specialist_support", **data)])["issues"])

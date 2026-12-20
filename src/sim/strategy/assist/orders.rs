@@ -5228,7 +5228,7 @@ fn specialist_ferry_mode(rules:&RuleSet,ty:&ObjectType)->Option<FerryMode>{
     ferry_mode(rules,ty)
 }
 
-fn ferry_reachable(obs:&Observation<'_>,ty:&ObjectType,mode:FerryMode,
+pub(super) fn ferry_reachable(obs:&Observation<'_>,ty:&ObjectType,mode:FerryMode,
     from:(u16,u16),to:(u16,u16))->bool {
     obs.is_cell_in_playfield(to.0,to.1) && obs.is_ground_walkable(to.0,to.1)
         && (mode==FerryMode::Air || obs.can_reach(ty.movement_zone,from,to))
@@ -5340,17 +5340,18 @@ pub(super) fn ferry_destination(brain:&AssistBrain,rules:&RuleSet,obs:&Observati
         super::safety::envelopes(rules,obs,carrier,visible,true)),a,b,false);
     let walking=building_approachable(obs,person.movement_zone,start,site.cell);
     let mut pickups=ferry_posts(obs,start,&[0,2,4,6,8]);
-    pickups.retain(|p|ferry_reachable(obs,boat,mode,from,*p)
+    pickups.retain(|p|(!capture||*p!=start)&&ferry_reachable(obs,boat,mode,from,*p)
         && obs.can_reach(person.movement_zone,start,*p)
         &&person_safe(start,*p)
         &&boat_safe(from,*p));
     pickups.sort_by_key(|p|(cell_distance(start,*p)+cell_distance(from,*p),*p));
-    let drops=ferry_posts(obs,site.cell,if boat.gunner&&capture{
+    let drops=ferry_posts(obs,site.cell,if capture{
         &[2,3,4,6,8,10,12,16]
     }else{&[6,8,10,12,16]});
     let mut best=None;
     for pickup in pickups.into_iter().take(4){
         for drop in drops.iter().copied().filter(|p|obs.is_cell_visible(p.0,p.1)
+            &&(!capture||building_perimeter_reachable(rules,obs,person.movement_zone,*p,site.entity_id))
             &&ferry_reachable(obs,boat,mode,pickup,*p)
             &&boat_safe(pickup,*p)
             &&ferry_passenger_geometry(obs,person,boat,start,from,pickup,*p,
@@ -5474,6 +5475,7 @@ pub(super) fn transports(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<
     let visible:Vec<_>=obs.visible_enemy_entities().collect();
     let mut carriers:Vec<_>=brain.census.units.iter().filter(|u|u.controllable() && !u.in_service()
         && !brain.specialist_shuttles.contains_key(&u.entity_id)
+        && !brain.director.l1.ferry().is_some_and(|p|p.carrier==u.entity_id)
         && obs.passengers(u.entity_id)>0 && !ordered_this_frame(out,u.entity_id))
         .copied().collect();
     let n=carriers.len();

@@ -50,6 +50,41 @@ impl<K> Report<K> {
     }
 }
 
+impl<K: Copy+Ord> Report<K> {
+    /// Return only individually explained, currently unmet OR branches.
+    /// An unknown *other* branch, or an unenumerated provider in a known
+    /// missing clause, is not evidence against a concrete known provider.
+    /// A satisfied branch needs no acquisition and a branch containing an
+    /// unknown current condition must not authorize a prerequisite.
+    pub fn witnessed_missing_branches(&self)->Vec<Vec<Vec<K>>>{
+        if self.branches.iter().any(|b|b.condition()==Condition::Met){
+            return Vec::new();
+        }
+        let mut valid=Vec::new();
+        for branch in &self.branches{
+            let mut missing=Vec::new();
+            let mut explained=true;
+            for clause in &branch.clauses{
+                match clause.observed{
+                    Condition::Met=>{},
+                    Condition::Missing if !clause.providers.is_empty()=>{
+                        let mut providers=clause.providers.clone();
+                        providers.sort_unstable();providers.dedup();
+                        missing.push(providers);
+                    },
+                    _=>{explained=false;break;}
+                }
+            }
+            if explained&&!missing.is_empty(){
+                missing.sort();missing.dedup();
+                valid.push(missing);
+            }
+        }
+        valid.sort();valid.dedup();
+        valid
+    }
+}
+
 /// Legacy direct-conjunction helper, moved from the native technology gate.
 /// No interpretation of OR groups and no new acquisition authority.
 pub fn single_missing<K: Copy + Eq>(
@@ -111,6 +146,19 @@ pub struct Search<K> {
     pub cycles: usize,
     pub unknown: usize,
     pub impossible: usize,
+}
+
+impl<K: Copy+Ord> Search<K>{
+    /// Coverage describes enumeration of ALL possible routes, not the
+    /// validity of an individual finished route. Keep complete witnessed
+    /// paths even when a different branch is unknown or the search stops.
+    /// A caller must still revalidate the first actual native purchase.
+    pub fn affordable_witnesses(&self,goal:K,funds:u64,window:Option<Tick>)
+        ->impl Iterator<Item=&Route<K>>{
+        self.routes.iter().filter(move |route|route.steps.len()>1
+            &&route.steps.last()==Some(&goal)&&route.quoted_cost<=funds
+            &&window.is_none_or(|w|route.serial_ticks<w))
+    }
 }
 
 #[derive(Debug, Clone)]

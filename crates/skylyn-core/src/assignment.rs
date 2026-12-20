@@ -11,10 +11,10 @@ use crate::{ActorId,Tick,contracts::{DemandRef,EndReason,TaskId,TaskIds},
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Local {
     Capture(ActorId),Survey,Mining,Rally,Assault(ActorId),Contest(ActorId),
-    Raid(ActorId),Defense,Deploy,Standby,Shelter,LocalFire,Disarm,Garrison(ActorId),Screen(ActorId),ProtectIncome(ActorId),SupportFront(ActorId),
+    Raid(ActorId),Defense,Deploy,Standby,Shelter,LocalFire,Disarm,Garrison(ActorId),Screen(ActorId),ProtectIncome(ActorId),SupportFront(ActorId),FerryPassenger(ActorId),FerryCarrier(ActorId),
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
-pub enum Action { Move,Attack,Capture,Harvest,Guard,Deploy,Stop }
+pub enum Action { Move,Attack,Capture,Harvest,Guard,Deploy,Stop,Enter,Unload }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Method { Native,Local,Safety }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -25,6 +25,8 @@ impl Spec {
     pub fn objective(self)->Option<Local>{
         Some(match self.goal{
             Goal::Capture(id)|Goal::BridgeRepair(id)=>Local::Capture(id),
+            Goal::FerryPassenger(id)=>Local::FerryPassenger(id),
+            Goal::FerryCarrier(id)=>Local::FerryCarrier(id),
             Goal::Garrison(id)=>Local::Garrison(id),
             Goal::ScreenBreach(id)=>Local::Screen(id),
             Goal::SupportFront(id)=>Local::SupportFront(id),
@@ -42,6 +44,12 @@ impl Spec {
         })
     }
 }
+/// Recurring duties own a sequence of native steps, not one waypoint.
+/// Exact asset surveys are reviewed by the host when the asset changes;
+/// the enclosing general survey never expires on arrival.
+fn recurring(local:Local)->bool{
+    matches!(local,Local::Survey|Local::Mining|Local::Rally|Local::Standby|Local::Defense|Local::ProtectIncome(_))
+}
 fn choices<T:Copy+Ord>(values:&[T])->Choice<T>{Choice::OneOf(values.iter().copied().collect())}
 fn contract(spec:Spec,id:TaskId,objective:Local)->TaskContract<Action,Method,Local>{
     use Action as A;
@@ -50,6 +58,8 @@ fn contract(spec:Spec,id:TaskId,objective:Local)->TaskContract<Action,Method,Loc
     let mut goals=vec![objective,L::Shelter];
     match objective{
         L::Capture(_)|L::Garrison(_)=>actions.push(A::Capture),
+        L::FerryPassenger(_)=>actions.push(A::Enter),
+        L::FerryCarrier(_)=>actions.push(A::Unload),
         L::Survey=>{actions.push(A::Attack);goals.push(L::LocalFire);}
         L::Mining=>actions.push(A::Harvest),
         L::SupportFront(_)=>{actions.push(A::Attack);goals.push(L::LocalFire);}
@@ -70,8 +80,8 @@ fn contract(spec:Spec,id:TaskId,objective:Local)->TaskContract<Action,Method,Loc
     for trigger in [FallbackTrigger::Satisfied,FallbackTrigger::TargetChanged,
         FallbackTrigger::Blocked,FallbackTrigger::Unconfirmed]{
         let local_goal=match (objective,trigger){
-            (L::Survey,FallbackTrigger::Satisfied|FallbackTrigger::TargetChanged|FallbackTrigger::Unconfirmed)=>L::Survey,
-            (L::Mining,FallbackTrigger::Satisfied|FallbackTrigger::TargetChanged|FallbackTrigger::Unconfirmed)=>L::Mining,
+            (goal,FallbackTrigger::Satisfied|FallbackTrigger::TargetChanged|FallbackTrigger::Unconfirmed)
+                if recurring(goal)=>goal,
             _=>L::Shelter,
         };
         fallback.push(Fallback{trigger,local_goal});
@@ -89,19 +99,80 @@ pub enum Phase { Assigned,Working,Recovering,AwaitReview }
 pub enum Receipt { Queued,Standing,Deferred,Refused,Suppressed }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Request {pub actor:ActorId,pub task:TaskId,pub lease:u64,pub tick:Tick,pub serial:u64}
+/// Terminal notices carry the exact old task and stock lease, not an
+/// unqualified actor or a queue acceptance. Only L1 may choose a disposition.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ReviewScope { Actor, Objective }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct ReviewNotice {
+    pub task:TaskId,pub lease:StockLease,pub goal:Goal,pub observed_at:Tick,
+    pub reason:EndReason,pub scope:ReviewScope,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Disposition { ReconsiderObjective, ReleaseActor, Retain }
+/// L1's proposed response to a terminal notice, before validating the
+/// current demand and physical cohort. No spend or native order authority.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ReviewPlan {
+    Objective{pause:Tick,settled:bool},
+    Actor{pause:Tick,hold_purchases:bool},
+    Retain,
+}
+pub fn review_plan(n:ReviewNotice,other_live:bool)->ReviewPlan{
+    let settled=matches!(n.reason,EndReason::EffectObserved|EndReason::TargetChanged);
+    let exact=matches!(n.goal,Goal::Capture(_)|Goal::Contest(_)|Goal::SurveyAsset(_)
+        |Goal::Attack(_)|Goal::Breach(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::BridgeRepair(_)
+        |Goal::Garrison(_)|Goal::ProtectIncome(_)|Goal::SupportFront(_));
+    let deploy=matches!(n.goal,Goal::Expansion|Goal::Foundation(Capability::YardMaker));
+    if settled&&n.scope==ReviewScope::Actor&&(deploy||matches!(n.goal,Goal::Garrison(_))){
+        return ReviewPlan::Actor{pause:90,hold_purchases:false};
+    }
+    let recurring_group=matches!(n.goal,Goal::Muster|Goal::Rebuild|Goal::Defense|Goal::AirDefense);
+    // Failure of the chosen engineer/scout is not evidence against every
+    // other actor that could service the same site. No replacement purchase
+    // is released by this notification.
+    let alternate_actor=matches!(n.goal,Goal::Capture(_)|Goal::SurveyAsset(_)|Goal::BridgeRepair(_));
+    if !settled&&n.scope==ReviewScope::Actor&&(recurring_group||alternate_actor||other_live&&exact){
+        return ReviewPlan::Actor{pause:360,hold_purchases:true};
+    }
+    if !settled&&deploy{
+        // Explicit stock release/retry, not a permanent terminal lock of
+        // the only physical yard maker and not a new replacement purchase.
+        return ReviewPlan::Actor{pause:150,hold_purchases:true};
+    }
+    if exact{
+        return ReviewPlan::Objective{pause:if settled{60}else{360},settled};
+    }
+    ReviewPlan::Retain
+}
 #[derive(Debug)]
 pub struct Duty {
     pub spec:Spec,pub id:TaskId,pub phase:Phase,pub retry_at:Tick,
     pub contract:TaskContract<Action,Method,Local>,
     pending:Option<Request>,refusals:u8,
+    review:Option<(ReviewNotice,Option<Disposition>)>,
 }
 impl Duty {
+    fn conclude(&mut self,now:Tick,reason:EndReason,scope:ReviewScope){
+        if self.review.is_some(){return;}
+        self.pending=None;self.phase=Phase::AwaitReview;self.retry_at=now.saturating_add(60);
+        self.review=Some((ReviewNotice{task:self.id,lease:self.spec.lease,goal:self.spec.goal,
+            observed_at:now,reason,scope},None));
+    }
+    pub fn pending_review(&self)->Option<ReviewNotice>{
+        self.review.and_then(|(notice,ack)|ack.is_none().then_some(notice))
+    }
+    pub fn disposition(&self)->Option<Disposition>{
+        self.review.and_then(|(_,ack)|ack)
+    }
     pub fn allows(&self,now:Tick,lease:StockLease,scoped:bool,step:Step<Action,Method,Local>)->bool{
         if self.spec.lease!=lease{return false;}
         // Independent checks cannot allow capture-with-Shelter or attack-
         // with-Mining merely because a different dimension was delegated.
         let shape=match step.local_goal{
             Local::Capture(_)|Local::Garrison(_)=>matches!(step.action,Action::Capture|Action::Move),
+            Local::FerryPassenger(_)=>matches!(step.action,Action::Enter|Action::Move),
+            Local::FerryCarrier(_)=>matches!(step.action,Action::Unload|Action::Move),
             Local::Mining=>matches!(step.action,Action::Harvest|Action::Move|Action::Guard|Action::Stop),
             Local::Deploy=>matches!(step.action,Action::Deploy|Action::Move),
             Local::LocalFire=>step.action==Action::Attack,
@@ -130,6 +201,34 @@ pub struct Book {
 impl Book {
     pub fn get(&self,actor:ActorId)->Option<&Duty>{self.rows.get(&actor)}
     pub fn iter(&self)->impl Iterator<Item=&Duty>+'_ {self.rows.values()}
+    pub fn pending_reviews(&self)->impl Iterator<Item=ReviewNotice>+'_ {
+        self.rows.values().filter_map(Duty::pending_review)
+    }
+    /// A failed forwarding attempt must not consume the notice. Only an
+    /// exact acknowledgement for the current task and lease can do that.
+    pub fn acknowledge_review(&mut self,notice:ReviewNotice,disposition:Disposition)->bool{
+        let Some(d)=self.rows.get_mut(&notice.lease.actor)else{return false;};
+        if d.pending_review()!=Some(notice){return false;}
+        if disposition==Disposition::Retain{
+            // L1 retained this exact duty; acknowledge and allow a bounded
+            // retry. AwaitReview with an already acknowledged Retain has
+            // no future notice to unlock it.
+            d.review=None;d.phase=Phase::Recovering;d.refusals=0;
+            d.retry_at=d.retry_at.max(notice.observed_at.saturating_add(180));
+        }else{d.review=Some((notice,Some(disposition)));}
+        true
+    }
+    pub fn release_authorized(&self,lease:StockLease)->bool{
+        self.rows.get(&lease.actor).is_some_and(|d|d.spec.lease==lease
+            &&d.disposition()==Some(Disposition::ReleaseActor))
+    }
+    /// Explicit conclusion of the enclosing objective, not of one
+    /// recurring child step (a crate pickup, assembly leg, ferry leg).
+    pub fn conclude(&mut self,now:Tick,actor:ActorId,task:TaskId,reason:EndReason,
+        scope:ReviewScope)->bool{
+        let Some(d)=self.rows.get_mut(&actor).filter(|d|d.id==task)else{return false;};
+        d.conclude(now,reason,scope);true
+    }
     pub fn retire(&mut self,actor:ActorId,reason:EndReason)->Option<Change>{
         let d=self.rows.remove(&actor)?;
         Some(Change::Retired{spec:d.spec,id:d.id,reason})
@@ -156,7 +255,7 @@ impl Book {
             let Some(id)=self.ids.allocate()else{break;};
             let Some(objective)=spec.objective()else{continue;};
             self.rows.insert(actor,Duty{spec,id,phase:Phase::Assigned,retry_at:now,
-                contract:contract(spec,id,objective),pending:None,refusals:0});
+                contract:contract(spec,id,objective),pending:None,refusals:0,review:None});
             changes.push(Change::Assigned{spec,id});
         }
         changes
@@ -183,11 +282,12 @@ impl Book {
             Receipt::Refused=>{
                 d.refusals=d.refusals.saturating_add(1);
                 d.retry_at=now.saturating_add(30);
-                if d.refusals>=3{
-                    d.phase=if matches!(d.contract.objective,Local::Survey|Local::Mining|Local::Rally|Local::Standby){
-                        Phase::Recovering
-                    }else{Phase::AwaitReview};
-                    d.retry_at=now.saturating_add(180);
+                if d.refusals>=3&&d.phase!=Phase::AwaitReview{
+                    if recurring(d.contract.objective){
+                        d.phase=Phase::Recovering;d.retry_at=now.saturating_add(180);
+                    }else{
+                        d.conclude(now,EndReason::RefusalsExhausted,ReviewScope::Actor);
+                    }
                 }
             }
         }
@@ -209,18 +309,24 @@ impl Book {
     pub fn outcome(&mut self,now:Tick,actor:ActorId,task:TaskId,reason:EndReason)->bool{
         let Some(d)=self.rows.get_mut(&actor)else{return false;};
         if d.id!=task{return false;}
+        if d.phase==Phase::AwaitReview{return true;}
         d.pending=None;
         match reason{
             EndReason::NoProgress|EndReason::RefusalsExhausted|EndReason::SafetyBlocked=>{
-                d.phase=if matches!(d.contract.objective,Local::Survey|Local::Mining|Local::Rally|Local::Standby){
-                    Phase::Recovering
-                }else{Phase::AwaitReview};
-                d.retry_at=now.saturating_add(180);
+                if recurring(d.contract.objective){
+                    d.phase=Phase::Recovering;d.retry_at=now.saturating_add(180);
+                }else{
+                    d.conclude(now,reason,ReviewScope::Actor);
+                }
+            }
+            EndReason::EffectObserved if matches!(d.contract.objective,Local::FerryPassenger(_)|Local::FerryCarrier(_))=>{
+                // One native leg can finish without satisfying the delivery.
+                d.phase=Phase::Assigned;d.retry_at=now.saturating_add(15);
             }
             EndReason::EffectObserved|EndReason::TargetChanged|EndReason::Unconfirmed=>{
-                if matches!(d.contract.objective,Local::Survey|Local::Mining){
+                if recurring(d.contract.objective){
                     d.phase=Phase::Assigned;d.retry_at=now.saturating_add(15);
-                }else{d.phase=Phase::AwaitReview;d.retry_at=now.saturating_add(60);}
+                }else{d.conclude(now,reason,ReviewScope::Actor);}
             }
             _=>{d.phase=Phase::Recovering;d.retry_at=now.saturating_add(60);}
         }
@@ -265,23 +371,6 @@ impl Cohort{
             }
         }
         self.released.clone()
-    }
-}
-
-/// Windowed target health versus actual matched weapon-cycle evidence.
-/// Target HP is a collective observation, not attribution to a given actor.
-/// A queue, a standing Attack or elapsed time alone never proves pressure.
-#[derive(Debug,Clone,Copy)]
-pub struct PressureWatch{start:Tick,hp:i32,cycles:u32}
-impl PressureWatch{
-    pub fn new(now:Tick,hp:i32)->Self{Self{start:now,hp,cycles:0}}
-    pub fn observe(&mut self,now:Tick,hp:i32,cycles:u32)->bool{
-        if now<self.start||hp<=0{return false;}
-        self.cycles=self.cycles.saturating_add(cycles);
-        if now.saturating_sub(self.start)<450||self.cycles<3{return false;}
-        let ineffective=self.hp.saturating_sub(hp)<=1.max(self.hp/50);
-        *self=Self::new(now,hp);
-        ineffective
     }
 }
 

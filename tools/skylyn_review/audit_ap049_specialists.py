@@ -30,10 +30,18 @@ def analyze(lines):
                         reason = "unjustified_siege_quantity"
                 elif label == "ap049_siege_step":
                     m = r["method"]
-                    if m not in ("Fire", "Stage", "Withdraw", "Review"):
+                    if m not in ("Fire", "Hold", "Stage", "Withdraw", "Review"):
                         reason = "unknown_siege_method"
                     elif m == "Fire" and (not r["safe_here"] or not r["ready"] or not r["compatible"] or r["no_effect"]):
                         reason = "unsafe_or_ineffective_siege_fire"
+                    elif m == "Hold" and (not r["safe_here"] or r["ready"] or not r["compatible"]
+                            or r["no_effect"] or not r.get("waiting_at_post") or r["post"] is not None):
+                        reason = "unwitnessed_siege_reload_hold"
+                    elif r.get("assessment") == "NoNetEffect" and (r.get("window_cycles", 0) < 2
+                            or not r["no_effect"] or m not in ("Review", "Withdraw")):
+                        reason = "unwitnessed_siege_stalemate"
+                    elif r.get("assessment") == "Unconfirmed" and (r["no_effect"] or m not in ("Review", "Withdraw")):
+                        reason = "unconfirmed_siege_misclassified"
                     elif m == "Stage" and (not r["safe_here"] or r["ready"] or not r["compatible"] or r["post"] is None or r["no_effect"]):
                         reason = "unwitnessed_siege_waypoint"
                     elif not r["safe_here"] and m != "Withdraw":

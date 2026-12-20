@@ -339,6 +339,7 @@ pub(super) mod escort;
 pub(super) mod expand;
 mod frontier;
 mod intelligence;
+mod integration_review;
 pub(super) mod kite;
 pub(super) mod joint_ops;
 pub(super) mod micro;
@@ -372,10 +373,12 @@ mod strategic_board;
 mod mandates;
 mod procurement;
 mod tasking;
+mod ferry_work;
 mod field_service;
 mod asset_intel;
 mod action_tools;
 mod regional_advantage;
+mod regional_knowledge;
 mod front_support;
 mod siege_work;
 mod economic_control;
@@ -1155,8 +1158,8 @@ impl AssistBrain {
                             self.ore_known.entry(cell).or_insert(stage);
                         }
                     }
-                    log::info!("auto play: v89_map_prior_seed tick={} known_ore={} authored_buildings={}",
-                        obs.tick(),self.ore_known.len(),intel.buildings.len());
+                    log::info!("auto play: v89_map_prior_seed tick={} known_ore={} authored_buildings={} authored_walls={}",
+                        obs.tick(),self.ore_known.len(),intel.buildings.len(),intel.walls.len());
                 }
             }
             // The native overlay grid is omniscient. Update last-seen data
@@ -1222,10 +1225,7 @@ impl AssistBrain {
     /// Consume the ledger's terminal feedback in its existing coordination
     /// owner. A refusal is not a dangerous route and does not order retreat.
     fn finish_specialist_job(&mut self,now:u64,end:tasks::JobEnd){
-        if let Some((goal,lease))=self.tasking.outcome(now,end){
-            let reported=procurement::review_task(self,now,goal,lease);
-            log::info!("auto play: ap034_native_review tick={now} actor={} goal={goal:?} reason={:?} l1={reported}",end.actor,end.reason);
-        }
+        self.tasking.outcome(now,end);
         use tasks::{EndReason,JobKind};
         if let Some(house) = self.task_trace_house {
             task_receipt::ended(house, now, end);
@@ -1450,6 +1450,7 @@ impl Brain for AssistBrain {
                 .is_some_and(|ty|ty.category==crate::rules::object_type::ObjectCategory::Vehicle
                     &&!ty.resource_gatherer&&orders::is_combat_unit(rules,ty)));
         }
+        self.asset_intel.refresh_map(obs);
         recon::Director::observe(self,rules,obs,&sightings);
         let asset_review=advanced::observe_asset_defence(self,rules,obs,&sightings);
         readiness::refresh(self,rules,obs);
@@ -1571,6 +1572,8 @@ impl Brain for AssistBrain {
         }
         // L1 is now the live procurement authority. The L2 ledger owns
         // actual inventory allocations and correlates exact native effects.
+        tasking::observe_conclusions(self,rules,obs);
+        tasking::flush_reviews(self,obs);
         mandates::observe(self,rules,obs,signals,&sightings,budget.free);
         // One line every forty seconds (600 frames at 15 a second), the same
         // cadence the board and the yard deploy log on: "the AI builds nothing"
@@ -1877,6 +1880,7 @@ impl Brain for AssistBrain {
             advanced::repair_ifvs(self, rules, obs, out);
             dodge::run(self, rules, obs, out);
             kite::run(self, rules, obs, out);
+            recon::Director::raid(self,rules,obs,out);
             orders::crates(self, rules, obs, out);
             // V40: a safe blast route can become unsafe when friends move.
             // Check in-flight bombs *before* offering a new target.
@@ -1894,7 +1898,6 @@ impl Brain for AssistBrain {
             orders::naval_operations(self,rules,obs,out);
             // AP033 does not run an independent economic-raider owner.
             advance::fire_support::review_native(self,rules,obs,out);
-            recon::Director::raid(self,rules,obs,out);
             micro::run(self, rules, obs, out);
             avoidance::run(self, rules, obs, out);
             // AP049 capture guards are L1/L2 duties above. This legacy
@@ -2115,7 +2118,7 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-043 parent=AP-042 contract=5",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-068 parent=AP-067 contract=5",obs.tick());
             log::info!("auto play: skylyn_commitment_policy tick={} enabled={}",obs.tick(),commitment_enabled());
             log::info!("auto play: skylyn_tempo_policy tick={} enabled={}",obs.tick(),tempo_enabled());
             log::info!("auto play: skylyn_combat_value_policy tick={} enabled={}",obs.tick(),combat_value_enabled());
@@ -2147,6 +2150,7 @@ impl Brain for AssistBrain {
             advance::ordinary::report_distance(self,obs.tick());
         }
         procurement::filter_output(self,obs,out);
+        integration_review::trace(self,rules,obs,out);
         // Read-only research checkpoint. Native mission state is not proof
         // of actual income and final Outbox counts are not order receipts.
         if obs.tick()%300==0 {

@@ -41,6 +41,7 @@ pub(super) fn opportunity(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let installed=obs.own_occupants(id).len();
         let mut ready=brain.census.units.iter().filter(|u|
             (!brain.tasking.owns(u.entity_id)||brain.tasking.matches(u.entity_id,Goal::MobileStandby)
+                ||brain.tasking.matches(u.entity_id,Goal::Muster)
                 ||brain.tasking.matches(u.entity_id,Goal::Garrison(id)))
             &&can_stage(brain,rules,obs,u,id,b.cell,visible)).collect::<Vec<_>>();
         let contacts=contacts(rules,obs,&ready,b.cell,visible);

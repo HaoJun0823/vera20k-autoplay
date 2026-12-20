@@ -104,6 +104,7 @@ pub struct Observation<'a> {
     // native admission views keep their original short-circuiting iterators.
     decision_entities: Option<DecisionEntities>,
     recent_intents: &'a [(Intent, u64)],
+    visibility_rules: Option<&'a RuleSet>,
 }
 
 /// All rows retain the original iterator's order and visibility semantics.
@@ -678,17 +679,49 @@ pub(crate) struct InitialMapBuilding {
 pub(crate) struct InitialMapIntel {
     pub(crate) ore: std::collections::BTreeMap<(u16,u16),u8>,
     pub(crate) buildings: Vec<InitialMapBuilding>,
+    pub(crate) walls: BTreeSet<(u16,u16)>,
+    pub(crate) topology: vera20k_skylyn_core::knowledge::topology::Map,
+    pub(crate) launch_markers: Vec<(u16,u16)>,
 }
 
 impl InitialMapIntel {
+    /// Called only after the first authored navigation publication and
+    /// before startup effects. Compact value rows are shared by all houses.
+    pub(crate) fn freeze_topology(zones:&crate::sim::pathfinding::zone_map::ZoneGrid)
+        ->vera20k_skylyn_core::knowledge::topology::Map {
+        use vera20k_skylyn_core::knowledge::topology::{Map,Plane};
+        let mut result=Map::default();
+        for zone in [MovementZone::Normal,MovementZone::Crusher,MovementZone::Destroyer,
+            MovementZone::AmphibiousDestroyer,MovementZone::AmphibiousCrusher,MovementZone::Amphibious,
+            MovementZone::Subterranean,MovementZone::Infantry,MovementZone::InfantryDestroyer,MovementZone::Fly,
+            MovementZone::Water,MovementZone::WaterBeach,MovementZone::CrusherAll]{
+            let Some(row)=zone.matrix_row().and_then(|r|u8::try_from(r).ok())else{continue;};
+            let Some(map)=zones.map_for(zone)else{continue;};
+            let (w,h)=(map.width(),map.height());
+            if usize::from(w).saturating_mul(usize::from(h))>1_048_576{continue;}
+            let mut labels=Vec::with_capacity(usize::from(w)*usize::from(h));
+            for y in 0..h{for x in 0..w{labels.push(map.zone_at(x,y,MovementLayer::Ground));}}
+            if let Some(plane)=Plane::new(w,h,labels){result.insert(row,plane);}
+        }
+        result
+    }
     pub(crate) fn from_loaded_map(sim:&Simulation,rules:&RuleSet,
         map:&crate::map::map_file::MapFile)->Self {
         let mut result=Self::default();
+        // Layout slots, not assigned houses or enemy spawn locations.
+        if !sim.session().uses_campaign_world(){
+            result.launch_markers=crate::map::waypoints::multiplayer_start_waypoints_for_capacity(&map.waypoints,
+                crate::map::waypoints::skirmish_player_capacity(&map.ini))
+                .into_iter().map(|w|(w.rx,w.ry)).collect();
+        }
         let registry=rules.overlay_registry();
         if let Some(grid)=sim.overlay_grid() {
             for y in 0..grid.height() {
                 for x in 0..grid.width() {
                     let cell=grid.cell(x,y);
+                    if cell.overlay_id.is_some_and(|id|registry.flags(id).is_some_and(|f|f.wall)){
+                        result.walls.insert((x,y));
+                    }
                     if cell.overlay_id.is_some_and(|id|registry.flags(id)
                         .is_some_and(|flags|flags.tiberium))
                     {
@@ -823,6 +856,7 @@ impl<'a> Observation<'a> {
             abilities_enabled: true,
             decision_entities: None,
             recent_intents: &[],
+            visibility_rules:None,
         }
     }
 
@@ -860,6 +894,12 @@ impl<'a> Observation<'a> {
         self.forces_enabled = forces;
         self.abilities_enabled = abilities;
         self
+    }
+
+    /// Bind the same processed rules the screen uses to decide actual
+    /// foreign object visibility (including invisible/tunnel states).
+    pub(crate) fn with_visibility_rules(mut self,rules:&'a RuleSet)->Self{
+        self.visibility_rules=Some(rules);self
     }
 
     /// Memoize only across the same read-only think() call. Admission and
@@ -1318,11 +1358,37 @@ impl<'a> Observation<'a> {
         self.sim.fog().is_cell_revealed(self.house, rx, ry)
     }
 
-    /// Whether the house sees `rx, ry` right now, in line of sight
-    /// (`FogState::is_cell_visible`, the L2 layer): revealed is what the house
-    /// has seen at some point, this is what it sees this frame.
+    /// Player-facing current cell information, not merely the LOS bit.
+    /// Stock RA2 retains revealed ground; FogOfWar and hostile gaps still
+    /// conceal current objects. Use the same lattice as the native screen.
     pub fn is_cell_visible(&self, rx: u16, ry: u16) -> bool {
-        self.sim.fog().is_cell_visible(self.house, rx, ry)
+        self.sim.fog().shows_objects_to(self.house,rx,ry,
+            self.sim.requires_local_sight(self.house),self.sim.resolved_terrain())
+    }
+
+    /// Static map geometry only; never look up the historical actor.
+    pub(crate) fn authored_perimeter(&self,rules:&RuleSet,site:EnemyEntity)->Vec<(u16,u16)> {
+        self.authored_perimeter_for(rules,site,MovementZone::Infantry)
+    }
+    /// The exact mobility row at load, not the live grid in fog.
+    pub(crate) fn authored_perimeter_for(&self,rules:&RuleSet,site:EnemyEntity,zone:MovementZone)->Vec<(u16,u16)>{
+        let Some(ty)=self.object_type(rules,site.type_id)else{return Vec::new();};
+        let (w,h)=ty.foundation.dimensions();
+        perimeter_geometry(site.cell,i32::from(w.max(1)),i32::from(h.max(1)),true,
+            |cell|self.authored_region(zone,cell).is_some()).0
+    }
+    pub(crate) fn authored_region(&self,zone:MovementZone,cell:(u16,u16))->Option<u32>{
+        self.initial_map_intel()?.topology.row(u8::try_from(zone.matrix_row()?).ok()?)?.region(cell)
+    }
+    pub(crate) fn authored_access(&self,zone:MovementZone,starts:&[(u16,u16)],posts:&[(u16,u16)])
+        ->vera20k_skylyn_core::knowledge::topology::Access{
+        use vera20k_skylyn_core::knowledge::topology::Access;
+        let Some(map)=self.initial_map_intel()else{return Access::Unknown;};
+        let Some(row)=zone.matrix_row().and_then(|r|u8::try_from(r).ok())else{return Access::Unknown;};
+        map.topology.access(row,starts,posts)
+    }
+    pub(crate) fn authored_reachable(&self,zone:MovementZone,from:(u16,u16),to:(u16,u16))->bool{
+        self.authored_region(zone,from).is_some_and(|region|self.authored_region(zone,to)==Some(region))
     }
 
     /// The map's extent in cells, as the fog grid measures it: what a scan of
@@ -2108,7 +2174,9 @@ impl<'a> Observation<'a> {
             if owner == house || self.el(entity).in_limbo() || self.eh(entity).current() <= 0 {
                 return None;
             }
-            if visible_only && self.observed_object_cell(entity.stable_id()).is_none() {
+            if visible_only && (self.observed_object_cell(entity.stable_id()).is_none()
+                || entity.is_disguised_to(self.house,Some(self.sim.fog()),
+                    Some(&self.sim.house_alliances),self.sim.interner())) {
                 return None;
             }
             let target = houses.get(&owner)?;
@@ -2222,12 +2290,13 @@ impl<'a> Observation<'a> {
     /// entity hidden by fog or of an unprovoked civilian.
     pub fn visible_enemy_house(&self, id: u64) -> Option<InternedId> {
         let entity = self.sim.entities().get(id)?;
-        (self.is_cell_visible(entity.position.rx(), entity.position.ry())
+        (self.observed_object_cell(id).is_some()&&!entity.is_disguised_to(self.house,
+            Some(self.sim.fog()),Some(&self.sim.house_alliances),self.sim.interner())
             && self.is_hostile(id)).then_some(entity.owner())
     }
 
     /// The enemy objects [`Self::enemy_entities`] returns narrowed to what the
-    /// house sees this frame (`FogState::is_cell_visible`, the L2 layer).
+    /// house can currently observe under the native shroud and FogOfWar rules.
     ///
     /// The list above is the omniscient read the native computer AI uses, and the
     /// spec forbids a policy from aiming at what the player could not have
@@ -2243,7 +2312,9 @@ impl<'a> Observation<'a> {
         let existing=self.decision_entities.as_ref().and_then(|c|c.enemies.get());
         let direct=existing.is_none().then(||self.scan_enemy_rows(true));
         existing.into_iter().flatten().copied()
-            .filter(move |e| self.observed_object_cell(e.entity_id).is_some())
+             .filter(move |e| self.observed_object_cell(e.entity_id).is_some()
+                && self.sim.entities().get(e.entity_id).is_some_and(|entity|!entity.is_disguised_to(
+                    self.house,Some(self.sim.fog()),Some(&self.sim.house_alliances),self.sim.interner())))
             .chain(direct.into_iter().flatten())
     }
 
@@ -2346,7 +2417,7 @@ impl<'a> Observation<'a> {
         let Some(e)=self.sim.entities().get(id) else{return false;};
         e.owner()!=self.house && e.category()==EntityCategory::Structure
             && self.eh(e).current()>0 && !self.el(e).in_limbo()
-            && self.is_cell_visible(e.position.rx(),e.position.ry())
+            && self.observed_object_cell(id).is_some()
             && self.sim.houses().get(&e.owner()).is_some_and(|h|h.multiplay_passive())
     }
 
@@ -2362,7 +2433,7 @@ impl<'a> Observation<'a> {
             if entity.category()!=EntityCategory::Structure
                 || self.el(entity).in_limbo() || self.eh(entity).current()<=0 {return None;}
             let cell=(entity.position.rx(),entity.position.ry());
-            if !self.is_cell_visible(cell.0,cell.1) {return None;}
+            if self.observed_object_cell(entity.stable_id()).is_none() {return None;}
             Some(EnemyEntity{entity_id:entity.stable_id(),type_id:entity.type_ref(),cell})
         })
     }
@@ -2700,6 +2771,15 @@ impl<'a> Observation<'a> {
         if self.el(e).in_limbo() || self.eh(e).current() <= 0 { return None; }
         if e.owner() == self.house { return Some(cell); }
         if !self.is_cell_visible(cell.0, cell.1) { return None; }
+        if e.category()==EntityCategory::Structure
+            && self.sim.effective_fog_of_war(Some(self.house))
+            && self.sim.fog().is_object_fogged(self.house,actor){return None;}
+        if let Some(rules)=self.visibility_rules{
+            let status=self.sim.entities().status(actor)?;
+            if !crate::sim::world::object_seen_by(self.sim.interner(),self.sim.session(),
+                self.sim.houses(),self.sim.fog(),self.sim.house_alliances(),self.sim.resolved_terrain(),
+                rules,e,status,self.house){return None;}
+        }
         // Cell vision alone is not a current contact with a cloaked object.
         if e.cloak().is_some_and(|cloak| cloak.is_fully_cloaked())
             && !self.sim.fog().has_sensor_for_house(self.house, cell.0, cell.1)
@@ -2859,6 +2939,37 @@ impl<'a> Observation<'a> {
             .and_then(|e|e.ammo()).map(|a|a.current())
     }
 
+    /// Own native missile-pool activity, scoped to the current observed
+    /// hostile target. No inspection of enemy spawn pools or hidden contacts.
+    /// When the pool clears its target after pushing a missile, a subsequent
+    /// sample can still witness the transition from the prior matched pool.
+    pub(crate) fn own_missile_activity(&self,actor:u64,target:u64)
+        ->vera20k_skylyn_core::knowledge::effects::Activity{
+        use vera20k_skylyn_core::knowledge::effects::Activity;
+        use crate::sim::{combat::TargetKind,spawn_manager::SpawnSlotState};
+        if !self.owns_object(actor)||!self.visible_enemy_contains(target)
+            ||!self.is_hostile(target){return Activity::Unknown;}
+        let Some(pool)=self.sim.spawn_manager(actor)else{return Activity::Unknown;};
+        if pool.slots().len()>64||!pool.slots().iter().any(|s|s.is_missile_spawn()){
+            return Activity::Unknown;
+        }
+        let expected=Some(TargetKind::Entity(target));
+        let matched=pool.current_target()==expected;
+        if pool.current_target().is_some()&&!matched
+            ||pool.queued_target().is_some_and(|t|Some(t)!=expected)
+            ||!matched&&self.attack_target(actor)!=Some(target){
+            return Activity::Unknown;
+        }
+        let mut flight:Vec<_>=pool.slots().iter().filter(|s|s.is_missile_spawn()
+            &&matches!(s.state(),SpawnSlotState::InFlight|SpawnSlotState::KamikazeWait))
+            .filter_map(|s|s.spawn()).filter(|&id|self.sim.entities().get(id)
+                .is_some_and(|e|e.owner()==self.house&&!self.el(e).in_limbo()&&self.eh(e).current()>0))
+            .collect();
+        flight.sort_unstable();flight.dedup();
+        Activity::Missile{target_matched:matched,flight,
+            cycle_ticks:u64::from(pool.regen_rate()).saturating_add(u64::from(pool.reload_rate()))}
+    }
+
     pub fn out_of_ammo(&self, entity_id: u64) -> bool {
         self.sim
             .entities()
@@ -2932,7 +3043,7 @@ impl<'a> Observation<'a> {
                 || self.ew(entity) || entity.building_up(self.em(entity)) || entity.building_down(self.em(entity))
             { return None; }
             let cell=(entity.position.rx(),entity.position.ry());
-            if !self.is_cell_visible(cell.0,cell.1) { return None; }
+            if !self.super_actor_observable(rules,entity.stable_id()) { return None; }
             let ty=self.sim.object_type(entity.type_ref(),rules)?;
             let repairable=if rules.ares() {
                 ty.building_type_ext().engineer_repairable(ty.repairable)
@@ -3967,7 +4078,7 @@ impl<'a> Observation<'a> {
         if self.el(e).in_limbo() || self.eh(e).current()<=0 {return false;}
         if e.owner()==self.house{return true;}
         let (x,y)=(e.position.rx(),e.position.ry());
-        if !self.is_cell_visible(x,y){return false;}
+        if self.observed_object_cell(id).is_none(){return false;}
         let Some(ty)=self.sim.object_type(e.type_ref(),rules) else{return false;};
         if ty.invisible || (e.category()==EntityCategory::Structure && ty.invisible_in_game) {
             return false;
@@ -5022,14 +5133,37 @@ mod vision_tests {
     use crate::sim::intern::InternedId;
 
     #[test]
+    fn ap060_observation_matches_native_screen_for_foreign_objects(){
+        let Some((mut sim,rules))=arena()else{return;};
+        let owner=sim.intern("Americans");
+        let enemy=sim.spawn_object("E2","Russians",20,20,255,&rules).unwrap();
+        for fog_of_war in [false,true]{
+            sim.session.game_options_mut_for_test().fog_of_war=fog_of_war;
+            for revealed in [false,true]{
+                sim.fog=crate::sim::vision::FogState::new(64,64);
+                if revealed{sim.fog.reveal_cells_for_owner(owner,[(20,20)]);}
+                let entity=sim.entities().get(enemy).unwrap();
+                let expected=crate::sim::world::object_seen_by(sim.interner(),sim.session(),
+                    sim.houses(),sim.fog(),sim.house_alliances(),sim.resolved_terrain(),&rules,
+                    entity,sim.entities().status(enemy).unwrap(),owner);
+                let obs=Observation::new(&sim,owner).with_visibility_rules(&rules);
+                assert_eq!(obs.observed_object_cell(enemy).is_some(),expected);
+            }
+        }
+    }
+
+    #[test]
     fn v89_initial_receipt_does_not_learn_later_construction() {
         let Some((mut sim,rules))=arena() else{return;};
         let map=crate::map::map_file::MapFile::from_bytes(
             b"[Map]\nTheater=TEMPERATE\nSize=0,0,8,8\nLocalSize=0,0,8,8\n[IsoMapPack5]\n1=CAAEABUAAAAAEQAA\n"
         ).unwrap();
-        let intel=InitialMapIntel::from_loaded_map(&sim,&rules,&map);
+        let mut intel=InitialMapIntel::from_loaded_map(&sim,&rules,&map);
         assert!(intel.buildings.is_empty());
         let known_ore=intel.ore.clone();
+        let row=MovementZone::Infantry.matrix_row().unwrap() as u8;
+        // A synthetic load receipt independent of current dynamic grid.
+        intel.topology.insert(row,vera20k_skylyn_core::knowledge::topology::Plane::new(4,1,vec![1,1,0,2]).unwrap());
         sim.initial_map_intel=Some(std::sync::Arc::new(intel));
         sim.spawn_object("CAOILD","Russians",20,20,255,&rules).unwrap();
         let owner=sim.intern("Americans");
@@ -5037,6 +5171,11 @@ mod vision_tests {
         let frozen=obs.initial_map_intel().unwrap();
         assert!(frozen.buildings.is_empty());
         assert_eq!(frozen.ore,known_ore);
+        assert!(obs.authored_reachable(MovementZone::Infantry,(0,0),(1,0)));
+        assert_eq!(obs.authored_access(MovementZone::Infantry,&[(0,0)],&[(3,0)]),
+            vera20k_skylyn_core::knowledge::topology::Access::Separated);
+        assert_eq!(obs.authored_access(MovementZone::Water,&[(0,0)],&[(3,0)]),
+            vera20k_skylyn_core::knowledge::topology::Access::Unknown);
     }
 
     /// The ore field is read off the rules' own `Tiberium=yes`, not a name list.

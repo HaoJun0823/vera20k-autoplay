@@ -4,6 +4,7 @@
 pub mod combat;
 pub mod economy;
 pub mod requirements;
+pub mod bootstrap;
 pub mod risk;
 pub mod time;
 pub mod portfolio;
@@ -16,6 +17,7 @@ pub mod initiative;
 pub mod formation;
 pub mod support;
 pub mod siege;
+pub mod effects;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -52,3 +54,15 @@ impl QueryBudget {
 
 #[cfg(test)]
 mod tests;
+
+pub mod continuity;
+
+pub mod transport;
+
+pub mod topology;
+
+pub mod engagement;
+
+pub mod economic_advantage;
+
+pub mod cohort;

@@ -1270,7 +1270,7 @@ pub(super) fn recall_orphans(brain:&mut AssistBrain,rules:&RuleSet,
     for unit in units {
         let id=unit.entity_id;
         let service=obs.own_repair_service(rules,id) || brain.safety.wounded.contains(&id);
-        let occupied=brain.tracked.tasks.get(id).is_some()
+        let occupied=brain.tasking.owns(id)||brain.tracked.tasks.get(id).is_some()
             // A native object-target mission may have no cell destination
             // and outlive its bookkeeping lease. The final safety review
             // still cancels unsafe entry; orphan recall is not that review.
@@ -2907,8 +2907,8 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
             let native=native_goal(obs,unit);
             let memory_post=|cell:Cell|unit.traits.engineer&&!agent
                 &&brain.tasking.goal(id).is_some_and(|g|match g{
-                    vera20k_skylyn_core::decision::Goal::Capture(target)=>brain.asset_intel.remembered(obs,target)
-                        .is_some_and(|s|s.posts.contains(&cell)),
+                    vera20k_skylyn_core::decision::Goal::Capture(target)=>brain.asset_intel.hypothesis(rules,obs,target)
+                        .is_some_and(|(_,posts)|posts.contains(&cell)),
                     _=>false,
                 });
             let capture_waypoint=|g:Goal|matches!(g,Goal::Move{cell} if brain.tasking.route_waypoint(id,cell));

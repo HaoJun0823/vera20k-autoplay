@@ -134,6 +134,19 @@ impl Simulation {
         // Runtime rebuilds use this same sim-owned publication seam. Crate
         // placement below reads the newly published canonical grid.
         let navigation_published = self.rebuild_dynamic_navigation(input.rules);
+        // AP062: the map receipt is populated before this fresh-load-only
+        // tail. Freeze its navigation labels before crates, starting units,
+        // triggers, or subsequent dynamic rebuilds. Restored games never
+        // recreate this evidence from live hidden geography.
+        if navigation_published&&self.initial_map_intel.is_some(){
+            if let Some(topology)=self.zone_grid().map(crate::sim::control::observation::InitialMapIntel::freeze_topology){
+                log::info!("auto play: ap062_map_topology rows={}",topology.rows());
+                if let Some(intel)=self.initial_map_intel.as_mut(){
+                    std::sync::Arc::make_mut(intel).topology=topology;
+                }
+            }
+        }
+
         let uses_launch_houses = !self.session.uses_campaign_world();
 
         #[cfg(any(test, feature = "test-support"))]

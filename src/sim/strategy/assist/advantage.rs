@@ -330,14 +330,23 @@ fn raid_purchase_inner<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation
 /// A positive currently usable raid witness, including an existing exact
 /// assignment. Reuse L4/legacy safety and compatibility rules, not a second
 /// approximation. L2 will later reserve the actual eligible member.
-pub(super) fn raid_witness_for(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,target:u64)->Option<u32>{
-    let cell=obs.observed_object_cell(target)?;
-    let mut units:Vec<_>=brain.census.units.iter().filter(|u|u.controllable()&&!u.in_service()
-        &&(u.traits.combat||u.traits.scout)&&u.health_permille>=600
+/// A non-scout native parasite is reusable specialist stock even when
+/// the engine's ordinary DPS/combat classification says otherwise.
+pub(super) fn parasite_stock(rules:&RuleSet,ty:&ObjectType,tr:super::census::Traits)->bool{
+    !tr.scout&&!tr.harvester&&!tr.yard_maker&&!tr.irreplaceable&&!tr.captures
+        &&!tr.carries&&!tr.suicide&&!tr.aircraft&&!tr.spawned
+        &&Pilot::of(rules,ty)==Pilot::Parasite
+}
+pub(super) fn raid_witnesses_for<'a>(brain:&'a AssistBrain,rules:&RuleSet,obs:&Observation<'_>,target:u64,
+    excluded:&std::collections::BTreeSet<u64>,exact:Option<&std::collections::BTreeSet<u64>>)->Vec<&'a Unit>{
+    let Some(cell)=obs.observed_object_cell(target)else{return Vec::new();};
+    let mut units:Vec<_>=brain.census.units.iter().filter(|u|!excluded.contains(&u.entity_id)
+        &&exact.is_none_or(|ids|ids.contains(&u.entity_id))&&u.controllable()&&!u.in_service()
+        &&(u.traits.combat||u.traits.scout||obs.object_type(rules,u.type_id)
+            .is_some_and(|ty|parasite_stock(rules,ty,u.traits)))&&u.health_permille>=600
         &&cell_distance(u.cell,cell)<=24).take(128).collect();
-    units.sort_by_key(|u|(cell_distance(u.cell,cell),u.entity_id));
-    units.into_iter().take(16).find(|u|raid_actor_eligible(brain,rules,obs,u,target))
-        .map(|u|cell_distance(u.cell,cell).max(0) as u32)
+    units.sort_by_key(|u|(obs.attack_target(u.entity_id)!=Some(target),cell_distance(u.cell,cell),u.entity_id));
+    units.into_iter().take(16).filter(|u|raid_actor_eligible(brain,rules,obs,u,target)).take(4).collect()
 }
 
 /// Exact per-actor witness shared by L1 inventory and L2 allocation.
@@ -349,8 +358,14 @@ pub(super) fn raid_actor_eligible(brain:&AssistBrain,rules:&RuleSet,obs:&Observa
     use vera20k_skylyn_core::decision::Goal;
     let goal=if victim.category==ObjectCategory::Infantry{Goal::Intercept(target)}else{Goal::Raid(target)};
     let assigned=brain.tasking.goal(u.entity_id);
+    let live=assigned.and_then(|g|brain.director.l1.council().demand(obs.tick(),g));
+    if brain.director.l1.actor_paused(obs.tick(),goal,u.entity_id)
+        ||brain.tasking.review_holds_stock(u.entity_id,live){return false;}
     let same=assigned==Some(goal);
-    let flexible=match assigned{
+    let retired=brain.tasking.released_for_reassignment(u.entity_id,live)
+        &&!brain.census.exclusive.contains(&u.entity_id)&&brain.tracked.tasks.get(u.entity_id).is_none()
+        &&!u.in_service()&&obs.attack_target(u.entity_id).is_none();
+    let flexible=retired||match assigned{
         None=>!brain.census.exclusive.contains(&u.entity_id)&&brain.procurement.stock_lease(u.entity_id).is_none(),
         Some(Goal::Survey)=>victim.category==ObjectCategory::Infantry&&u.traits.scout,
         Some(Goal::MobileStandby|Goal::Reserve|Goal::Muster)=>true,
