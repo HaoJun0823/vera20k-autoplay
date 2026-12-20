@@ -39,6 +39,7 @@ pub struct LoadConfig {
     /// Match the headless benchmark's passive local seat when requested.
     pub passive_local: bool,
     pub region_flights: bool,
+    pub region_anims: bool,
     pub region_events: bool,
     pub region_receivers: bool,
     pub region_damage: bool,
@@ -130,6 +131,7 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
     sim.separate_turn_streams(true);
     sim.sleep_idle_objects(true);
     sim.enable_region_flights(config.region_flights || config.region_events);
+    sim.enable_region_anims(config.region_anims);
     sim.enable_region_events(config.region_events);
     sim.enable_region_receivers(config.region_receivers);
     sim.enable_region_damage(config.region_damage);
@@ -230,6 +232,10 @@ impl super::host::Driver for Engine {
 
     fn claim_region_stats(&self) -> vera20k_core::sim::occupancy::RegionClaimStats {
         self.runtime.simulation.raw_cell_occupation().region_claim_stats()
+    }
+
+    fn region_anim_stats(&self) -> vera20k_core::sim::anim_class::RegionAnimStats {
+        self.runtime.simulation.region_anim_stats()
     }
 
     fn region_stats(&self) -> vera20k_core::sim::projectile::RegionFlightStats {

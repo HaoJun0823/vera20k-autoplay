@@ -62,21 +62,8 @@ impl ParallelAnimView<'_> {
         let Some(anim) = self.anims.get(id) else {
             return AnimPlan::NoOp;
         };
-        let Some(key) = self
-            .interner
-            .anim_type_config_handle(anim.type_id, self.rules)
-        else {
-            return AnimPlan::Deferred;
-        };
-        plan_clock(
-            anim,
-            self.rules.art().anim_config(key),
-            self.interner.is_drop_zone_anim(key, self.rules),
-            self.rules,
-            self.binary_frame,
-            self.has_overlay_registry,
-            || self.pending_delete.contains_object(&id),
-        )
+        plan_shared_clock(anim, id, self.pending_delete, self.interner, self.rules,
+            self.binary_frame, self.has_overlay_registry)
     }
 
     /// An earlier callback could have paused, removed or changed the effect.
@@ -87,6 +74,21 @@ impl ParallelAnimView<'_> {
             _ => None,
         }
     }
+}
+
+/// Shared planner for the original read-only pass and the exclusive region
+/// rows. Keep all admission gates in one place.
+pub(super) fn plan_shared_clock(
+    anim: &AnimObject, id: AnimId, pending_delete: &DeferredDeleteQueue,
+    interner: &StringInterner, rules: &RuleSet, binary_frame: u32,
+    has_overlay_registry: bool,
+) -> AnimPlan {
+    let Some(key) = interner.anim_type_config_handle(anim.type_id, rules) else {
+        return AnimPlan::Deferred;
+    };
+    plan_clock(anim, rules.art().anim_config(key),
+        interner.is_drop_zone_anim(key, rules), rules, binary_frame,
+        has_overlay_registry, || pending_delete.contains_object(&id))
 }
 
 pub(crate) fn compute_anim_batch(
@@ -322,6 +324,85 @@ mod tests {
             binary_frame: sim.session.binary_frame(),
             has_overlay_registry: false,
         }
+    }
+
+    #[cfg(feature = "region-authority")]
+    #[test]
+    fn region_shared_animation_clocks_match_ordered_plans() {
+        use crate::sim::touch_log::Touched;
+        let rules = anim_rules();
+        let mut sim = rival_arena(&rules, 0x85);
+        let mut ids = Vec::new();
+        for i in 0..160 {
+            let id = if i % 5 == 0 {
+                completing_puff(&mut sim, &rules)
+            } else {
+                spawn_anim(&mut sim, &rules, "PUFF", 3)
+            };
+            let anim = sim.substrate.anims.get_mut(id).unwrap();
+            anim.recenter_at(AnimWorldCoord {
+                x: if i % 2 == 0 { -1 } else { 64 * 256 },
+                y: (i % 3) * 64 * 256,
+                z: 0,
+            });
+            match i % 5 {
+                1 => anim.runtime.first_ai_guard = true,
+                2 => anim.runtime.first_ai_guard = false,
+                3 => {
+                    anim.runtime.first_ai_guard = false;
+                    anim.runtime.delay_remaining = 1;
+                }
+                4 => {
+                    anim.runtime.first_ai_guard = false;
+                    anim.runtime.delay_remaining = 0;
+                    anim.runtime.paused = true;
+                }
+                _ => {}
+            }
+            ids.push(id);
+        }
+        ids.reverse();
+        ids.insert(37, 1_000_000_000);
+        let mut reference = sim.substrate.anims.clone();
+        let _ = reference.take_touched();
+        let _ = sim.substrate.anims.take_touched();
+        let plans = compute_anim_batch(&view_of(&sim, &rules), &ids);
+        let expected = apply_pure_anim_batch(&mut reference, &ids, &plans);
+        let frame = sim.session.binary_frame();
+        let pending = &sim.substrate.pending_delete;
+        let interner = &sim.interner;
+        let advance = |anims: &mut AnimStore| {
+            anims.advance_region_clocks(
+                &ids, pending, interner,
+                &rules, frame, false,
+            )
+        };
+        assert!(advance(&mut sim.substrate.anims).is_none());
+        sim.substrate.anims.enable_region_anims(true);
+        let actual = advance(&mut sim.substrate.anims).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(sim.substrate.anims, reference);
+        assert!(matches!(sim.substrate.anims.take_touched(), Touched::Ids(ids) if ids.is_empty()));
+        let stats = sim.substrate.anims.region_anim_stats();
+        assert_eq!(stats.batches, 1);
+        assert_eq!(stats.worker_batches, 1);
+        assert!(stats.max_regions >= 2);
+        assert!(stats.updates > 0 && stats.deferred > 0 && stats.noops > 0);
+        assert_eq!(stats.missing, 1);
+        assert_eq!(stats.requests, stats.updates + stats.deferred + stats.noops + stats.missing);
+
+        let mut duplicate = ids.clone();
+        duplicate.push(ids[0]);
+        assert!(sim.substrate.anims.advance_region_clocks(
+            &duplicate, &sim.substrate.pending_delete, &sim.interner, &rules, frame, false,
+        ).is_none());
+        assert!(sim.substrate.anims.advance_region_clocks(
+            &ids[..1], &sim.substrate.pending_delete, &sim.interner, &rules, frame, false,
+        ).is_none());
+        assert_eq!(sim.substrate.anims, reference);
+        let stats = sim.substrate.anims.region_anim_stats();
+        assert_eq!(stats.duplicate_fallbacks, 1);
+        assert_eq!(stats.small_fallbacks, 1);
     }
 
     #[test]

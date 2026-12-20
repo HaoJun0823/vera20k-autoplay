@@ -52,6 +52,7 @@ pub struct RunReport {
     pub max_frame_work: Duration,
     pub projection_skips: u64,
     pub region_stats: vera20k_core::sim::projectile::RegionFlightStats,
+    pub region_anim_stats: vera20k_core::sim::anim_class::RegionAnimStats,
     pub claim_region_stats: vera20k_core::sim::occupancy::RegionClaimStats,
     pub occupancy_region_stats: vera20k_core::sim::occupancy::RegionOccupancyStats,
     pub actor_region_stats: vera20k_core::sim::entity_store::ActorRegionStats,
@@ -122,6 +123,9 @@ pub(crate) trait Driver {
         Default::default()
     }
     fn actor_region_stats(&self) -> vera20k_core::sim::entity_store::ActorRegionStats {
+        Default::default()
+    }
+    fn region_anim_stats(&self) -> vera20k_core::sim::anim_class::RegionAnimStats {
         Default::default()
     }
     fn region_stats(&self) -> vera20k_core::sim::projectile::RegionFlightStats {
@@ -247,6 +251,7 @@ impl<D: Driver> Host<D> {
             max_frame_work: max,
             projection_skips: self.projection_skips,
             region_stats: self.driver.region_stats(),
+            region_anim_stats: self.driver.region_anim_stats(),
             actor_region_stats: self.driver.actor_region_stats(),
             occupancy_region_stats: self.driver.occupancy_region_stats(),
             claim_region_stats: self.driver.claim_region_stats(),

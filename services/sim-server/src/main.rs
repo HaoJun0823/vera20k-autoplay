@@ -11,13 +11,14 @@ use vera20k_core::headless_scenario::SIM_TICK_MS;
 const USAGE: &str = "\
 vera20k-server --map NAME --ra2-dir DIR [--computers 1..119] [--seed N]
     [--difficulty mixed|easy|normal|hard|vera] [--workers N] [--ticks N]
-    [--tick-ms N] [--paced] [--passive-local] [--region-flights] [--region-events] [--region-receivers] [--region-damage] [--region-volley] [--region-actors] [--region-occupancy] [--region-claims] [--region-buildings] [--region-planning] [--region-post] [--region-fused]
+    [--tick-ms N] [--paced] [--passive-local] [--region-flights] [--region-anims] [--region-events] [--region-receivers] [--region-damage] [--region-volley] [--region-actors] [--region-occupancy] [--region-claims] [--region-buildings] [--region-planning] [--region-post] [--region-fused]
 
-Round 8a: standalone offline authority, experimental resident actor missions.
+Round 8b: standalone offline authority, experimental resident actor missions.
 Defaults: computers=1, seed=24301, workers=6, ticks=3000, native default tick-ms.
 --paced follows wall time; otherwise run as fast as possible. Local seat is
 active unless --passive-local (headless benchmark-style).
 --region-flights enables 64x64-cell worker-owned pure projectile flight only.
+--region-anims commits pure shared animation clocks on leased region rows.
 --region-events routes projectile terminal messages to ordered regional mailboxes (implies --region-flights).
 --region-receivers observes actual AoE dispatch anchors and indexes large Ares MaxAffect packets.
 --region-damage precomputes large stock AoE numeric recipes, with live validation.
@@ -49,6 +50,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut paced = false;
     let mut passive_local = false;
     let mut region_flights = false;
+    let mut region_anims = false;
     let mut region_events = false;
     let mut region_receivers = false;
     let mut region_damage = false;
@@ -90,6 +92,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--region-damage" => region_damage = true,
             "--region-receivers" => region_receivers = true,
             "--region-events" => { region_flights = true; region_events = true; },
+            "--region-anims" => region_anims = true,
             "--region-flights" => region_flights = true,
             "--region-actors" => region_actors = true,
             "--region-buildings" => { region_actors = true; region_buildings = true; },
@@ -111,7 +114,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         load: LoadConfig {
             retail_dir: retail.ok_or("set --ra2-dir or RA2_DIR")?,
             map: map.ok_or("--map is required")?,
-            computers, seed, difficulty, passive_local, region_flights, region_events, region_receivers, region_damage, region_volley, region_actors, region_occupancy, region_claims, region_buildings, region_planning, region_post, region_fused,
+            computers, seed, difficulty, passive_local, region_flights, region_anims, region_events, region_receivers, region_damage, region_volley, region_actors, region_occupancy, region_claims, region_buildings, region_planning, region_post, region_fused,
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,
@@ -127,8 +130,8 @@ fn run(args: Args) -> Result<(), String> {
     let runtime = load_skirmish(&args.load)?;
     let (host, client) = AuthorityHost::new(runtime)?;
     println!(
-        "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={} region_flights={} region_events={} region_receivers={} region_damage={} region_volley={} region_actors={} region_occupancy={} region_claims={} region_buildings={} region_planning={} region_post={} region_fused={}",
-        args.load.map, args.load.computers, args.workers, args.run.tick_ms, args.run.paced, args.load.region_flights, args.load.region_events, args.load.region_receivers, args.load.region_damage, args.load.region_volley, args.load.region_actors, args.load.region_occupancy, args.load.region_claims, args.load.region_buildings, args.load.region_planning, args.load.region_post, args.load.region_fused
+        "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={} region_flights={} region_anims={} region_events={} region_receivers={} region_damage={} region_volley={} region_actors={} region_occupancy={} region_claims={} region_buildings={} region_planning={} region_post={} region_fused={}",
+        args.load.map, args.load.computers, args.workers, args.run.tick_ms, args.run.paced, args.load.region_flights, args.load.region_anims, args.load.region_events, args.load.region_receivers, args.load.region_damage, args.load.region_volley, args.load.region_actors, args.load.region_occupancy, args.load.region_claims, args.load.region_buildings, args.load.region_planning, args.load.region_post, args.load.region_fused
     );
     // Intentionally keep a silent local client alive during the run. The
     // authority must progress without any request, poll or ACK from this client.
@@ -157,6 +160,11 @@ fn run(args: Args) -> Result<(), String> {
         events.expires, events.deferred, events.mailboxes, events.peak_depth, events.dense_batches, events.heap_batches, events.removed,
         events.reuse_attempts, events.replan_attempts, events.deferred_attempts,
     );
+    let anims = report.region_anim_stats;
+    println!("authority_region_anims batches={} worker_batches={} requests={} jobs={} max_regions={} updates={} noops={} deferred={} missing={} small_fallbacks={} duplicate_fallbacks={} local_fallbacks={}",
+        anims.batches, anims.worker_batches, anims.requests, anims.jobs, anims.max_regions,
+        anims.updates, anims.noops, anims.deferred, anims.missing, anims.small_fallbacks,
+        anims.duplicate_fallbacks, anims.local_fallbacks);
     let stats = report.actor_region_stats;
     let volley = stats.volley;
     println!("authority_region_volley batches={} candidates={} recipes={} divide_keys={} jobs={} worker_batches={} queries={} hits={} divides_reused={} kernel_reused={}",
@@ -234,16 +242,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn regional_animation_clocks_are_opt_in() {
+        let args = parse(["--ra2-dir", "retail", "--map", "small.map"]
+            .into_iter().map(str::to_owned)).unwrap();
+        assert!(!args.load.region_anims);
+    }
+
+    #[test]
     fn parses_large_skirmish_with_explicit_limits() {
         let args = parse([
             "--ra2-dir", "retail", "--map", "large.map", "--computers", "119",
-            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced", "--region-flights", "--region-events", "--region-receivers", "--region-damage", "--region-volley", "--region-actors", "--region-occupancy", "--region-claims", "--region-buildings", "--region-planning", "--region-post", "--region-fused",
+            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced", "--region-flights", "--region-anims", "--region-events", "--region-receivers", "--region-damage", "--region-volley", "--region-actors", "--region-occupancy", "--region-claims", "--region-buildings", "--region-planning", "--region-post", "--region-fused",
         ].into_iter().map(str::to_owned)).unwrap();
         assert_eq!(args.load.computers, 119);
         assert_eq!(args.load.seed, 0x1234);
         assert_eq!(args.run.max_frames.unwrap().get(), 30);
         assert!(args.run.paced);
         assert!(args.load.region_flights);
+        assert!(args.load.region_anims);
         assert!(args.load.region_events);
         assert!(args.load.region_receivers);
         assert!(args.load.region_damage);

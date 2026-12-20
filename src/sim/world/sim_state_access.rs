@@ -490,6 +490,14 @@ impl Simulation {
         self.projectiles.enable_region_events(enabled);
     }
 
+    pub fn enable_region_anims(&mut self, enabled: bool) {
+        self.substrate.anims.enable_region_anims(enabled);
+    }
+
+    pub fn region_anim_stats(&self) -> crate::sim::anim_class::RegionAnimStats {
+        self.substrate.anims.region_anim_stats()
+    }
+
     pub fn enable_region_flights(&mut self, enabled: bool) {
         self.projectiles.enable_region_flights(enabled);
     }

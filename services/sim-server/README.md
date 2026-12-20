@@ -187,3 +187,36 @@ No persistent queue, new RNG, remote protocol or autonomous region tick.
 mode, plus removed, prepared-reuse, replan and deferred *attempts*, not
 successful combat commits. Compare against the previous `--region-flights`
 path; this routing experiment may add overhead and does not parallelize damage.
+
+
+### Shared animation clock leases (Round 8b)
+
+`--region-anims` is independent of all earlier region switches and defaults
+off. It gives Phase 4b jobs exclusive mutable shared AnimClass rows grouped
+by signed 64x64-cell regions, with at most 128 rows per job. Only the same
+pure clock transitions admitted by the normal Phase 4b planner are applied
+on the jobs. The original LogicVector order is restored for completion,
+damage, spawning and any other callbacks. Sparse/small batches, local anim
+IDs and repeated IDs use the original path before writing anything.
+No ownership, occupancy, RNG, save layout or client protocol is changed.
+The lease is phase-local, not a persistent shard or independent Simulation.
+
+`authority_region_anims` reports eligible batches, job submissions, spatial
+coverage, pure writes, no-ops, deferred/missing IDs and fallback counts.
+`worker_batches` counts submissions, not measured thread overlap; for each
+successful call, requests equal updates + noops + deferred + missing.
+These counters are coverage evidence, not evidence of a speedup. The server
+already separates suitable picture-only anims; those remain on their
+existing path. This switch may offer only a small or negative net speedup.
+
+Focused correctness test:
+
+```sh
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib --features region-authority,tests-sim-a-b region_shared_animation_clocks_match_ordered_plans
+```
+
+For the 120-seat benchmark, build only once using the above build command.
+Run the same existing server arguments (119 computers, 6 workers, 8 logical
+processors of host affinity, seed, map and fixed tick count) twice, adding
+only `--region-anims` in the second run. First check committed frame count
+and final state hash equality, then compare work times and counters.

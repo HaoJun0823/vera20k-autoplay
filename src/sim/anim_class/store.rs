@@ -8,16 +8,39 @@ use smallvec::SmallVec;
 
 use super::follow_ups::AnimFollowUp;
 use super::{AnimId, AnimObject, AnimRemap, AnimWorldCoord};
+#[cfg(feature = "region-authority")]
+mod region_clocks;
 use crate::sim::intern::InternedId;
 use crate::sim::touch_log::{TouchLog, Touched};
 use crate::util::lookup_hash::{LookupMap, LookupSet};
 use vera20k_sim_order::sim::{LOCAL_ANIM_ID_BASE, is_local_anim_id};
 use vera20k_sim_storage::sim::dense_id_map::DenseIdMap;
 
+/// Transient diagnostics; never saved or included in shared state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RegionAnimStats {
+    pub batches: u64,
+    pub worker_batches: u64,
+    pub requests: u64,
+    pub jobs: u64,
+    pub max_regions: usize,
+    pub updates: u64,
+    pub noops: u64,
+    pub deferred: u64,
+    pub missing: u64,
+    pub small_fallbacks: u64,
+    pub duplicate_fallbacks: u64,
+    pub local_fallbacks: u64,
+}
+
 /// Animation objects by id. Every `&mut AnimObject` goes through the store,
 /// which records it for the pointer-expiry index.
 pub struct AnimStore {
     anims: DenseIdMap<AnimObject>,
+    #[cfg(feature = "region-authority")]
+    region_clocks_enabled: bool,
+    #[cfg(feature = "region-authority")]
+    region_clocks_stats: RegionAnimStats,
     /// VERA-only: how many stored anims name each owner at `+0xCC`
     /// (`owner_entity`), so [`Self::another_owned_by`] answers the Anim
     /// array scans without walking it. The anims' owners are the truth:
@@ -78,6 +101,23 @@ pub struct EffectAnims {
 }
 
 impl AnimStore {
+    pub fn enable_region_anims(&mut self, enabled: bool) {
+        #[cfg(feature = "region-authority")]
+        {
+            self.region_clocks_enabled = enabled;
+            self.region_clocks_stats = RegionAnimStats::default();
+        }
+        #[cfg(not(feature = "region-authority"))]
+        assert!(!enabled, "regional anims require region-authority");
+    }
+
+    pub fn region_anim_stats(&self) -> RegionAnimStats {
+        #[cfg(feature = "region-authority")]
+        { self.region_clocks_stats }
+        #[cfg(not(feature = "region-authority"))]
+        { RegionAnimStats::default() }
+    }
+
     pub fn get(&self, id: AnimId) -> Option<&AnimObject> {
         if is_local_anim_id(id) {
             return self.local.get(&id);
@@ -400,6 +440,10 @@ impl AnimStore {
         }
         Self {
             anims,
+            #[cfg(feature = "region-authority")]
+            region_clocks_enabled: false,
+            #[cfg(feature = "region-authority")]
+            region_clocks_stats: RegionAnimStats::default(),
             owner_counts,
 invoker_counts,
             touched: TouchLog::default(),

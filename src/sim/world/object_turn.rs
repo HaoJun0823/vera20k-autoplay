@@ -2408,24 +2408,35 @@ impl Simulation {
                         let _area = crate::sim::frame_profile::area(
                             crate::sim::frame_profile::phase::EFFECTS,
                         );
-                        let plans = {
-                            let view = crate::sim::anim_class::parallel_anim::ParallelAnimView {
-                                anims: &self.substrate.anims,
-                                pending_delete: &self.substrate.pending_delete,
-                                interner: &self.interner,
-                                rules,
-                                binary_frame: self.session.binary_frame(),
-                                has_overlay_registry: object_ctx.overlay_registry.is_some(),
+                        #[cfg(feature = "region-authority")]
+                        let regional = self.substrate.anims.advance_region_clocks(
+                            &anim_ids, &self.substrate.pending_delete, &self.interner, rules,
+                            self.session.binary_frame(), object_ctx.overlay_registry.is_some(),
+                        );
+                        #[cfg(not(feature = "region-authority"))]
+                        let regional: Option<Vec<crate::sim::anim_class::parallel_anim::DeferredAnim>> = None;
+                        if let Some(deferred) = regional {
+                            deferred
+                        } else {
+                            let plans = {
+                                let view = crate::sim::anim_class::parallel_anim::ParallelAnimView {
+                                    anims: &self.substrate.anims,
+                                    pending_delete: &self.substrate.pending_delete,
+                                    interner: &self.interner,
+                                    rules,
+                                    binary_frame: self.session.binary_frame(),
+                                    has_overlay_registry: object_ctx.overlay_registry.is_some(),
+                                };
+                                crate::sim::anim_class::parallel_anim::compute_anim_batch(
+                                    &view, &anim_ids,
+                                )
                             };
-                            crate::sim::anim_class::parallel_anim::compute_anim_batch(
-                                &view, &anim_ids,
+                            crate::sim::anim_class::parallel_anim::apply_pure_anim_batch(
+                                &mut self.substrate.anims,
+                                &anim_ids,
+                                &plans,
                             )
-                        };
-                        crate::sim::anim_class::parallel_anim::apply_pure_anim_batch(
-                            &mut self.substrate.anims,
-                            &anim_ids,
-                            &plans,
-                        )
+                        }
                     };
                     let has_overlay_registry = object_ctx.overlay_registry.is_some();
                     for deferred in deferred_anims {

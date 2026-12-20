@@ -117,7 +117,7 @@ pub(crate) use spawn::trigger_drop_zone_flare;
 pub(crate) use spawn::trigger_meteor_shower;
 pub(crate) use spawn::trigger_play_anim_at_waypoint;
 pub(crate) use spawn::{AnimConstructorInput, anim_constructor_draws};
-pub use store::AnimStore;
+pub use store::{AnimStore, RegionAnimStats};
 pub(crate) use store::EffectAnims;
 pub(crate) use store::effect_anims_presented;
 pub use store::present_effect_anims;
