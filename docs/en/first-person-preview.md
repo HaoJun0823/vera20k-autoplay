@@ -22,24 +22,37 @@ returns to tactical view; the saved tactical camera is restored.
 
 | Input | Attached | Observer |
 |---|---|---|
-| Mouse | Move the free aiming reticle | Optical yaw and pitch |
-| Right-drag / arrows | Orbit / optical yaw and pitch | Arrow keys: optical yaw and pitch |
+| Mouse | FPS: relative free-look and centered reticle; TPS: free aiming reticle | Optical yaw and pitch |
+| Right-drag / arrows | TPS orbit / optical yaw and pitch; FPS arrows also look | Arrow keys: optical yaw and pitch |
 | Wheel | TPS follow distance (3.5–9 cells) | - |
 | Space | Native Stop | - |
-| WASD | Propose short native Move goals | Move camera |
-| Left click | Native Attack, only when admitted and in range | No command |
+| WASD | Extend native Move destinations before reaching the previous goal | Move camera |
+| Left click | Native entity Attack or exact ground ForceAttackCell, only when admitted and in range | No command |
 | Ctrl + left click | Native forced attack or admitted ground cell | No command |
-| Page Up/Down | - | Change optical height |
+| Page Up/Down | Increase/decrease vertical FOV (55–90 degrees) | Change optical height |
 | Escape / F6 | Detach and restore tactical camera | Restore tactical camera |
 
 Red means an admitted in-range native attack; green means out of range,
 forbidden, no target, or an answer not yet available from the home runtime.
+A matched attackable entity gets a red dashed screen-space bracket around
+its rendered bounds; the targeted visible entity and controlled unit show
+actual health percentages. This bracket is not a geometric silhouette.
+FPS defaults to a 78-degree vertical FOV and centered raw mouse look on
+desktop; TPS defaults to 72 degrees and retains the free pointer.
 It is not a reload/ready indicator. Click submits an existing Attack mission,
 not a per-shot FPS hit: release no longer immediately cancels a quick click.
 Space, a new movement goal, or exit can end the mission through ordinary
 native orders. A click before the next draw waits for that exact pointer's
 ray; changing the pointer cancels the pending click. A real trigger always
-rechecks native admission.
+rechecks native admission. A ground hit with no object uses the native
+ForceAttackCell command without Ctrl, provided the exact visible cell is
+legal and within range. Ctrl retains the range-clamped farthest legal
+cell; sky/misses and forbidden entity targets do not silently turn into
+ground attacks. The preview cache matches ground cells distinctly.
+Held movement looks ahead 4 cells for infantry, 6 for vehicles (shorter
+native destinations on failure), and renews at 1.75/2.5 cells before
+the endpoint or on a significant direction change. The entry tick
+driver services this proxy when the world is home before lending.
 There is no independent Turn/SetFacing command; Move and Attack cause native
 turning. The camera does not force an entity to rotate. No handpad backend is
 added; the view and direction helpers are platform-independent input seams.
@@ -53,7 +66,14 @@ added; the view and direction helpers are platform-independent input seams.
    `VERA_FP_FLAT_BUILDINGS=1` retains its diagnostic flat-card override.
 4. If none can be drawn, the object is not pickable by this geometry pass.
 
-External VXL uses its embedded palette (6-bit expands by left shift), static
+Temporary vertex or cache pressure must not substitute an isometric SHP
+for an admitted external model. VXL selects a full, medium or coarse
+closed voxel surface from the same source, with a fair local allocation.
+The external cache now distinguishes deferred from missing/invalid,
+evicts only entries not referenced by the current frame, and bounds
+resident vertex count. At hard limits a far model may be omitted; GLB
+does not yet have lower-detail tiers. External VXL uses its embedded palette
+(6-bit expands by left shift), static
 frame-zero transform and bounded exposed-face/greedy meshes. A local pack is
 never added to the retail asset manager or rules. GLB supports static single
 node, indexed triangle primitives sharing one material and embedded PNG;
@@ -83,7 +103,7 @@ the assets in a patch or redistribute them just because they are public.
   The detached presentation copy never answers a live entity query. The
   preview uses a kept native range/admission answer for the exact published
   generation, actor, target and force-fire input, or green when unavailable.
-  Forced fire also matches the ray point. Before a worker tick is lent, the
+  Forced fire also matches the ray point; unmodified ground fire matches its cell. Before a worker tick is lent, the
   last rendered aim is answered while the live world is home. A real trigger
   always revalidates against the home runtime; a preview is never authority.
   This fixes the debug-build detached EntityStore panic.

@@ -2464,6 +2464,12 @@ fn advance_one_simulation_frame(
     if !runtime_active {
         return threaded_finished.unwrap_or(false);
     }
+    // The event loop may never see a home interval between consecutive
+    // worker ticks. Renew held proxy movement before the next ordinary
+    // tick takes ownership, through the same native command queue.
+    if !resuming && tick_lane==TickLane::Ordinary && state.match_state.input.first_person.is_some(){
+        crate::app::App::first_person_walk(state);
+    }
     // Input QueueVoice requests precede this Logic pass. This shared consumer
     // only admits queued requests; positional redrive/EVA service remain at
     // their existing owners, and voices wait for actual Techno-head markers.

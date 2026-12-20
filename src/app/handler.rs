@@ -782,10 +782,11 @@ impl App {
     /// Keep walking without relying on the operating system's keyboard repeat.
     /// The frame counter is used only to throttle input proposals; it never
     /// changes native movement speed or command execution ticks.
-    fn first_person_walk(state: &mut AppState) {
+    pub(crate) fn first_person_walk(state: &mut AppState) {
         use crate::app::input::first_person;
         use crate::sim::command::Command;
         let Some(mut camera) = state.match_state.input.first_person else { return; };
+        if !Self::first_person_allowed(state)||state.match_state.sim_runtime.home_runtime().is_none(){return;}
         Self::first_person_fire(state,&mut camera);
         state.match_state.input.first_person=Some(camera);
         let Some(actor) = camera.actor else { return; };
@@ -800,7 +801,14 @@ impl App {
         if camera.last_move_frame.is_some_and(|last| frame.wrapping_sub(last) < 3) {
             return;
         }
+        let Some(dir)=first_person::movement_direction(camera.yaw,f,r) else{return;};
+        let Some(pos)=first_person::actor_xy(rt,actor) else{return;};
+        let lead=if camera.third_person{2.5}else{1.75};
         camera.last_move_frame = Some(frame);
+        if !first_person::refresh_move(pos,camera.last_move,camera.last_move_dir,dir,lead){
+            state.match_state.input.first_person=Some(camera);
+            return;
+        }
         let goal = first_person::move_goal(rt, actor, camera.yaw, f, r);
         if let Some((x, y)) = goal
             && camera.last_move != goal
@@ -809,6 +817,7 @@ impl App {
             })
         {
             camera.last_move = goal;
+            camera.last_move_dir=Some(dir);
             camera.attack_target = None;
         }
         state.match_state.input.first_person = Some(camera);
@@ -847,7 +856,7 @@ impl App {
             camera.set_aim(point,size);
             if camera.aim_ndc!=old {camera.pending_fire=false;}
         }
-        if matches!(input,Input::Move)&&camera.actor.is_some()
+        if matches!(input,Input::Move)&&camera.third_person&&camera.actor.is_some()
             && let Some(old)=camera.orbit_pointer
         {
             camera.look(point.0-old.0,point.1-old.1);
@@ -875,32 +884,25 @@ impl App {
             } else if let Some(actor) = camera.actor {
                 if code==KeyCode::Space&&event.state.is_pressed()&&!event.repeat {
                     camera.pending_fire=false;camera.attack_target=None;camera.last_move=None;
-                    camera.last_move_frame=None;camera.movement=[false;4];
+                    camera.last_move_frame=None;camera.last_move_dir=None;camera.movement=[false;4];
                     Self::first_person_order(state,actor,Command::Stop{entity_id:actor});
                 } else if camera.movement_edge(code, event.state.is_pressed()) {
                     if event.repeat{return true;}
                     camera.pending_fire=false;
-                    let (forward, right) = camera.direction();
-                    if forward == 0.0 && right == 0.0 {
-                        camera.last_move_frame = None;
-                        if camera.last_move.take().is_some() {
-                            Self::first_person_order(state, actor, Command::Stop { entity_id: actor });
+                    let (forward,right)=camera.direction();
+                    camera.last_move_frame=None;
+                    camera.last_move_dir=None;
+                    if forward==0.&&right==0. {
+                        if camera.last_move.take().is_some(){
+                            Self::first_person_order(state,actor,Command::Stop{entity_id:actor});
                         }
-                    } else {
-                        let goal = state.match_state.sim_runtime.home_runtime().and_then(|rt|
-                            first_person::move_goal(rt, actor, camera.yaw, forward, right));
-                        if let Some((x, y)) = goal
-                            && camera.last_move != goal
-                            && Self::first_person_order(state, actor, Command::Move {
-                                entity_id: actor, target_rx: x, target_ry: y,
-                            })
-                        {
-                            camera.last_move = goal;
-                            camera.last_move_frame = state.match_state.sim_runtime.home_runtime()
-                                .map(|rt| rt.simulation.session().binary_frame());
-                            camera.attack_target = None;
-                        }
+                    }else{
+                        state.match_state.input.first_person=Some(camera);
+                        Self::first_person_walk(state);
+                        return true;
                     }
+                } else if event.state.is_pressed()&&matches!(code,KeyCode::PageUp|KeyCode::PageDown){
+                    camera.adjust_fov(if code==KeyCode::PageUp{5.}else{-5.});
                 } else if event.state.is_pressed() && matches!(code,
                     KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown)
                 {
@@ -919,7 +921,7 @@ impl App {
                 }
             }
         } else if let Input::Button(MouseButton::Right,edge)=input {
-            camera.orbit_pointer=edge.is_pressed().then_some(point);
+            if camera.third_person{camera.orbit_pointer=edge.is_pressed().then_some(point);}
         } else if let Input::Wheel(wheel)=input {
             camera.zoom_tps(wheel.zoom_lines);
         } else if let Input::Button(MouseButton::Left,edge)=input
@@ -4769,7 +4771,7 @@ impl ApplicationHandler for App {
             && Self::first_person_allowed(state)
             && let Some(camera) = state.match_state.input.first_person.as_mut()
         {
-            if camera.actor.is_none() {
+            if camera.actor.is_none()||camera.fps_look() {
                 camera.look(delta.0 as f32, delta.1 as f32);
                 state.platform.window.request_redraw();
             }

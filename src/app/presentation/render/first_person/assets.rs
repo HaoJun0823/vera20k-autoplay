@@ -8,22 +8,28 @@ use serde_json::Value;
 use std::{collections::HashMap, path::{Path, PathBuf}};
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_MODELS: usize = 64;
+const MAX_MODELS: usize = 128;
+const MAX_RESIDENT_VERTICES:usize=6_000_000;
 const MAX_GLB_VERTICES: usize = 240_000;
 const MAX_TEXTURE: u32 = 2048;
 
 pub(super) enum Model {
-    Vxl(voxels::Mesh),
+    Vxl{full:voxels::Mesh,medium:Option<voxels::Mesh>,low:Option<voxels::Mesh>},
     Glb { mesh: Vec<([f32;3],[f32;2])>, texture: BatchTexture, tint: [f32;3] },
 }
 impl Model {
-    pub fn len(&self)->usize {match self {Self::Vxl(m)=>m.vertices.len(),Self::Glb{mesh,..}=>mesh.len()}}
+    pub fn len(&self)->usize {match self {Self::Vxl{full,..}=>full.vertices.len(),Self::Glb{mesh,..}=>mesh.len()}}
+    pub fn resident_vertices(&self)->usize{match self{
+        Self::Vxl{full,medium,low}=>full.vertices.len()+medium.as_ref().map_or(0,|m|m.vertices.len())+low.as_ref().map_or(0,|m|m.vertices.len()),
+        Self::Glb{mesh,..}=>mesh.len(),
+    }}
 }
 pub(super) struct Pack {
     root: Option<PathBuf>,
     cache: HashMap<String,Option<Model>>,
     last_used: HashMap<String,u64>,
     frame: u64,
+    deferred: std::collections::HashSet<String>,
 }
 fn id_ok(id:&str)->bool {
     !id.is_empty() && id.len()<=64 && id.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'))
@@ -49,13 +55,13 @@ fn embedded_palette(bytes: &[u8]) -> Option<Box<[[u8; 3]; 256]>> {
 impl Pack {
     pub fn new()->Self {
         let root=std::env::var_os("VERA_FIRST_PERSON_ASSETS").and_then(|p|PathBuf::from(p).canonicalize().ok());
-        Self{root,cache:HashMap::new(),last_used:HashMap::new(),frame:0}
+        Self{root,cache:HashMap::new(),last_used:HashMap::new(),frame:0,deferred:Default::default()}
     }
     pub fn begin_frame(&mut self) {
         self.frame=self.frame.saturating_add(1);
-        // Evict only at frame start, never while GPU draw ranges still
-        // reference a model's texture. A short residency window prevents
-        // rebuilding the same distant building on every frame.
+        self.deferred.clear();
+        // Old unused entries can be evicted; make_room also evicts only
+        // entries not referenced by any draw in this frame.
         if self.cache.values().filter(|m|m.is_some()).count()>=MAX_MODELS {
             let frame=self.frame;
             let stale:Vec<_>=self.last_used.iter().filter(|(_,last)|frame.saturating_sub(**last)>90)
@@ -63,21 +69,52 @@ impl Pack {
             for id in stale {self.cache.remove(&id);self.last_used.remove(&id);}
         }
     }
+    /// A temporarily deferred asset is not a missing/invalid asset. The
+    /// caller must not replace it with a different-perspective SHP.
+    pub fn is_deferred(&self,id:&str)->bool{self.deferred.contains(&id.to_ascii_uppercase())}
+    fn make_room(&mut self,extra:usize)->bool {
+        loop {
+            let count=self.cache.values().filter(|v|v.is_some()).count();
+            let vertices=self.cache.values().filter_map(|v|v.as_ref()).map(Model::resident_vertices).sum::<usize>();
+            if count<MAX_MODELS&&vertices.saturating_add(extra)<=MAX_RESIDENT_VERTICES{return true;}
+            let victim=self.last_used.iter().filter(|(_,at)|**at<self.frame)
+                .min_by(|(a,at),(b,bt)|at.cmp(bt).then_with(||a.cmp(b))).map(|(id,_)|id.clone());
+            let Some(victim)=victim else{return false;};
+            self.cache.remove(&victim);self.last_used.remove(&victim);
+        }
+    }
     pub fn get(&mut self,renderer:&RendererState,id:&str)->Option<(&str,&Model)> {
         if !id_ok(id) {return None;}
         let id=id.to_ascii_uppercase();
-        let root=self.root.as_ref()?;
+        if self.deferred.contains(&id){return None;}
+        let root=self.root.clone()?;
         if !self.cache.contains_key(&id) {
-            if self.cache.len()>=4096 {return None;}
-            if self.cache.values().filter(|v|v.is_some()).count()>=MAX_MODELS {return None;}
             let base=root.join("assets_3d").join(&id);
-            let model=read_file(root,&base.with_extension("glb")).and_then(|b|glb(renderer,&b))
-                .or_else(||read_file(root,&base.with_extension("vxl")).and_then(|b|{
+            if !base.with_extension("glb").is_file()&&!base.with_extension("vxl").is_file(){
+                if self.cache.len()<4096{self.cache.insert(id,None);}
+                return None;
+            }
+            // Reserve bounded space up front so a model is not parsed on
+            // every frame only to be discarded by a full cache.
+            if !self.make_room(MAX_GLB_VERTICES+18_000){
+                self.deferred.insert(id);
+                return None;
+            }
+            let model=read_file(&root,&base.with_extension("glb")).and_then(|b|glb(renderer,&b))
+                .or_else(||read_file(&root,&base.with_extension("vxl")).and_then(|b|{
                     let vxl=VxlFile::from_bytes(&b).ok()?;
-                    let hva=read_file(root,&base.with_extension("hva")).and_then(|h|HvaFile::from_bytes(&h).ok());
-                    let mut mesh=voxels::surface(&vxl,hva.as_ref(),true,true)?;
-                    mesh.palette = embedded_palette(&b);
-                    Some(Model::Vxl(mesh))
+                    let hva=read_file(&root,&base.with_extension("hva")).and_then(|h|HvaFile::from_bytes(&h).ok());
+                    let palette=embedded_palette(&b);
+                    let mut full=voxels::surface(&vxl,hva.as_ref(),true,true)?;
+                    full.palette=palette.clone();
+                    let lod=|limits:&[usize],cap|{
+                        let mut mesh=voxels::surface_lod(&vxl,hva.as_ref(),true,true,limits,cap)?;
+                        mesh.palette=palette.clone();
+                        Some(mesh)
+                    };
+                    let medium=lod(&[28,16,8],15_000);
+                    let low=lod(&[8,4,2,1],3_000);
+                    Some(Model::Vxl{full,medium,low})
                 }));
             if let Some(m)=model.as_ref(){
                 log::debug!("Perspective external model {id}: {} vertices",m.len());

@@ -181,6 +181,8 @@ pub struct FirstPersonCamera {
     pub aim_ndc: [f32;2],
     pub orbit_pointer: Option<(f32,f32)>,
     pub tps_distance: f32,
+    pub fov_degrees:f32,
+    pub last_move_dir: Option<[f32;2]>,
     pub follow_eye: Option<[f32;3]>,
     pub follow_at: Option<crate::util::time::Instant>,
     pub aim_ready: bool,
@@ -204,7 +206,7 @@ impl Default for FirstPersonCamera {
             pitch: 0.0,
             eye_height: 0.7,
             actor: None, third_person: false, pick: None, force: false,
-            aim_ndc:[0.;2],orbit_pointer:None,tps_distance:5.2,
+            aim_ndc:[0.;2],orbit_pointer:None,tps_distance:5.2,fov_degrees:65.,last_move_dir:None,
             follow_eye:None,follow_at:None,aim_ready:false,pending_fire:false,
             aim_preview: Default::default(),
             movement: [false;4], last_move: None, last_move_frame: None, attack_target: None, trigger_held: false,
@@ -216,6 +218,8 @@ impl FirstPersonCamera {
     pub fn attach(&mut self,actor:u64,third_person:bool) {
         self.actor=Some(actor);self.third_person=third_person;
         self.pitch=if third_person {-0.22} else {0.};
+        self.fov_degrees=if third_person{72.}else{78.};
+        self.aim_ndc=[0.;2];self.last_move_dir=None;
         self.follow_eye=None;self.follow_at=None;self.orbit_pointer=None;
         self.aim_ready=false;self.pending_fire=false;
         self.pick=None;self.aim_preview=Default::default();self.movement=[false;4];self.last_move=None;self.last_move_frame=None;self.attack_target=None;self.trigger_held=false;
@@ -230,13 +234,19 @@ impl FirstPersonCamera {
         self.aim_preview.answer(host, self.actor, self.pick, self.force)
     }
 
+    pub fn fps_look(&self)->bool{self.actor.is_some()&&!self.third_person}
+    pub fn adjust_fov(&mut self,delta:f32){
+        if delta.is_finite(){self.fov_degrees=(self.fov_degrees+delta).clamp(55.,90.);self.invalidate_aim();}
+    }
     pub fn set_aim(&mut self,point:(f32,f32),size:(u32,u32)) {
-        if size.0==0||size.1==0||!point.0.is_finite()||!point.1.is_finite(){return;}
+        if self.fps_look()||size.0==0||size.1==0||!point.0.is_finite()||!point.1.is_finite(){return;}
         let next=[(2.*point.0/size.0 as f32-1.).clamp(-1.,1.),(1.-2.*point.1/size.1 as f32).clamp(-1.,1.)];
         if next!=self.aim_ndc {self.aim_ndc=next;self.invalidate_aim();}
     }
     pub fn invalidate_aim(&mut self) {
-        self.pick=None;self.aim_ready=false;self.pending_fire=false;self.aim_preview=Default::default();
+        // Keep the generation/target-keyed admission answer. A new ray
+        // still has to render and the cache itself rejects changed targets.
+        self.pick=None;self.aim_ready=false;self.pending_fire=false;
     }
     pub fn zoom_tps(&mut self,lines:f32) {
         if self.third_person&&lines.is_finite(){
@@ -2248,6 +2258,19 @@ mod first_person_pointer_tests {
         assert!(camera.aim_ready);
         camera.set_aim((2000.,-100.),(1000,800));
         assert_eq!(camera.aim_ndc,[1.,1.]);
+    }
+    #[test]
+    fn first_person_free_look_keeps_reticle_centered(){
+        let mut camera=FirstPersonCamera::default();
+        camera.attach(1,false);
+        camera.set_aim((900.,100.),(1000,800));
+        assert_eq!(camera.aim_ndc,[0.;2]);
+        let yaw=camera.yaw;
+        camera.look(150.,0.);
+        assert_ne!(camera.yaw,yaw);
+        assert_eq!(camera.fov_degrees,78.);
+        camera.adjust_fov(100.);
+        assert_eq!(camera.fov_degrees,90.);
     }
     #[test]
     fn first_person_tps_zoom_clamps_and_fps_does_not_zoom() {

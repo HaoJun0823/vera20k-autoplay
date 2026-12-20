@@ -44,7 +44,7 @@ fn rectangles(mask: &mut [u16], width: usize, height: usize, mut emit: impl FnMu
     true
 }
 
-fn build(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, limit: usize) -> Option<Vec<LocalVertex>> {
+fn build(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, limit: usize, vertex_cap:usize) -> Option<Vec<LocalVertex>> {
     let mut out = Vec::new();
     let root_scale = model.limbs.first()?.scale;
     for (limb_index, limb) in model.limbs.iter().enumerate() {
@@ -85,7 +85,7 @@ fn build(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, limit: usize) -> 
                     }}
                     let shade=if axis==2 && sign>0 {1.0} else if axis==2 {0.53} else if axis==0 {0.75} else {0.88};
                     if !rectangles(&mut mask,dims[a],dims[b],|i,j,w,h,color| {
-                        if out.len()+6>MAX_LOCAL_VERTICES {return false;}
+                        if out.len()+6>vertex_cap {return false;}
                         let mut p=[0.0;3];p[axis]=slice as f32+if sign>0 {1.0}else{0.0};
                         p[a]=i as f32;p[b]=j as f32;
                         let mut q=[p;4];q[1][a]+=w as f32;q[2][a]+=w as f32;q[2][b]+=h as f32;q[3][b]+=h as f32;
@@ -103,7 +103,13 @@ fn build(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, limit: usize) -> 
 }
 
 pub(super) fn surface(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, ground: bool) -> Option<Mesh> {
-    let mut vertices = [112,72,40].into_iter().find_map(|limit| build(model,hva,custom,limit))?;
+    surface_lod(model,hva,custom,ground,&[112,72,40],MAX_LOCAL_VERTICES)
+}
+
+/// A distinct closed voxel surface from the same source, not sampled
+/// triangle fragments. The render budget may select a lower resolution.
+pub(super) fn surface_lod(model:&VxlFile,hva:Option<&HvaFile>,custom:bool,ground:bool,limits:&[usize],vertex_cap:usize)->Option<Mesh>{
+    let mut vertices=limits.iter().find_map(|&limit|build(model,hva,custom,limit,vertex_cap))?;
     let ground_shift=if ground {-vertices.iter().map(|v|v.pos[2]).fold(f32::INFINITY,f32::min)}else{0.};
     for v in &mut vertices{v.pos[2]+=ground_shift;}
     Some(Mesh { vertices, palette:None, ground_shift })

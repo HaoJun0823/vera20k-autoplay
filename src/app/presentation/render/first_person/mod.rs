@@ -27,10 +27,11 @@ use math::{FAR, LEPTONS, NEAR};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
-const MAX_VERTICES: usize = 450_000;
-const MAX_VOXEL_VERTICES: usize = 360_000;
+const MAX_VERTICES: usize = 600_000;
+const MAX_VOXEL_VERTICES: usize = 480_000;
 const MAX_VOXEL_MODELS: usize = 96;
 const EFFECT_RESERVE:usize=6000;
+const HUD_RESERVE:usize=4096;
 const MAX_BUILDING_PROFILES: usize = 512;
 
 #[repr(C)]
@@ -60,7 +61,7 @@ fn vec4(v: [f32; 3]) -> [f32; 4] {
 impl CameraUniform {
     fn new(camera: FirstPersonCamera, eye: [f32; 3], aspect: f32) -> Self {
         let [right, up, forward] = math::camera_basis(camera.yaw, camera.pitch);
-        let scale = 1.0 / (65.0_f32.to_radians() * 0.5).tan();
+        let scale = 1.0 / (camera.fov_degrees.to_radians() * 0.5).tan();
         Self {
             eye: vec4(eye),
             right: vec4(right),
@@ -276,17 +277,132 @@ fn ray_triangle(eye:[f32;3],dir:[f32;3],a:[f32;3],b:[f32;3],c:[f32;3])->Option<f
     let r=q.cross(e);let v=d.dot(r)*inv;if v<0.||u+v>1.{return None;}
     let t=f.dot(r)*inv;(t.is_finite() && (NEAR..=FAR).contains(&t)).then_some(t)
 }
-struct PickRay {eye:[f32;3],dir:[f32;3],depth:f32,pick:Option<AimPick>}
+#[derive(Clone,Copy,Debug)]
+struct WorldBounds{min:[f32;3],max:[f32;3]}
+impl WorldBounds{
+    fn from_vertices(verts:&[Vertex])->Option<Self>{
+        let first=verts.first()?.position;
+        let mut bounds=Self{min:first,max:first};
+        for v in verts{
+            for i in 0..3{
+                bounds.min[i]=bounds.min[i].min(v.position[i]);
+                bounds.max[i]=bounds.max[i].max(v.position[i]);
+            }
+        }
+        Some(bounds)
+    }
+    /// Project the geometry's enclosing box, including its near-plane
+    /// intersections. This is a targeting bracket, not a through-wall outline.
+    fn screen_rect(self,uniform:&CameraUniform,size:(u32,u32))->Option<[f32;4]>{
+        let points:[[f32;3];8]=std::array::from_fn(|n|{
+            let p:[f32;3]=std::array::from_fn(|i|if n&(1<<i)==0{self.min[i]}else{self.max[i]});
+            let dot=|axis:[f32;4]|(0..3).map(|i|(p[i]-uniform.eye[i])*axis[i]).sum::<f32>();
+            [dot(uniform.right),dot(uniform.up),dot(uniform.forward)]
+        });
+        let mut bounds=[f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY];
+        let mut add=|p:[f32;3]|{
+            if p[2]<NEAR||!p.iter().all(|v|v.is_finite()){return;}
+            let x=(0.5+0.5*p[0]*uniform.projection[0]/p[2])*size.0 as f32;
+            let y=(0.5-0.5*p[1]*uniform.projection[1]/p[2])*size.1 as f32;
+            bounds[0]=bounds[0].min(x);bounds[1]=bounds[1].min(y);
+            bounds[2]=bounds[2].max(x);bounds[3]=bounds[3].max(y);
+        };
+        for p in points{add(p);}
+        for i in 0..8{
+            for axis in 0..3{
+                let j=i^(1<<axis);if j<=i{continue;}
+                let a=points[i];let b=points[j];
+                if (a[2]>=NEAR)==(b[2]>=NEAR){continue;}
+                let t=(NEAR-a[2])/(b[2]-a[2]);
+                add([a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,NEAR]);
+            }
+        }
+        if !bounds.iter().all(|v|v.is_finite()){return None;}
+        let max_x=(size.0 as f32-3.).max(3.);let max_y=(size.1 as f32-3.).max(3.);
+        Some([(bounds[0]-4.).clamp(3.,max_x),(bounds[1]-4.).clamp(3.,max_y),
+              (bounds[2]+4.).clamp(3.,max_x),(bounds[3]+4.).clamp(3.,max_y)])
+    }
+}
+struct PickRay {eye:[f32;3],dir:[f32;3],depth:f32,pick:Option<AimPick>,bounds:Option<WorldBounds>}
 impl PickRay {
     fn geometry(&mut self,verts:&[Vertex],target:Option<u64>){
+        let mut updated=false;
         for t in verts.chunks_exact(3) {
             if let Some(d)=ray_triangle(self.eye,self.dir,t[0].position,t[1].position,t[2].position)
                 && d<self.depth {
                 self.depth=d;
                 self.pick=Some(AimPick{target,point:std::array::from_fn(|i|self.eye[i]+d*self.dir[i])});
+                updated=true;
+            }
+        }
+        if updated{self.bounds=target.and_then(|_|WorldBounds::from_vertices(verts));}
+    }
+}
+
+/// Pixel-space overlay projected onto a plane directly in front of the
+/// camera. No simulation/font atlas dependencies and no tactical cursor.
+struct Hud<'a>{out:&'a mut Vec<Vertex>,uniform:&'a CameraUniform,size:(u32,u32)}
+impl Hud<'_>{
+    fn rect(&mut self,x:f32,y:f32,w:f32,h:f32,color:[f32;3]){
+        if w<=0.||h<=0.{return;}
+        let z=NEAR+0.001;
+        let point=|x:f32,y:f32|{
+            let nx=2.*x/self.size.0.max(1) as f32-1.;
+            let ny=1.-2.*y/self.size.1.max(1) as f32;
+            std::array::from_fn(|i|self.uniform.eye[i]+self.uniform.forward[i]*z+
+                self.uniform.right[i]*nx*z/self.uniform.projection[0]+self.uniform.up[i]*ny*z/self.uniform.projection[1])
+        };
+        let p=[point(x,y),point(x+w,y),point(x+w,y+h),point(x,y+h)];
+        quad(self.out,p,[[0.;2];4],color,0,0);
+    }
+    fn dashed(&mut self,[l,t,r,b]:[f32;4]){
+        let color=[1.,0.12,0.12];
+        // At most 40 dashes per edge: the HUD has its own bounded reserve.
+        for (start,end,other,horizontal) in [(l,r,t,true),(l,r,b,true),(t,b,l,false),(t,b,r,false)]{
+            let length=end-start;
+            if length<=0.{continue;}
+            let periods=(length/14.).ceil().clamp(1.,40.) as usize;
+            let step=length/periods as f32;
+            for i in 0..periods{
+                let p=start+i as f32*step;
+                let dash=(step*0.62).max(1.).min(end-p);
+                if horizontal{self.rect(p,other,dash,2.,color);}
+                else{self.rect(other,p,2.,dash,color);}
             }
         }
     }
+    fn text(&mut self,text:&str,x:f32,y:f32,scale:f32){
+        // Small independent 3x5 glyphs, sufficient for health percentages.
+        for (i,c) in text.chars().enumerate(){
+            let glyph=match c{
+                '0'=>[7,5,5,5,7],'1'=>[2,6,2,2,7],'2'=>[7,1,7,4,7],
+                '3'=>[7,1,7,1,7],'4'=>[5,5,7,1,1],'5'=>[7,4,7,1,7],
+                '6'=>[7,4,7,5,7],'7'=>[7,1,2,2,2],'8'=>[7,5,7,5,7],
+                '9'=>[7,5,7,1,7],'%'=>[5,1,2,4,5],'H'=>[5,5,7,5,5],'P'=>[6,5,6,4,4],
+                _=>[0;5],
+            };
+            for (row,bits) in glyph.into_iter().enumerate(){
+                for col in 0..3{
+                    if bits&(1<<(2-col))!=0{
+                        let px=x+(i*4+col) as f32*scale;let py=y+row as f32*scale;
+                        self.rect(px+1.,py+1.,scale,scale,[0.035,0.04,0.04]);
+                        self.rect(px,py,scale,scale,[1.,1.,1.]);
+                    }
+                }
+            }
+        }
+    }
+}
+fn health_percent(current:i32,strength:i32)->Option<u32>{
+    if strength<=0{return None;}
+    Some(((i64::from(current.max(0))*100+i64::from(strength)/2)/i64::from(strength)).clamp(0,100) as u32)
+}
+
+/// Returns the first available preferred tier, otherwise the cheapest
+/// valid tier that fits. None is budget exhaustion, not an SHP decision.
+fn choose_lod(counts:[Option<usize>;3],preferred:usize,available:usize)->Option<usize>{
+    (0..3).find(|&i|counts[i].is_some_and(|n|n>0&&n<=preferred.min(available)))
+        .or_else(||(0..3).rev().find(|&i|counts[i].is_some_and(|n|n>0&&n<=available)))
 }
 fn aim_color(decision:AimDecision)->[f32;3]{
     match decision{AimDecision::Attack(_)=>[1.,0.12,0.12],_=>[0.15,1.,0.25]}
@@ -334,6 +450,7 @@ pub(crate) struct FirstPersonRenderer {
     pack: assets::Pack,
     building_profiles: HashMap<(String, u16, u32, u32), buildings::Profile>,
     unit_palette: Option<Palette>,
+    lod_debug:HashMap<u64,u8>,
 }
 
 impl FirstPersonRenderer {
@@ -403,7 +520,7 @@ impl FirstPersonRenderer {
         let shadow_pipeline = make_pipeline(true);
         Self {
             pipeline, shadow_pipeline, camera_layout, depth: None,
-            voxel_meshes: HashMap::new(), pack: assets::Pack::new(), building_profiles: HashMap::new(), unit_palette: palette,
+            voxel_meshes: HashMap::new(), pack: assets::Pack::new(), building_profiles: HashMap::new(), unit_palette: palette,lod_debug:HashMap::new(),
         }
     }
 
@@ -451,7 +568,7 @@ impl FirstPersonRenderer {
         self.pack.begin_frame();
         let mut vertices = Vec::new();
         terrain_vertices(&mut vertices, terrain, grid, atlas, eye, revealed);
-        let mut ray=PickRay{eye,dir:math::ray_direction(math::camera_basis(camera.yaw,camera.pitch),camera.aim_ndc,[camera_uniform.projection[0],camera_uniform.projection[1]]),depth:FAR,pick:None};
+        let mut ray=PickRay{eye,dir:math::ray_direction(math::camera_basis(camera.yaw,camera.pitch),camera.aim_ndc,[camera_uniform.projection[0],camera_uniform.projection[1]]),depth:FAR,pick:None,bounds:None};
         ray.geometry(&vertices,None);
         let mut glb_draws: Vec<(String,Vec<Vertex>)>=Vec::new();
         let terrain_end = vertices.len() as u32;
@@ -467,7 +584,13 @@ impl FirstPersonRenderer {
             .is_some_and(|value| value == "1");
         // Controlled vehicle gets its complete model first, then nearby
         // actors; distant city scenery cannot exhaust its model budget.
-        let mut actors:Vec<_>=frame.objects().collect();
+        let mut actors:Vec<_>=frame.objects().filter(|actor|{
+            if !actor.is_object_alive()||actor.in_limbo()||actor.inside_transport||actor.in_tube
+                ||actor.seen.translucent_fog_concealed||actor.seen.visual_character==5||actor.seen.disguised_to_observer
+                ||!revealed(actor.position.rx(),actor.position.ry())||(camera.actor==Some(actor.stable_id())&&!camera.third_person){return false;}
+            let p=crate::sim::movement::ground_pose::position_world_coord(&actor.position);
+            (p.x as f32/LEPTONS-eye[0]).hypot(p.y as f32/LEPTONS-eye[1])<=FAR
+        }).collect();
         actors.sort_by(|a,b|{
             let distance=|actor:&crate::app::presentation::frame::ObjectRecord|{
                 let p=crate::sim::movement::ground_pose::position_world_coord(&actor.position);
@@ -476,7 +599,9 @@ impl FirstPersonRenderer {
             (camera.actor!=Some(a.stable_id())).cmp(&(camera.actor!=Some(b.stable_id())))
                 .then_with(||distance(a).total_cmp(&distance(b)))
         });
-        for actor in actors {
+        let actor_count=actors.len();
+        let lod_debug=std::env::var_os("VERA_FP_LOD_DEBUG").is_some_and(|v|v=="1");
+        for (actor_index,actor) in actors.into_iter().enumerate() {
             if !actor.is_object_alive() || actor.in_limbo() || actor.inside_transport || actor.in_tube
                 || actor.seen.translucent_fog_concealed || actor.seen.visual_character==5 || actor.seen.disguised_to_observer
                 || !revealed(actor.position.rx(),actor.position.ry())
@@ -504,37 +629,65 @@ impl FirstPersonRenderer {
             }
             let remap=(house!=NO_REMAP).then(||rules.house_color_ramps.ramp(house));
             let yaw=if structure {0.}else{voxels::yaw(actor.pose.body)};
-            let can_fit=|n:usize|n>0 && voxel_count+n<=MAX_VOXEL_VERTICES
-                && vertices.len()+shadows.len()+sprite_count+glb_count+n<=MAX_VERTICES-EFFECT_RESERVE-24;
-            // Explicit object ID first, then the ART Image alias. Both are
-            // optional. A load/parse/budget failure leaves the ordinary path.
+            let available=(MAX_VOXEL_VERTICES.saturating_sub(voxel_count))
+                .min((MAX_VERTICES-EFFECT_RESERVE-HUD_RESERVE).saturating_sub(vertices.len()+shadows.len()+sprite_count+glb_count));
+            // Keep some geometry for the remaining objects. A valid model
+            // can change its detail tier, never its representation class.
+            let remaining=actor_count.saturating_sub(actor_index+1);
+            let preferred=available.saturating_sub(remaining.saturating_mul(3_000)).max(available/(remaining+1));
             let alias=kind.map(|k|k.image.as_str()).filter(|v|!v.is_empty()&&!v.eq_ignore_ascii_case(type_id));
             let deployed=(actor.category()==EntityCategory::Infantry&&actor.is_fully_deployed())
                 .then(||format!("{type_id}_DEPLOYED"));
-            let external=[deployed.as_deref(),Some(type_id),alias].into_iter().flatten().find_map(|id|{
-                // Return only a key here; borrow the pack again for drawing.
-                self.pack.get(renderer,id).map(|(key,_)|key.to_owned())
-            });
-            if let Some(key)=external
-                && let Some((_,model))=self.pack.get(renderer,&key)
-                && can_fit(model.len()) {
-                match model {
-                    assets::Model::Vxl(m)=>{
-                        let start=vertices.len();
-                        voxels::append_world(&mut vertices,m,model_center,yaw,self.unit_palette.as_ref(),remap);
-                        if camera.actor!=Some(actor.stable_id()){ray.geometry(&vertices[start..],Some(actor.stable_id()));}
-                    }
-                    assets::Model::Glb{mesh,tint,..}=>{
-                        let mut data=Vec::with_capacity(mesh.len());
-                        assets::append_glb(&mut data,mesh,*tint,model_center,yaw);
-                        if camera.actor!=Some(actor.stable_id()){ray.geometry(&data,Some(actor.stable_id()));}
-                        glb_count += data.len();
-                        glb_draws.push((key,data));
+            let mut external=None;
+            let mut deferred=false;
+            for id in [deployed.as_deref(),Some(type_id),alias].into_iter().flatten(){
+                if let Some((key,_))=self.pack.get(renderer,id){
+                    external=Some(key.to_owned());break;
+                }
+                if self.pack.is_deferred(id){deferred=true;break;}
+            }
+            let report=|statuses:&mut HashMap<u64,u8>,tier:u8|{
+                if lod_debug&&(statuses.len()<4096||statuses.contains_key(&actor.stable_id()))
+                    && statuses.insert(actor.stable_id(),tier)!=Some(tier)
+                {
+                    log::info!("Perspective LOD actor={} type={} tier={} available={}",actor.stable_id(),type_id,tier,available);
+                }
+            };
+            if deferred{report(&mut self.lod_debug,5);continue;}
+            if let Some(key)=external{
+                if let Some((_,model))=self.pack.get(renderer,&key){
+                    match model{
+                        assets::Model::Vxl{full,medium,low}=>{
+                            // Highest tier within the fair allocation, then
+                            // a compact closed surface if space still exists.
+                            let tiers=[Some(full),medium.as_ref(),low.as_ref()];
+                            let counts=tiers.map(|m|m.map(|m|m.vertices.len()));
+                            if let Some(tier)=choose_lod(counts,preferred,available)
+                                && let Some(m)=tiers[tier]{
+                                report(&mut self.lod_debug,tier as u8);
+                                let start=vertices.len();
+                                voxels::append_world(&mut vertices,m,model_center,yaw,self.unit_palette.as_ref(),remap);
+                                if camera.actor!=Some(actor.stable_id()){ray.geometry(&vertices[start..],Some(actor.stable_id()));}
+                                voxel_count+=m.vertices.len();
+                            }else{report(&mut self.lod_debug,4);}
+                        }
+                        assets::Model::Glb{mesh,tint,..} if mesh.len()<=available=>{
+                            report(&mut self.lod_debug,3);
+                            let mut data=Vec::with_capacity(mesh.len());
+                            assets::append_glb(&mut data,mesh,*tint,model_center,yaw);
+                            if camera.actor!=Some(actor.stable_id()){ray.geometry(&data,Some(actor.stable_id()));}
+                            glb_count+=data.len();
+                            voxel_count+=data.len();
+                            glb_draws.push((key,data));
+                        }
+                        _=>{report(&mut self.lod_debug,4);}
                     }
                 }
-                voxel_count+=model.len();
+                // Resource exists and parsed: budget pressure is not a
+                // license to show the original isometric SHP.
                 continue;
             }
+            report(&mut self.lod_debug,6);
             // Original VXL body, independently posed turret and barrel.
             // HVA frame zero is provisional; no mutation of animation state.
             if actor.is_voxel() {
@@ -542,6 +695,7 @@ impl FirstPersonRenderer {
                 let draws_gun=crate::rules::voxel_frame_catalog::object_draws_turret_parts(kind,gun);
                 let catalog=rules.loaded_voxel_model(type_id);
                 let mut rendered_body=false;
+                let actor_start=vertices.len();
                 let mut gun_center=model_center;
                 let (sin,cos)=yaw.sin_cos();
                 let offset=rules.art().get(type_id).map_or([0;3],|art|art.effective_turret_offset(rules.phobos()));
@@ -567,19 +721,20 @@ impl FirstPersonRenderer {
                     });
                     let Some(mesh)=mesh else{continue;};
                     let count=mesh.vertices.len();
-                    if voxel_count+count>MAX_VOXEL_VERTICES||vertices.len()+shadows.len()+sprite_count+glb_count+count>MAX_VERTICES-EFFECT_RESERVE-24{continue;}
-                    let start=vertices.len();
+                    if voxel_count+count>MAX_VOXEL_VERTICES||vertices.len()+shadows.len()+sprite_count+glb_count+count>MAX_VERTICES-EFFECT_RESERVE-HUD_RESERVE{continue;}
                     let pos=if ground{model_center}else{gun_center};
                     let pitch=if part==VxlLayer::Barrel{
                         let step=crate::render::vxl_raster::voxel_facing_step_u16(actor.pose.barrel) as i8-8;
                         f32::from(step)*std::f32::consts::PI/16.
                     } else {0.};
                     voxels::append_posed(&mut vertices,mesh,pos,part_yaw,pitch,self.unit_palette.as_ref(),remap);
-                    if camera.actor!=Some(actor.stable_id()){ray.geometry(&vertices[start..],Some(actor.stable_id()));}
                     voxel_count+=count;
                     if ground{rendered_body=true;gun_center[2]+=mesh.ground_shift;}
                 }
-                if rendered_body{continue;}
+                if rendered_body{
+                    if camera.actor!=Some(actor.stable_id()){ray.geometry(&vertices[actor_start..],Some(actor.stable_id()));}
+                    continue;
+                }
             }
             let Some(sprites) = sprites else { continue; };
             let structure = actor.category() == EntityCategory::Structure;
@@ -621,7 +776,7 @@ impl FirstPersonRenderer {
                 center[0] += (foundation[0] - 1.0) * 0.5;
                 center[1] += (foundation[1] - 1.0) * 0.5;
                 if flat_buildings {
-                    if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > MAX_VERTICES-EFFECT_RESERVE-24 { continue; }
+                    if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > MAX_VERTICES-EFFECT_RESERVE-HUD_RESERVE { continue; }
                     let card = math::billboard(center, eye, camera.yaw,
                         math::billboard_size(entry.pixel_size, logical_height.max(0) as f32 / LEPTONS));
                     let [[u0, v0], [u1, v1]] = uv;
@@ -649,7 +804,7 @@ impl FirstPersonRenderer {
                     fallback = buildings::Profile::new(entry.pixel_size, foundation, None);
                     &fallback
                 };
-                if vertices.len() + shadows.len() + sprite_count + glb_count + profile.max_vertices() + 6 > MAX_VERTICES {
+                if vertices.len() + shadows.len() + sprite_count + glb_count + profile.max_vertices() + 6 > MAX_VERTICES-EFFECT_RESERVE-HUD_RESERVE {
                     continue;
                 }
                 let before = page.len();
@@ -660,7 +815,7 @@ impl FirstPersonRenderer {
                 sprite_count += page.len() - before;
                 contact_shadow(&mut shadows, center, foundation, grid);
             } else {
-                if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > MAX_VERTICES-EFFECT_RESERVE-24 { continue; }
+                if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > MAX_VERTICES-EFFECT_RESERVE-HUD_RESERVE { continue; }
                 let card = math::billboard(center, eye, camera.yaw,
                     math::billboard_size(entry.pixel_size, 0.0));
                 let [[u0, v0], [u1, v1]] = uv;
@@ -762,7 +917,34 @@ impl FirstPersonRenderer {
         // intentionally detached; query a matching kept answer while lent.
         let decision = camera.preview_aim(state.sim_runtime);
         let hud_start=vertices.len() as u32;
-        if camera.actor.is_some(){crosshair(&mut vertices,*camera,eye,&camera_uniform,decision);}
+        if let Some(actor_id)=camera.actor{
+            let actor_health=|id|{
+                let actor=frame.object(id)?;
+                let kind=sim.interner().object_type(actor.type_ref(),rules)?;
+                health_percent(actor.health.current(),kind.strength)
+            };
+            let mut hud=Hud{out:&mut vertices,uniform:&camera_uniform,size};
+            let scale=(size.1 as f32/360.).clamp(2.,4.);
+            if let Some(percent)=actor_health(actor_id){
+                let text=format!("HP {percent}%");
+                hud.text(&text,14.,(size.1 as f32-5.*scale-14.).max(2.),scale);
+            }
+            if let Some(target)=camera.pick.and_then(|p|p.target)
+                && let Some(rect)=ray.bounds.and_then(|b|b.screen_rect(&camera_uniform,size))
+            {
+                if decision==AimDecision::Attack(crate::sim::combat::TargetKind::Entity(target)){
+                    hud.dashed(rect);
+                }
+                if let Some(percent)=actor_health(target){
+                    let text=format!("{percent}%");
+                    let width=text.len() as f32*4.*scale;
+                    let x=((rect[0]+rect[2]-width)*0.5).clamp(3.,(size.0 as f32-width-3.).max(3.));
+                    let y=if rect[1]>5.*scale+8.{rect[1]-5.*scale-6.}else{(rect[3]+6.).min((size.1 as f32-5.*scale-3.).max(3.))};
+                    hud.text(&text,x,y,scale);
+                }
+            }
+            crosshair(&mut vertices,*camera,eye,&camera_uniform,decision);
+        }
         let hud_end=vertices.len() as u32;
         let device = renderer.gpu.device();
         if self.depth.as_ref().is_none_or(|(old, _)| *old != size) {
@@ -854,7 +1036,7 @@ pub(super) fn draw_preview(
     }
     let size = renderer.composition_size(screen);
     if size.0 == 0 || size.1 == 0 { return; }
-    if camera.actor.is_some(){
+    if camera.actor.is_some()&&camera.third_person{
         camera.set_aim(match_state.input.cursor_position(),renderer.render_size(screen));
     }
     let zoom = match_state.input.zoom_level().max(0.01);
@@ -882,6 +1064,32 @@ mod tests {
     use crate::render::tile_atlas::TileUV;
 
     #[test]
+    fn temporary_budget_selects_only_a_voxel_detail_tier(){
+        let sizes=[Some(60_000),Some(8_000),Some(800)];
+        assert_eq!(choose_lod(sizes,70_000,100_000),Some(0));
+        assert_eq!(choose_lod(sizes,12_000,30_000),Some(1));
+        assert_eq!(choose_lod(sizes,1_000,2_000),Some(2));
+        assert_eq!(choose_lod(sizes,0,900),Some(2));
+        assert_eq!(choose_lod(sizes,4_000,600),None);
+    }
+
+    #[test]
+    fn health_percentage_and_projected_target_bracket(){
+        assert_eq!(health_percent(73,100),Some(73));
+        assert_eq!(health_percent(200,100),Some(100));
+        assert_eq!(health_percent(-5,100),Some(0));
+        assert_eq!(health_percent(5,0),None);
+        let mut camera=FirstPersonCamera::default();
+        camera.yaw=0.;camera.pitch=0.;
+        let uniform=CameraUniform::new(camera,[0.;3],16./9.);
+        let b=WorldBounds{min:[4.,-1.,-1.],max:[5.,1.,1.]};
+        let [l,t,r,b]=b.screen_rect(&uniform,(1600,900)).unwrap();
+        assert!(l<800.&&r>800.&&t<450.&&b>450.);
+        assert!((l+r-1600.).abs()<0.01);
+        assert!((t+b-900.).abs()<0.01);
+    }
+
+    #[test]
     fn reticle_red_only_for_an_admitted_attack() {
         use crate::sim::combat::TargetKind;
         assert_eq!(aim_color(AimDecision::Attack(TargetKind::Entity(7))),[1.,0.12,0.12]);
@@ -891,7 +1099,7 @@ mod tests {
     #[test]
     fn picking_prefers_nearest_drawn_triangle_and_rejects_backwards_ray() {
         let triangle = |x| [[x, -1., -1.], [x, 1., -1.], [x, 0., 1.]];
-        let mut ray = PickRay { eye: [0.; 3], dir: [1., 0., 0.], depth: FAR, pick: None };
+        let mut ray = PickRay { eye: [0.; 3], dir: [1., 0., 0.], depth: FAR, pick: None, bounds:None };
         let vertices = |x| triangle(x).map(|position| Vertex {
             position, uv: [0.; 2], color: [1.; 3], mode: 0, palette: 0,
         });
