@@ -3,7 +3,7 @@
 
 //! Experimental local authority host. No UI, renderer, socket or legacy
 //! lockstep dependency in the host API. One runtime is owned for its lifetime.
-//! This round deliberately uses the existing unpartitioned simulation.
+//! Optional region-flight leases exercise the first worker-owned state slice.
 
 mod engine;
 mod host;

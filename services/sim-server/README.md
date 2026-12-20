@@ -1,10 +1,10 @@
-# Experimental authority server — round 1
+# Experimental authority server — round 2a
 
 This native, GPU-free target is intentionally separate from the normal game.
 It owns a single ordinary offline-skirmish SimRuntime and progresses it without
 client polling or frame-credit exchange. It does not start a second simulation,
-listen on a socket, expose a complete presentation view, or enable region
-ownership yet. All orders submitted through LocalClient are trusted in-process
+listen on a socket or expose a complete presentation view. The optional
+region-flight experiment leases disjoint authoritative projectile rows. All orders submitted through LocalClient are trusted in-process
 intents; this is not an authenticated multiplayer ingress.
 
 Build only the new target using the repository runner:
@@ -54,5 +54,20 @@ Focused tests (no retail assets required for the fake-driver host tests):
 python -m tools.cargo_run -- test -p vera20k-authority
 ```
 
-Round 2 introduces region-owned real engine state; this round does not claim
-simulation speedup or complete local-server integration.
+Add `--region-flights` to enable the optional production Phase 4a experiment.
+The 64x64-cell spatial jobs directly commit pure flights to disjoint mutable
+projectile rows; terminal impacts and unsupported effects return to the
+existing ordered authority path. Crossings rebind on the next flight phase.
+The final `authority_region_flights` report counts batches, jobs, maximum
+regions, pure commits, crossings and duplicate-ID fallbacks. These counts
+show path coverage, not speedup. Legacy mode is the default, and no wire or
+save layout is changed. Dense storage is still canonical; the region leases
+are phase-local, not persistent shards or independent Simulation instances.
+Building, infantry and vehicle ownership/occupancy are future milestones.
+For focused regional combat tests use:
+
+```sh
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib sim::combat::parallel_bullets
+```
+
+No simulation speedup or complete local-server integration is claimed.

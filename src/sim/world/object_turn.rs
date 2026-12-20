@@ -2179,39 +2179,39 @@ impl Simulation {
                         let _area = crate::sim::frame_profile::area(
                             crate::sim::frame_profile::phase::BULLETS,
                         );
-                        let plans = {
-                            let view = crate::sim::combat::parallel_bullets::ParallelBulletView {
-                                projectiles: &self.projectiles,
-                                entities: &self.substrate.entities,
-                                occupancy: &self.substrate.occupancy,
-                                terrain_objects: &self.terrain_objects,
-                                interner: &self.interner,
-                                alliances: &self.house_alliances,
-                                terrain: self.map.resolved_terrain.as_ref(),
-                                overlays: self.map.overlay_grid.as_ref(),
-                                ares_firestorm: &self.ares_firestorm,
-                                map_size: super::map_size_diamond(
-                                    self.playfield_bounds(),
-                                    self.playfield_size_height(),
+                        let view = crate::sim::combat::parallel_bullets::ParallelBulletView {
+                            entities: &self.substrate.entities,
+                            occupancy: &self.substrate.occupancy,
+                            terrain_objects: &self.terrain_objects,
+                            interner: &self.interner,
+                            alliances: &self.house_alliances,
+                            terrain: self.map.resolved_terrain.as_ref(),
+                            overlays: self.map.overlay_grid.as_ref(),
+                            ares_firestorm: &self.ares_firestorm,
+                            map_size: super::map_size_diamond(
+                                self.playfield_bounds(),
+                                self.playfield_size_height(),
+                            ),
+                            binary_frame: self.session.binary_frame(),
+                            module_flight_active:
+                                crate::sim::ext_modules::projectiles::module_flight_active(
+                                    &self.trigger_runtime,
+                                    &self.ext_modules,
                                 ),
-                                binary_frame: self.session.binary_frame(),
-                                module_flight_active:
-                                    crate::sim::ext_modules::projectiles::module_flight_active(
-                                        &self.trigger_runtime,
-                                        &self.ext_modules,
-                                    ),
-                                rules,
-                                dummy: &dummy,
-                            };
-                            crate::sim::combat::parallel_bullets::compute_bullet_batch(
-                                &view, bullet_ids,
-                            )
+                            rules,
+                            dummy: &dummy,
                         };
-                        crate::sim::combat::parallel_bullets::apply_pure_bullet_batch(
-                            &mut self.projectiles,
-                            bullet_ids,
-                            plans,
-                        )
+                        use crate::sim::combat::parallel_bullets::{
+                            advance_region_bullet_batch, apply_pure_bullet_batch, compute_bullet_batch,
+                        };
+                        if let Some(remaining) = advance_region_bullet_batch(
+                            &view, &mut self.projectiles, bullet_ids,
+                        ) {
+                            remaining
+                        } else {
+                            let plans = compute_bullet_batch(&view, &self.projectiles, bullet_ids);
+                            apply_pure_bullet_batch(&mut self.projectiles, bullet_ids, plans)
+                        }
                     };
                     // Invalidate only for changes made since the workers
                     // read the world. Earlier phases are already in that view.

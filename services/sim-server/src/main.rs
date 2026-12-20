@@ -11,12 +11,13 @@ use vera20k_core::headless_scenario::SIM_TICK_MS;
 const USAGE: &str = "\
 vera20k-server --map NAME --ra2-dir DIR [--computers 1..119] [--seed N]
     [--difficulty mixed|easy|normal|hard|vera] [--workers N] [--ticks N]
-    [--tick-ms N] [--paced] [--passive-local]
+    [--tick-ms N] [--paced] [--passive-local] [--region-flights]
 
-Round 1: standalone offline authority prototype, no network listener.
+Round 2a: standalone offline authority, experimental spatial flight leases.
 Defaults: computers=1, seed=24301, workers=6, ticks=3000, native default tick-ms.
 --paced follows wall time; otherwise run as fast as possible. Local seat is
 active unless --passive-local (headless benchmark-style).
+--region-flights enables 64x64-cell worker-owned pure projectile flight only.
 ";
 
 struct Args {
@@ -36,6 +37,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut tick_ms = NonZeroU32::new(SIM_TICK_MS).ok_or("invalid native default tick")?;
     let mut paced = false;
     let mut passive_local = false;
+    let mut region_flights = false;
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("missing value for {flag}"));
@@ -62,6 +64,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             },
             "--paced" => paced = true,
             "--passive-local" => passive_local = true,
+            "--region-flights" => region_flights = true,
             _ => return Err(format!("unknown argument {flag}")),
         }
     }
@@ -75,7 +78,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         load: LoadConfig {
             retail_dir: retail.ok_or("set --ra2-dir or RA2_DIR")?,
             map: map.ok_or("--map is required")?,
-            computers, seed, difficulty, passive_local,
+            computers, seed, difficulty, passive_local, region_flights,
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,
@@ -91,8 +94,8 @@ fn run(args: Args) -> Result<(), String> {
     let runtime = load_skirmish(&args.load)?;
     let (host, client) = AuthorityHost::new(runtime)?;
     println!(
-        "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={}",
-        args.load.map, args.load.computers, args.workers, args.run.tick_ms, args.run.paced
+        "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={} region_flights={}",
+        args.load.map, args.load.computers, args.workers, args.run.tick_ms, args.run.paced, args.load.region_flights
     );
     // Intentionally keep a silent local client alive during the run. The
     // authority must progress without any request, poll or ACK from this client.
@@ -107,6 +110,12 @@ fn run(args: Args) -> Result<(), String> {
         report.reason, view.committed_frames, view.tick, view.objects,
         view.queued_commands, view.rejected_commands, report.projection_skips,
         report.max_frame_work.as_secs_f64() * 1000.0, report.final_hash,
+    );
+    let stats = report.region_stats;
+    println!(
+        "authority_region_flights batches={} region_jobs={} max_regions={} pure_commits={} crossings={} duplicate_fallbacks={}",
+        stats.batches, stats.region_jobs, stats.max_regions, stats.pure_commits,
+        stats.crossings, stats.duplicate_fallbacks
     );
     Ok(())
 }
@@ -134,11 +143,12 @@ mod tests {
     fn parses_large_skirmish_with_explicit_limits() {
         let args = parse([
             "--ra2-dir", "retail", "--map", "large.map", "--computers", "119",
-            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced",
+            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced", "--region-flights",
         ].into_iter().map(str::to_owned)).unwrap();
         assert_eq!(args.load.computers, 119);
         assert_eq!(args.load.seed, 0x1234);
         assert_eq!(args.run.max_frames.unwrap().get(), 30);
         assert!(args.run.paced);
+        assert!(args.load.region_flights);
     }
 }

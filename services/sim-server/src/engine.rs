@@ -38,6 +38,7 @@ pub struct LoadConfig {
     pub difficulty: Difficulty,
     /// Match the headless benchmark's passive local seat when requested.
     pub passive_local: bool,
+    pub region_flights: bool,
 }
 
 fn roster(computers: usize, difficulty: Difficulty) -> Vec<(LaunchCountry, AiDifficulty)> {
@@ -117,6 +118,7 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
     sim.present_effect_anims();
     sim.separate_turn_streams(true);
     sim.sleep_idle_objects(true);
+    sim.enable_region_flights(config.region_flights);
     sim.hash_state_every(NonZeroU64::new(15).expect("constant is nonzero"));
     if config.passive_local {
         sim.make_house_multiplay_passive(local);
@@ -194,6 +196,10 @@ impl super::host::Driver for Engine {
 
     fn state_hash(&self) -> u64 {
         self.runtime.simulation.state_hash()
+    }
+
+    fn region_stats(&self) -> vera20k_core::sim::projectile::RegionFlightStats {
+        self.runtime.simulation.projectiles().region_flight_stats()
     }
 }
 

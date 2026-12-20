@@ -441,6 +441,12 @@ impl Simulation {
         &self.projectiles
     }
 
+    /// Opt-in authority experiment. Default and legacy sessions keep the
+    /// original Phase 4a planner and ordered commit.
+    pub fn enable_region_flights(&mut self, enabled: bool) {
+        self.projectiles.enable_region_flights(enabled);
+    }
+
     /// Object `id`'s experience, for a module's `Rank` and `AddExperience`.
     pub fn veterancy_mut(
         &mut self,

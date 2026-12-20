@@ -27,7 +27,6 @@ use crate::sim::world::ProjectileCollisionWorld;
 
 /// Read-only narrow-component view consumed by [`compute_bullet_batch`].
 pub(crate) struct ParallelBulletView<'a> {
-    pub(crate) projectiles: &'a ProjectileStore,
     pub(crate) entities: &'a EntityStore,
     pub(crate) occupancy: &'a OccupancyGrid,
     pub(crate) terrain_objects: &'a TerrainObjectStore,
@@ -107,6 +106,7 @@ impl BulletPostFlight {
 /// independent stamp scope and writes one result in registration order.
 pub(crate) fn compute_bullet_batch(
     view: &ParallelBulletView<'_>,
+    projectiles: &ProjectileStore,
     bullet_ids: &[u64],
 ) -> Vec<BulletPlan> {
     if view.module_flight_active {
@@ -118,17 +118,25 @@ pub(crate) fn compute_bullet_batch(
         bullet_ids.len(),
         || view.dummy.detach(),
         |detached, idx| {
-            let (plan, stamped) =
-                detached.scope_stamps(|| compute_bullet_one(view, bullet_ids[idx]));
+            let Some(projectile) = projectiles.get(bullet_ids[idx]) else {
+                return BulletPlan::Deferred;
+            };
+            let (plan, stamped) = detached.scope_stamps(|| {
+                compute_bullet_one(view, projectile, || {
+                    projectile.payload().projectile_type()
+                        .map_or(0, |kind| projectiles.scaled_spawn_delay(kind))
+                })
+            });
             if stamped { BulletPlan::Deferred } else { plan }
         },
     )
 }
 
-fn compute_bullet_one(view: &ParallelBulletView<'_>, id: u64) -> BulletPlan {
-    let Some(projectile) = view.projectiles.get(id) else {
-        return BulletPlan::Deferred;
-    };
+fn compute_bullet_one(
+    view: &ParallelBulletView<'_>,
+    projectile: &Projectile,
+    scaled_delay: impl FnOnce() -> i32,
+) -> BulletPlan {
     if projectile.target() == ProjectileTarget::DummyCell {
         return BulletPlan::Deferred;
     }
@@ -161,7 +169,7 @@ fn compute_bullet_one(view: &ParallelBulletView<'_>, id: u64) -> BulletPlan {
     let mut local = projectile.clone();
     let head = local.begin_ai_visit_local();
     if projectile_type
-        .and_then(|kind| view.projectiles.trailer(&head, kind, view.binary_frame))
+        .and_then(|kind| ProjectileStore::trailer_for(&head, kind, view.binary_frame, scaled_delay))
         .is_some()
     {
         return BulletPlan::Deferred;
@@ -232,6 +240,49 @@ fn compute_bullet_one(view: &ParallelBulletView<'_>, id: u64) -> BulletPlan {
         updated: local,
         detonations: result.detonations,
     }))
+}
+
+/// Experimental worker-owned Phase 4a. Pure flights write their leased
+/// authoritative row on the worker; terminal and deferred turns are joined
+/// in original Logic order. No impact or global side effect happens here.
+pub(crate) fn advance_region_bullet_batch(
+    view: &ParallelBulletView<'_>,
+    projectiles: &mut ProjectileStore,
+    bullet_ids: &[u64],
+) -> Option<Vec<BulletPostFlight>> {
+    if view.module_flight_active {
+        return None;
+    }
+    projectiles.with_region_flights(bullet_ids, |regions, scaled_delays, missing| {
+        let results = crate::sim::parallel::map_mut(regions, |region| {
+            let mut detached = view.dummy.detach();
+            let mut remaining = Vec::new();
+            for row in region.slots_mut() {
+                let (plan, stamped) = detached.scope_stamps(|| {
+                    compute_bullet_one(view, row.projectile(), || {
+                        row.projectile().payload().projectile_type()
+                            .and_then(|kind| scaled_delays.get(&kind).copied()).unwrap_or(0)
+                    })
+                });
+                let plan = if stamped { BulletPlan::Deferred } else { plan };
+                let post = match plan {
+                    BulletPlan::Waiting => continue,
+                    BulletPlan::PureFlight(updated) => {
+                        row.commit_pure_flight(updated);
+                        continue;
+                    }
+                    BulletPlan::PreparedTurn(prepared) => BulletPostFlight::Prepared(row.id(), prepared),
+                    BulletPlan::Deferred => BulletPostFlight::Deferred(row.id()),
+                };
+                remaining.push((row.order(), post));
+            }
+            remaining
+        });
+        let mut remaining: Vec<_> = results.into_iter().flatten().collect();
+        remaining.extend(missing.iter().map(|&(order, id)| (order, BulletPostFlight::Deferred(id))));
+        remaining.sort_unstable_by_key(|(order, _)| *order);
+        remaining.into_iter().map(|(_, post)| post).collect()
+    })
 }
 
 /// Commit all pure Phase 4a flight updates in exact `bullet_ids` order and
@@ -352,7 +403,6 @@ mod tests {
         dummy: &'a SharedCellDummy,
     ) -> ParallelBulletView<'a> {
         ParallelBulletView {
-            projectiles: &sim.projectiles,
             entities: &sim.substrate.entities,
             occupancy: &sim.substrate.occupancy,
             terrain_objects: &sim.terrain_objects,
@@ -417,7 +467,7 @@ mod tests {
         );
         let plans = {
             let view = make_view(&sim_par, &rules, &dummy_par);
-            compute_bullet_batch(&view, &[500])
+            compute_bullet_batch(&view, &sim_par.projectiles, &[500])
         };
         assert!(matches!(plans[0], BulletPlan::PureFlight(_)));
         let post_flight = apply_pure_bullet_batch(&mut sim_par.projectiles, &[500], plans);
@@ -461,6 +511,59 @@ mod tests {
             .unwrap();
         assert!(res.detonations.is_empty() && res.expired.is_empty());
         assert_eq!(sim_par.projectiles.get(500), sim_ser.projectiles.get(500));
+    }
+
+    #[test]
+    fn regional_leases_rebind_crossings_and_reject_duplicate_ids() {
+        let rules = bullet_rules();
+        let mut sim = rival_arena(&rules, 0x76);
+        let wh = sim.interner.intern("AP");
+        let cannon = sim.interner.intern("Cannon");
+        let mut store = ProjectileStore::new();
+        let positions = [(500, -1), (501, 0), (502, 64 * 256)];
+        for (id, x) in positions {
+            let pos = ProjectileCoord::new(x, 10, 128);
+            let spawn = test_spawn(pos, ProjectileTarget::Cell { rx: 22, ry: 16 },
+                pos, wh, cannon, Some(20));
+            store.spawn(id, spawn);
+            // Keep this lease test independent of native launch coordinate fixups.
+            store.get_mut(id).unwrap().set_position_for_test(pos);
+        }
+        store.enable_region_flights(true);
+        let _ = store.take_touched();
+        let pool = crate::sim::parallel::worker_pool().num_threads(4).build().unwrap();
+        pool.install(|| {
+            store.with_region_flights(&[502, 999, 500, 501], |regions, _, missing| {
+                assert_eq!(regions.len(), 3);
+                assert_eq!(missing, &[(1, 999)]);
+                let _ = crate::sim::parallel::map_mut(regions, |region| {
+                    for row in region.slots_mut() {
+                        let mut projectile = row.projectile().clone();
+                        if row.id() == 500 {
+                            projectile.set_position_for_test(ProjectileCoord::new(0, 10, 128));
+                            projectile.set_source_id_for_test(77);
+                        }
+                        row.commit_pure_flight(projectile);
+                    }
+                });
+            }).unwrap();
+        });
+        assert_eq!(store.get(500).unwrap().position().x, 0);
+        assert_eq!(store.get(500).unwrap().source_id(), 77);
+        assert_eq!(store.take_touched(), crate::sim::touch_log::Touched::Ids(vec![500]));
+        let stats = store.region_flight_stats();
+        assert_eq!(stats.pure_commits, 3);
+        assert_eq!(stats.crossings, 1);
+        assert_eq!(stats.max_regions, 3);
+        store.with_region_flights(&[502, 500, 501], |regions, _, _| {
+            assert_eq!(regions.len(), 2);
+            let ids: Vec<Vec<u64>> = regions.iter_mut().map(|region| {
+                region.slots_mut().iter().map(|row| row.id()).collect()
+            }).collect();
+            assert_eq!(ids, vec![vec![500, 501], vec![502]]);
+        }).unwrap();
+        assert!(store.with_region_flights::<()>(&[500, 500], |_, _, _| panic!("duplicate lease")).is_none());
+        assert_eq!(store.region_flight_stats().duplicate_fallbacks, 1);
     }
 
     #[test]
@@ -515,7 +618,7 @@ mod tests {
         );
         let plans = {
             let view = make_view(&sim, &rules, &dummy);
-            compute_bullet_batch(&view, &[501, 502, 503])
+            compute_bullet_batch(&view, &sim.projectiles, &[501, 502, 503])
         };
         planned_impact(&plans[0], 501);
         assert!(matches!(plans[1], BulletPlan::Deferred));
@@ -555,7 +658,7 @@ mod tests {
         );
         let plans = {
             let view = make_view(&sim, &rules, &dummy);
-            compute_bullet_batch(&view, &[601, 602])
+            compute_bullet_batch(&view, &sim.projectiles, &[601, 602])
         };
         assert!(matches!(plans[0], BulletPlan::Waiting));
         assert!(matches!(plans[1], BulletPlan::Deferred));
@@ -615,7 +718,7 @@ mod tests {
         );
         let plans = {
             let view = make_view(&sim, &rules, &dummy);
-            compute_bullet_batch(&view, &[701, 702])
+            compute_bullet_batch(&view, &sim.projectiles, &[701, 702])
         };
         assert!(matches!(plans[0], BulletPlan::PureFlight(_)));
         assert!(matches!(plans[1], BulletPlan::Deferred));
@@ -661,7 +764,7 @@ mod tests {
         );
         let plans_tick1 = {
             let view = make_view(&sim, &rules, &dummy);
-            compute_bullet_batch(&view, &[801])
+            compute_bullet_batch(&view, &sim.projectiles, &[801])
         };
         assert!(
             matches!(plans_tick1[0], BulletPlan::PureFlight(_)),
@@ -672,7 +775,7 @@ mod tests {
 
         let plans_tick2 = {
             let view = make_view(&sim, &rules, &dummy);
-            compute_bullet_batch(&view, &[801])
+            compute_bullet_batch(&view, &sim.projectiles, &[801])
         };
         assert_eq!(
             planned_impact(&plans_tick2[0], 801).target,
@@ -820,7 +923,7 @@ mod tests {
             );
             let plans = {
                 let view = make_view(&sim, &rules, &dummy);
-                compute_bullet_batch(&view, &[901, 902])
+                compute_bullet_batch(&view, &sim.projectiles, &[901, 902])
             };
             for (plan, id) in plans.iter().zip([901, 902]) {
                 assert_eq!(
@@ -881,9 +984,10 @@ mod tests {
     #[test]
     fn multi_shooter_combat_with_inviso_and_inflight_is_identical_across_thread_counts() {
         let rules = bullet_rules();
-        let run_scenario = || -> (Vec<u64>, usize) {
+        let run_scenario = |regional: bool| -> (Vec<u64>, usize) {
             let mut sim = rival_arena(&rules, 0x7A);
             sim.separate_turn_streams(true);
+            sim.enable_region_flights(regional);
             let mut attackers = Vec::new();
             let mut defenders = Vec::new();
             for row in 0..6u16 {
@@ -920,12 +1024,16 @@ mod tests {
                 .chain(defenders.iter())
                 .filter(|&&id| sim.substrate.entities.get(id).is_some())
                 .count();
+            if regional {
+                assert!(sim.projectiles.region_flight_stats().batches > 0,
+                    "test must exercise region-owned flight phase");
+            }
             (hashes, survivors)
         };
 
         let mut single_result = None;
         crate::sim::parallel::on_single_worker_for_test(|| {
-            single_result = Some(run_scenario());
+            single_result = Some(run_scenario(false));
         });
         let (hashes_1t, survivors_1t) = single_result.expect("single-thread run completed");
 
@@ -933,7 +1041,7 @@ mod tests {
             .num_threads(4)
             .build()
             .expect("build 4-thread pool");
-        let (hashes_4t, survivors_4t) = pool_4t.install(run_scenario);
+        let (hashes_4t, survivors_4t) = pool_4t.install(|| run_scenario(false));
 
         assert!(
             survivors_1t < 12,
@@ -944,6 +1052,11 @@ mod tests {
             hashes_1t, hashes_4t,
             "1-thread and 4-thread state hashes must match every frame"
         );
+        let region_1t = crate::sim::parallel::worker_pool().num_threads(1)
+            .build().expect("1-thread pool").install(|| run_scenario(true));
+        let region_4t = pool_4t.install(|| run_scenario(true));
+        assert_eq!(region_1t, (hashes_4t.clone(), survivors_4t));
+        assert_eq!(region_4t, (hashes_4t, survivors_4t));
     }
 
     #[test]
@@ -1010,7 +1123,7 @@ mod tests {
         );
         let plans = {
             let view = make_view(&sim_par, &rules, &dummy);
-            compute_bullet_batch(&view, &[951, 952])
+            compute_bullet_batch(&view, &sim_par.projectiles, &[951, 952])
         };
         assert_eq!(
             planned_impact(&plans[0], 951).target,
@@ -1104,7 +1217,7 @@ mod tests {
             sim_two.map.resolved_terrain.as_ref(),
             &sim_two.map.shared_cell_dummy,
         );
-        let plans = compute_bullet_batch(&make_view(&sim_two, &rules, &dummy), &[961, 962]);
+        let plans = compute_bullet_batch(&make_view(&sim_two, &rules, &dummy), &sim_two.projectiles, &[961, 962]);
         planned_impact(&plans[0], 961);
         planned_impact(&plans[1], 962);
         step_one_frame(&mut sim_two, &rules);

@@ -52,6 +52,8 @@
 pub use crate::sim::projectile_state::{ProjectileCollisionMotion, ProjectileVelocity};
 pub mod coord;
 mod homing;
+mod region_flights;
+pub use region_flights::{RegionFlightBatch, RegionFlightSlot, RegionFlightStats};
 pub mod launch;
 pub(crate) mod native_math;
 
@@ -1685,6 +1687,21 @@ impl ProjectileStore {
         kind: &'a crate::rules::projectile_type::ProjectileType,
         binary_frame: u32,
     ) -> Option<(&'a str, ProjectileCoord)> {
+        Self::trailer_for(head, kind, binary_frame, || {
+            self.get(head.id)
+                .and_then(|bullet| bullet.payload.projectile_type())
+                .map_or(0, |kind| self.scaled_spawn_delay(kind))
+        })
+    }
+
+    /// Same native trailer gate, using the retained type's scaled delay.
+    /// Region workers read the frozen delay table, not the mutable store.
+    pub fn trailer_for<'a>(
+        head: &ProjectileAiHead,
+        kind: &'a crate::rules::projectile_type::ProjectileType,
+        binary_frame: u32,
+        scaled_delay: impl FnOnce() -> i32,
+    ) -> Option<(&'a str, ProjectileCoord)> {
         let ProjectileAiPhase::Flight(position) = head.phase else {
             return None;
         };
@@ -1692,10 +1709,7 @@ impl ProjectileStore {
         // Original466826 checks Trailer before466834 reads the retained
         // type's scaled delay. Its current Scalable flag does not gate this
         // read; an override survives removal of the last enrolled Bullet.
-        let scaled = self
-            .get(head.id)
-            .and_then(|bullet| bullet.payload.projectile_type())
-            .map_or(0, |kind| self.scaled_spawn_delay(kind));
+        let scaled = scaled_delay();
         let delay = if scaled != 0 {
             scaled
         } else {
@@ -1739,7 +1753,7 @@ impl ProjectileAdvanceResult {
 /// visits one registered Bullet at a time, including a newly appended shot
 /// later in the same object pass. Every `&mut Projectile` goes through the
 /// store, which notes it in a touch log.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProjectileStore {
     projectiles: vera20k_sim_storage::sim::dense_id_map::DenseIdMap<Projectile>,
     /// Original process vector89DE18: enrollment order, independently of
@@ -1753,7 +1767,19 @@ pub struct ProjectileStore {
     /// compared or hashed.
     #[serde(skip)]
     touched: TouchLog,
+    /// Opt-in execution policy and counters, never serialized or hashed.
+    #[serde(skip)]
+    region_flights: region_flights::RegionFlightControl,
 }
+
+impl PartialEq for ProjectileStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.projectiles == other.projectiles
+            && self.scalable_members == other.scalable_members
+            && self.scaled_spawn_delays == other.scaled_spawn_delays
+    }
+}
+impl Eq for ProjectileStore {}
 
 impl ProjectileStore {
     /// Unit741439 calls InitScalable46B280 only for its non-null returned

@@ -51,6 +51,7 @@ pub struct RunReport {
     pub total_work: Duration,
     pub max_frame_work: Duration,
     pub projection_skips: u64,
+    pub region_stats: vera20k_core::sim::projectile::RegionFlightStats,
 }
 
 /// In-process trusted endpoint, not a remote authentication interface.
@@ -111,6 +112,9 @@ pub(crate) trait Driver {
     fn tick(&self) -> u64;
     fn objects(&self) -> usize;
     fn state_hash(&self) -> u64;
+    fn region_stats(&self) -> vera20k_core::sim::projectile::RegionFlightStats {
+        Default::default()
+    }
 }
 
 struct Client<O> {
@@ -230,6 +234,7 @@ impl<D: Driver> Host<D> {
             total_work: total,
             max_frame_work: max,
             projection_skips: self.projection_skips,
+            region_stats: self.driver.region_stats(),
         })
     }
 }
