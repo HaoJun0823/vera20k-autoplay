@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
 
-//! A worker owns a contiguous slice of the turn order. Keep the active
-//! plans in that order, with their original offsets. A blocked mover
+//! A worker owns a bounded slice of turn order or one resident region.
+//! Publish active plans in original turn order. A blocked mover
 //! only needs its route registration and local counters.
 
 use super::{EntitySlot, EntityStore, PreMovePlan, SharedCellDummy};
+use crate::sim::entity_store::RegionPlanningStats;
+use crate::map::entities::EntityCategory;
+use std::collections::BTreeMap;
 use crate::sim::movement::path_batch::{PathBatch, WaitingRequest};
 use crate::sim::world::techno_ai::ScanAnswer;
 
@@ -15,6 +18,8 @@ const WIDTH: usize = 128;
 #[derive(Default)]
 pub(in crate::sim::world) struct Batch {
     pages: Vec<WorkPage>,
+    regional_jobs: Vec<RegionJob>,
+    planned_regions: usize,
 }
 
 const _: () = assert!(WIDTH <= u8::MAX as usize + 1);
@@ -33,6 +38,8 @@ pub(in crate::sim::world) struct WorkPage {
     plans: Vec<(u8, PreMovePlan)>,
     waiting: Vec<Waiting>,
     answers: Vec<ScanAnswer>,
+    // Empty on the ordinary Logic-page path.
+    answer_offsets: Vec<u8>,
 }
 
 impl WorkPage {
@@ -42,6 +49,7 @@ impl WorkPage {
             plans: Vec::with_capacity(WIDTH),
             waiting: Vec::new(),
             answers: Vec::new(),
+            answer_offsets: Vec::new(),
         }
     }
 
@@ -49,6 +57,7 @@ impl WorkPage {
         self.plans.clear();
         self.waiting.clear();
         self.answers.clear();
+        self.answer_offsets.clear();
     }
 
     pub(in crate::sim::world) fn count(len: usize) -> usize {
@@ -60,6 +69,7 @@ impl WorkPage {
     pub(in crate::sim::world) fn compute_in_place(
         &mut self,
         len: usize,
+        record_offsets: bool,
         actor: impl Fn(usize) -> (u64, Option<EntitySlot>),
         wait: impl Fn(EntitySlot, u64) -> Option<WaitingRequest>,
         scan: impl Fn(EntitySlot) -> Option<ScanAnswer>,
@@ -102,13 +112,136 @@ impl WorkPage {
                 ));
             }
             if let Some(answer) = answer {
+                if record_offsets {
+                    self.answer_offsets.push(offset);
+                }
                 self.answers.push(answer);
             }
         }
     }
 }
 
+/// A bounded job on one resident mission page. The original Logic index
+/// travels with each actor, including non-entities, so publication never
+/// depends on the ordering of region page numbers or worker completion.
+#[derive(Clone, Copy)]
+struct RegionActor {
+    index: usize,
+    id: u64,
+    slot: Option<EntitySlot>,
+    building: bool,
+}
+
+pub(in crate::sim::world) struct RegionJob {
+    actors: Vec<RegionActor>,
+    work: WorkPage,
+}
+
+impl RegionJob {
+    fn new() -> Self {
+        Self { actors: Vec::with_capacity(WIDTH), work: WorkPage::new(0) }
+    }
+    pub(in crate::sim::world) fn compute(
+        &mut self,
+        wait: impl Fn(EntitySlot, u64) -> Option<WaitingRequest>,
+        scan: impl Fn(EntitySlot) -> Option<ScanAnswer>,
+        plan: Option<&(
+            &SharedCellDummy,
+            impl Fn(u64, EntitySlot, Option<&ScanAnswer>) -> PreMovePlan,
+        )>,
+    ) {
+        let actors = &self.actors;
+        self.work.compute_in_place(actors.len(), true, |local| {
+            let actor = actors[local];
+            (actor.id, actor.slot)
+        }, wait, scan, plan);
+    }
+}
+
 impl Batch {
+    /// Use the real resident mission page directory, refreshed before the
+    /// pass, not an independent spatial index. Do not schedule tiny worlds
+    /// or single-region runs; they retain the existing Logic-page path.
+    pub(in crate::sim::world) fn prepare_region_jobs(
+        &mut self, len: usize, entities: &EntityStore,
+        actor: impl Fn(usize) -> (u64, Option<EntitySlot>),
+    ) -> bool {
+        if len < 2 * WIDTH || !entities.region_planning_enabled() {
+            return false;
+        }
+        let mut by_page = BTreeMap::<Option<usize>, Vec<RegionActor>>::new();
+        let mut live = 0usize;
+        for index in 0..len {
+            let (id, slot) = actor(index);
+            let page = slot.and_then(|slot| entities.region_planning_page_at(slot));
+            if page.is_some() { live += 1; }
+            let building = slot.is_some_and(|slot| entities.category_at(slot) == EntityCategory::Structure);
+            by_page.entry(page).or_default().push(RegionActor { index, id, slot, building });
+        }
+        let regions = by_page.keys().filter(|key| key.is_some()).count();
+        if live < 2 * WIDTH || regions < 2 {
+            return false;
+        }
+        self.planned_regions = regions;
+        let count = by_page.values().map(|actors| actors.len().div_ceil(WIDTH)).sum();
+        self.regional_jobs.resize_with(count, RegionJob::new);
+        let mut jobs = self.regional_jobs.iter_mut();
+        for actors in by_page.values() {
+            for chunk in actors.chunks(WIDTH) {
+                let job = jobs.next().expect("counted region jobs");
+                job.actors.clear();
+                job.actors.extend_from_slice(chunk);
+            }
+        }
+        true
+    }
+
+    pub(in crate::sim::world) fn regional_jobs_mut(&mut self) -> &mut [RegionJob] {
+        &mut self.regional_jobs
+    }
+
+    /// Scatter into the existing bounded Logic pages before path restarts,
+    /// wait registration, scan installation or a single live actor turn.
+    /// Every later owner uses the same interfaces as the ordinary batch.
+    pub(in crate::sim::world) fn finish_region_jobs(&mut self, len: usize) -> RegionPlanningStats {
+        let mut stats = RegionPlanningStats {
+            batches: 1, regions: self.planned_regions as u64,
+            jobs: self.regional_jobs.len() as u64, ..Default::default()
+        };
+        self.prepare_pages(WorkPage::count(len));
+        for page in &mut self.pages { page.clear(); }
+        let mut scans = Vec::<(usize, ScanAnswer)>::new();
+        for job in &mut self.regional_jobs {
+            stats.actors += job.actors.iter().filter(|actor| actor.slot.is_some()).count() as u64;
+            for (offset, plan) in job.work.plans.drain(..) {
+                let index = job.actors[usize::from(offset)].index;
+                self.pages[index / WIDTH].plans.push(((index % WIDTH) as u8, plan));
+            }
+            for mut waiting in job.work.waiting.drain(..) {
+                let index = job.actors[usize::from(waiting.offset)].index;
+                waiting.offset = (index % WIDTH) as u8;
+                self.pages[index / WIDTH].waiting.push(waiting);
+            }
+            assert_eq!(job.work.answer_offsets.len(), job.work.answers.len());
+            for (offset, answer) in job.work.answer_offsets.drain(..).zip(job.work.answers.drain(..)) {
+                let actor = job.actors[usize::from(offset)];
+                debug_assert_eq!(actor.id, answer.0);
+                stats.scans += 1;
+                stats.building_scans += u64::from(actor.building);
+                scans.push((actor.index, answer));
+            }
+        }
+        for page in &mut self.pages {
+            page.plans.sort_unstable_by_key(|(offset, _)| *offset);
+            page.waiting.sort_unstable_by_key(|waiting| waiting.offset);
+        }
+        scans.sort_unstable_by_key(|(index, _)| *index);
+        for (index, answer) in scans {
+            self.pages[index / WIDTH].answers.push(answer);
+        }
+        stats
+    }
+
     pub(in crate::sim::world) fn prepare_pages(&mut self, count: usize) -> &mut [WorkPage] {
         self.pages.truncate(count);
         self.pages
@@ -237,6 +370,63 @@ impl Batch {
 mod tests {
     use super::super::{FootVisit, SteadyHandler};
     use super::*;
+
+    #[cfg(feature = "region-authority")]
+    #[test]
+    fn region_jobs_restore_interleaved_logic_order_and_waits() {
+        let mut store = EntityStore::new();
+        for id in 1u64..=300 {
+            store.insert(crate::sim::game_entity::GameEntity::test_default(
+                id, "MTNK", "Americans", (5 + (id % 3) * 64) as u16, 5,
+            ));
+        }
+        let mut ids: Vec<u64> = (1..=300).collect();
+        ids.insert(70, 9001);
+        ids.insert(229, 9002);
+        let actor = |index: usize| (ids[index], store.slot_of(ids[index]));
+        let wait = |_: EntitySlot, id: u64| {
+            (id % 7 == 0).then_some(WaitingRequest::NoQueue)
+        };
+        let scan = |_: EntitySlot| -> Option<ScanAnswer> { None };
+        let dummy = SharedCellDummy::default();
+        let plan = (&dummy, |id: u64, _: EntitySlot, _: Option<&ScanAnswer>| {
+            if id % 2 == 0 { PreMovePlan::DeferredFullAi } else { PreMovePlan::Deferred }
+        });
+        let len = ids.len();
+        let mut regional = Batch::default();
+        assert!(!regional.prepare_region_jobs(len, &store, actor));
+        store.enable_region_actors(true);
+        store.enable_region_planning(true);
+        let actor = |index: usize| (ids[index], store.slot_of(ids[index]));
+        assert!(!regional.prepare_region_jobs(100, &store, actor));
+        assert!(regional.prepare_region_jobs(len, &store, actor));
+        for job in regional.regional_jobs_mut() {
+            assert!(job.actors.len() <= WIDTH);
+            let page = job.actors[0].slot.and_then(|slot| store.region_planning_page_at(slot));
+            assert!(job.actors.iter().all(|actor| {
+                actor.slot.and_then(|slot| store.region_planning_page_at(slot)) == page
+            }));
+        }
+        crate::sim::parallel::for_each_mut(regional.regional_jobs_mut(), |job| {
+            job.compute(wait, scan, Some(&plan));
+        });
+        let stats = regional.finish_region_jobs(len);
+        assert_eq!((stats.batches, stats.regions, stats.jobs, stats.actors), (1, 3, 4, 300));
+        let mut dense = Batch::default();
+        for page in dense.prepare_pages(WorkPage::count(len)) {
+            page.compute_in_place(len, false, actor, wait, scan, Some(&plan));
+        }
+        assert_eq!(regional.visits().collect::<Vec<_>>(), dense.visits().collect::<Vec<_>>());
+        let waits = |batch: &Batch| -> Vec<_> {
+            batch.pages.iter().flat_map(|page| page.waiting.iter().map(move |w| {
+                (page.chunk * WIDTH + usize::from(w.offset), w.slot)
+            })).collect()
+        };
+        assert_eq!(waits(&regional), waits(&dense));
+        regional.defer(1);
+        dense.defer(1);
+        assert_eq!(regional.visits().collect::<Vec<_>>(), dense.visits().collect::<Vec<_>>());
+    }
 
     #[test]
     fn mixed_pages_preserve_flags_slots_and_turn_positions() {

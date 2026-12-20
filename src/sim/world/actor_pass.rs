@@ -336,6 +336,7 @@ impl Simulation {
             .as_ref()
             .map(|batch| batch.coordinated_slots(&self.substrate.entities));
         let frame = self.session.binary_frame();
+        let mut spatial_stats = None;
         let answers = {
             let fallback;
             let (dummy, sound) = match admission {
@@ -368,10 +369,18 @@ impl Simulation {
             } else {
                 0
             };
-            let pages = plans.prepare_pages(WorkPage::count(objects));
-            with_routes_in_place(paths, self.path_batch.as_ref(), pages, |page| {
-                page.compute_in_place(objects, actor, wait, scan, plan.as_ref());
-            })
+            if plans.prepare_region_jobs(objects, &self.substrate.entities, actor) {
+                let result = with_routes_in_place(paths, self.path_batch.as_ref(), plans.regional_jobs_mut(), |job| {
+                    job.compute(wait, scan, plan.as_ref());
+                });
+                spatial_stats = Some(plans.finish_region_jobs(objects));
+                result
+            } else {
+                let pages = plans.prepare_pages(WorkPage::count(objects));
+                with_routes_in_place(paths, self.path_batch.as_ref(), pages, |page| {
+                    page.compute_in_place(objects, false, actor, wait, scan, plan.as_ref());
+                })
+            }
         };
         #[cfg(any(test, feature = "test-support"))]
         assert_eq!(
@@ -388,6 +397,9 @@ impl Simulation {
                 }
             }
             self.commit_path_turn(rules, work, answers);
+        }
+        if let Some(stats) = spatial_stats {
+            self.substrate.entities.note_region_planning(stats);
         }
         drop(path_area);
         if scan_enabled {

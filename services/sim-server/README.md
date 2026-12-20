@@ -1,4 +1,4 @@
-# Experimental authority server — round 4b
+# Experimental authority server — round 5a
 
 This native, GPU-free target is intentionally separate from the normal game.
 It owns a single ordinary offline-skirmish SimRuntime and progresses it without
@@ -117,3 +117,20 @@ These counters are not measured worker CPU time. Run a same-seed A/B with the pr
 unchanged, adding only `--region-buildings` to B. Require equal committed
 frames and hash before evaluating performance. Do not assume a speedup if
 the counter is small. No wire or save format change.
+
+### Region-local read planning (Round 5a)
+
+Add `--region-planning` (implies `--region-actors`) to group existing
+target scans, path waits and mission admission reads by the real resident
+MissionCom page. Jobs are bounded at 128 Logic entries. Small batches
+(fewer than 256 live actors) and single-region batches retain the original
+schedule. The existing worker pool and route-search stage are reused.
+Non-entities are preserved; all outputs are restored to original Logic
+order before path restarts, wait registration and scan installation.
+Actual combat effects and unsupported live turns still use the ordered
+authority. This is not independent region simulation or a new network protocol.
+
+The `authority_region_planning` line reports accumulated batches, region
+visits, jobs, actor visits, answered scans and building scans. These are
+submission/coverage counts, not proof of CPU parallelism or speedup. Grouping
+and scatter/sort introduce overhead; leave the flag off unless evaluating it.

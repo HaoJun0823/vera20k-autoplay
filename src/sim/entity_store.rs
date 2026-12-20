@@ -49,7 +49,7 @@ mod layout;
 mod mut_views;
 mod records;
 mod region_missions;
-pub use region_missions::{ActorRegionStats, RegionMissionWork};
+pub use region_missions::{ActorRegionStats, RegionMissionWork, RegionPlanningStats};
 mod rest;
 mod turn;
 mod views;

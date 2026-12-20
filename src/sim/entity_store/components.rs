@@ -558,6 +558,11 @@ impl HotComponents {
     #[cfg(feature = "region-authority")]
     pub(super) fn region_mission_stats(&self) -> super::ActorRegionStats { self.missions.stats() }
 
+    pub(super) fn enable_region_planning(&mut self, enabled: bool) { self.missions.enable_planning(enabled); }
+    pub(super) fn region_planning_enabled(&self) -> bool { self.missions.planning_enabled() }
+    pub(super) fn region_planning_page(&self, slot: usize) -> Option<usize> { self.missions.planning_page(slot) }
+    pub(super) fn note_region_planning(&mut self, stats: super::RegionPlanningStats) { self.missions.note_planning(stats); }
+
     pub(super) fn enable_region_buildings(&mut self, enabled: bool) {
         self.missions.enable_buildings(enabled);
     }

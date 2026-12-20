@@ -43,6 +43,18 @@ pub struct ActorRegionStats {
     pub ground_batches: u64,
     pub ground_jobs: u64,
     pub ground_steps: u64,
+    pub planning: RegionPlanningStats,
+}
+
+/// Counts of submitted spatial read jobs, not measurements of speedup.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RegionPlanningStats {
+    pub batches: u64,
+    pub regions: u64,
+    pub jobs: u64,
+    pub actors: u64,
+    pub scans: u64,
+    pub building_scans: u64,
 }
 
 #[cfg(feature = "region-authority")]
@@ -108,6 +120,8 @@ pub(super) struct RegionMissions {
     building_rate_worker_dispatches: u64,
     building_worker_batches: u64,
     buildings_enabled: bool,
+    planning_enabled: bool,
+    planning: RegionPlanningStats,
 }
 
 /// A locally admitted mission visit. Guard renewals carry only the
@@ -275,6 +289,7 @@ impl RegionMissions {
             building_rate_dispatches: self.building_rate_dispatches,
             building_rate_worker_dispatches: self.building_rate_worker_dispatches,
             building_worker_batches: self.building_worker_batches,
+            planning: self.planning,
             ..ActorRegionStats::default()
         }
     }
@@ -395,6 +410,39 @@ impl MissionColumn {
         }
     }
 
+    pub(super) fn planning_enabled(&self) -> bool {
+        #[cfg(feature = "region-authority")]
+        if let Self::Regional(regions) = self { return regions.planning_enabled; }
+        false
+    }
+    pub(super) fn enable_planning(&mut self, enabled: bool) {
+        #[cfg(feature = "region-authority")]
+        if let Self::Regional(regions) = self {
+            regions.planning_enabled = enabled;
+            return;
+        }
+        assert!(!enabled, "regional planning requires regional actors");
+    }
+    pub(super) fn planning_page(&self, _slot: usize) -> Option<usize> {
+        #[cfg(feature = "region-authority")]
+        if let Self::Regional(regions) = self {
+            return Some(regions.address(_slot).page);
+        }
+        None
+    }
+    pub(super) fn note_planning(&mut self, _stats: RegionPlanningStats) {
+        #[cfg(feature = "region-authority")]
+        if let Self::Regional(regions) = self {
+            let p = &mut regions.planning;
+            p.batches += _stats.batches;
+            p.regions += _stats.regions;
+            p.jobs += _stats.jobs;
+            p.actors += _stats.actors;
+            p.scans += _stats.scans;
+            p.building_scans += _stats.building_scans;
+        }
+    }
+
     pub(super) fn buildings_enabled(&self) -> bool {
         #[cfg(feature = "region-authority")]
         if let Self::Regional(regions) = self { return regions.buildings_enabled; }
@@ -455,6 +503,21 @@ impl EntityStore {
     }
     pub fn region_buildings_enabled(&self) -> bool {
         self.cols.hot.region_buildings_enabled()
+    }
+
+    pub fn enable_region_planning(&mut self, enabled: bool) {
+        self.cols.hot.enable_region_planning(enabled);
+    }
+    pub fn region_planning_enabled(&self) -> bool {
+        self.cols.hot.region_planning_enabled()
+    }
+    /// The caller holds a resolved live slot throughout the read pass.
+    /// The page number is scheduling metadata, never a canonical identity.
+    pub fn region_planning_page_at(&self, slot: super::EntitySlot) -> Option<usize> {
+        self.cols.hot.region_planning_page(slot.index())
+    }
+    pub fn note_region_planning(&mut self, stats: RegionPlanningStats) {
+        self.cols.hot.note_region_planning(stats);
     }
 
     pub fn sync_actor_regions(&mut self) {
