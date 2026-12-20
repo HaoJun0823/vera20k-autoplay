@@ -172,15 +172,21 @@ fn same_payload(runtime:&SimRuntime,id:u64,wanted:Snapshot)->Result<(),String> {
     Ok(())
 }
 
-fn held(runtime:&SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
+fn held_isolated(runtime:&SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
     same_payload(runtime,id,wanted)?;
     let sim=&runtime.simulation;
     // is_active() is an *alive* predicate, not on-map execution eligibility.
     if !sim.entities().in_limbo(id) || sim.entities().is_live_on_map(id)
         || sim.in_logic_vector(id) || sim.occupancy().contains_entity(gate.local.x,gate.local.y,id)
-        || sim.object_is_pending_delete(id) || !accepts(runtime,gate.local) {
+        || sim.object_is_pending_delete(id) {
         return Err("held native probe is not isolated from map and logic".into());
     }
+    Ok(())
+}
+
+fn held(runtime:&SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
+    held_isolated(runtime,gate,id,wanted)?;
+    if !accepts(runtime,gate.local) {return Err("held native probe gate unavailable".into());}
     Ok(())
 }
 
@@ -220,13 +226,15 @@ fn stage(runtime:&mut SimRuntime,gate:Candidate,wanted:Snapshot)->Result<u64,Str
 }
 
 fn discard(runtime:&mut SimRuntime,gate:Candidate,id:u64,wanted:Snapshot)->Result<(),String> {
-    held(runtime,gate,id,wanted)?;
+    // A never-admitted constructor is safe to discard even if another
+    // entity now occupies the proposed entry cell.
+    held_isolated(runtime,gate,id,wanted)?;
     if !runtime.simulation.discard_constructed_limbo(id,&runtime.resources.rules,&mut FrameEffects::default()) {
         return Err("native held constructor discard refused".into());
     }
     let sim=&runtime.simulation;
     if sim.entities().get(id).is_some() || sim.in_logic_vector(id)
-        || sim.object_is_pending_delete(id) || !accepts(runtime,gate.local) {
+        || sim.object_is_pending_delete(id) || sim.occupancy().contains_entity(gate.local.x,gate.local.y,id) {
         return Err("native held constructor still registered after discard".into());
     }
     Ok(())

@@ -511,8 +511,8 @@ def collect_native_async(path, grid, frame_limit):
     if row["scope"] != "disposable" or row["cancelled"] != "true" or row["committed"] != "true":
         raise ValueError("native async missing terminal results")
     fields = ("source_id","restored_id","destination_id","discarded_id",
-              "source_frozen_tick","source_restored_tick","source_retired_tick",
-              "destination_staged_tick","destination_active_tick","source_frames",
+              "source_frozen_tick","source_restored_tick","source_activation_ack_tick","source_retired_tick",
+              "destination_staged_tick","destination_active_tick","destination_finalized_tick","source_frames",
               "destination_frames","first_wait_frames","destination_before_poll_frames",
               "source_full","destination_full","health","facing","rank")
     v = {k:int(row[k]) for k in fields}
@@ -522,8 +522,9 @@ def collect_native_async(path, grid, frame_limit):
             or v["discarded_id"] == v["destination_id"]
             or v["source_retired_tick"] != a["tick"] or v["destination_active_tick"] != b["tick"]):
         raise ValueError("native async identity mismatch")
-    if (not 0 <= v["source_frozen_tick"] < v["source_restored_tick"] < v["source_retired_tick"]
-            or not 0 < v["destination_staged_tick"] < v["destination_active_tick"]
+    if (not 0 <= v["source_frozen_tick"] < v["source_restored_tick"] < v["source_activation_ack_tick"]
+            or v["source_activation_ack_tick"]+1 != v["source_retired_tick"]
+            or not 0 < v["destination_staged_tick"] < v["destination_active_tick"] <= v["destination_finalized_tick"]
             or not 3 <= v["first_wait_frames"] <= v["source_frames"] <= frame_limit
             or not 1 <= v["destination_before_poll_frames"] < v["destination_frames"] <= frame_limit
             or v["source_restored_tick"]-v["source_frozen_tick"] < v["first_wait_frames"]
@@ -646,7 +647,7 @@ def main():
             log_path = out/"native-async.log"
             with log_path.open("w", encoding="utf-8") as log:
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
-            if "native_async_finished cancelled=true committed=true source_retired=true destination_active=true scope=disposable" not in log_path.read_text(encoding="utf-8"):
+            if "native_async_finished cancelled=true committed=true source_retired=true destination_active=true activation_before_retire=true scope=disposable" not in log_path.read_text(encoding="utf-8"):
                 raise ValueError("missing native async success marker")
             report = collect_native_async(out/"native", grid, a.ticks)
             summary = dict(**metadata, native_async=report)

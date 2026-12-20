@@ -190,15 +190,15 @@ fn run() -> Result<(), String> {
         }
         file.flush().map_err(|e|e.to_string())?;
         let mut receipt=BufWriter::new(std::fs::File::create(output.join("native-async.csv")).map_err(|e|e.to_string())?);
-        writeln!(receipt,"scope,source_id,restored_id,destination_id,discarded_id,source_frozen_tick,source_restored_tick,source_retired_tick,destination_staged_tick,destination_active_tick,source_frames,destination_frames,first_wait_frames,destination_before_poll_frames,source_full,destination_full,health,facing,rank,cancelled,committed").map_err(|e|e.to_string())?;
-        writeln!(receipt,"disposable,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},true,true",
+        writeln!(receipt,"scope,source_id,restored_id,destination_id,discarded_id,source_frozen_tick,source_restored_tick,source_activation_ack_tick,source_retired_tick,destination_staged_tick,destination_active_tick,destination_finalized_tick,source_frames,destination_frames,first_wait_frames,destination_before_poll_frames,source_full,destination_full,health,facing,rank,cancelled,committed").map_err(|e|e.to_string())?;
+        writeln!(receipt,"disposable,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},true,true",
             report.source_id,report.restored_id,report.destination_id,report.discarded_id,
-            report.source_frozen_tick,report.source_restored_tick,report.source_retired_tick,
-            report.destination_staged_tick,report.destination_active_tick,report.source_frames,report.destination_frames,
+            report.source_frozen_tick,report.source_restored_tick,report.source_activation_ack_tick,report.source_retired_tick,
+            report.destination_staged_tick,report.destination_active_tick,report.destination_finalized_tick,report.source_frames,report.destination_frames,
             report.first_wait_frames,report.destination_before_poll_frames,report.source_full,report.destination_full,
             report.health,report.facing,report.rank).map_err(|e|e.to_string())?;
         receipt.flush().map_err(|e|e.to_string())?;
-        println!("native_async_finished cancelled=true committed=true source_retired=true destination_active=true scope=disposable");
+        println!("native_async_finished cancelled=true committed=true source_retired=true destination_active=true activation_before_retire=true scope=disposable");
         return Ok(());
     }
     if native_probe {

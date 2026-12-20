@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
 
-//! 11E.5: two disposable native owner loops, one narrow actor, two
+//! 11E.6: two disposable native owner loops, one narrow actor, two
 //! transactions (cancel then commit). The mock Node remains separate:
 //! its logical seam/cell admission cannot safely admit native actors.
 //! No waits for peer messages inside a native frame loop.
@@ -28,18 +28,18 @@ struct Offer {
 enum Request {
     Prepare(Offer),
     Abort(Offer),
-    Commit(Offer, u64), // source's own committed retirement tick
+    Activate(Offer),
+    Finalize(Receipt, u64), // activation receipt, source retirement tick
 }
 impl Request {
     fn offer(self)->Offer {
-        match self {Self::Prepare(o)|Self::Abort(o)|Self::Commit(o,_)=>o}
+        match self {Self::Prepare(o)|Self::Abort(o)|Self::Activate(o)=>o,Self::Finalize(r,_)=>r.offer}
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Receipt {
     offer:Offer,
-    source_retired_tick:u64,
     native_id:u64,
     staged_tick:u64,
     active_tick:u64,
@@ -49,11 +49,13 @@ struct Receipt {
 enum Reply {
     Ready(Offer),
     Cancelled(Offer),
-    Committed(Receipt),
+    Rejected(Offer),
+    Activated(Receipt),
+    Finalized(Receipt,u64),
 }
 impl Reply {
     fn offer(self)->Offer {
-        match self {Self::Ready(o)|Self::Cancelled(o)=>o,Self::Committed(r)=>r.offer}
+        match self {Self::Ready(o)|Self::Cancelled(o)|Self::Rejected(o)=>o,Self::Activated(r)|Self::Finalized(r,_)=>r.offer}
     }
 }
 
@@ -101,6 +103,7 @@ struct SourceReport {
     frozen_tick:u64,
     restored_tick:u64,
     retired_tick:u64,
+    activation_ack_tick:u64,
     frames:u64,
     first_wait_frames:u64,
     stats:Counters,
@@ -114,6 +117,8 @@ struct DestinationReport {
     before_poll_frames:u64,
     stats:Counters,
     receipt:Receipt,
+    source_retired_tick:u64,
+    finalized_tick:u64,
 }
 
 fn source_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u64,
@@ -132,6 +137,7 @@ fn source_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u64,
     let mut first_wait_frames=0;
     let mut restored_tick=None;
     let mut retired_tick=None;
+    let mut activation_ack_tick=None;
     loop {
         budget.check()?;
         for _ in 0..DRAIN_PER_LANE {
@@ -147,48 +153,61 @@ fn source_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u64,
                     request=Request::Abort(o);
                 }
                 (Request::Prepare(o),Reply::Ready(_)) if o.sequence==2=>{
-                    held(runtime,gate,id,wanted)?;
+                    held_isolated(runtime,gate,id,wanted)?;
+                    // Do NOT destroy the source at Ready. The destination
+                    // must prove successful native admission first.
+                    request=Request::Activate(o);
+                }
+                (Request::Abort(_)|Request::Activate(_)|Request::Finalize(_,_),Reply::Ready(_))=>{},
+                (Request::Activate(o),Reply::Activated(receipt)) if receipt.offer==o=>{
+                    held_isolated(runtime,gate,id,wanted)?;
+                    if receipt.native_id==0 || receipt.staged_tick>=receipt.active_tick {
+                        return Err("native async invalid activation receipt".into());
+                    }
                     budget.check()?;
-                    // retire() performs exactly one committed native frame,
-                    // then checks physical removal. No Commit sent before it.
+                    activation_ack_tick=Some(runtime.simulation.session().tick());
+                    // Source remains hidden until this activation proof.
                     let retired=retire(runtime,gate,id,wanted,frozen_tick)?;
                     budget.frames+=1;
                     retired_tick=Some(retired.tick);
-                    request=Request::Commit(o,retired.tick);
+                    request=Request::Finalize(receipt,retired.tick);
                 }
-                (Request::Abort(_)|Request::Commit(_,_),Reply::Ready(_))=>{},
+                (Request::Finalize(old,_),Reply::Activated(receipt)) if old==receipt=>{},
+                (Request::Prepare(_)|Request::Activate(_),Reply::Rejected(_))=>{
+                    // Only an explicit pre-activation rejection can restore
+                    // here; never infer failure from silence/disconnect.
+                    reveal(runtime,gate,id,wanted)?;
+                    return Err("native async admission rejected; source restored with same ID".into());
+                }
                 (Request::Abort(o),Reply::Cancelled(_)) if o.sequence==1=>{
                     reveal(runtime,gate,id,wanted)?;
                     restored_tick=Some(runtime.simulation.session().tick());
                     freeze(runtime,gate,id,wanted)?;
                     request=Request::Prepare(Offer{sequence:2,snapshot:wanted});
                 }
-                (Request::Commit(o,tick),Reply::Committed(receipt))
-                    if receipt.offer==o && receipt.source_retired_tick==tick=>{
+                (Request::Finalize(old,tick),Reply::Finalized(receipt,confirmed_tick))
+                    if receipt==old && confirmed_tick==tick=>{
                     let restored_tick=restored_tick.ok_or("native source never restored")?;
                     let retired_tick=retired_tick.ok_or("native source never retired")?;
+                    let activation_ack_tick=activation_ack_tick.ok_or("native source never received activation proof")?;
                     if runtime.simulation.entities().get(id).is_some()
                         || runtime.simulation.in_logic_vector(id) {
                         return Err("source actor present after commit".into());
                     }
                     return Ok(SourceReport{snapshot:wanted,restored_id:id,frozen_tick,
-                        restored_tick,retired_tick,frames:budget.frames,first_wait_frames,stats,receipt});
+                        restored_tick,retired_tick,activation_ack_tick,frames:budget.frames,first_wait_frames,stats,receipt});
                 }
                 _=>return Err("native async unexpected reply for current phase".into()),
             }
         }
-        // A terminal ACK may have been queued between the last poll and
-        // the destination dropping its request receiver. Let the next
-        // reply poll decide disconnect; never report false success or thaw.
-        match send(&requests,request,&mut stats) {
-            SendStatus::Disconnected if !matches!(request,Request::Commit(_,_)) =>
-                return Err("native async destination disconnected before commit".into()),
-            _=>{},
-        }
+        // A terminal rejection or final ACK may have been queued between
+        // the last poll and destination dropping its request receiver.
+        // Let the next reply poll decide disconnect; no implicit thaw.
+        let _=send(&requests,request,&mut stats);
         // Every loop executes a real ordinary native frame regardless of
         // queue capacity or whether the peer answered. No tick matching.
         budget.step(runtime)?;
-        if !matches!(request,Request::Commit(_,_)) {held(runtime,gate,id,wanted)?;}
+        if !matches!(request,Request::Finalize(_,_)) {held_isolated(runtime,gate,id,wanted)?;}
         if matches!(request,Request::Prepare(Offer{sequence:1,..})) {
             first_wait_frames+=1;
             progress.store(first_wait_frames,Ordering::Release);
@@ -214,7 +233,9 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
     let mut before_poll_frames=0;
     let mut pending:Option<(Offer,u64,u64)>=None; // offer, local id, staged tick
     let mut cancelled:Option<(Offer,u64)>=None;
-    let mut committed:Option<Receipt>=None;
+    let mut activated:Option<Receipt>=None;
+    let mut finalized:Option<(Receipt,u64,u64)>=None; // receipt, source retirement tick, local receive tick
+    let mut rejected:Option<Offer>=None;
     loop {
         budget.check()?;
         // Deliberate diagnostic stall: destination continues normal native
@@ -225,13 +246,20 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
             before_poll_frames+=1;
             continue;
         }
-        if let Some(receipt)=committed {
-            // ACK may have encountered a full reply queue. Retry without
-            // re-running either the constructor or the activation.
-            if transmit(&replies,Reply::Committed(receipt),&mut stats)? {
+        if let Some(offer)=rejected {
+            // Rejection is only created before activation, after discarding
+            // any never-admitted constructor. Retry delivery on saturation.
+            if transmit(&replies,Reply::Rejected(offer),&mut stats)? {
+                return Err("native async destination refused placement before activation".into());
+            }
+            budget.step(runtime)?;
+            continue;
+        }
+        if let Some((receipt,source_retired_tick,finalized_tick))=finalized {
+            if transmit(&replies,Reply::Finalized(receipt,source_retired_tick),&mut stats)? {
                 let (_,discarded_id)=cancelled.ok_or("native destination never cancelled first offer")?;
                 return Ok(DestinationReport{discarded_id,frames:budget.frames,
-                    before_poll_frames,stats,receipt});
+                    before_poll_frames,stats,receipt,source_retired_tick,finalized_tick});
             }
             budget.step(runtime)?;
             verify_arrived(runtime,receipt.native_id,receipt.offer.snapshot)?;
@@ -253,6 +281,22 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
                 }
                 if offer.snapshot!=old.snapshot {return Err("native async changed source identity".into());}
             }
+            if let Some(receipt)=activated {
+                if receipt.offer!=offer {return Err("native async changed activated offer".into());}
+                match request {
+                    Request::Prepare(_)|Request::Activate(_)=>{
+                        let _=transmit(&replies,Reply::Activated(receipt),&mut stats)?;
+                    }
+                    Request::Finalize(proof,source_retired_tick)
+                        if proof==receipt && source_retired_tick>0=>{
+                        verify_arrived(runtime,receipt.native_id,offer.snapshot)?;
+                        finalized=Some((receipt,source_retired_tick,runtime.simulation.session().tick()));
+                        break;
+                    }
+                    _=>return Err("native async invalid post-activation request".into()),
+                }
+                continue;
+            }
             match request {
                 Request::Prepare(o)=>{
                     if let Some((old,_,_))=pending {
@@ -260,9 +304,10 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
                     } else {
                         let expected=if cancelled.is_some(){2}else{1};
                         if o.sequence!=expected {return Err("native async invalid sequence".into());}
+                        if !accepts(runtime,gate.local) {rejected=Some(o);break;}
                         let id=stage(runtime,gate,o.snapshot)?;
                         budget.step(runtime)?;
-                        held(runtime,gate,id,o.snapshot)?;
+                        held_isolated(runtime,gate,id,o.snapshot)?;
                         pending=Some((o,id,runtime.simulation.session().tick()));
                     }
                     let _=transmit(&replies,Reply::Ready(o),&mut stats)?;
@@ -275,32 +320,41 @@ fn destination_loop(runtime:&mut SimRuntime,gate:Candidate,strength:i32,limit:u6
                     cancelled=Some((o,id));
                     let _=transmit(&replies,Reply::Cancelled(o),&mut stats)?;
                 }
-                Request::Commit(o,source_retired_tick) if o.sequence==2=>{
-                    let (old,id,staged_tick)=pending.ok_or("commit without staged reservation")?;
-                    if old!=o || source_retired_tick==0 {
-                        return Err("native async commit mismatch".into());
+                Request::Activate(o) if o.sequence==2=>{
+                    let (old,id,staged_tick)=pending.ok_or("activate without staged reservation")?;
+                    if old!=o {
+                        return Err("native async activate mismatch".into());
                     }
                     if cancelled.is_some_and(|(_,old_id)|old_id==id) {
                         return Err("native async reused discarded local ID".into());
                     }
-                    // Admission checked again at this owner boundary. This
-                    // diagnostic fails closed if another actor took the cell.
+                    // Gate can be occupied after staging. Reject safely
+                    // before activation, with source still frozen.
+                    if !accepts(runtime,gate.local) {
+                        discard(runtime,gate,id,o.snapshot)?;
+                        pending=None;
+                        rejected=Some(o);
+                        break;
+                    }
+                    // If native reveal itself fails ambiguously, fail closed
+                    // without sending a rejection that could revive the source.
                     reveal(runtime,gate,id,o.snapshot)?;
                     pending=None;
                     budget.step(runtime)?;
                     verify_arrived(runtime,id,o.snapshot)?;
-                    committed=Some(Receipt{offer:o,source_retired_tick,native_id:id,staged_tick,
-                        active_tick:runtime.simulation.session().tick()});
+                    let receipt=Receipt{offer:o,native_id:id,staged_tick,
+                        active_tick:runtime.simulation.session().tick()};
+                    activated=Some(receipt);
+                    let _=transmit(&replies,Reply::Activated(receipt),&mut stats)?;
                     break;
                 }
                 _=>return Err("native async unexpected request".into()),
             }
         }
-        // Do not advance a second time before first ACK attempt. Terminal
-        // receipt is replayed on subsequent local iterations, not activation.
-        if committed.is_some() {continue;}
+        if finalized.is_some() || rejected.is_some() {continue;}
         budget.step(runtime)?;
-        if let Some((o,id,_))=pending {held(runtime,gate,id,o.snapshot)?;}
+        if let Some((o,id,_))=pending {held_isolated(runtime,gate,id,o.snapshot)?;}
+        if let Some(receipt)=activated {verify_arrived(runtime,receipt.native_id,receipt.offer.snapshot)?;}
     }
 }
 
@@ -317,9 +371,11 @@ pub struct AsyncReport {
     pub discarded_id:u64,
     pub source_frozen_tick:u64,
     pub source_restored_tick:u64,
+    pub source_activation_ack_tick:u64,
     pub source_retired_tick:u64,
     pub destination_staged_tick:u64,
     pub destination_active_tick:u64,
+    pub destination_finalized_tick:u64,
     pub source_frames:u64,
     pub destination_frames:u64,
     pub first_wait_frames:u64,
@@ -379,15 +435,15 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid,limit:u64)->Result<AsyncReport,String
     let br=finish(b.task);
     let ar=ar?;
     let br=br?;
-    if ar.receipt!=br.receipt || ar.first_wait_frames<STALL_FRAMES || ar.stats.full==0 || br.before_poll_frames==0 {
+    if ar.receipt!=br.receipt || ar.retired_tick!=br.source_retired_tick || ar.first_wait_frames<STALL_FRAMES || ar.stats.full==0 || br.before_poll_frames==0 {
         return Err("native async receipt or stalled-source progress mismatch".into());
     }
     Ok(AsyncReport{pair:selected,source_candidates:a_boot.candidates.len(),destination_candidates:b_boot.candidates.len(),
         source_owner:a_boot.owner,destination_owner:b_boot.owner,source_id:ar.snapshot.source_id,
         restored_id:ar.restored_id,destination_id:br.receipt.native_id,discarded_id:br.discarded_id,
         source_frozen_tick:ar.frozen_tick,source_restored_tick:ar.restored_tick,
-        source_retired_tick:ar.retired_tick,destination_staged_tick:br.receipt.staged_tick,
-        destination_active_tick:br.receipt.active_tick,source_frames:ar.frames,destination_frames:br.frames,
+        source_activation_ack_tick:ar.activation_ack_tick,source_retired_tick:ar.retired_tick,destination_staged_tick:br.receipt.staged_tick,
+        destination_active_tick:br.receipt.active_tick,destination_finalized_tick:br.finalized_tick,source_frames:ar.frames,destination_frames:br.frames,
         first_wait_frames:ar.first_wait_frames,destination_before_poll_frames:br.before_poll_frames,
         source_full:ar.stats.full,destination_full:br.stats.full,health:ar.snapshot.health,
         facing:ar.snapshot.facing,rank:ar.snapshot.rank})
@@ -400,20 +456,20 @@ mod tests {
     #[test]
     fn native_typed_lanes_are_bounded_and_terminal_receipt_survives_sender_drop() {
         let offer=Offer{sequence:2,snapshot:Snapshot{source_id:17,health:400,facing:64,rank:0}};
-        let receipt=Receipt{offer,source_retired_tick:11,native_id:18,staged_tick:8,active_tick:10};
+        let receipt=Receipt{offer,native_id:18,staged_tick:8,active_tick:10};
         let (tx,rx)=mpsc::sync_channel(CAPACITY);
         let (reply_tx,reply_rx)=mpsc::sync_channel(CAPACITY);
         let mut stats=Counters::default();
         for _ in 0..CAPACITY {
-            assert!(transmit(&tx,Request::Commit(offer,11),&mut stats).unwrap());
+            assert!(transmit(&tx,Request::Finalize(receipt,11),&mut stats).unwrap());
         }
-        assert!(!transmit(&tx,Request::Commit(offer,11),&mut stats).unwrap());
+        assert!(!transmit(&tx,Request::Finalize(receipt,11),&mut stats).unwrap());
         assert_eq!(stats.full,1);
-        assert!(transmit(&reply_tx,Reply::Committed(receipt),&mut stats).unwrap());
+        assert!(transmit(&reply_tx,Reply::Finalized(receipt,11),&mut stats).unwrap());
         drop(reply_tx);
         // Closing the peer after a successful send must not erase its ACK.
-        assert_eq!(try_reply(&reply_rx).unwrap(),Some(Reply::Committed(receipt)));
+        assert_eq!(try_reply(&reply_rx).unwrap(),Some(Reply::Finalized(receipt,11)));
         assert!(try_reply(&reply_rx).is_err());
-        assert_eq!(try_reply(&rx).unwrap(),Some(Request::Commit(offer,11)));
+        assert_eq!(try_reply(&rx).unwrap(),Some(Request::Finalize(receipt,11)));
     }
 }
