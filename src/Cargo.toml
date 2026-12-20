@@ -48,6 +48,7 @@ path = "bin/lan-fault-proxy.rs"
 required-features = ["test-support"]
 
 [features]
+region-authority = ["vera20k-sim/region-authority"]
 # Forwarded by the client only for an explicitly requested browser build.
 wasm = [
     "vera20k-util/wasm",

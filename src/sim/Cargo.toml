@@ -12,6 +12,7 @@ test = false
 doctest = false
 
 [features]
+region-authority = ["vera20k-sim-snapshot/region-authority"]
 wasm = ["vera20k-sim-snapshot/wasm"]
 wasm-threads = ["vera20k-sim-snapshot/wasm-threads"]
 dev-overlays = ["vera20k-sim-snapshot/dev-overlays"]

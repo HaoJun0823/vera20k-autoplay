@@ -87,7 +87,7 @@ impl EntityStore {
         let index = slot.index();
         (
             &self.cols.hot.core_slice()[index],
-            &self.cols.hot.missions_slice()[index],
+            self.cols.hot.mission_ref(index),
         )
     }
 
@@ -137,7 +137,7 @@ impl EntityStore {
         Some((
             self.cols.entities[slot].as_ref()?,
             &self.cols.hot.core_slice()[slot],
-            &self.cols.hot.missions_slice()[slot],
+            self.cols.hot.mission_ref(slot),
         ))
     }
 

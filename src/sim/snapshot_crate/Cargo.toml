@@ -24,6 +24,7 @@ scenario = ["sim::headless_scenario"]
 sim-snapshot = ["sim::replay", "sim::snapshot"]
 
 [features]
+region-authority = ["vera20k-sim-runtime/region-authority"]
 wasm = [
     "vera20k-util/wasm",
     "vera20k-assets/wasm",

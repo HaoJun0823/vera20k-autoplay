@@ -443,6 +443,10 @@ impl Simulation {
 
     /// Opt-in authority experiment. Default and legacy sessions keep the
     /// original Phase 4a planner and ordered commit.
+    pub fn enable_region_actors(&mut self, enabled: bool) {
+        self.substrate.entities.enable_region_actors(enabled);
+    }
+
     pub fn enable_region_flights(&mut self, enabled: bool) {
         self.projectiles.enable_region_flights(enabled);
     }

@@ -48,6 +48,8 @@ mod indexes;
 mod layout;
 mod mut_views;
 mod records;
+mod region_missions;
+pub use region_missions::ActorRegionStats;
 mod rest;
 mod turn;
 mod views;
@@ -121,6 +123,9 @@ pub struct EntityStore {
     /// When true, [`Self::remove`] skips eager compaction so live-pass cached
     /// `EntitySlot` handles are never invalidated mid-pass. Flushed at tick end.
     defer_compaction: bool,
+    /// Transient diagnostic counts, not part of entity state or saves.
+    #[cfg(feature = "region-authority")]
+    region_ground_stats: ActorRegionStats,
 }
 
 /// The stored entities by slot and the indexes derived from them.

@@ -1,4 +1,4 @@
-# Experimental authority server — round 2a
+# Experimental authority server — round 2b
 
 This native, GPU-free target is intentionally separate from the normal game.
 It owns a single ordinary offline-skirmish SimRuntime and progresses it without
@@ -71,3 +71,18 @@ python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib sim::combat::para
 ```
 
 No simulation speedup or complete local-server integration is claimed.
+
+### Resident actor component experiment
+
+Add `--region-actors` independently of `--region-flights` to use 64x64
+region-resident MissionCom pages for all actors. EntitySlots remain the
+canonical identity directory; the dense mission column is replaced, not
+mirrored. Phase 1 contiguous, admitted sleep counts can commit through
+exclusive page jobs with a deterministic flush before world effects.
+The existing large ground-pose batch uses spatial instead of dense-row
+jobs. Occupancy and active building/Foot AI remain on their existing
+authority paths. The new mode is disabled by default; this package enables the opt-in
+region-authority Cargo feature, whereas ordinary default builds omit the
+resident mission page variant and spatial ground-worker path. The final report
+includes resident rows, migrations, sleep batches/jobs/visits and
+ground batches/jobs/steps; these counters are not measurements of speedup.

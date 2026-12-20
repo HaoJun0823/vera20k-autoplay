@@ -36,7 +36,7 @@ impl Columns {
         edit.write(&mut self.owners, entity.owner());
         self.classes.write(edit, entity.category());
         self.rest.write(edit);
-        self.hot.write(edit, hot);
+        self.hot.write(edit, hot, super::region_missions::RegionId::at(&entity.position));
         edit.write(&mut self.entities, Some(entity));
         (i, changed_owner)
     }

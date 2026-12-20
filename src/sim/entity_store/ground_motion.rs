@@ -100,6 +100,42 @@ impl<'a> GroundSteps<'a> {
             return;
         }
         assert_eq!(entities.slot_layout_version(), self.layout_version);
+        #[cfg(feature = "region-authority")]
+        if entities.region_actors_enabled() {
+            let cols = &mut entities.cols;
+            let mut by_region = std::collections::BTreeMap::<
+                super::region_missions::RegionId, Vec<(GroundPoseMut<'_>, u32)>
+            >::new();
+            for ((actor, core), edit) in cols.entities.iter_mut()
+                .zip(cols.hot.ground_cores_mut()).zip(&mut self.edits[..self.slot_count])
+            {
+                if *edit == EMPTY_EDIT {
+                    continue;
+                }
+                let step = std::mem::replace(edit, EMPTY_EDIT);
+                let actor = actor.as_mut().expect("a planned mover is live");
+                let region = super::region_missions::RegionId::at(&actor.position);
+                by_region.entry(region).or_default()
+                    .push((GroundPoseMut::borrow(actor, core.ground_facing_mut()), step));
+            }
+            let mut jobs: Vec<_> = by_region.into_values().collect();
+            let job_count = jobs.len();
+            let work = |job: &mut Vec<(GroundPoseMut<'_>, u32)>| {
+                for (pose, step) in job.drain(..) {
+                    apply(pose, step);
+                }
+            };
+            if job_count > 1 && self.count >= 256 {
+                crate::sim::parallel::for_each_mut(&mut jobs, work);
+            } else {
+                jobs.iter_mut().for_each(work);
+            }
+            entities.region_ground_stats.ground_batches += 1;
+            entities.region_ground_stats.ground_jobs += job_count as u64;
+            entities.region_ground_stats.ground_steps += self.count as u64;
+            self.count = 0;
+            return;
+        }
         let cols = &mut entities.cols;
         debug_assert_eq!(self.slot_count, cols.entities.len());
         const CHUNK: usize = 192;

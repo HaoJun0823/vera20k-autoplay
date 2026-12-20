@@ -54,6 +54,7 @@ sim-movement = [
 sim-production = ["vera20k-sim-production"]
 
 [features]
+region-authority = ["vera20k-sim-world/region-authority"]
 wasm = [
     "vera20k-util/wasm",
     "vera20k-assets/wasm",

@@ -95,6 +95,23 @@ fn a_sleeping_building_matches_its_awake_twin_hash_by_hash() {
     );
 }
 
+#[cfg(feature = "region-authority")]
+#[test]
+fn regional_mission_sleep_counts_match_ordinary_parallel_actor_visits() {
+    let rules = rules();
+    let (mut ordinary, ordinary_grid) = power_plant(&rules, true);
+    let (mut regional, regional_grid) = power_plant(&rules, true);
+    ordinary.separate_turn_streams(true);
+    regional.separate_turn_streams(true);
+    regional.enable_region_actors(true);
+    for frame in 0..80 {
+        tick(&mut ordinary, &rules, &ordinary_grid);
+        tick(&mut regional, &rules, &regional_grid);
+        assert_eq!(ordinary.state_hash(), regional.state_hash(), "frame {frame}");
+    }
+    assert!(regional.entities().actor_region_stats().sleep_visits > 0);
+}
+
 #[test]
 fn the_admitted_sleep_policy_keeps_an_eligible_skirmish_building_awake() {
     let rules = rules();

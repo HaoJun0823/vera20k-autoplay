@@ -573,6 +573,7 @@ pub(super) fn try_commit_pure_sleeper(
     expected_wake_at: u32,
     expected_note: u8,
     category: EntityCategory,
+    pending_counts: Option<&mut Vec<(EntitySlot, u64)>>,
 ) -> bool {
     if bombs.has_bomb(stable_id) {
         entities.wake(stable_id);
@@ -598,7 +599,11 @@ pub(super) fn try_commit_pure_sleeper(
     {
         return false;
     }
-    entities.count_mission_ai_visit_at_slot(actual_slot, stable_id);
+    if let Some(pending) = pending_counts {
+        pending.push((actual_slot, stable_id));
+    } else {
+        entities.count_mission_ai_visit_at_slot(actual_slot, stable_id);
+    }
     idle_sleep.counted += 1;
     true
 }
@@ -992,6 +997,7 @@ mod tests {
             50,
             note,
             EntityCategory::Structure,
+            None,
         ));
         assert_eq!(sim.idle_sleep.counted, counted_before + 1);
         assert_eq!(sim.substrate.entities.mission_ai_counter(bld), Some(1));
@@ -1013,6 +1019,7 @@ mod tests {
             50,
             note,
             EntityCategory::Structure,
+            None,
         ));
     }
 
@@ -1222,6 +1229,7 @@ mod tests {
             wake_at,
             0,
             EntityCategory::Infantry,
+            None,
         ));
         // CanHideThings=no building placement invalidates sleeping Infantry.
         assert!(!try_commit_pure_sleeper(
@@ -1239,6 +1247,7 @@ mod tests {
             wake_at,
             0,
             EntityCategory::Infantry,
+            None,
         ));
         // Neither disturbs a sleeping Structure whose power_note matches (non-Phobos).
         assert!(try_commit_pure_sleeper(
@@ -1256,6 +1265,7 @@ mod tests {
             wake_at,
             power,
             EntityCategory::Structure,
+            None,
         ));
         assert_eq!(sim.substrate.entities.mission_ai_counter(bld), Some(1));
     }
@@ -1596,6 +1606,7 @@ mod tests {
                 wake_at,
                 bld_note,
                 EntityCategory::Structure,
+                None,
             ),
             "try_commit_pure_sleeper must reject a bombed structure sleeper"
         );

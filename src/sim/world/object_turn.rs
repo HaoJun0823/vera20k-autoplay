@@ -1664,6 +1664,8 @@ impl Simulation {
         let mut scratch = self.pass_scratch.0.take().unwrap_or_default();
         let admission = (self.turn_streams && !self.idle_sleep.check)
             .then(|| (&dummy, effects.has_sound_boundary()));
+        #[cfg(feature = "region-authority")]
+        self.substrate.entities.sync_actor_regions();
         self.prepare_actor_pass(rules, overlay_registry, admission, &mut scratch.admission);
         let mut object_ctx = techno_ai::ObjectAiCtx {
             effects: effects.reborrow(),
@@ -1817,6 +1819,15 @@ impl Simulation {
                     self.substrate.entities.begin_pass();
                 }
                 let mut deferred_turn = 0usize;
+                // Counts alone are invisible to other actors. Only combine
+                // adjacent admitted sleepers when no live sound consumer can
+                // observe the intermediate world. Flush before all other turns.
+                #[cfg(feature = "region-authority")]
+                let batch_sleep_counts = self.substrate.entities.region_actors_enabled()
+                    && !object_ctx.effects.has_sound_boundary();
+                #[cfg(not(feature = "region-authority"))]
+                let batch_sleep_counts = false;
+                let mut sleep_counts = Vec::new();
                 // Only a world visit or a building commit can change these
                 // dependencies. Local clocks and scan claims cannot.
                 let mut changes = None;
@@ -1824,6 +1835,9 @@ impl Simulation {
                     use super::parallel_ai::PreMovePlan;
                     if matches!(plan, PreMovePlan::NonEntity) {
                         continue;
+                    }
+                    if !sleep_counts.is_empty() && !matches!(plan, PreMovePlan::SleepCounted { .. }) {
+                        self.substrate.entities.commit_region_sleep_counts(&mut sleep_counts);
                     }
                     if matches!(plan, PreMovePlan::Deferred | PreMovePlan::DeferredFullAi) {
                         // VERA-only (sim-scale, results unchanged): ask for
@@ -1882,6 +1896,7 @@ impl Simulation {
                                 wake_at,
                                 note,
                                 category,
+                                batch_sleep_counts.then_some(&mut sleep_counts),
                             ) {
                                 if category == EntityCategory::Infantry {
                                     if let Some(candidate) =
@@ -1904,10 +1919,16 @@ impl Simulation {
                                     // Recalcs and smudge dirt, as a counted
                                     // visit in the serial walk does
                                     // (`Simulation::visit_sleeper`).
+                                    if !sleep_counts.is_empty() && object_ctx.effects.has_sound_boundary() {
+                                        self.substrate.entities.commit_region_sleep_counts(&mut sleep_counts);
+                                    }
                                     object_ctx
                                         .effects
                                         .flush_sound(|| self.client_world(), rules);
                                     if let Some(pending) = DamageConsequences::no_fire(&self.map) {
+                                        if !sleep_counts.is_empty() {
+                                            self.substrate.entities.commit_region_sleep_counts(&mut sleep_counts);
+                                        }
                                         let receipt =
                                             pending.commit(self, rules, &mut object_ctx.effects);
                                         outcome.bridge_state_changed |=
@@ -1965,6 +1986,10 @@ impl Simulation {
                             }
                         }
                     }
+                    // Rejected sleep admission falls through to a full turn.
+                    if !sleep_counts.is_empty() {
+                        self.substrate.entities.commit_region_sleep_counts(&mut sleep_counts);
+                    }
                     changes = None;
                     let skip_steady_recheck = matches!(plan, PreMovePlan::DeferredFullAi);
                     #[cfg(any(test, feature = "test-support"))]
@@ -1993,6 +2018,9 @@ impl Simulation {
                             break;
                         }
                     }
+                }
+                if !sleep_counts.is_empty() {
+                    self.substrate.entities.commit_region_sleep_counts(&mut sleep_counts);
                 }
                 if walked.is_ok() {
                     object_ctx

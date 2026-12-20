@@ -443,7 +443,7 @@ pub(super) struct HotComponents {
     core: Vec<HotCore>,
     aux: Vec<HotAux>,
     events: Vec<EventState>,
-    missions: Vec<MissionCom>,
+    missions: super::region_missions::MissionColumn,
     /// A frame reconciles local input order in one linear read, even
     /// when most actors sleep. Unoccupied slots always hold false.
     selected: Vec<bool>,
@@ -486,11 +486,11 @@ impl HotComponents {
         self.selected.reserve(additional);
     }
 
-    pub(super) fn write(&mut self, edit: Placement, row: HotRow) {
+    pub(super) fn write(&mut self, edit: Placement, row: HotRow, region: super::region_missions::RegionId) {
         edit.write(&mut self.core, row.core);
         edit.write(&mut self.aux, row.aux);
         edit.write(&mut self.events, row.events);
-        edit.write(&mut self.missions, row.mission);
+        self.missions.write(edit, region, row.mission);
         edit.write(&mut self.selected, row.selected);
     }
 
@@ -500,7 +500,7 @@ impl HotComponents {
             core: self.core[slot],
             aux: self.aux[slot],
             events: self.events[slot],
-            mission: self.missions[slot],
+            mission: *self.missions.get(slot),
             selected: self.selected[slot],
         }
     }
@@ -509,7 +509,7 @@ impl HotComponents {
         self.core[dest] = self.core[src];
         self.aux[dest] = self.aux[src];
         self.events[dest] = self.events[src];
-        self.missions[dest] = self.missions[src];
+        self.missions.move_row(src, dest);
         self.selected[dest] = self.selected[src];
     }
 
@@ -541,8 +541,25 @@ impl HotComponents {
     }
 
     #[inline]
-    pub(super) fn missions_slice(&self) -> &[MissionCom] {
-        &self.missions
+    pub(super) fn mission_ref(&self, slot: usize) -> &MissionCom {
+        self.missions.get(slot)
+    }
+
+    pub(super) fn enable_region_missions(&mut self, enabled: bool, actors: &[Option<super::GameEntity>]) {
+        self.missions.enable(enabled, actors);
+    }
+
+    pub(super) fn region_missions_enabled(&self) -> bool { self.missions.regional() }
+
+    pub(super) fn sync_region_missions(&mut self, actors: &[Option<super::GameEntity>]) {
+        self.missions.rehome(actors);
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(super) fn region_mission_stats(&self) -> super::ActorRegionStats { self.missions.stats() }
+
+    pub(super) fn count_region_visits(&mut self, slots: &[usize]) {
+        self.missions.count_visits(slots);
     }
 
     #[inline]
@@ -593,18 +610,18 @@ impl HotComponents {
 
     #[inline]
     pub(super) fn mission(&self, slot: usize) -> MissionCom {
-        self.missions[slot]
+        *self.missions.get(slot)
     }
     #[inline]
     pub(super) fn mission_mut(&mut self, slot: usize) -> &mut MissionCom {
-        &mut self.missions[slot]
+        self.missions.get_mut(slot)
     }
 
     #[inline]
     pub(super) fn hot_mut(&mut self, slot: usize) -> HotMut<'_> {
         HotMut {
             core: &mut self.core[slot],
-            mission: &mut self.missions[slot],
+            mission: self.missions.get_mut(slot),
             stage: &mut self.aux[slot].stage,
         }
     }

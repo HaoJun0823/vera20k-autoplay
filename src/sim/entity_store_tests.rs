@@ -558,6 +558,78 @@ fn an_estimate_debit_wakes_its_object_and_keeps_its_stamp() {
 
 /// Hot SoA component columns stay aligned across insert, mutation, sleep
 /// wake, remove + compact, and snapshot wire round-trip.
+#[cfg(feature = "region-authority")]
+#[test]
+fn regional_missions_remain_authoritative_across_migration_and_compaction() {
+    let mut legacy = store_of([1, 65, 129, 193]);
+    let mut regional = legacy.clone();
+    regional.enable_region_actors(true);
+    assert_eq!(regional.actor_region_stats().active_mission_regions, 4);
+    assert_eq!(save(&legacy), save(&regional));
+    for store in [&mut legacy, &mut regional] {
+        store.count_mission_ai_visit(65);
+        store.count_mission_ai_visit(65);
+        store.get_mut(65).unwrap().position.set_rx_for_test(1);
+        store.sync_actor_regions();
+        store.remove(1);
+        store.remove(129);
+        store.compact();
+        // An out-of-order insert shifts global slots but not page rows.
+        let mut actor = make_entity(32);
+        actor.position.set_rx_for_test(64);
+        store.insert(actor);
+        store.count_mission_ai_visit(32);
+    }
+    assert_eq!(regional.mission_ai_counter(65), Some(2));
+    assert_eq!(regional.actor_region_stats().mission_migrations, 1);
+    assert_eq!(regional.actor_region_stats().mission_rows, 3);
+    assert_eq!(save(&legacy), save(&regional));
+    // Exercise an actual page-owned mission write batch across live regions,
+    // including repeated visits. Large enough to enlist the existing pool.
+    let mut pending: Vec<_> = (0..64).map(|i| {
+        let id = if i % 2 == 0 { 32 } else { 193 };
+        (regional.slot_of(id).unwrap(), id)
+    }).collect();
+    for &(_, id) in &pending {
+        legacy.count_mission_ai_visit(id);
+    }
+    regional.commit_region_sleep_counts(&mut pending);
+    assert!(pending.is_empty());
+    assert_eq!(regional.actor_region_stats().sleep_visits, 64);
+    assert_eq!(regional.actor_region_stats().sleep_jobs, 2);
+    assert_eq!(save(&legacy), save(&regional));
+    let cloned = regional.clone();
+    assert_eq!(save(&cloned), save(&regional));
+    regional.enable_region_actors(false);
+    assert_eq!(regional.actor_region_stats().mission_rows, 0);
+    assert_eq!(save(&legacy), save(&regional));
+}
+
+#[cfg(feature = "region-authority")]
+#[test]
+fn regional_ground_jobs_commit_the_same_authoritative_poses_as_dense_jobs() {
+    let mut ordinary = store_of(1..=2048);
+    let mut regional = ordinary.clone();
+    regional.enable_region_actors(true);
+    for store in [&mut ordinary, &mut regional] {
+        let mut scratch = Vec::new();
+        let mut batch = super::GroundSteps::for_batch(store, 2048, &mut scratch).unwrap();
+        for id in 1..=2048 {
+            let slot = store.slot_of(id).unwrap();
+            batch.stage(store, slot, id, 1);
+        }
+        batch.publish(store, |pose, step| {
+            let next = pose.position.rx() + step as u16;
+            pose.position.set_rx_for_test(next);
+        });
+        store.sync_actor_regions();
+    }
+    assert_eq!(regional.actor_region_stats().ground_steps, 2048);
+    assert!(regional.actor_region_stats().ground_jobs > 1);
+    assert!(regional.actor_region_stats().mission_migrations > 0);
+    assert_eq!(save(&ordinary), save(&regional));
+}
+
 #[test]
 fn hot_soa_columns_track_insert_compact_and_wire_roundtrip() {
     let mut store = store_of([1, 2, 3]);
