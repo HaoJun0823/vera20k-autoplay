@@ -11,6 +11,7 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::time::Instant;
+use vera20k_core::sim::command::{Command,CommandEnvelope};
 use crate::identity::{Directory, Error as RouteError, HouseBindings, NativeKey, Transaction};
 use crate::migration_transport::{CAPACITY, DRAIN_PER_LANE, Counters, SendStatus, send};
 
@@ -113,6 +114,8 @@ struct SourceReport {
     stats:Counters,
     receipt:Receipt,
     route:crate::identity::Route,
+    start:LocalCell,
+    movement_frames:u64,
 }
 
 #[derive(Debug)]
@@ -126,23 +129,70 @@ struct DestinationReport {
     finalized_tick:u64,
 }
 
-fn source_loop(runtime:&mut SimRuntime,gate:Candidate,destination:usize,bindings:HouseBindings,strength:i32,limit:u64,
+/// Choose an adjacent native cell at startup; no relocation or path
+/// teleport. The native Move command owns actual traversal and arrival.
+fn approach_cell(runtime:&SimRuntime,grid:Grid,gate:Candidate)->Result<Candidate,String> {
+    for (dx,dy) in [(1,0),(0,1),(-1,0),(0,-1),(1,1),(-1,-1),(1,-1),(-1,1)] {
+        let (Ok(x),Ok(y))=(u16::try_from(i32::from(gate.local.x)+dx),u16::try_from(i32::from(gate.local.y)+dy)) else {continue;};
+        let local=LocalCell{x,y};
+        if let Some(world)=grid.project(gate.region,local).filter(|_|accepts(runtime,local)) {
+            return Ok(Candidate{local,world,..gate});
+        }
+    }
+    Err("native approach has no free adjacent cell".into())
+}
+
+/// Verify authoritative route and actual native ownership immediately
+/// before submitting this one local movement command. No future commands
+/// are queued by the diagnostic during the ownership fence.
+fn approach(runtime:&mut SimRuntime,directory:&Directory,route:crate::identity::Route,owner:InternedId,gate:Candidate,budget:&mut Budget)->Result<(),String> {
+    let (current,cell)=directory.route_move(route.player,route.id,route.epoch,gate.world).map_err(route_error)?;
+    let sim=&mut runtime.simulation;
+    let id=current.native.local_id;
+    if current!=route || current.native.region!=gate.region || cell!=gate.local
+        || sim.session().current_house()!=Some(owner)
+        || sim.entities().owner_of(id)!=Some(owner) || !sim.entities().is_live_on_map(id)
+        || !sim.playfield_bounds().is_some_and(|b|b.contains_geometry_packed(i32::from(cell.x),i32::from(cell.y))) {
+        return Err("native move owner/epoch/target check failed".into());
+    }
+    let command=Command::Move{entity_id:id,target_rx:cell.x,target_ry:cell.y};
+    if !sim.can_issue_local_command(&command,&runtime.resources.rules)
+        || !sim.issue_local_command(CommandEnvelope::new(owner,sim.session().tick(),command)) {
+        return Err("native approach command refused".into());
+    }
+    loop {
+        budget.step(runtime)?;
+        let sim=&runtime.simulation;
+        let actor=sim.entities().get(id).ok_or("approaching actor removed")?;
+        if actor.owner()!=owner || !sim.entities().is_live_on_map(id) || sim.object_is_pending_delete(id) {
+            return Err("approaching actor no longer available".into());
+        }
+        if (actor.position.rx(),actor.position.ry())==(cell.x,cell.y)
+            && sim.entities().is_locomotor_resting(id)
+            && sim.occupancy().contains_entity(cell.x,cell.y,id) {
+            return Ok(());
+        }
+    }
+}
+
+fn source_loop(runtime:&mut SimRuntime,grid:Grid,gate:Candidate,destination:usize,bindings:HouseBindings,strength:i32,limit:u64,
     requests:SyncSender<Request>,replies:Receiver<Reply>,progress:&AtomicU64)
     ->Result<SourceReport,String> {
     let owner=runtime.simulation.session().current_house().ok_or("missing source house")?;
-    let id=spawn(runtime,gate,strength)?;
-    let wanted=snapshot(runtime,owner,id)?;
-    if wanted.health!=strength || wanted.facing!=64 || wanted.rank!=0 {
-        return Err("native async requires full-health rookie facing 64".into());
-    }
+    let start=approach_cell(runtime,grid,gate)?;
+    let id=spawn(runtime,start,strength)?;
+    let mut budget=Budget::new(limit);
     let mut directory=Directory::new(bindings,1,1).map_err(route_error)?;
     let source_key=NativeKey{region:gate.region,local_id:id};
     let initial=directory.register(0,source_key).map_err(route_error)?;
+    approach(runtime,&directory,initial,owner,gate,&mut budget)?;
+    let movement_frames=budget.frames;
+    let wanted=snapshot(runtime,owner,id)?;
+    if wanted.health!=strength || wanted.rank!=0 {return Err("approach actor not full-health rookie".into());}
     let first=directory.begin(0,initial.id,initial.epoch,destination).map_err(route_error)?;
     freeze(runtime,owner,gate,id,wanted)?;
     let frozen_tick=runtime.simulation.session().tick();
     let mut request=Request::Prepare(Offer{tx:first,snapshot:wanted});
-    let mut budget=Budget::new(limit);
     let mut stats=Counters::default();
     let mut first_wait_frames=0;
     let mut restored_tick=None;
@@ -224,7 +274,7 @@ fn source_loop(runtime:&mut SimRuntime,gate:Candidate,destination:usize,bindings
                     if route.id!=initial.id || route.epoch!=2 || directory.route(0,route.id,1)!=Err(RouteError::WrongEpoch) {
                         return Err("native commit identity/epoch mismatch".into());
                     }
-                    return Ok(SourceReport{route,snapshot:wanted,restored_id:id,frozen_tick,
+                    return Ok(SourceReport{route,start:start.local,movement_frames,snapshot:wanted,restored_id:id,frozen_tick,
                         restored_tick,retired_tick,activation_ack_tick,frames:budget.frames,first_wait_frames,stats,receipt});
                 }
                 _=>return Err("native async unexpected reply for current phase".into()),
@@ -305,7 +355,7 @@ fn destination_loop(runtime:&mut SimRuntime,proxy:&proxy::ParkingProxy,gate:Cand
             stats.received=stats.received.saturating_add(1);
             let offer=request.offer();
             if offer.snapshot.health!=strength || offer.snapshot.rank!=0
-                || offer.snapshot.facing!=64 || !(1..=2).contains(&offer.tx.sequence)
+                || !(1..=2).contains(&offer.tx.sequence)
                 || offer.tx.id.match_id!=1 || offer.tx.id.origin!=offer.tx.from.region
                 || offer.tx.from.region==gate.region || offer.tx.destination!=gate.region
                 || offer.tx.from.local_id!=offer.snapshot.source_id || offer.tx.epoch.checked_add(1)!=Some(offer.tx.sequence) {
@@ -411,6 +461,8 @@ pub struct AsyncReport {
     pub pair:GatePair,
     pub global_serial:u64,
     pub final_epoch:u64,
+    pub source_start:LocalCell,
+    pub movement_frames:u64,
     pub source_candidates:usize,
     pub destination_candidates:usize,
     pub source_owner:String,
@@ -467,7 +519,7 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid,limit:u64)->Result<AsyncReport,String
         let profile=proxy::HomeProfile::read(&runtime)?;
         Ok((move || {
             let gate=ag.get().ok_or("native async unselected gate")?.source;
-            source_loop(&mut runtime,gate,destination,source_bindings.get().ok_or("native bindings not installed")?.clone(),strength,limit,request_tx,reply_rx,&ap)
+            source_loop(&mut runtime,grid,gate,destination,source_bindings.get().ok_or("native bindings not installed")?.clone(),strength,limit,request_tx,reply_rx,&ap)
         },(boot,profile)))
     })?;
     let (a_boot,profile)=a_boot;
@@ -512,7 +564,7 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid,limit:u64)->Result<AsyncReport,String
     if ar.receipt!=br.receipt || ar.retired_tick!=br.source_retired_tick || ar.first_wait_frames<STALL_FRAMES || ar.stats.full==0 || br.before_poll_frames==0 {
         return Err("native async receipt or stalled-source progress mismatch".into());
     }
-    Ok(AsyncReport{pair:selected,global_serial:ar.route.id.serial,final_epoch:ar.route.epoch,source_candidates:a_boot.candidates.len(),destination_candidates:b_boot.candidates.len(),
+    Ok(AsyncReport{pair:selected,global_serial:ar.route.id.serial,final_epoch:ar.route.epoch,source_start:ar.start,movement_frames:ar.movement_frames,source_candidates:a_boot.candidates.len(),destination_candidates:b_boot.candidates.len(),
         source_owner:a_boot.owner,destination_owner:proxy_name,destination_home,proxy_country,houses_before,source_id:ar.snapshot.source_id,
         restored_id:ar.restored_id,destination_id:br.receipt.native_id,discarded_id:br.discarded_id,
         source_frozen_tick:ar.frozen_tick,source_restored_tick:ar.restored_tick,

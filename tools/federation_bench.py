@@ -544,7 +544,7 @@ def collect_native_async(path, grid, frame_limit):
             or v["source_full"] < 1 or v["destination_full"] < 0):
         raise ValueError("native async frame progress or saturation mismatch")
     if (v["health"] != a["initial_health"] or v["health"] != b["after_health"]
-            or v["facing"] != 64 or v["rank"] != 0):
+            or not 0 <= v["facing"] <= 255 or v["rank"] != 0):
         raise ValueError("native async narrow snapshot mismatch")
     routes = table(path/"native-route.csv")
     if len(routes) != 1:
@@ -555,6 +555,21 @@ def collect_native_async(path, grid, frame_limit):
                     destination_id=v["destination_id"], final_epoch=2)
     if route["scope"] != "disposable" or any(int(route[k]) != value for k,value in expected.items()):
         raise ValueError("native global identity or epoch mismatch")
+    movements = table(path/"native-movement.csv")
+    if len(movements) != 1:
+        raise ValueError("native handoff requires one movement receipt")
+    movement, = movements
+    m = {k:int(movement[k]) for k in ("region","source_id","start_x","start_y","gate_x","gate_y","movement_frames","facing")}
+    x,y=m["start_x"],m["start_y"]
+    _,_,size=grid
+    if (movement["scope"] != "disposable" or m["region"] != int(a["region"])
+            or m["source_id"] != v["source_id"] or (m["gate_x"],m["gate_y"]) != (a["x"],a["y"])
+            or not (1 <= x < 2*size and 1 <= y < 2*size and abs(x-y)<size and size<x+y<=3*size)
+            or max(abs(x-m["gate_x"]),abs(y-m["gate_y"])) != 1
+            or not 1 <= m["movement_frames"] <= v["source_frozen_tick"]
+            or m["movement_frames"] + v["source_retired_tick"] - v["source_frozen_tick"] > v["source_frames"]
+            or m["facing"] != v["facing"]):
+        raise ValueError("native approach movement receipt invalid")
     proxies = table(path/"native-proxy-house.csv")
     if len(proxies) != 1:
         raise ValueError("native parking probe requires exactly one proxy receipt")
@@ -571,7 +586,7 @@ def collect_native_async(path, grid, frame_limit):
             or any(proxy[k] != "true" for k in ("wallet_zero","passive","owner_verified","sole_actor"))):
         raise ValueError("native parking proxy binding or wallet receipt invalid")
     return dict(scope="disposable_native_async", lifecycle=lifecycle,
-                transfer=dict(row, **v), route=route, parking_proxy=proxy, combat_proxy=False, gameplay_transfer=False,
+                transfer=dict(row, **v), route=route, movement=m, parking_proxy=proxy, combat_proxy=False, gameplay_transfer=False,
                 performance_comparison=False)
 
 

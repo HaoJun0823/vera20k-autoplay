@@ -206,6 +206,11 @@ fn run() -> Result<(), String> {
         writeln!(route,"disposable,1,{},{},0,{},{},{},{}",report.pair.source.region,report.global_serial,
             report.source_id,report.pair.destination.region,report.destination_id,report.final_epoch).map_err(|e|e.to_string())?;
         route.flush().map_err(|e|e.to_string())?;
+        let mut movement=BufWriter::new(std::fs::File::create(output.join("native-movement.csv")).map_err(|e|e.to_string())?);
+        writeln!(movement,"scope,region,source_id,start_x,start_y,gate_x,gate_y,movement_frames,facing").map_err(|e|e.to_string())?;
+        writeln!(movement,"disposable,{},{},{},{},{},{},{},{}",report.pair.source.region,report.source_id,
+            report.source_start.x,report.source_start.y,report.pair.source.local.x,report.pair.source.local.y,report.movement_frames,report.facing).map_err(|e|e.to_string())?;
+        movement.flush().map_err(|e|e.to_string())?;
         let mut proxy=BufWriter::new(std::fs::File::create(output.join("native-proxy-house.csv")).map_err(|e|e.to_string())?);
         writeln!(proxy,"scope,player,source_region,destination_region,source_home,destination_home,proxy_house,country,houses_before,houses_after,wallet_zero,passive,owner_verified,sole_actor").map_err(|e|e.to_string())?;
         writeln!(proxy,"disposable_parking,0,{},{},\"{}\",\"{}\",\"{}\",\"{}\",{},{},true,true,true,true",

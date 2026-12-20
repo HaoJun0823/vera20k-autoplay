@@ -22,22 +22,28 @@ PROXY = ("scope,player,source_region,destination_region,source_home,destination_
 def proxy_row():
     return ["disposable_parking",0,0,1,"HouseA","HouseB","VERA_FED_PROXY_0","Americans",32,33,"true","true","true","true"]
 
+MOVEMENT = "scope,region,source_id,start_x,start_y,gate_x,gate_y,movement_frames,facing"
+
+def movement_row():
+    return ["disposable",0,123,370,130,371,130,3,64]
+
 def row():
-    return ["disposable",123,123,123,122,0,7,9,10,8,12,14,12,15,4,3,2,0,400,64,0,"true","true"]
+    return ["disposable",123,123,123,122,3,10,12,13,8,12,14,15,15,4,3,2,0,400,64,0,"true","true"]
 
 
 class NativeAsyncTests(unittest.TestCase):
-    def read(self, rows, limit=256, proxies=None, routes=None):
+    def read(self, rows, limit=256, proxies=None, routes=None, movements=None):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)
             native=receipts()
-            native[0][12]=10
+            native[0][12]=13
             native[1][12]=12
             native[1][10]="VERA_FED_PROXY_0"
             write(p/"native-probe.csv",HEADER,native)
             write(p/"native-async.csv",ASYNC,rows)
             write(p/"native-proxy-house.csv",PROXY,[proxy_row()] if proxies is None else proxies)
             write(p/"native-route.csv",ROUTE,[route_row()] if routes is None else routes)
+            write(p/"native-movement.csv",MOVEMENT,[movement_row()] if movements is None else movements)
             return collect_native_async(p,(2,2,250),limit)
 
     def test_valid_cancel_commit_and_progress(self):
@@ -49,13 +55,13 @@ class NativeAsyncTests(unittest.TestCase):
         self.assertEqual(result["transfer"]["first_wait_frames"],4)
 
     def test_bad_identity_terminal_or_snapshot(self):
-        for idx,val in ((2,122),(3,124),(4,123),(18,399),(19,0),(20,1),(21,"false"),(22,"false")):
+        for idx,val in ((2,122),(3,124),(4,123),(18,399),(19,256),(20,1),(21,"false"),(22,"false")):
             r=row();r[idx]=val
             with self.assertRaises(ValueError):
                 self.read([r])
 
     def test_bad_frame_progress_or_saturation(self):
-        for idx,val in ((6,0),(7,10),(8,9),(9,12),(11,11),(12,257),(14,2),(15,0),(16,0),(17,-1)):
+        for idx,val in ((6,0),(7,13),(8,12),(9,12),(11,11),(12,257),(14,2),(15,0),(16,0),(17,-1)):
             r=row();r[idx]=val
             with self.assertRaises(ValueError):
                 self.read([r])
@@ -78,3 +84,9 @@ class NativeAsyncTests(unittest.TestCase):
             route=route_row();route[i]=val
             with self.assertRaises(ValueError):
                 self.read([row()],routes=[route])
+
+    def test_movement_receipt_requires_real_distinct_start(self):
+        for i,val in ((1,1),(2,124),(3,371),(4,132),(5,370),(7,0),(8,63)):
+            m=movement_row();m[i]=val
+            with self.assertRaises(ValueError):
+                self.read([row()],movements=[m])
