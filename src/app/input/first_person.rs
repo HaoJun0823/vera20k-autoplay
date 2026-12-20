@@ -402,6 +402,10 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         sim.session_mut_for_test().set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
         let owner=sim.interner().get("Americans").unwrap();
         sim.session_mut_for_test().set_current_house_for_test(Some(owner));
+        // rival_arena sizes the map/terrain but leaves the fog grid 0x0; a
+        // whole-map reveal is a no-op there. Size it to the arena first.
+        sim.fog_mut_for_test().set_width_for_test(32);
+        sim.fog_mut_for_test().set_height_for_test(32);
         sim.fog_mut_for_test().reveal_all_for_owner(owner);
         let actor=sim.spawn_object("TANK","Americans",10,10,0,&rules).unwrap();
         let mut rt=SimRuntime::from_simulation(sim);
