@@ -75,8 +75,13 @@ the assets in a patch or redistribute them just because they are public.
 * The visibility filter conservatively removes concealed/disguised objects
   and blackens unavailable cells. This is not a certification of RTS fog
   equivalence. Unit/target admission is revalidated before every command.
-  The detached presentation copy cannot answer the live attack query; a
-  crosshair can be unavailable until the runtime is home.
+  The detached presentation copy never answers a live entity query. The
+  preview uses a kept native range/admission answer for the exact published
+  generation, actor, target and force-fire input, or gray when unavailable.
+  Forced fire also matches the ray point. Before a worker tick is lent, the
+  last rendered aim is answered while the live world is home. A real trigger
+  always revalidates against the home runtime; a preview is never authority.
+  This fixes the debug-build detached EntityStore panic.
 * Actual pointer confinement, controller binding, original cursor-art
   integration, special-action commands and network/campaign support are
   deferred. The native relative pointer callback consumes motion, but does

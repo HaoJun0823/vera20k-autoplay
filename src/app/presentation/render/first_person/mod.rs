@@ -621,7 +621,9 @@ impl FirstPersonRenderer {
             let [x,y,_]=p.point;
             x>=0. && y>=0. && x<65536. && y<65536. && revealed(x.floor() as u16,y.floor() as u16)
         });
-        let decision=camera.actor.and_then(|id|state.sim_runtime.runtime().map(|rt|crate::app::input::first_person::decide(rt,id,camera.pick,camera.force))).unwrap_or(AimDecision::Forbidden);
+        // Only the home runtime owns live entities. The published copy is
+        // intentionally detached; query a matching kept answer while lent.
+        let decision = camera.preview_aim(state.sim_runtime);
         let hud_start=vertices.len() as u32;
         if camera.actor.is_some(){crosshair(&mut vertices,*camera,eye,decision);}
         let hud_end=vertices.len() as u32;

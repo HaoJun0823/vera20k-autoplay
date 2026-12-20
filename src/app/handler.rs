@@ -753,7 +753,7 @@ impl App {
             if let Some(actor) = camera.actor {
                 state.match_state.sim_runtime.reclaim_for_lend();
                 let owned_attack = camera.attack_target.is_some_and(|target|
-                    state.match_state.sim_runtime.runtime().is_some_and(|rt|
+                    state.match_state.sim_runtime.home_runtime().is_some_and(|rt|
                         rt.simulation.entities().attack_target_of(actor) == Some(target)));
                 if owned_attack || camera.last_move.is_some() {
                     Self::first_person_order(state, actor, Command::Stop { entity_id: actor });
@@ -844,7 +844,7 @@ impl App {
                             Self::first_person_order(state, actor, Command::Stop { entity_id: actor });
                         }
                     } else {
-                        let goal = state.match_state.sim_runtime.runtime().and_then(|rt|
+                        let goal = state.match_state.sim_runtime.home_runtime().and_then(|rt|
                             first_person::move_goal(rt, actor, camera.yaw, forward, right));
                         if let Some((x, y)) = goal
                             && camera.last_move != goal
@@ -865,7 +865,7 @@ impl App {
                 }
             } else if event.state.is_pressed() {
                 if code == KeyCode::KeyV && !event.repeat {
-                    if let Some((actor, third, yaw)) = state.match_state.sim_runtime.runtime()
+                    if let Some((actor, third, yaw)) = state.match_state.sim_runtime.home_runtime()
                         .and_then(first_person::chosen_unit)
                     {
                         camera.attach(actor, third);
@@ -880,9 +880,9 @@ impl App {
         {
             if edge.is_pressed() && !camera.trigger_held {
                 camera.trigger_held = true;
-                let decision = state.match_state.sim_runtime.runtime().map(|rt|
-                    first_person::decide(rt, actor, camera.pick, camera.force))
-                    .unwrap_or(AimDecision::Forbidden);
+                let decision = first_person::decide_live(
+                    &state.match_state.sim_runtime, actor, camera.pick, camera.force,
+                );
                 if let AimDecision::Attack(target) = decision
                     && let Some(command) = decision.command(actor)
                     && Self::first_person_order(state, actor, command)
@@ -893,7 +893,7 @@ impl App {
             } else if !edge.is_pressed() {
                 camera.trigger_held = false;
                 if let Some(target) = camera.attack_target.take()
-                    && state.match_state.sim_runtime.runtime().is_some_and(|rt|
+                    && state.match_state.sim_runtime.home_runtime().is_some_and(|rt|
                         rt.simulation.entities().attack_target_of(actor) == Some(target))
                 {
                     Self::first_person_order(state, actor, Command::Stop { entity_id: actor });

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Local input proxy: ordinary Command values only. Never writes the world.
+use crate::app::match_runtime::sim_host::SimHost;
 use crate::map::entities::EntityCategory;
 use crate::sim::game_entity::GameEntityRuntime;
 use crate::sim::{combat::TargetKind,command::Command,runtime::SimRuntime};
@@ -21,6 +22,74 @@ impl AimDecision {
             _=>None,
         }
     }
+}
+
+/// A preview is evidence from the live simulation for one specific published
+/// world and aim, not authority to issue an order. A presentation copy has no
+/// entities; its EntityStore deliberately panics on object access.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AimPreviewKey {
+    scenario_generation: u64,
+    world_generation: u64,
+    actor: u64,
+    pick: AimPick,
+    force: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AimPreview {
+    kept: Option<(AimPreviewKey, AimDecision)>,
+}
+
+impl AimPreview {
+    pub(super) fn answer(
+        &mut self,
+        host: &SimHost,
+        actor: Option<u64>,
+        pick: Option<AimPick>,
+        force: bool,
+    ) -> AimDecision {
+        let (Some(actor), Some(pick)) = (actor, pick) else {
+            self.kept = None;
+            return AimDecision::Forbidden;
+        };
+        let key = AimPreviewKey {
+            scenario_generation: host.scenario_generation(),
+            world_generation: host.world_generation(),
+            actor,
+            // A normal object Attack only uses the target ID; a forced
+            // ground attack also uses the actual ray point.
+            pick: if force { pick } else { AimPick { point: [0.0; 3], ..pick } },
+            force,
+        };
+        if let Some(rt) = host.home_runtime() {
+            let decision = decide(rt, actor, Some(pick), force);
+            self.kept = Some((key, decision));
+            return decision;
+        }
+        // The worker owns the live world. Use only a previously answered
+        // matching question for the same published generation. No waiting,
+        // reclaim, or reads of the detached EntityStore in the render pass.
+        if host.is_lent()
+            && let Some((cached, decision)) = self.kept
+            && cached == key
+        {
+            return decision;
+        }
+        AimDecision::Forbidden
+    }
+}
+
+/// Fresh admission for an actual trigger. Never authorize a command using
+/// a cached visual answer (even when the ray and generation match).
+pub fn decide_live(
+    host: &SimHost,
+    actor: u64,
+    pick: Option<AimPick>,
+    force: bool,
+) -> AimDecision {
+    host.home_runtime()
+        .map_or(AimDecision::Forbidden, |rt| decide(rt, actor, pick, force))
 }
 
 pub fn controllable(rt:&SimRuntime,id:u64)->bool{
@@ -94,7 +163,7 @@ pub fn farthest_legal(cells:&[(u16,u16)],mut valid:impl FnMut(u16,u16)->bool)->O
     cells.iter().rev().copied().find(|&(x,y)|valid(x,y))
 }
 
-pub fn decide(rt:&SimRuntime,actor:u64,pick:Option<AimPick>,force:bool)->AimDecision{
+fn decide(rt:&SimRuntime,actor:u64,pick:Option<AimPick>,force:bool)->AimDecision{
     if !controllable(rt,actor){return AimDecision::Forbidden;}
     let Some(pick)=pick else{return AimDecision::Forbidden};
     if let Some(id)=pick.target.filter(|&id|id!=actor) {
@@ -161,6 +230,78 @@ mod tests{
         assert!(move_goal(&rt, 42, 0., 1., 0.).is_none());
         assert_eq!(rt.simulation.state_hash(), initial);
     }
+    // Reproduce the exact host state of the reported debug-build panic:
+    // runtime() is Some, but its entity store is intentionally detached.
+    // The camera entry used by the renderer must never ask that store.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn first_person_preview_and_live_admission_are_safe_beside_lent_tick() {
+        use crate::app::input::state::FirstPersonCamera;
+        let mut host = SimHost::without_drivers_for_test();
+        host.install(Some(SimRuntime::from_simulation(
+            crate::sim::world::Simulation::new(),
+        )));
+        let mut camera = FirstPersonCamera::default();
+        camera.attach(42, false);
+        camera.pick = Some(AimPick { target: Some(99), point: [4., 5., 0.] });
+        assert_eq!(camera.preview_aim(&host), AimDecision::Forbidden);
+        assert!(host.lend(Box::new(|_| Box::new(()))));
+        assert!(host.is_lent());
+        assert!(host.home_runtime().is_none());
+        assert!(host.runtime().is_some());
+
+        // Matching and changed picks, including forced ground fire.
+        assert_eq!(camera.preview_aim(&host), AimDecision::Forbidden);
+        camera.pick = Some(AimPick { target: None, point: [9., 7., 0.] });
+        camera.force = true;
+        assert_eq!(camera.preview_aim(&host), AimDecision::Forbidden);
+        assert_eq!(
+            decide_live(&host, 42, camera.pick, true),
+            AimDecision::Forbidden
+        );
+        assert!(host.is_lent(), "preview must not reclaim the worker");
+        assert!(host.take_job_result().is_some());
+    }
+
+    // Inject a visual-only positive answer to exercise cache matching without
+    // relying on weapon/rule fixtures. It must never authorize a live order.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn kept_first_person_aim_is_scoped_to_actor_ray_modifier_and_world() {
+        let mut host = SimHost::without_drivers_for_test();
+        host.install(Some(SimRuntime::from_simulation(
+            crate::sim::world::Simulation::new(),
+        )));
+        let pick = AimPick { target: Some(99), point: [4., 5., 0.] };
+        let attack = AimDecision::Attack(TargetKind::Cell(4, 5));
+        let mut preview = AimPreview {
+            kept: Some((AimPreviewKey {
+                scenario_generation: host.scenario_generation(),
+                world_generation: host.world_generation(),
+                actor: 42,
+                pick,
+                force: true,
+            }, attack)),
+        };
+        assert!(host.lend(Box::new(|_| Box::new(()))));
+        assert_eq!(preview.answer(&host, Some(42), Some(pick), true), attack);
+        assert_eq!(decide_live(&host, 42, Some(pick), true), AimDecision::Forbidden);
+        assert_eq!(preview.answer(&host, Some(43), Some(pick), true), AimDecision::Forbidden);
+        assert_eq!(preview.answer(&host, Some(42), Some(pick), false), AimDecision::Forbidden);
+        assert_eq!(preview.answer(&host, Some(42), Some(AimPick {
+            point: [5., 5., 0.], ..pick
+        }), true), AimDecision::Forbidden);
+        assert_eq!(preview.answer(&host, Some(42), Some(AimPick {
+            target: Some(100), ..pick
+        }), true), AimDecision::Forbidden);
+        assert!(host.take_job_result().is_some());
+
+        // A new published generation cannot reuse the prior green answer.
+        assert!(host.lend(Box::new(|_| Box::new(()))));
+        assert_eq!(preview.answer(&host, Some(42), Some(pick), true), AimDecision::Forbidden);
+        assert!(host.take_job_result().is_some());
+    }
+
     #[test]fn forbidden_and_range_denial_do_not_produce_commands(){
         for d in [AimDecision::Forbidden,AimDecision::OutOfRange]{assert!(d.command(11).is_none());}
         assert!(matches!(AimDecision::Attack(TargetKind::Entity(23)).command(11),Some(Command::Attack{attacker_id:11,target_id:23})));

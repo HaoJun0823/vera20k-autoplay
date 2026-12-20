@@ -179,6 +179,7 @@ pub struct FirstPersonCamera {
     pub actor: Option<u64>,
     pub third_person: bool,
     pub pick: Option<super::first_person::AimPick>,
+    aim_preview: super::first_person::AimPreview,
     pub force: bool,
     pub movement: [bool;4],
     pub last_move: Option<(u16,u16)>,
@@ -196,6 +197,7 @@ impl Default for FirstPersonCamera {
             pitch: 0.0,
             eye_height: 0.7,
             actor: None, third_person: false, pick: None, force: false,
+            aim_preview: Default::default(),
             movement: [false;4], last_move: None, last_move_frame: None, attack_target: None, trigger_held: false,
         }
     }
@@ -204,7 +206,16 @@ impl Default for FirstPersonCamera {
 impl FirstPersonCamera {
     pub fn attach(&mut self,actor:u64,third_person:bool) {
         self.actor=Some(actor);self.third_person=third_person;
-        self.pick=None;self.movement=[false;4];self.last_move=None;self.last_move_frame=None;self.attack_target=None;self.trigger_held=false;
+        self.pick=None;self.aim_preview=Default::default();self.movement=[false;4];self.last_move=None;self.last_move_frame=None;self.attack_target=None;self.trigger_held=false;
+    }
+
+    /// Ask the home runtime, or use an exactly matching previously kept
+    /// presentation answer beside a lent simulation tick. Never issue orders.
+    pub fn preview_aim(
+        &mut self,
+        host: &crate::app::match_runtime::sim_host::SimHost,
+    ) -> super::first_person::AimDecision {
+        self.aim_preview.answer(host, self.actor, self.pick, self.force)
     }
 
     pub fn look(&mut self,dx:f32,dy:f32){
@@ -212,6 +223,7 @@ impl FirstPersonCamera {
         self.yaw=(self.yaw+dx*0.0028).rem_euclid(std::f32::consts::TAU);
         self.pitch=(self.pitch-dy*0.0028).clamp(-1.35,1.35);
         self.pick=None;
+        self.aim_preview=Default::default();
     }
 
     pub fn movement_edge(&mut self,key:KeyCode,pressed:bool)->bool{
@@ -228,6 +240,7 @@ impl FirstPersonCamera {
     /// Does not issue simulation commands.
     pub fn key_step(&mut self, key: KeyCode) {
         self.pick = None;
+        self.aim_preview = Default::default();
         let turn = 5.0_f32.to_radians();
         match key {
             KeyCode::ArrowLeft => self.yaw -= turn,

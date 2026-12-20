@@ -2771,6 +2771,12 @@ fn advance_one_simulation_frame(
             .match_state
             .match_presentation
             .prepare_lend(&mut state.match_state.sim_runtime);
+        // Keep the last rendered FPS aim answer against this published
+        // generation while the simulation still owns its live EntityStore.
+        // A different aim while lent is gray until it can be answered.
+        if let Some(camera) = state.match_state.input.first_person.as_mut() {
+            camera.preview_aim(&state.match_state.sim_runtime);
+        }
         drop(asking);
         state
             .match_state
