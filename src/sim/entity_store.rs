@@ -55,7 +55,7 @@ pub use region_receivers::{RegionReceiverStats, RegionDamageStats, RegionVolleyS
 #[cfg(feature = "region-authority")]
 pub(crate) use region_receivers::RegionReceiverTrace;
 pub use region_post::{RegionClockEdit, RegionFusionBarrier, RegionFusionStats, RegionPostBatch, RegionPostEdit, RegionPostStats};
-pub use region_missions::{ActorRegionStats, RegionMissionWork, RegionPlanningStats};
+pub use region_missions::{ActorRegionStats, RegionActivePoseStats, RegionMissionWork, RegionPlanningStats};
 mod rest;
 mod turn;
 mod views;
@@ -136,6 +136,8 @@ pub struct EntityStore {
     region_post_enabled: bool,
     #[cfg(feature = "region-authority")]
     region_fused_enabled: bool,
+    #[cfg(feature = "region-authority")]
+    region_active_enabled: bool,
     #[cfg(feature = "region-authority")]
     region_receivers_enabled: bool,
     #[cfg(feature = "region-authority")]

@@ -552,7 +552,24 @@ impl MovementScratch {
             ground_edits,
             claimed_vehicle_cells,
         } = self;
-        let mut local = GroundSteps::for_batch(entities, candidates.len(), ground_edits);
+        // Lower the old dense threshold only when there are no possible
+        // intervening occupancy, route, or reservation operations. Deferred
+        // entries are merely queued here; their visits run after this commit.
+        #[cfg(feature = "region-authority")]
+        let isolated_local_steps = if entities.region_active_enabled() {
+            let mut count = 0;
+            let isolated = pages.iter().flat_map(|p| &p.actions).all(|action| match action {
+                Action::Local(..) => { count += 1; true }
+                Action::NotAdmitted(_) | Action::Deferred(_) => true,
+                _ => false,
+            });
+            if isolated { count } else { 0 }
+        } else { 0 };
+        #[cfg(not(feature = "region-authority"))]
+        let isolated_local_steps = 0;
+        let mut local = GroundSteps::for_active_batch(
+            entities, candidates.len(), isolated_local_steps, ground_edits,
+        );
         deferred.clear();
         claimed_vehicle_cells.clear();
         #[cfg(feature = "region-authority")]

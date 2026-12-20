@@ -42,10 +42,14 @@ pub struct GroundSteps<'a> {
     slot_count: usize,
     layout_version: u64,
     count: usize,
+    #[cfg(feature = "region-authority")]
+    sparse: Option<Vec<(usize, u32)>>,
 }
 
 impl Drop for GroundSteps<'_> {
     fn drop(&mut self) {
+        #[cfg(feature = "region-authority")]
+        if self.sparse.is_some() { return; }
         if self.count != 0 {
             self.edits[..self.slot_count].fill(EMPTY_EDIT);
             self.count = 0;
@@ -60,7 +64,29 @@ impl<'a> GroundSteps<'a> {
         candidates: usize,
         edits: &'a mut Vec<u32>,
     ) -> Option<Self> {
+        Self::for_active_batch(entities, candidates, 0, edits)
+    }
+
+    /// A sparse batch is safe only when the caller certifies there are no
+    /// ordered world writes or reads between local steps. Large batches
+    /// already defer these same local writes on the existing path.
+    pub fn for_active_batch(
+        entities: &EntityStore,
+        candidates: usize,
+        _isolated_local_steps: usize,
+        edits: &'a mut Vec<u32>,
+    ) -> Option<Self> {
         let slot_count = entities.slot_count();
+        #[cfg(feature = "region-authority")]
+        if entities.region_active_enabled()
+            && (_isolated_local_steps >= 128
+                || (candidates >= 2048 && candidates >= slot_count / 4))
+        {
+            return Some(Self {
+                edits, slot_count, layout_version: entities.slot_layout_version(),
+                count: 0, sparse: Some(Vec::new()),
+            });
+        }
         (candidates >= 2048 && candidates >= slot_count / 4).then(|| {
             if edits.len() < slot_count {
                 edits.resize(slot_count, EMPTY_EDIT);
@@ -71,6 +97,8 @@ impl<'a> GroundSteps<'a> {
                 slot_count,
                 layout_version: entities.slot_layout_version(),
                 count: 0,
+                #[cfg(feature = "region-authority")]
+                sparse: None,
             }
         })
     }
@@ -84,6 +112,15 @@ impl<'a> GroundSteps<'a> {
         let index = slot.index();
         debug_assert!(entities.slot_matches(slot));
         debug_assert_eq!(entities.cols.slots.ids()[index], id);
+        #[cfg(feature = "region-authority")]
+        if let Some(sparse) = self.sparse.as_mut() {
+            assert!(entities.slot_matches(slot) && entities.cols.slots.ids()[index] == id);
+            entities.note_hand_out_without_expiry(id, index);
+            entities.cols.rest.wake_preserving_steady(index);
+            sparse.push((index, step));
+            self.count += 1;
+            return;
+        }
         debug_assert_eq!(self.edits[index], EMPTY_EDIT);
         entities.note_hand_out_without_expiry(id, index);
         entities.cols.rest.wake_preserving_steady(index);
@@ -100,6 +137,63 @@ impl<'a> GroundSteps<'a> {
             return;
         }
         assert_eq!(entities.slot_layout_version(), self.layout_version);
+        #[cfg(feature = "region-authority")]
+        if let Some(mut staged) = self.sparse.take() {
+            // Do not walk or allocate an edit slot for every inactive actor.
+            // Sort only the selected slots, then split the real store slices
+            // monotonically. This cannot alias mutable component rows.
+            let count = std::mem::take(&mut self.count);
+            staged.sort_unstable_by_key(|&(slot, _)| slot);
+            assert!(staged.windows(2).all(|w| w[0].0 < w[1].0), "duplicate active pose slot");
+            let cols = &mut entities.cols;
+            let mut actors = cols.entities.as_mut_slice();
+            let mut cores = cols.hot.ground_cores_mut();
+            let mut base = 0;
+            type Row<'a> = (GroundPoseMut<'a>, u32);
+            let mut groups = std::collections::BTreeMap::<
+                super::region_missions::RegionId, Vec<Vec<Row<'_>>>
+            >::new();
+            for (idx, step) in staged {
+                let (_, tail) = actors.split_at_mut(idx - base);
+                let (actor, rest) = tail.split_first_mut().expect("staged actor slot");
+                actors = rest;
+                let (_, tail) = cores.split_at_mut(idx - base);
+                let (core, rest) = tail.split_first_mut().expect("staged hot slot");
+                cores = rest;
+                base = idx + 1;
+                let actor = actor.as_mut().expect("staged actor is live");
+                let jobs = groups.entry(super::region_missions::RegionId::at(&actor.position)).or_default();
+                if jobs.last().is_none_or(|job| job.len() == 128) {
+                    jobs.push(Vec::new());
+                }
+                jobs.last_mut().unwrap().push((GroundPoseMut::borrow(actor, core.ground_facing_mut()), step));
+            }
+            let regions = groups.len();
+            let mut jobs: Vec<_> = groups.into_values().flatten().collect();
+            let job_count = jobs.len();
+            let work = |job: &mut Vec<Row<'_>>| {
+                for (pose, step) in job.drain(..) { apply(pose, step); }
+            };
+            let workers = job_count > 1 && count >= 128;
+            if workers {
+                crate::sim::parallel::for_each_mut(&mut jobs, work);
+            } else {
+                jobs.iter_mut().for_each(work);
+            }
+            drop(jobs);
+            let stats = &mut entities.region_ground_stats;
+            stats.ground_batches += 1;
+            stats.ground_jobs += job_count as u64;
+            stats.ground_steps += count as u64;
+            stats.active_pose.batches += 1;
+            stats.active_pose.worker_batches += u64::from(workers);
+            stats.active_pose.rows += count as u64;
+            stats.active_pose.jobs += job_count as u64;
+            stats.active_pose.regions += regions as u64;
+            stats.active_pose.slot_domain += self.slot_count as u64;
+            self.count = 0;
+            return;
+        }
         #[cfg(feature = "region-authority")]
         if entities.region_actors_enabled() {
             let cols = &mut entities.cols;

@@ -220,3 +220,40 @@ Run the same existing server arguments (119 computers, 6 workers, 8 logical
 processors of host affinity, seed, map and fixed tick count) twice, adding
 only `--region-anims` in the second run. First check committed frame count
 and final state hash equality, then compare work times and counters.
+
+
+### Sparse active ground pose leases (Round 9a)
+
+`--region-active` implies `--region-actors` and is disabled by default.
+Previously the ground pose batch required at least 2048 candidates and at
+least one quarter of all entity slots, then swept the dense actor columns.
+The optional path sorts only staged live slot indices and uses monotonic
+mutable slice splits to lease actual pose, facing, speed, path and locomotor
+rows without scanning or allocating a dense edit column. It bounds each
+64x64 region's jobs to 128 rows, even when a single region is crowded.
+Notifications/wakes still run in the original issue order. No worker owns
+the lifecycle, global occupancy or claim authority.
+
+The lower admission threshold (128 local steps) is permitted only when the
+whole movement commit contains no waits, ordered updates or unmark operations.
+Deferred and not-admitted entries only queue outcomes during this pass.
+Otherwise, the previous dense threshold is retained, and mixed sparse
+passes keep their original inline commit. Large passes already using
+deferred pose writes use the same barrier with the new sparse leases.
+
+`authority_region_active` reports sparse lease batches, worker submissions,
+rows, jobs, spatial regions, and cumulative full slot domain. The last
+counter is the extent of the dense layout avoided, not measured CPU work.
+The path does not schedule independent region ticks. It is not a server
+protocol or a persistent full actor shard.
+
+Focused store equivalence test (including a hot region and border crossings):
+
+```sh
+python -m tools.cargo_run -- test -p vera20k-sim-world --lib --features region-authority,tests-sim-world regional_sparse_active_poses_match_inline
+```
+
+For the next combined benchmark keep `--region-actors` in both A/B runs
+and add only `--region-active` to B. Compare the committed frame count,
+state hash and work times. Worker submissions do not establish actual
+parallel overlap or speedup.

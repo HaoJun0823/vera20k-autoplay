@@ -659,6 +659,62 @@ fn regional_ground_jobs_commit_the_same_authoritative_poses_as_dense_jobs() {
 
 #[cfg(feature = "region-authority")]
 #[test]
+fn regional_sparse_active_poses_match_inline_with_hot_region_and_idle_slots() {
+    let mut ordinary = EntityStore::new();
+    for id in 1..=2048 {
+        // All actors begin inside the same spatial region. Selected actors
+        // cross its border; idle rows must never be written by the jobs.
+        ordinary.insert(GameEntity::test_default(id, "MTNK", "Americans", 62, 5));
+    }
+    let mut regional = ordinary.clone();
+    regional.enable_region_actors(true);
+    let mut ids: Vec<_> = (1..=2048u64).step_by(7).collect();
+    ids.reverse();
+    let mut scratch = Vec::new();
+    assert!(super::GroundSteps::for_active_batch(&regional, ids.len(), ids.len(), &mut scratch).is_none());
+    regional.enable_region_active(true);
+    // Mixed small passes and tiny runs stay inline.
+    assert!(super::GroundSteps::for_active_batch(&regional, ids.len(), 0, &mut scratch).is_none());
+    assert!(super::GroundSteps::for_active_batch(&regional, 127, 127, &mut scratch).is_none());
+    for store in [&mut ordinary, &mut regional] {
+        let _ = store.take_blocker_sources(false);
+        let _ = store.take_expiry_touches_for_test();
+        store.begin_pass();
+    }
+    let mut batch = super::GroundSteps::for_active_batch(
+        &regional, ids.len(), ids.len(), &mut scratch,
+    ).unwrap();
+    for &id in &ids {
+        let slot = ordinary.slot_of(id).unwrap();
+        ordinary.edit_movement(slot, id, true, |actor, mut hot| {
+            let pose = super::GroundPoseMut::borrow(actor, hot.body_facing_mut());
+            pose.position.set_rx_for_test(64);
+        }).unwrap();
+        let slot = regional.slot_of(id).unwrap();
+        batch.stage(&mut regional, slot, id, 64);
+    }
+    batch.publish(&mut regional, |pose, step| {
+        pose.position.set_rx_for_test(step as u16);
+    });
+    assert!(scratch.is_empty(), "sparse path must not allocate the dense edit column");
+    regional.sync_actor_regions();
+    assert_eq!(save(&ordinary), save(&regional));
+    assert_eq!(ordinary.take_blocker_sources(false), regional.take_blocker_sources(false));
+    assert_eq!(ordinary.take_expiry_touches_for_test(), regional.take_expiry_touches_for_test());
+    let region = regional.actor_region_stats();
+    let stats = region.active_pose;
+    assert_eq!(stats.rows, ids.len() as u64);
+    assert_eq!(stats.slot_domain, 2048);
+    assert_eq!(stats.regions, 1);
+    assert_eq!(stats.jobs, ids.len().div_ceil(128) as u64);
+    assert_eq!(stats.worker_batches, 1);
+    assert_eq!(region.mission_migrations, ids.len() as u64);
+    regional.enable_region_actors(false);
+    assert!(!regional.region_active_enabled());
+}
+
+#[cfg(feature = "region-authority")]
+#[test]
 fn regional_post_rows_match_ordered_turns_and_journals() {
     use crate::sim::world::unit_post_state::PureFacingWrite;
     use super::{RegionPostBatch, RegionPostEdit};

@@ -43,11 +43,24 @@ pub struct ActorRegionStats {
     pub ground_batches: u64,
     pub ground_jobs: u64,
     pub ground_steps: u64,
+    pub active_pose: RegionActivePoseStats,
     pub planning: RegionPlanningStats,
     pub post: super::RegionPostStats,
     pub receivers: super::RegionReceiverStats,
     pub damage: super::RegionDamageStats,
     pub volley: super::RegionVolleyStats,
+}
+
+/// Sparse pose lease coverage; slot_domain is the full entity slot extent
+/// that the previous dense scan would have visited, not work measured in time.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RegionActivePoseStats {
+    pub batches: u64,
+    pub worker_batches: u64,
+    pub rows: u64,
+    pub jobs: u64,
+    pub regions: u64,
+    pub slot_domain: u64,
 }
 
 /// Counts of submitted spatial read jobs, not measurements of speedup.
@@ -496,12 +509,25 @@ impl EntityStore {
             if !enabled {
                 self.region_post_enabled = false;
                 self.region_fused_enabled = false;
+                self.region_active_enabled = false;
             }
         }
     }
 
     pub fn region_actors_enabled(&self) -> bool {
         self.cols.hot.region_missions_enabled()
+    }
+
+    pub fn enable_region_active(&mut self, enabled: bool) {
+        assert!(!enabled || self.region_actors_enabled(), "active pose leasing requires regional actors");
+        #[cfg(feature = "region-authority")]
+        { self.region_active_enabled = enabled; }
+    }
+    pub fn region_active_enabled(&self) -> bool {
+        #[cfg(feature = "region-authority")]
+        { self.region_active_enabled && self.region_actors_enabled() }
+        #[cfg(not(feature = "region-authority"))]
+        { false }
     }
 
     pub fn enable_region_buildings(&mut self, enabled: bool) {
@@ -553,6 +579,7 @@ impl EntityStore {
             stats.ground_batches = self.region_ground_stats.ground_batches;
             stats.ground_jobs = self.region_ground_stats.ground_jobs;
             stats.ground_steps = self.region_ground_stats.ground_steps;
+            stats.active_pose = self.region_ground_stats.active_pose;
             stats.post = self.region_ground_stats.post;
             stats.receivers = self.region_receiver_stats;
             stats.damage = self.region_damage_stats;
