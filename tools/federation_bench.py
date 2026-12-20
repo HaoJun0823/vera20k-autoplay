@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""11A: compare identical independent skirmishes, not a seamless world."""
+"""Compare matched region skirmishes; optional same-source single-world reference."""
 import argparse
 import csv
 import json
@@ -101,14 +101,48 @@ def collect_projection(path, cols, rows, size, viewport, regions):
     return (tiles, audits, sorted(entity_rows))
 
 
+def compiled_layout(path):
+    """Resolve only compiler-emitted sibling maps with checked identities."""
+    info = json.loads(path.read_text(encoding="utf-8"))
+    cols, rows = map(int, info["grid"].split("x"))
+    size = info["tile_size"]
+    entries = info["regions"]
+    if not (info["version"] == 1 and 2 <= cols == rows <= 5
+            and 16 <= size <= 500 and info["source_size"] == cols*size <= 500
+            and len(entries) == cols*rows):
+        raise ValueError("invalid compiled layout geometry")
+    starts = entries[0]["starts"]
+    if not 2 <= starts <= 120 or starts*len(entries) != info["source_starts"]:
+        raise ValueError("invalid compiled start count")
+    maps = []
+    for i, entry in enumerate(entries):
+        if (entry["region"],entry["map"],entry["starts"]) != (i,f"region-{i}.map",starts):
+            raise ValueError("invalid compiled region order or start count")
+        m = path.parent/entry["map"]
+        if sha256(m) != entry["sha256"]:
+            raise ValueError(f"compiled region hash mismatch: {m}")
+        maps.append(m)
+    for key in ("ore","trees"):
+        if sum(e[key] for e in entries) != info[f"source_{key}"]:
+            raise ValueError(f"compiled {key} conservation mismatch")
+    terrain = info["terrain"]
+    if terrain["source"] != terrain["copied"]+terrain["omitted_clear_seam"] or terrain["omitted_clear_seam"] < 0:
+        raise ValueError("invalid seam audit")
+    return info, maps, starts
+
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "ra2-dir", "out"):
         p.add_argument("--" + name, type=Path, required=True)
-    p.add_argument("--map", type=Path, action="append", required=True)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--map", type=Path, action="append")
+    source.add_argument("--layout", type=Path, help="verified compiler layout.json")
+    p.add_argument("--source-map", type=Path, help="optional same-source monolithic 120-seat reference (requires --layout)")
     p.add_argument("--cpus", required=True, help="eight logical CPU IDs, e.g. 0,1,2,3,4,5,6,7")
-    p.add_argument("--instances", type=int, default=4)
-    p.add_argument("--computers", type=int, default=29)
+    p.add_argument("--instances", type=int)
+    p.add_argument("--computers", type=int)
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--ticks", type=int, default=3000)
     p.add_argument("--warmup", type=int, default=300)
@@ -120,6 +154,24 @@ def main():
     p.add_argument("--parallel-first", action="store_true", help="reverse order for a repeat")
     a = p.parse_args()
     try:
+        layout = None
+        if a.layout:
+            layout, a.map, starts = compiled_layout(a.layout.resolve())
+            n = len(a.map)
+            if (a.instances not in (None,n) or a.computers not in (None,starts-1)
+                    or a.grid not in (None,layout["grid"])
+                    or a.tile_size not in (None,layout["tile_size"])):
+                raise ValueError("requested options conflict with compiled layout")
+            a.instances, a.computers = n, starts-1
+            a.grid, a.tile_size = layout["grid"], layout["tile_size"]
+        else:
+            a.instances = 4 if a.instances is None else a.instances
+            a.computers = 29 if a.computers is None else a.computers
+        if a.source_map:
+            if not layout or not 2 <= layout["source_starts"] <= 120:
+                raise ValueError("--source-map requires compiled layout with 2..120 seats")
+            if sha256(a.source_map) != layout["source_sha256"]:
+                raise ValueError("source map hash does not match compiler layout")
         cpus = [int(i) for i in a.cpus.split(",")]
         if len(cpus) != 8 or len(set(cpus)) != 8 or min(cpus) < 0:
             raise ValueError("exactly eight distinct nonnegative CPU IDs required")
@@ -149,6 +201,10 @@ def main():
                         instances=a.instances, computers=a.computers, workers=a.workers,
                         ticks=a.ticks, warmup=a.warmup, seed=a.seed, difficulty=a.difficulty)
         metadata.update(grid=grid, viewport=view)
+        if layout:
+            metadata.update(compiled_layout=layout, layout_sha256=sha256(a.layout))
+        if a.source_map:
+            metadata["source_map"] = dict(path=str(a.source_map.resolve()),sha256=sha256(a.source_map))
         out.mkdir()
         (out / "inputs.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
         summaries, signatures, projections = {}, {}, {}
@@ -174,6 +230,29 @@ def main():
         matched = matched and projection_equal is not False
         summary = dict(**metadata, workload_equal=matched, projection_equal=projection_equal, order=order, **summaries,
                        speedup=summaries["serial"]["elapsed_ms"]/summaries["parallel"]["elapsed_ms"])
+        (out / "comparison.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        # Optional same authored source, but not an equivalent simulation:
+        # one native battle has 1 passive player and N-1 AI; partition has
+        # one passive player in each region and no cross-region combat.
+        if a.source_map and matched:
+            source_computers = layout["source_starts"]-1
+            source_workers = 7
+            command = [str(exe), "--ra2-dir", str(retail), "--out", str(out/"source"),
+                       "--map", str(a.source_map.resolve()), "--instances", "1",
+                       "--computers", str(source_computers), "--workers", str(source_workers),
+                       "--ticks", str(a.ticks), "--seed", str(a.seed),
+                       "--difficulty", a.difficulty, "--mode", "parallel",
+                       "--grid", "1x1", "--tile-size", str(layout["source_size"])]
+            with (out/"source.log").open("w", encoding="utf-8") as log:
+                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+            reference, _ = collect(out/"source", "parallel", 1, source_computers,
+                                   source_workers, a.ticks, a.warmup)
+            size = layout["source_size"]
+            collect_projection(out/"source", 1, 1, size, (0,0,2*size,2*size), reference["regions"])
+            summary.update(source_reference=reference, source_reference_workers=source_workers,
+                           source_reference_ai=source_computers,
+                           source_reference_elapsed_ratio=reference["elapsed_ms"]/summaries["parallel"]["elapsed_ms"],
+                           source_reference_comparable_gameplay=False)
         (out / "comparison.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         print(json.dumps(summary, indent=2))
         if not matched:
