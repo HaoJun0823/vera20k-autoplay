@@ -201,6 +201,68 @@ def collect_economy_smoke(path, n, computers, ticks, reports):
                 regions=timings)
 
 
+def collect_view_smoke(path, grid, computers, ticks, reports):
+    """Check live/final independent observations, including explicit partial coverage."""
+    cols, rows, size = grid
+    n, pitch = cols*rows, 2*size
+    result = {}
+    for phase in ("live", "final"):
+        summaries = table(path/f"view-{phase}-regions.csv")
+        entities = table(path/f"view-{phase}-entities.csv")
+        by_region = {}
+        for row in summaries:
+            r, generation, frame, tick, total, scanned, matched, count = (
+                int(row[k]) for k in ("region","generation","frame","tick","total_slots","scanned","matched","rows"))
+            if (r in by_region or not 0 <= r < n or generation != 2
+                    or not 0 < frame <= ticks or (frame != ticks and frame % 6)
+                    or not 0 <= tick <= int(reports[r]["tick"])
+                    or total < 0 or scanned != min(total,16384)
+                    or not 0 <= matched <= scanned or count != min(matched,2048)
+                    or row["partial"] != str(scanned < total or matched > count).lower()):
+                raise ValueError(f"invalid {phase} viewport sample: {row}")
+            if phase == "final" and (frame != ticks or tick != int(reports[r]["tick"])):
+                raise ValueError("stale final viewport sample")
+            by_region[r] = (count, frame, row["partial"] == "true")
+        if not by_region or (phase == "final" and set(by_region) != set(range(n))):
+            raise ValueError("missing final viewport region")
+        counts, seen = {r:0 for r in by_region}, set()
+        for row in entities:
+            r, gen, entity, x, y, u, v, type_index = (
+                int(row[k]) for k in ("region","generation","local_id","x","y","u","v","type_index"))
+            if (r not in by_region or gen != 2 or (r,entity) in seen
+                    or not 0 <= entity < 2**64 or not 0 <= type_index < 2**32
+                    or not (1 <= x < pitch and 1 <= y < pitch and abs(x-y) < size and size < x+y <= 3*size)
+                    or (u,v) != (r%cols*pitch+x-y+size, r//cols*pitch+x+y-size-1)
+                    or (row["local_slot"] and not 0 <= int(row["local_slot"]) <= computers)):
+                raise ValueError(f"invalid {phase} viewport entity: {row}")
+            seen.add((r,entity))
+            counts[r] += 1
+        if any(counts[r] != sample[0] for r,sample in by_region.items()):
+            raise ValueError("viewport row count mismatch")
+        result[phase] = dict(regions=len(by_region), entities=len(entities),
+            partial_regions=sum(s[2] for s in by_region.values()),
+            frames={r:s[1] for r,s in by_region.items()})
+    stats_rows = table(path/"view-stats.csv")
+    expected_captures = ticks//6+int(ticks%6 != 0)
+    if len(stats_rows) != n:
+        raise ValueError("missing view timing")
+    timings = []
+    for r,row in enumerate(stats_rows):
+        captures, missed, skipped, scanned, published = (int(row[k]) for k in
+            ("captures","skipped_reads","skipped_publishes","scanned","published_rows"))
+        total, maximum = float(row["total_capture_ms"]), float(row["max_capture_ms"])
+        if (int(row["region"]) != r or captures != expected_captures or missed != 0
+                or not 0 <= skipped <= captures or not 0 <= scanned <= captures*16384
+                or not 0 <= published <= min(scanned,(captures-skipped)*2048)
+                or not (math.isfinite(total) and math.isfinite(maximum) and 0 <= maximum <= total)):
+            raise ValueError("invalid viewport capture statistics")
+        timings.append(dict(region=r,captures=captures,skipped_publishes=skipped,
+            scanned=scanned,published_rows=published,total_capture_ms=total,max_capture_ms=maximum,
+            amortized_capture_ms_per_frame=total/ticks))
+    result["timing"] = timings
+    return result
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "ra2-dir", "out"):
@@ -297,8 +359,9 @@ def main():
                 raise ValueError("missing coordinator control smoke success marker")
             reports = collect_control_smoke(out/"control", a.instances, a.computers, a.ticks)
             economy = collect_economy_smoke(out/"control", a.instances, a.computers, a.ticks, reports)
+            viewport = collect_view_smoke(out/"control", grid, a.computers, a.ticks, reports)
             summary = dict(**metadata, control_smoke_passed=True, economy_projection_passed=True,
-                           regions=reports, economy=economy)
+                           viewport_projection_passed=True, regions=reports, economy=economy, live_view=viewport)
             (out/"control-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
             print(json.dumps(summary,indent=2))
             return

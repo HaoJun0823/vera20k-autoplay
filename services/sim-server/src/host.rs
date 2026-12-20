@@ -114,23 +114,29 @@ impl AuthorityHost {
         crate::economy_view::mailbox(self.inner.driver.economy_snapshot(region, house_ids, 0))
     }
 
-    /// Live federation only. One bounded latest-value snapshot every 15
-    /// committed frames and at the configured frame limit. Do not capture
-    /// after an uncommitted native end/error.
-    pub(crate) fn run_with_economy(mut self, config: RunConfig, region: usize,
+    /// Live federation only: economy every 15 committed frames; subscribed
+    /// viewport every 6. Both at configured limit. Never capture after
+    /// an uncommitted native end/error.
+    pub(crate) fn run_with_views(mut self, config: RunConfig, region: usize,
+        grid: crate::topology::Grid,
         house_ids: Vec<vera20k_core::sim::intern::InternedId>,
         mut publisher: crate::economy_view::Publisher,
-    ) -> Result<(RunReport, crate::economy_view::EconomyReport), String> {
+        mut view: crate::battle_view::Publisher,
+    ) -> Result<(RunReport, crate::economy_view::EconomyReport, crate::battle_view::Report), String> {
+        let tile = grid.tile(region).ok_or("invalid view region")?;
         let report = {
             let mut observe = |engine: &Engine, projection: Projection| {
                 let frame = projection.committed_frames;
                 if frame % 15 == 0 || config.max_frames.is_some_and(|n| n.get() == frame) {
                     publisher.capture(|| engine.economy_snapshot(region, &house_ids, frame));
                 }
+                if frame % crate::battle_view::INTERVAL == 0 || config.max_frames.is_some_and(|n| n.get() == frame) {
+                    view.capture(tile, |query| engine.battle_view(grid, region, &house_ids, frame, query));
+                }
             };
             self.inner.run_inner(config, None, Some(&mut observe))?
         };
-        Ok((report, publisher.finish()))
+        Ok((report, publisher.finish(), view.finish()))
     }
 
     /// Standalone binary runs the same owner loop directly.

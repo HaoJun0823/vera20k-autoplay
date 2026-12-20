@@ -237,6 +237,24 @@ fn write_economy(path: &Path, rows: &[PlayerEconomy]) -> std::io::Result<()> {
     csv.flush()
 }
 
+fn write_view(output: &Path, label: &str, view: &vera20k_authority::battle_view::Snapshot) -> std::io::Result<()> {
+    let mut regions = BufWriter::new(std::fs::File::create(output.join(format!("view-{label}-regions.csv")))?);
+    let mut entities = BufWriter::new(std::fs::File::create(output.join(format!("view-{label}-entities.csv")))?);
+    writeln!(regions, "region,generation,frame,tick,total_slots,scanned,matched,rows,partial")?;
+    writeln!(entities, "region,generation,local_id,x,y,u,v,type_index,local_slot")?;
+    for sample in &view.regions {
+        writeln!(regions, "{},{},{},{},{},{},{},{},{}", sample.region, sample.query.generation,
+            sample.frame, sample.tick, sample.total_slots, sample.scanned, sample.matched, sample.rows.len(), sample.partial())?;
+        for row in &sample.rows {
+            writeln!(entities, "{},{},{},{},{},{},{},{},{}", sample.region, sample.query.generation,
+                row.local_id, row.cell.x, row.cell.y, row.world.u, row.world.v, row.type_index,
+                row.local_slot.map(|slot| slot.to_string()).unwrap_or_default())?;
+        }
+    }
+    regions.flush()?;
+    entities.flush()
+}
+
 /// One deterministic pre-start ingress check followed by a detached run.
 /// Distinguish coordinator refusal from actual owner admission counters.
 fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, output: &Path) -> Result<(), String> {
@@ -303,8 +321,30 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
             return Err("player should be offline before release".into());
         }
     }
+    let first_view = live.subscribe_viewport(grid.tile(0).ok_or("missing tile")?)?;
+    let query = live.subscribe_viewport(grid.world())?;
+    let pending = live.operator_view().ok_or("missing viewport")?;
+    if query.generation <= first_view.generation || !pending.regions.is_empty() || pending.pending.len() != grid.count() {
+        return Err("viewport generation/pending mismatch".into());
+    }
     live.start()?;
+    // Diagnostic only: one bounded read loop on the coordinator, never an
+    // acknowledgement or barrier for owners. Hold just one observed sample.
+    let observed = loop {
+        let view = live.operator_view().ok_or("missing live view")?;
+        if !view.regions.is_empty() || live.all_stopped() { break view; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
     let reports = live.wait_with_economy()?;
+    let final_view = live.operator_view().ok_or("missing final view")?;
+    if final_view.query != query || !final_view.pending.is_empty() || observed.query != query || observed.regions.is_empty() {
+        return Err("viewport generation or final coverage mismatch".into());
+    }
+    write_view(output, "live", &observed).map_err(|e| e.to_string())?;
+    write_view(output, "final", &final_view).map_err(|e| e.to_string())?;
+    let mut view_stats = BufWriter::new(std::fs::File::create(output.join("view-stats.csv")).map_err(|e| e.to_string())?);
+    writeln!(view_stats, "region,captures,skipped_reads,skipped_publishes,scanned,published_rows,total_capture_ms,max_capture_ms")
+        .map_err(|e| e.to_string())?;
     let final_economy = live.operator_economy()?;
     write_economy(&output.join("economy-final.csv"), &final_economy).map_err(|e| e.to_string())?;
     let mut telemetry = BufWriter::new(std::fs::File::create(output.join("economy-regions.csv"))
@@ -327,16 +367,26 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
         writeln!(telemetry, "{},{},{},{},{},{:.6},{:.6}", region, eco.last.frame, eco.last.tick,
             eco.captures, eco.skipped, eco.total_work.as_secs_f64()*1000.0,
             eco.max_work.as_secs_f64()*1000.0).map_err(|e| e.to_string())?;
+        let view = &report.view;
+        let view_pass = view.last.as_ref().is_some_and(|sample| sample.region == region
+            && sample.query == query && sample.frame == expected && sample.tick == p.tick)
+            && view.captures == expected / vera20k_authority::battle_view::INTERVAL
+                + if expected % vera20k_authority::battle_view::INTERVAL != 0 { 1 } else { 0 }
+            && view.skipped_reads == 0;
+        writeln!(view_stats, "{},{},{},{},{},{},{:.6},{:.6}", region, view.captures, view.skipped_reads,
+            view.skipped_publishes, view.scanned, view.published_rows, view.total_work.as_secs_f64()*1000.0,
+            view.max_work.as_secs_f64()*1000.0).map_err(|e| e.to_string())?;
         let expected_admitted = if region == 0 { 1 } else { 0 };
         let expected_rejected = if region == 1 { 1 } else { 0 };
         let pass = report.run.reason == StopReason::Limit && p.committed_frames == expected
-            && economy_pass && p.queued_commands == expected_admitted && p.rejected_commands == expected_rejected;
+            && economy_pass && view_pass && p.queued_commands == expected_admitted && p.rejected_commands == expected_rejected;
         all_pass &= pass;
         writeln!(csv, "{},{:?},{},{},{},{},{}", region, report.run.reason, p.committed_frames,
                  p.tick, p.queued_commands, p.rejected_commands, pass).map_err(|e| e.to_string())?;
     }
     csv.flush().map_err(|e| e.to_string())?;
     telemetry.flush().map_err(|e| e.to_string())?;
+    view_stats.flush().map_err(|e| e.to_string())?;
     println!("control_smoke_finished coordinator_checks=true all_regions_pass={all_pass}");
     if !all_pass {
         return Err("control smoke failed; inspect control-smoke.csv".into());

@@ -15,3 +15,4 @@ pub mod federation;
 pub mod topology;
 pub mod live;
 pub mod economy_view;
+pub mod battle_view;

@@ -186,6 +186,28 @@ impl Engine {
         crate::economy_view::RegionEconomy { region, frame, tick: sim.session().tick(), wallets }
     }
 
+    pub(crate) fn battle_view(&self, grid: crate::topology::Grid, region: usize,
+        house_ids: &[InternedId], frame: u64, query: crate::battle_view::Query,
+    ) -> crate::battle_view::Sample {
+        use crate::topology::LocalCell;
+        let sim = &self.runtime.simulation;
+        // Cap physical slot visits, including holes in a long-running match.
+        let store = sim.entities();
+        let records = (0..store.slot_count()).map(|index| {
+            let slot = store.live_slot(index)?;
+            let actor = slot.entity()?;
+            let local_id = slot.id();
+            let cell = LocalCell { x: actor.position.rx(), y: actor.position.ry() };
+            let world = grid.project(region, cell)?;
+            if !query.rect.contains(world) { return None; }
+            Some(crate::battle_view::Row { local_id, cell, world,
+                type_index: actor.type_ref().index(),
+                local_slot: house_ids.iter().position(|&id| id == actor.owner()),
+            })
+        });
+        crate::battle_view::collect(region, query, frame, sim.session().tick(), records)
+    }
+
     pub(crate) fn entity_cells(&self) -> Vec<crate::topology::EntityCell> {
         self.runtime.simulation.entities().iter_sorted().map(|(stable_id, actor)| {
             crate::topology::EntityCell {

@@ -13,9 +13,10 @@ use vera20k_core::sim::runtime::SimRuntime;
 use vera20k_core::sim::intern::InternedId;
 use vera20k_core::skirmish_launch::computer_house_name;
 
+use crate::battle_view;
 use crate::economy_view::{Book, EconomyReport, Reader, Wallet};
 use crate::federation::{Seat, SeatKind, cancel, finish, prepare_with_ready, seat_directory, validate_grid};
-use crate::topology::{Grid, LocalCell, WorldCell};
+use crate::topology::{Grid, LocalCell, WorldCell, Viewport};
 use crate::{AuthorityHost, LoadConfig, LocalClient, Projection, RunConfig, RunReport, load_skirmish};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +81,7 @@ pub struct PlayerEconomy {
 pub struct LiveRunReport {
     pub run: RunReport,
     pub economy: EconomyReport,
+    pub view: battle_view::Report,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +203,7 @@ struct Owner {
     boot: Boot,
     task: Option<JoinHandle<Result<LiveRunReport, String>>>,
     economy: Reader,
+    view: battle_view::Reader,
     start: Option<Sender<()>>,
 }
 
@@ -218,6 +221,7 @@ pub struct LiveFederation {
     owners: Vec<Owner>,
     started: bool,
     economy: Book,
+    view: battle_view::Book,
 }
 
 impl LiveFederation {
@@ -240,17 +244,20 @@ impl LiveFederation {
         let seats = seat_directory(&counts);
         let mut tasks = Vec::new();
         let mut metadata = Vec::new();
+        let requests = battle_view::RequestSlot::default();
         for (region, load) in loads.into_iter().enumerate() {
+            let region_requests = requests.clone();
             let result = prepare_with_ready(region, move || {
                 let runtime = load_skirmish(&load)?;
                 validate_grid(&runtime, Some(grid), region)?;
                 let (boot, house_ids) = inspect_boot(&runtime, region, load.computers)?;
                 let (host, client) = AuthorityHost::new_federated(runtime)?;
                 let (publisher, reader) = host.economy_mailbox(region, &house_ids);
+                let (view, view_reader) = battle_view::mailbox(region_requests);
                 Ok((move || {
-                    let (run, economy) = host.run_with_economy(config, region, house_ids, publisher)?;
-                    Ok(LiveRunReport { run, economy })
-                }, (client, boot, reader)))
+                    let (run, economy, view) = host.run_with_views(config, region, grid, house_ids, publisher, view)?;
+                    Ok(LiveRunReport { run, economy, view })
+                }, (client, boot, reader, view_reader)))
             });
             match result {
                 Ok((task, data)) => {
@@ -268,7 +275,7 @@ impl LiveFederation {
             seat,
         }).collect();
         let mut economy = Book::new(counts.iter().map(|&n| n+1).collect());
-        for (region, (_, _, reader)) in metadata.iter().enumerate() {
+        for (region, (_, _, reader, _)) in metadata.iter().enumerate() {
             let result = reader.latest().ok_or_else(|| "missing boot economy sample".to_string())
                 .and_then(|sample| economy.insert(region, sample));
             if let Err(error) = result {
@@ -276,10 +283,10 @@ impl LiveFederation {
                 return Err(error);
             }
         }
-        let owners = tasks.into_iter().zip(metadata).map(|(task, (client, boot, reader))| {
-            Owner { client, boot, economy: reader, task: Some(task.task), start: Some(task.start) }
+        let owners = tasks.into_iter().zip(metadata).map(|(task, (client, boot, reader, view))| {
+            Owner { client, boot, economy: reader, view, task: Some(task.task), start: Some(task.start) }
         }).collect();
-        Ok(Self { directory: Directory::new(players, grid), owners, started: false, economy })
+        Ok(Self { directory: Directory::new(players, grid), owners, started: false, economy, view: battle_view::Book::new(grid, requests) })
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -387,6 +394,25 @@ impl LiveFederation {
         self.economy_row(seat)
     }
 
+    /// Single trusted diagnostic subscription. Busy is retryable; a new
+    /// generation invalidates all previous observations immediately.
+    pub fn subscribe_viewport(&mut self, rect: Viewport) -> Result<battle_view::Query, String> {
+        self.view.subscribe(rect)
+    }
+
+    pub fn clear_viewport(&mut self) -> Result<(), String> { self.view.clear() }
+
+    pub fn operator_view(&mut self) -> Option<battle_view::Snapshot> {
+        for (region, owner) in self.owners.iter().enumerate() {
+            if owner.task.is_some() {
+                if let Some(sample) = owner.view.latest() { self.view.insert(region, sample); }
+            }
+        }
+        self.view.snapshot()
+    }
+
+    pub fn all_stopped(&self) -> bool { self.owners.iter().all(Owner::stopped) }
+
     pub fn request_stop(&self) {
         for owner in &self.owners {
             owner.client.request_stop();
@@ -409,6 +435,7 @@ impl LiveFederation {
         let reports: Vec<LiveRunReport> = reports.into_iter().collect::<Result<_, _>>()?;
         for (region, report) in reports.iter().enumerate() {
             self.economy.insert(region, Arc::clone(&report.economy.last))?;
+            if let Some(sample) = &report.view.last { self.view.insert(region, Arc::clone(sample)); }
         }
         Ok(reports)
     }
