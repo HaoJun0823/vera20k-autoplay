@@ -758,7 +758,7 @@ mod tests {
     fn rectified_tile_uses_only_the_opaque_tmp_diamond() {
         let uv = tile_uv(TileUV {
             uv_origin: [0.0; 2], uv_size: [1.0; 2], pixel_size: [60.0, 30.0],
-            draw_offset: [0.0; 2],
+            draw_offset: [0.0; 2], has_z_data: false,
         }).unwrap();
         // The diagonals coincide, so there is no independent triangle warp.
         for axis in 0..2 {
@@ -783,13 +783,13 @@ mod tests {
     fn rectified_tile_respects_extra_plane_offsets() {
         let uv = tile_uv(TileUV {
             uv_origin: [0.0; 2], uv_size: [1.0; 2], pixel_size: [76.0, 60.0],
-            draw_offset: [-8.0, -20.0],
+            draw_offset: [-8.0, -20.0], has_z_data: false,
         }).unwrap();
         assert!((uv[0][0] * 76.0 - 38.0).abs() < 0.0001);
         assert!((uv[0][1] * 60.0 - 20.5).abs() < 0.0001);
         assert!(tile_uv(TileUV {
             uv_origin: [0.0; 2], uv_size: [1.0; 2], pixel_size: [12.0, 10.0],
-            draw_offset: [0.0; 2],
+            draw_offset: [0.0; 2], has_z_data: false,
         }).is_none());
     }
 }
