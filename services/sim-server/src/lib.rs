@@ -26,3 +26,5 @@ pub mod native_probe;
 pub mod migration_transport;
 
 pub mod identity;
+
+pub mod native_view;

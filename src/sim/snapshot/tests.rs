@@ -66,3 +66,28 @@ fn assert_zone_grids_equivalent(a: &ZoneGrid, b: &ZoneGrid) {
 mod gsi_17_04_tests;
 mod header_and_session_tests;
 mod manager_store_tests;
+
+#[cfg(feature = "region-authority")]
+#[test]
+fn federation_view_rejects_wrong_content_and_ignores_stale_ticks() {
+    use crate::sim::{drivers::SimDrivers, runtime::SimResources};
+    let sim = crate::sim::world::Simulation::new();
+    let resources = SimResources::empty();
+    let hash = resources.rules.simulation_config_hash();
+    let bytes = super::GameSnapshot::save_validated_with_presentation(
+        &sim, 7, hash, "federation-native-view-v1", 0,
+        &[], &[], None, None, None, None,
+    ).unwrap();
+    let speed = *sim.terrain_speed_config();
+    assert!(super::GameSnapshot::restore_federation_view(
+        &bytes, 8, &resources, speed, SimDrivers::NONE, Some(sim.session().tick()),
+    ).is_err());
+    assert!(matches!(super::GameSnapshot::restore_federation_view(
+        &bytes, 7, &resources, speed, SimDrivers::NONE, Some(sim.session().tick()),
+    ), Ok(None)));
+    // Without a verified terrain bootstrap, even a fresh valid header cannot
+    // admit a detached world.
+    assert!(super::GameSnapshot::restore_federation_view(
+        &bytes, 7, &resources, speed, SimDrivers::NONE, None,
+    ).is_err());
+}

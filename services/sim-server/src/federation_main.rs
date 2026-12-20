@@ -38,6 +38,7 @@ Requires a grid of at least two regions; use --ticks 60 for a short check.
 --joint-live-smoke starts all regular owner hosts and routes one native fixture across a seam and back.
 --joint-local starts the same unbounded owners with a local coordinator console (not a graphical client).
 --joint-performance times actual joint owners, bounded and unpaced, without migration or viewport demand.
+--native-view (with --joint-observe) exports region 0 native view checkpoints.
 --joint-observe writes bounded paced native entity observations to observer.jsonl for the local tactical viewer.
 --active-local enables an active but unattended home seat for ordinary runs.";
 
@@ -73,6 +74,7 @@ fn run() -> Result<(), String> {
     let mut joint_local = false;
     let mut joint_performance = false;
     let mut joint_observe = false;
+    let mut native_view = false;
     let mut active_local = false;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
@@ -87,6 +89,7 @@ fn run() -> Result<(), String> {
         if flag == "--joint-local" {joint_local=true;continue;}
         if flag == "--joint-performance" {joint_performance=true;continue;}
         if flag == "--joint-observe" {joint_observe=true;continue;}
+        if flag == "--native-view" {native_view=true;continue;}
         if flag == "--active-local" {active_local=true;continue;}
         if flag == "--control-smoke" {
             control_smoke = true;
@@ -205,8 +208,9 @@ fn run() -> Result<(), String> {
         tick_ms: NonZeroU32::new(SIM_TICK_MS).ok_or("invalid native tick")?,
         max_frames: Some(ticks), paced: control_smoke,
     };
+    if native_view && !joint_observe {return Err("--native-view requires --joint-observe".into());}
     if joint_observe {
-        return observer_stream::run(loads,grid.ok_or("grid required")?,RunConfig{paced:true,..config},&output);
+        return observer_stream::run(loads,grid.ok_or("grid required")?,RunConfig{paced:true,..config},&output,native_view);
     }
     if joint_smoke || joint_local {
         return run_joint_mode(loads,grid.ok_or("grid required")?,&output,joint_local);

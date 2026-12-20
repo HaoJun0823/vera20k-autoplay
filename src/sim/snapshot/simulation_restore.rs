@@ -510,7 +510,7 @@ impl Simulation {
     /// behind. Bridge cell state needs no separate pass: its flags return
     /// through the dynamic terrain cells above, and its overlay identity and
     /// state byte through OverlayGrid.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
     pub fn restore_map_authority_after_snapshot_load(
         &mut self,
         rules: &crate::rules::ruleset::RuleSet,

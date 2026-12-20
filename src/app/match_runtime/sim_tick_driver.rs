@@ -998,6 +998,8 @@ fn advance_in_game_runtime_mode(
     startup_admitted: bool,
     main_tick_pumps_audio: bool,
 ) -> bool {
+    #[cfg(all(feature = "federation-client", not(target_arch = "wasm32")))]
+    if crate::app::federation_client::enabled() { return false; }
     let replaying = state.match_state.match_diagnostics.is_replay_playback();
     state
         .match_state

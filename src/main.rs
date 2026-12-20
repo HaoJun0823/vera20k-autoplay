@@ -66,6 +66,17 @@ fn run() -> Result<i32> {
             args.push(arg);
         }
     }
+    // Headless capability admission for the experimental launcher. An
+    // ordinary build refuses before opening a window or running a local game.
+    if args.len()==1 && args[0]=="--federation-view-capability" {
+        return Ok(if cfg!(all(feature="federation-client",not(target_arch="wasm32"))) {0} else {2});
+    }
+    if std::env::var_os("VERA20K_FEDERATION_VIEW_FILE").is_some() {
+        anyhow::ensure!(cfg!(all(feature="federation-client",not(target_arch="wasm32"))),
+            "native federation view requires --features federation-client");
+        anyhow::ensure!(args.len()==1 && args[0]=="-SPAWN",
+            "native federation view only supports the isolated -SPAWN launcher");
+    }
     // The launcher's content decoder, before anything reads a mod or a map:
     // the probes below read them too.
     if decoder_on_stdin {

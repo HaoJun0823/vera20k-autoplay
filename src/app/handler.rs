@@ -3519,6 +3519,10 @@ impl ApplicationHandler for App {
         }
 
         let Some(state) = &mut self.state else { return };
+        #[cfg(all(feature = "federation-client", not(target_arch = "wasm32")))]
+        if crate::app::federation_client::input(state, &event, event_loop) {
+            return;
+        }
         use crate::app::loading::pump::CampaignButton;
         let consumed = match &event {
             WindowEvent::KeyboardInput {

@@ -68,6 +68,8 @@ pub(crate) mod diagnostics;
 pub(crate) use vera20k_app_leaf::app::display_target;
 pub(crate) use vera20k_app_leaf::app::external_launch;
 mod frame;
+#[cfg(all(feature = "federation-client", not(target_arch = "wasm32")))]
+mod federation_client;
 pub mod frontend;
 use vera20k_app_leaf::app::game_data_check;
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]

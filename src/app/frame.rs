@@ -309,6 +309,10 @@ impl App {
         catch_up_allowed: bool,
         wait_for_tick: bool,
     ) -> RuntimeServiceResult {
+        #[cfg(all(feature = "federation-client", not(target_arch = "wasm32")))]
+        if crate::app::federation_client::service(state) {
+            return RuntimeServiceResult::default();
+        }
         if state.persistence.pending_load.is_some() {
             return RuntimeServiceResult::default();
         }

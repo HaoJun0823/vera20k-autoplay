@@ -327,7 +327,7 @@ impl JointFederation {
             || config.max_frames.is_some() || match_id==0 {
             return Err("joint mode needs >=2 matching regions, paced unbounded owners and nonzero match ID".into());
         }
-        Self::launch_inner(loads,config,grid,match_id,false)
+        Self::launch_inner(loads,config,grid,match_id,false,None)
     }
 
     /// Bounded, unpaced timing of the actual live owner lane with its
@@ -337,7 +337,7 @@ impl JointFederation {
         if config.paced || !config.max_frames.is_some_and(|n|n.get()<=1_000_000) {
             return Err("joint benchmark needs unpaced bounded frames".into());
         }
-        let mut joint=Self::launch_inner(loads,config,grid,1,true)?;
+        let mut joint=Self::launch_inner(loads,config,grid,1,true,None)?;
         let seats=joint.players.iter().map(|p|p.seat).collect();
         // No client commands or stop requests; all owners must reach Limit.
         let runs=joint.join_owners()?;
@@ -360,7 +360,15 @@ impl JointFederation {
         if !config.paced || !config.max_frames.is_some_and(|n|n.get()<=100_000) {
             return Err("joint observation requires paced 1..100000 frames".into());
         }
-        Self::launch_inner(loads,config,grid,1,false)
+        Self::launch_inner(loads,config,grid,1,false,None)
+    }
+
+    pub fn launch_native_observer(loads:Vec<LoadConfig>,config:RunConfig,grid:Grid,
+        latest:crate::native_view::Latest)->Result<Self,String>{
+        if !config.paced || !config.max_frames.is_some_and(|n|n.get()<=100_000) {
+            return Err("native client requires paced bounded owners".into());
+        }
+        Self::launch_inner(loads,config,grid,1,false,Some(latest))
     }
 
     pub fn subscribe_observer(&mut self)->Result<battle_view::Query,String>{
@@ -370,7 +378,7 @@ impl JointFederation {
         self.owners.iter().map(|o|o.task.as_ref().is_none_or(|t|t.is_finished())).collect()
     }
 
-    fn launch_inner(loads:Vec<LoadConfig>,config:RunConfig,grid:Grid,match_id:u64,sampled:bool)->Result<Self,String>{
+    fn launch_inner(loads:Vec<LoadConfig>,config:RunConfig,grid:Grid,match_id:u64,sampled:bool,native_view:Option<crate::native_view::Latest>)->Result<Self,String>{
         if loads.len()!=grid.count() || grid.count()<2 || match_id==0 {
             return Err("invalid joint region count or match ID".into());
         }
@@ -383,8 +391,10 @@ impl JointFederation {
             load.passive_local=false;
             let home_profile=profile.clone();
             let view_requests=requests.clone();
+            let native_view = if region==0 {native_view.clone()} else {None};
             let result=prepare_with_ready(region,move || {
-                let mut runtime=load_skirmish(&load)?;
+                let (mut runtime,map_hash)=crate::engine::load_skirmish_with_hash(&load)?;
+                let capture=native_view.map(|latest|crate::native_view::Capture{latest,map_hash,rules_hash:runtime.resources.rules.simulation_config_hash()});
                 validate_grid(&runtime,Some(grid),region)?;
                 let (boot,house_ids)=inspect_boot(&runtime,region,load.computers)?;
                 let strength=runtime.resources.rules.object(PROBE_TYPE).filter(|o|o.category==ObjectCategory::Vehicle && o.strength>0)
@@ -409,7 +419,7 @@ impl JointFederation {
                     let mut samples=Vec::new();
                     if sampled {samples.try_reserve_exact(config.max_frames.ok_or("missing joint sample bound")?.get() as usize).map_err(|e|e.to_string())?;}
                     let start=Instant::now();
-                    let (run,economy,view,border)=host.run_with_joint_views(config,region,grid,house_ids,publisher,view,None,Some(worker),sampled.then_some(&mut samples))?;
+                    let (run,economy,view,border)=host.run_with_joint_views(config,region,grid,house_ids,publisher,view,None,Some(worker),sampled.then_some(&mut samples),capture)?;
                     Ok(OwnerRun{live:LiveRunReport{run,economy,view,border},samples,elapsed:start.elapsed()})
                 },(send,recv,client,reader,economy,BootData{houses:boot.houses,profile:source_profile,proxy_name,candidates})))
             });

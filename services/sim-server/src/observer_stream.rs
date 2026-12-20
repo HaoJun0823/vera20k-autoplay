@@ -46,8 +46,11 @@ fn frame(out:&mut impl Write, snapshot:&Snapshot, sequence:u64, stopped:&[bool],
     out.flush()
 }
 
-pub fn run(loads:Vec<LoadConfig>,grid:Grid,config:RunConfig,out:&Path)->Result<(),String>{
-    let mut joint=JointFederation::launch_observer(loads,config,grid)?;
+pub fn run(loads:Vec<LoadConfig>,grid:Grid,config:RunConfig,out:&Path,native_view:bool)->Result<(),String>{
+    let latest=vera20k_authority::native_view::Latest::default();
+    let mut joint=if native_view {
+        JointFederation::launch_native_observer(loads,config,grid,latest.clone())?
+    } else {JointFederation::launch_observer(loads,config,grid)?};
     let mut homes=vec![Vec::new();grid.count()];
     for p in joint.players(){homes[p.seat.region].push(p.seat.global_id);}
     let mut query=None;
@@ -75,7 +78,15 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid,config:RunConfig,out:&Path)->Result<(
     let mut stream=BufWriter::new(std::fs::File::create(out.join("observer.jsonl")).map_err(|e|e.to_string())?);
     let mut captured=0u64;
     let mut capped=false;
+    let mut native_published=0u64;
     loop{
+        if native_view {
+            match latest.flush(out) {
+                Ok(true)=>native_published+=1,
+                Ok(false)=>{},
+                Err(e)=>eprintln!("native view publish skipped: {e}"),
+            }
+        }
         if stop_rx.try_recv().is_ok(){joint.request_stop();}
         let stopped=joint.stopped_regions();
         if let Some(snapshot)=joint.operator_view(){
@@ -100,6 +111,11 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid,config:RunConfig,out:&Path)->Result<(
         std::thread::sleep(Duration::from_millis(140));
     }
     let reports=joint.shutdown()?;
+    if native_view {
+        if latest.flush(out)? {native_published+=1;}
+        println!("native_view_published={native_published}");
+        if native_published==0 {return Err("native view exported no snapshots".into());}
+    }
     let mut csv=BufWriter::new(std::fs::File::create(out.join("observer-summary.csv")).map_err(|e|e.to_string())?);
     writeln!(csv,"region,reason,frames,tick,objects,view_captures,partial_captures,view_skips,view_work_us").map_err(|e|e.to_string())?;
     for (region,r) in reports.iter().enumerate(){

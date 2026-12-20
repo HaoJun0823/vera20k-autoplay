@@ -843,6 +843,41 @@ impl GameSnapshot {
         Self::deserialize_admitted(bytes)
     }
 
+    /// Experimental trusted local native viewer. This is not a player-save
+    /// load or a network protocol. Never advances the restored world.
+    #[cfg(feature = "region-authority")]
+    pub fn restore_federation_view(
+        bytes: &[u8],
+        map_hash: u64,
+        resources: &crate::sim::runtime::SimResources,
+        speed: crate::sim::pathfinding::terrain_speed::TerrainSpeedConfig,
+        drivers: crate::sim::drivers::SimDrivers,
+        after_tick: Option<u64>,
+    ) -> Result<Option<Simulation>, String> {
+        if bytes.len() > 64 * 1024 * 1024 {
+            return Err("native view exceeds size cap".into());
+        }
+        let header=Self::read_header(bytes).map_err(|e|e.to_string())?;
+        if header.layout != snapshot_layout() || header.description != "federation-native-view-v1" {
+            return Err("not a current-layout federation view".into());
+        }
+        if header.map_hash != map_hash || header.rules_hash != resources.rules.simulation_config_hash() {
+            return Err(format!("native view content mismatch: map {:016x}/{:016x}, rules {:016x}/{:016x}",
+                header.map_hash,map_hash,header.rules_hash,resources.rules.simulation_config_hash()));
+        }
+        if after_tick.is_some_and(|tick| header.tick <= tick) { return Ok(None); }
+        let terrain=resources.terrain_template.clone().ok_or("native view needs local terrain template")?;
+        let mut snapshot=Self::deserialize_admitted(bytes).map_err(|e|e.to_string())?;
+        snapshot.attach_drivers(drivers);
+        let mut sim=snapshot.sim;
+        sim.restore_after_snapshot_load().map_err(|e|e.to_string())?;
+        sim.rebuild_caches_after_load(terrain,speed,&resources.rules);
+        sim.restore_map_authority_after_snapshot_load(&resources.rules,resources.rules.overlay_registry(),None)
+            .map_err(|e|e.to_string())?;
+        sim.set_replay_observer(true);
+        Ok(Some(sim))
+    }
+
     /// Production cold/cross-map admission. Compatibility is checked against
     /// the saved resource owner and its rebuilt RuleSet, never the outgoing
     /// match or header values passed back as their own expected content.

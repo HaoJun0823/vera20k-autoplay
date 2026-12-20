@@ -90,6 +90,10 @@ fn roster(computers: usize, difficulty: Difficulty) -> Vec<(LaunchCountry, AiDif
 /// Load the same ordinary Battle scenario entry point as sim-bench.
 /// This is intentionally not a benchmark binary or a second rules engine.
 pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
+    load_skirmish_with_hash(config).map(|(runtime, _)| runtime)
+}
+
+pub(crate) fn load_skirmish_with_hash(config: &LoadConfig) -> Result<(SimRuntime, u64), String> {
     if config.computers == 0 || config.computers > MAX_COMPUTERS {
         return Err("computers must be 1..=119".into());
     }
@@ -115,6 +119,7 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
     let scene = headless_scenario::load_session(
         &config.retail_dir, &config.map, config.seed, launch,
     )?;
+    let map_hash = scene.map.ini.content_hash();
     let mut runtime = scene.runtime;
     let sim = &mut runtime.simulation;
     let local = sim.session().current_house().ok_or("no local seat after launch")?;
@@ -154,7 +159,7 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
     if config.passive_local {
         sim.make_house_multiplay_passive(local);
     }
-    Ok(runtime)
+    Ok((runtime, map_hash))
 }
 
 pub(crate) struct Engine {
@@ -163,6 +168,7 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
+    pub(crate) fn runtime(&self) -> &SimRuntime { &self.runtime }
     pub(crate) fn runtime_mut(&mut self)->&mut SimRuntime {&mut self.runtime}
     pub(crate) fn new_federated(runtime: SimRuntime) -> Result<Self, String> {
         let mut engine = Self::new(runtime)?;
