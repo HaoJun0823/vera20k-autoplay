@@ -20,7 +20,7 @@ const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DI
     [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
     [--control-smoke] [--stored-view-smoke] [--native-transfer-probe] [--native-async-probe] [--native-combat-proxy]
     [--joint-live-smoke | --joint-local | --joint-performance | --joint-observe] [--active-local]
-    [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel]
+    [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel|strict]
 One map can be replicated into N fully independent skirmishes, or specify N maps.
 All experimental region switches are off; every region has one passive local seat by default.
 Defaults: 4 instances (one map), 29 computers/instance, 4 shared workers,
@@ -40,6 +40,7 @@ Requires a grid of at least two regions; use --ticks 60 for a short check.
 --joint-performance times actual joint owners, bounded and unpaced, without migration or viewport demand.
 --native-view (with --joint-observe) exports region 0 native view checkpoints.
 --joint-observe writes bounded paced native entity observations to observer.jsonl for the local tactical viewer.
+--mode strict requires every independent owner to commit the same frame; no shared-world interactions.
 --active-local enables an active but unattended home seat for ordinary runs.";
 
 fn run() -> Result<(), String> {
@@ -145,6 +146,7 @@ fn run() -> Result<(), String> {
             "--mode" => mode = match value.as_str() {
                 "serial" => Mode::Serial,
                 "parallel" => Mode::Parallel,
+                "strict" => Mode::Strict,
                 _ => return Err("invalid mode".into()),
             },
             _ => return Err(format!("unknown option {flag}")),
@@ -335,8 +337,22 @@ fn run() -> Result<(), String> {
                     s.host_work.as_secs_f64()*1000.0, s.world_tick, s.objects)?;
             }
             csv.flush()?;
+            if mode == Mode::Strict {
+                let mut sync = BufWriter::new(std::fs::File::create(output.join(format!("strict-sync-{}.csv", r.region)))?);
+                writeln!(sync, "tick,wait_ms")?;
+                for s in &r.samples {
+                    writeln!(sync, "{},{:.3}", s.frame, s.sync_wait.as_secs_f64()*1000.0)?;
+                }
+                sync.flush()?;
+            }
         }
         summary.flush()?;
+        if mode == Mode::Strict {
+            let mut global = BufWriter::new(std::fs::File::create(output.join("strict-commit.csv"))?);
+            writeln!(global, "global_committed,owners")?;
+            writeln!(global, "{},{}", report.regions[0].report.final_projection.committed_frames, report.regions.len())?;
+            global.flush()?;
+        }
         if let Some(grid) = report.grid {
             let view = viewport.unwrap_or_else(|| grid.world());
             let mut tiles = BufWriter::new(std::fs::File::create(output.join("topology.csv"))?);
@@ -377,7 +393,7 @@ fn run() -> Result<(), String> {
         writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local")?;
         writeln!(manifest, "{mode:?},{n},{workers},{},{},{ticks},{elapsed:.3},{total},{all_completed},{},{}",
             report.seats.len(), n * computers,
-            if joint_performance {"joint_idle"} else {"ordinary"}, !(active_local || joint_performance))?;
+            if joint_performance {"joint_idle"} else if mode == Mode::Strict {"strict_independent"} else {"ordinary"}, !(active_local || joint_performance))?;
         manifest.flush()
     };
     write().map_err(|e| format!("write benchmark output: {e}"))?;

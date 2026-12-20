@@ -17,7 +17,7 @@ The immediate deliverable is not a benchmark, recording tool, independent
 regional matches, or complete persistent MMO. Do not request successive
 manual performance or spectator tests. Preserve 11G measurements as a
 control; use automated tests for each implementation batch, then one
-consolidated real-machine build and playable session. A build failure or
+consolidated real-machine build at **11R**: performance first, playable session only after the performance feedback is accepted. A build failure or
 blocking correctness failure may require a targeted follow-up.
 
 No general-purpose engine rewrite; no duplicate gameplay implementation in
@@ -237,7 +237,7 @@ despawn vs out-of-interest, baseline loss/resync, fog and slow-client
 backpressure. No local sim tick, no whole checkpoint per display refresh.
 No cosmetic success claimed from receipt logs alone.
 
-### 11P — integrated local server launch; first real playable test (high)
+### 11P — integrated local server launch; first playable candidate (high)
 
 Add opt-in match launcher (initially one executable command or launcher
 toggle; no need to redesign front end). One human +119 AI; original
@@ -250,9 +250,9 @@ full crash-recovery persistence in v1. Automated smoke chain: spawn,
 authenticate, simulate, submit command, receive committed delta,
 disconnect and stop. All known blockers of first playable chain closed.
 
-This is the first requested user real-device session since 11I. Provide a
+Prepare the first real-device package for 11R, but do not request a manual session at 11P. Provide a
 cumulative patch/bundle, map fixture, one batch of builds through the project
-runner, and a single launch command. Play normally: build base, gather,
+runner, and a single launch command. After the 11R performance check is accepted, play normally: build base, gather,
 form teams, pan across regions, move a group across a seam, fight AI,
 continue to match outcome or at least sustained play. Record optionally;
 logs automatically report global/local ticks, command receipts, ownership
@@ -260,15 +260,13 @@ and economy failures, frame costs/wait, stream age/backpressure and render
 frame time. No manual benchmark matrix or independent observer tests.
 A build error or clearly blocking gameplay issue justifies a focused fix.
 
-### 11Q — fix real-device findings and optimize the critical path (high)
+### 11Q — optimize the critical path and prepare the 11R test package (high)
 
-Use actual match evidence, not the old independent-world throughput ratio
-as a target that can override rules. Separate CPU budget among server owners,
+Use source-side and automated evidence before 11R, not the old independent-world throughput ratio as a target that can override rules. Real-device measurements and fixes follow in 11R.1. Separate CPU budget among server owners,
 shared jobs, coordinator and client; improve P95/P99 and worst-frame waits.
 Start with static work-aware region assignments, reusable buffers, eligible
 shared-pool help, and prioritizing slow owners; park ahead/idle workers.
-Compare strict-mode against original 120-seat skirmish only after both
-can be played, ideally during one repeatable acceptance run. Performance
+Prepare the 11R headless performance comparison against original 120-seat skirmish first; label any workload differences and do not treat headless results as evidence of playable equivalence. Then review results before asking for the native session. Performance
 goal remains >=2x simulation throughput for a representative matched
 scenario where the architecture permits it; gameplay responsiveness,
 correctness and end-to-end frame times decide whether to keep the feature.
@@ -285,7 +283,10 @@ adaptive lead and remote networking remain separately gated.
 ## 5. Milestone estimates and integration discipline
 
 Seven major implementation batches to the first playable candidate
-(11J–11P), plus one correction/optimization batch (11Q). Allow approximately
+(11J–11P), plus one source-side correction/optimization batch (11Q).
+11R is the consolidated user-run performance gate followed by a real native
+client session only after review. Any real-device findings are handled at
+11R.1 or later; no user-side build/test implied for 11Q. Allow approximately
 2–4 extra focused batches if native cross-boundary lifecycle, phase
 semantics, global rules or native rendering reveal deeper coupling. This is
 a planning estimate, not an elapsed-time promise; full rule compatibility
@@ -296,7 +297,7 @@ Each batch = one coherent feature, focused automated tests, format/diff
 checks and a Git commit (or subcommits). Compile/test Rust through the
 project runner when toolchain is available; otherwise retain precise
 unexecuted checks, consolidate the Windows build and never mark a source-only
-review as passing Rust tests. No user testing requested before 11P unless
+review as passing Rust tests. No user testing requested before 11R unless
 a missing build/runtime fact blocks safe continuation. Do not run CI or
 Release workflows unless asked.
 

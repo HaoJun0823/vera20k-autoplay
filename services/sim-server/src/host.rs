@@ -66,6 +66,8 @@ pub struct FrameSample {
     pub world_tick: u64,
     pub sim_work: Duration,
     pub host_work: Duration,
+    /// Strict-mode fence wall time; zero in all ordinary modes.
+    pub sync_wait: Duration,
     pub objects: usize,
 }
 
@@ -192,6 +194,21 @@ impl AuthorityHost {
     {
         let (report, samples) = self.inner.sample_retained(config)?;
         Ok((report, samples, self.inner.driver.entity_cells()))
+    }
+
+    /// Finite 11J diagnostic: same Engine and owner loop, strict global fence.
+    /// There is no exposed live ingress until tick-tagged commands are added.
+    pub(crate) fn run_strict_sampled(mut self, config: RunConfig, mut gate: crate::frame_gate::Owner,
+        cells: bool) -> Result<(RunReport, Vec<FrameSample>, Option<Vec<crate::topology::EntityCell>>), String> {
+        let limit = config.max_frames.map(NonZeroU64::get)
+            .filter(|&n| n <= MAX_SAMPLED_FRAMES)
+            .ok_or("strict sampling requires a finite limit of at most 1000000 frames")?;
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(limit as usize).map_err(|e| e.to_string())?;
+        let report = self.inner.run_coordinated(config, Some(&mut samples), None, None, Some(&mut gate))?;
+        gate.finish()?;
+        let cells = cells.then(|| self.inner.driver.entity_cells());
+        Ok((report, samples, cells))
     }
 
     /// The integrated client can instead move the owner onto a dedicated
@@ -328,15 +345,33 @@ impl<D: Driver> Host<D> {
         self.run_inner_with_boundary(config,samples,observer,None)
     }
 
-    fn run_inner_with_boundary(&mut self, config: RunConfig, mut samples: Option<&mut Vec<FrameSample>>,
+    fn run_inner_with_boundary(&mut self, config: RunConfig, samples: Option<&mut Vec<FrameSample>>,
+        observer: Option<&mut dyn FnMut(&D, Projection)>,
+        boundary: Option<&mut dyn FnMut(&mut D,Projection)->Result<(),String>>,
+    ) -> Result<RunReport, String> {
+        self.run_coordinated(config, samples, observer, boundary, None)
+    }
+
+    fn run_coordinated(&mut self, config: RunConfig, mut samples: Option<&mut Vec<FrameSample>>,
         mut observer: Option<&mut dyn FnMut(&D, Projection)>,
         mut boundary: Option<&mut dyn FnMut(&mut D,Projection)->Result<(),String>>,
+        mut gate: Option<&mut crate::frame_gate::Owner>,
     ) -> Result<RunReport, String> {
+        if let Some(owner) = gate.as_ref() {
+            if config.paced || observer.is_some() || boundary.is_some()
+                || self.driver.tick() != 0 || self.projection.committed_frames != 0
+            {
+                return Err(owner.fail("strict diagnostic requires fresh unpaced owner without live ingress/views"));
+            }
+        }
         let step = Duration::from_millis(u64::from(config.tick_ms.get()));
         let mut total = Duration::ZERO;
         let mut max = Duration::ZERO;
         let reason = loop {
             if self.stop.load(Ordering::Acquire) {
+                if let Some(owner) = gate.as_ref() {
+                    return Err(owner.fail("owner stop requested"));
+                }
                 break StopReason::Requested;
             }
             if config.max_frames.is_some_and(|n| self.projection.committed_frames >= n.get()) {
@@ -344,16 +379,34 @@ impl<D: Driver> Host<D> {
             }
 
             let start = Instant::now();
-            if let Some(pump)=boundary.as_mut() {pump(&mut self.driver,self.projection)?;}
-            self.drain_ingress();
+            let next_frame = self.projection.committed_frames + 1;
+            if let Some(owner) = gate.as_ref() {
+                owner.check_next(next_frame)?;
+            } else {
+                if let Some(pump)=boundary.as_mut() {pump(&mut self.driver,self.projection)?;}
+                self.drain_ingress();
+            }
             let sim_start = samples.is_some().then(Instant::now);
-            let committed = self.driver.step(config.tick_ms.get())?;
+            let committed = self.driver.step(config.tick_ms.get()).map_err(|error| {
+                if let Some(owner) = gate.as_ref() { owner.fail(&error) } else { error }
+            })?;
             let sim_work = sim_start.map(|t| t.elapsed());
             if !committed {
                 // Never publish an uncommitted/failed frame as a committed tick.
+                if let Some(owner) = gate.as_ref() {
+                    return Err(owner.fail("local match ended before global limit; global outcome not implemented"));
+                }
                 break StopReason::MatchEnded;
             }
-            self.projection.committed_frames += 1;
+            let sync_wait = if let Some(owner) = gate.as_mut() {
+                if self.driver.tick() != next_frame {
+                    return Err(owner.fail(format!("native tick {} != expected {next_frame}", self.driver.tick())));
+                }
+                owner.arrive(next_frame)?
+            } else {
+                Duration::ZERO
+            };
+            self.projection.committed_frames = next_frame;
             self.publish();
             if let Some(observe) = observer.as_mut() {
                 observe(&self.driver, self.projection);
@@ -367,6 +420,7 @@ impl<D: Driver> Host<D> {
                     world_tick: self.projection.tick,
                     sim_work,
                     host_work: work,
+                    sync_wait,
                     objects: self.projection.objects,
                 });
             }
@@ -436,6 +490,42 @@ mod tests {
             max_frames: NonZeroU64::new(frames),
             paced: false,
         }
+    }
+
+    #[test]
+    fn strict_hosts_commit_contiguous_frames_without_clients() {
+        let (control, owners) = crate::frame_gate::Controller::new(3, 8).unwrap();
+        let tasks: Vec<_> = owners.into_iter().map(|mut gate| thread::spawn(move || {
+            let (mut host, client) = Host::new(Fake::default());
+            drop(client);
+            let mut samples = Vec::new();
+            let run = host.run_coordinated(config(8), Some(&mut samples), None, None, Some(&mut gate)).unwrap();
+            gate.finish().unwrap();
+            assert_eq!(run.reason, StopReason::Limit);
+            assert_eq!(run.final_projection.tick, 8);
+            assert_eq!(samples.iter().map(|s| s.frame).collect::<Vec<_>>(), (1..=8).collect::<Vec<_>>());
+        })).collect();
+        for task in tasks { task.join().unwrap(); }
+        assert_eq!(control.committed(), 8);
+    }
+
+    #[test]
+    fn strict_local_match_end_releases_peers_and_never_publishes_partial_frame() {
+        let (control, owners) = crate::frame_gate::Controller::new(2, 5).unwrap();
+        let tasks: Vec<_> = owners.into_iter().enumerate().map(|(region, mut gate)| thread::spawn(move || {
+            let (mut host, client) = Host::new(Fake {
+                stop_after: (region == 1).then_some(2),
+                ..Fake::default()
+            });
+            let mut samples = Vec::new();
+            let error = host.run_coordinated(config(5), Some(&mut samples), None, None, Some(&mut gate)).unwrap_err();
+            assert!(error.contains("global frame 2"));
+            assert!(error.contains("local match ended"));
+            assert_eq!(client.latest().unwrap().committed_frames, 2);
+            assert_eq!(samples.len(), 2);
+        })).collect();
+        for task in tasks { task.join().unwrap(); }
+        assert_eq!(control.committed(), 2);
     }
 
     #[test]

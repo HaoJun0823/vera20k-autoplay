@@ -2,8 +2,8 @@
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
 
 //! Independent ordinary skirmishes, each loaded and advanced on its own
-//! persistent OS thread. No world sharing, per-frame cross-region barrier,
-//! migration, shared economy, or gameplay projection in this first milestone.
+//! persistent OS thread. Serial/Parallel remain independent; Strict adds
+//! a common frame commit fence, not cross-region gameplay or shared economy.
 
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
@@ -16,6 +16,8 @@ use crate::{AuthorityHost, FrameSample, LoadConfig, RunConfig, RunReport, load_s
 pub enum Mode {
     Serial,
     Parallel,
+    /// Independent owners with a common strict frame commit.
+    Strict,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,9 +128,10 @@ pub(crate) fn finish<T>(task: JoinHandle<Result<T, String>>) -> Result<T, String
 
 fn execute<T>(tasks: Vec<Pending<T>>, mode: Mode) -> Result<Vec<T>, String> {
     let mut results = Vec::with_capacity(tasks.len());
-    // No frame barrier: the only gate is the one-time benchmark start.
+    // Release all parallel owners before joining any; Strict has its own
+    // recurring fence inside the owner loop.
     match mode {
-        Mode::Parallel => {
+        Mode::Parallel | Mode::Strict => {
             let handles: Vec<_> = tasks.into_iter().map(|Pending { start, task }| {
                 let _ = start.send(());
                 task
@@ -188,21 +191,34 @@ pub fn run_with_grid(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode, grid
         return Err("each region requires 1..=119 computers".into());
     }
     let seats = seat_directory(&counts);
+    let (control, tickets) = if mode == Mode::Strict {
+        let (control, tickets) = crate::frame_gate::Controller::new(loads.len(), frames.get())?;
+        (Some(control), tickets.into_iter().map(Some).collect::<Vec<_>>())
+    } else {
+        (None, (0..loads.len()).map(|_| None).collect())
+    };
     let mut tasks = Vec::new();
-    for (region, load) in loads.into_iter().enumerate() {
+    for (region, (load, ticket)) in loads.into_iter().zip(tickets).enumerate() {
         let task = prepare(region, move || {
             let runtime = load_skirmish(&load)?;
             validate_grid(&runtime, grid, region)?;
             let (host, client) = AuthorityHost::new(runtime)?;
             Ok(move || {
                 let begin = Instant::now();
-                let result = if grid.is_some() {
-                    host.run_sampled_cells(config).map(|(r, s, c)| (r, s, Some(c)))
+                let result = if let Some(ticket) = ticket {
+                    // No untagged commands or client-dependent waits in strict 11J.
+                    drop(client);
+                    host.run_strict_sampled(config, ticket, grid.is_some())
                 } else {
-                    host.run_sampled(config).map(|(r, s)| (r, s, None))
+                    let result = if grid.is_some() {
+                        host.run_sampled_cells(config).map(|(r, s, c)| (r, s, Some(c)))
+                    } else {
+                        host.run_sampled(config).map(|(r, s)| (r, s, None))
+                    };
+                    drop(client);
+                    result
                 };
                 let elapsed = begin.elapsed();
-                drop(client);
                 let (report, samples, cells) = result?;
                 Ok(RegionReport { region, elapsed, report, samples, cells })
             })
@@ -210,13 +226,23 @@ pub fn run_with_grid(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode, grid
         match task {
             Ok(task) => tasks.push(task),
             Err(error) => {
+                if let Some(control) = &control { control.abort(error.clone()); }
                 cancel(tasks);
                 return Err(error);
             }
         }
     }
     let start = Instant::now();
-    let regions = execute(tasks, mode)?;
+    let regions = execute(tasks, mode).map_err(|error| {
+        if let Some(control) = &control { control.abort(error) } else { error }
+    })?;
+    if let Some(control) = &control {
+        if control.committed() != frames.get()
+            || regions.iter().any(|region| region.report.final_projection.committed_frames != frames.get())
+        {
+            return Err(control.abort("strict final watermark mismatch".into()));
+        }
+    }
     Ok(Report { elapsed: start.elapsed(), seats, regions, grid })
 }
 
