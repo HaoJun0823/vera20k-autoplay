@@ -430,5 +430,18 @@ mod infantry_healer_cell_tests;
 /// a capture, C4, movement or guard instruction.
 pub fn perspective_object_attack(sim: &crate::sim::world::Simulation, rules: &crate::rules::ruleset::RuleSet, actor:u64,target:u64,force:bool)->bool {
     let Some(owner)=sim.control_projection().local_command_house() else{return false};
-    matches!(click_command::object_attack_click_command(sim,rules,rules.overlay_registry(),owner,crate::app::types::OrderMode::Move,if force {OrderModifier::ForceFire}else{OrderModifier::Normal},false,actor,target),Some(crate::sim::command::Command::Attack{attacker_id,target_id}) if attacker_id==actor && target_id==target)
+    let modifier = if force {OrderModifier::ForceFire}else{OrderModifier::Normal};
+    matches!(object_attack_click_command_with(
+        sim,
+        &sim.control_projection(),
+        rules,
+        rules.overlay_registry(),
+        owner,
+        crate::app::types::OrderMode::Move,
+        modifier,
+        false,
+        force,
+        actor,
+        target
+    ),Some(crate::sim::command::Command::Attack{attacker_id,target_id}) if attacker_id==actor && target_id==target)
 }

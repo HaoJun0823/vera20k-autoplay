@@ -419,7 +419,7 @@ impl FirstPersonRenderer {
         let mut glb_draws: Vec<(String,Vec<Vertex>)>=Vec::new();
         let terrain_end = vertices.len() as u32;
         let mut shadows = Vec::new();
-        let mut pages: Vec<Vec<Vertex>> = (0..sprites.map_or(0, |a| a.pages.len()))
+        let mut pages: Vec<Vec<Vertex>> = (0..sprites.map_or(0, |a| a.pages().len()))
             .map(|_| Vec::new()).collect();
         let mut voxel_count = 0usize;
         let mut glb_count = 0usize;
@@ -680,8 +680,8 @@ impl FirstPersonRenderer {
             }
             if let Some(sprites) = sprites {
                 for (page, range) in draws {
-                    if let Some(page) = sprites.pages.get(page) {
-                        pass.set_bind_group(1, &page.texture.bind_group, &[]);
+                    if let Some(page) = sprites.pages().get(page) {
+                        pass.set_bind_group(1, &page.bind_group, &[]);
                         pass.draw(range, 0..1);
                     }
                 }
