@@ -208,7 +208,7 @@ impl Engine {
         let sim = &self.runtime.simulation;
         use crate::battle_view::{self, Scope};
         let store = sim.entities();
-        let row_for = |local_id, actor: &vera20k_core::sim::game_entity_state::GameEntity| {
+        let row_for = |local_id, actor: &vera20k_core::sim::game_entity::GameEntity| {
             let cell = LocalCell { x: actor.position.rx(), y: actor.position.ry() };
             let world = grid.project(region, cell)?;
             if !query.rect.contains(world) { return None; }

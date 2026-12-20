@@ -94,13 +94,14 @@ fn accepts(runtime:&SimRuntime, cell:LocalCell)->bool {
     }
     let Some(terrain)=sim.resolved_terrain() else {return false;};
     let Some(t)=terrain.cell(x,y) else {return false;};
+    // Production API (the deck_bits convenience getter is test-only).
+    let ((ground,_),(deck,_))=sim.raw_cell_occupation().occupants_both_at_xy(x,y);
     // Narrow conservative preflight, not a movement-path guarantee.
     t.level==0 && t.slope_type==0 && !t.has_ramp && !t.outside_playfield
         && t.zone_type==0 && !t.ground_walk_blocked && !t.terrain_object_blocks
         && !t.overlay_blocks && !t.has_bridge_deck && t.tube_index.is_none()
         && sim.occupancy().get(x,y).is_none_or(|c|c.is_empty())
-        && sim.raw_cell_occupation().ground_bits(x,y)==0
-        && sim.raw_cell_occupation().deck_bits(x,y)==0
+        && ground==0 && deck==0
 }
 
 #[derive(Debug)]
