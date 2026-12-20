@@ -222,7 +222,7 @@ impl Batch {
                         );
                     }
                 }
-                PreMovePlan::SleepCounted { .. } => {}
+                PreMovePlan::SleepCounted { .. } | PreMovePlan::RegionalBuildingGuard { .. } => {}
             }
         }
     }

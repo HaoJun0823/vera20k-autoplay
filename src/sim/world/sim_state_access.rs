@@ -447,6 +447,11 @@ impl Simulation {
         self.substrate.entities.enable_region_actors(enabled);
     }
 
+    /// Requires resident mission pages; default false.
+    pub fn enable_region_buildings(&mut self, enabled: bool) {
+        self.substrate.entities.enable_region_buildings(enabled);
+    }
+
     #[cfg(feature = "region-authority")]
     pub fn enable_region_occupancy(&mut self, enabled: bool) {
         self.substrate.occupancy.enable_regions(enabled);

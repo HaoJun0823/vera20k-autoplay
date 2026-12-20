@@ -558,7 +558,12 @@ impl HotComponents {
     #[cfg(feature = "region-authority")]
     pub(super) fn region_mission_stats(&self) -> super::ActorRegionStats { self.missions.stats() }
 
-    pub(super) fn count_region_visits(&mut self, slots: &[usize]) {
+    pub(super) fn enable_region_buildings(&mut self, enabled: bool) {
+        self.missions.enable_buildings(enabled);
+    }
+    pub(super) fn region_buildings_enabled(&self) -> bool { self.missions.buildings_enabled() }
+
+    pub(super) fn count_region_visits(&mut self, slots: &[(usize, super::RegionMissionWork)]) {
         self.missions.count_visits(slots);
     }
 

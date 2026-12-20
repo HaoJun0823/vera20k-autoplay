@@ -35,6 +35,9 @@ pub struct ActorRegionStats {
     pub sleep_batches: u64,
     pub sleep_jobs: u64,
     pub sleep_visits: u64,
+    pub building_renewals: u64,
+    pub building_dispatches: u64,
+    pub building_worker_batches: u64,
     pub ground_batches: u64,
     pub ground_jobs: u64,
     pub ground_steps: u64,
@@ -97,6 +100,26 @@ pub(super) struct RegionMissions {
     sleep_batches: u64,
     sleep_jobs: u64,
     sleep_visits: u64,
+    building_renewals: u64,
+    building_dispatches: u64,
+    building_worker_batches: u64,
+    buildings_enabled: bool,
+}
+
+/// A locally admitted mission visit. Guard renewals carry only the
+/// original handler's dispatch epilogue; worker pages own the actual write.
+#[derive(Clone, Copy, Debug)]
+pub enum RegionMissionWork {
+    Count,
+    Building { now: i32, delay: Option<i32> },
+}
+impl RegionMissionWork {
+    fn apply(self, mission: &mut MissionCom) {
+        mission.count_ai_visit();
+        if let Self::Building { now, delay: Some(delay) } = self {
+            mission.write_dispatch_epilogue(now, delay);
+        }
+    }
 }
 
 #[cfg(feature = "region-authority")]
@@ -186,32 +209,36 @@ impl RegionMissions {
 
     /// The requests were admitted by the ordered actor walk and cannot
     /// publish cross-object effects. Each worker exclusively owns its page.
-    fn count_visits(&mut self, slots: &[usize]) {
+    fn count_visits(&mut self, slots: &[(usize, RegionMissionWork)]) {
         self.sleep_batches += 1;
         self.sleep_visits += slots.len() as u64;
+        let renewals = slots.iter().filter(|(_, work)| matches!(work, RegionMissionWork::Building { .. })).count();
+        self.building_renewals += renewals as u64;
+        self.building_dispatches += slots.iter().filter(|(_, work)| matches!(work, RegionMissionWork::Building { delay: Some(_), .. })).count() as u64;
         // Most busy frames have short runs. Do not build/schedule tiny jobs.
         if slots.len() < 64 {
-            for &slot in slots {
-                self.get_mut(slot).count_ai_visit();
+            for &(slot, work) in slots {
+                work.apply(self.get_mut(slot));
             }
             return;
         }
-        let mut by_page = BTreeMap::<usize, Vec<usize>>::new();
-        for &slot in slots {
+        let mut by_page = BTreeMap::<usize, Vec<(usize, RegionMissionWork)>>::new();
+        for &(slot, work) in slots {
             let a = self.address(slot);
-            by_page.entry(a.page).or_default().push(a.row);
+            by_page.entry(a.page).or_default().push((a.row, work));
         }
         let mut jobs: Vec<_> = self.pages.iter_mut().enumerate().filter_map(|(index, page)| {
             by_page.remove(&index).map(|rows| (page, rows))
         }).collect();
         debug_assert!(by_page.is_empty());
         self.sleep_jobs += jobs.len() as u64;
-        let work = |(page, rows): &mut (&mut Page, Vec<usize>)| {
-            for &row in rows.iter() {
-                page.rows[row].as_mut().expect("admitted regional mission").count_ai_visit();
+        let work = |(page, rows): &mut (&mut Page, Vec<(usize, RegionMissionWork)>)| {
+            for &(row, work) in rows.iter() {
+                work.apply(page.rows[row].as_mut().expect("admitted regional mission"));
             }
         };
         if jobs.len() > 1 {
+            self.building_worker_batches += u64::from(renewals > 0);
             crate::sim::parallel::for_each_mut(&mut jobs, work);
         } else {
             jobs.iter_mut().for_each(work);
@@ -226,6 +253,9 @@ impl RegionMissions {
             sleep_batches: self.sleep_batches,
             sleep_jobs: self.sleep_jobs,
             sleep_visits: self.sleep_visits,
+            building_renewals: self.building_renewals,
+            building_dispatches: self.building_dispatches,
+            building_worker_batches: self.building_worker_batches,
             ..ActorRegionStats::default()
         }
     }
@@ -346,11 +376,24 @@ impl MissionColumn {
         }
     }
 
-    pub(super) fn count_visits(&mut self, slots: &[usize]) {
+    pub(super) fn buildings_enabled(&self) -> bool {
+        #[cfg(feature = "region-authority")]
+        if let Self::Regional(regions) = self { return regions.buildings_enabled; }
+        false
+    }
+    pub(super) fn enable_buildings(&mut self, enabled: bool) {
+        #[cfg(feature = "region-authority")]
+        if let Self::Regional(regions) = self {
+            regions.buildings_enabled = enabled;
+            return;
+        }
+        assert!(!enabled, "regional building missions require regional actors");
+    }
+    pub(super) fn count_visits(&mut self, slots: &[(usize, RegionMissionWork)]) {
         match self {
             Self::Dense(rows) => {
-                for &slot in slots {
-                    rows[slot].count_ai_visit();
+                for &(slot, work) in slots {
+                    work.apply(&mut rows[slot]);
                 }
             }
             #[cfg(feature = "region-authority")]
@@ -379,18 +422,25 @@ impl EntityStore {
         self.cols.hot.region_missions_enabled()
     }
 
+    pub fn enable_region_buildings(&mut self, enabled: bool) {
+        self.cols.hot.enable_region_buildings(enabled);
+    }
+    pub fn region_buildings_enabled(&self) -> bool {
+        self.cols.hot.region_buildings_enabled()
+    }
+
     pub fn sync_actor_regions(&mut self) {
         self.cols.hot.sync_region_missions(&self.cols.entities);
     }
 
     /// Complete a contiguous run of admitted, side-effect-free sleep visits.
     /// The caller must flush before any object mutation or world callback.
-    pub fn commit_region_sleep_counts(&mut self, pending: &mut Vec<(super::EntitySlot, u64)>) {
+    pub fn commit_region_sleep_counts(&mut self, pending: &mut Vec<(super::EntitySlot, u64, RegionMissionWork)>) {
         if pending.is_empty() {
             return;
         }
-        let slots: Vec<_> = pending.drain(..).map(|(slot, id)| {
-            self.resolve_slot(Some(slot), id).expect("sleep batch must flush before lifecycle edits").index()
+        let slots: Vec<_> = pending.drain(..).map(|(slot, id, work)| {
+            (self.resolve_slot(Some(slot), id).expect("sleep batch must flush before lifecycle edits").index(), work)
         }).collect();
         self.cols.hot.count_region_visits(&slots);
     }

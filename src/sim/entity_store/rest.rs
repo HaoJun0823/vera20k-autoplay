@@ -293,6 +293,22 @@ impl EntityStore {
         }
     }
 
+    /// A worker admitted a previously certified building's expired sleep.
+    /// Update the transient certificate before queuing its mission write.
+    /// No world callback may run until that write has been flushed.
+    pub fn renew_region_building_sleep(&mut self, slot: EntitySlot, id: u64, frame: u32, wake_at: u32, note: u8, dispatch: bool) {
+        let idx = self.resolve_slot(Some(slot), id).expect("admitted building").index();
+        if dispatch {
+            self.note_hand_out_without_expiry(id, idx);
+        }
+        self.cols.rest.wake(idx);
+        let rest = &mut self.cols.rest;
+        let cell = &mut rest.cells[idx];
+        cell.wake_at = wake_at;
+        cell.note = note;
+        cell.fit_until = frame.wrapping_add(1);
+    }
+
     pub fn wake(&mut self, stable_id: u64) {
         let Some(slot) = self.slot(stable_id) else {
             return;

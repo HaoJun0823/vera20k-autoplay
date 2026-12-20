@@ -104,12 +104,18 @@ fn regional_mission_sleep_counts_match_ordinary_parallel_actor_visits() {
     ordinary.separate_turn_streams(true);
     regional.separate_turn_streams(true);
     regional.enable_region_actors(true);
-    for frame in 0..80 {
+    regional.enable_region_buildings(true);
+    for frame in 0..360 {
         tick(&mut ordinary, &rules, &ordinary_grid);
         tick(&mut regional, &rules, &regional_grid);
         assert_eq!(ordinary.state_hash(), regional.state_hash(), "frame {frame}");
     }
-    assert!(regional.entities().actor_region_stats().sleep_visits > 0);
+    let stats = regional.entities().actor_region_stats();
+    assert!(stats.sleep_visits > 0);
+    assert!(stats.building_renewals > 0);
+    assert!(stats.building_dispatches > 0);
+    assert_eq!(serde_json::to_value(&ordinary.substrate.entities).unwrap(),
+               serde_json::to_value(&regional.substrate.entities).unwrap());
 }
 
 #[test]

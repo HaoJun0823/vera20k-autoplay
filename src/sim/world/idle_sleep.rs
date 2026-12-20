@@ -644,6 +644,21 @@ fn building_sleep(
     slot: crate::sim::entity_store::EntitySlot,
     id: u64,
 ) -> Option<(u32, u8)> {
+    let note = building_guard_fit(view, slot, id)?;
+    let now = view.world.session.binary_frame();
+    let remaining = view.world.entities.mission_at(slot).dispatch_timer().remaining_if_pending(now)?;
+    let frames = u32::try_from(remaining).ok()?.min(SLEEP_CAP_FRAMES);
+    let wake_at = now.checked_add(frames)?;
+    (wake_at > now.saturating_add(1)).then_some((wake_at, note))
+}
+
+/// Same live eligibility test used by the ordinary sleep decision, without
+/// its timer gate. No extra building type is admitted by this experiment.
+fn building_guard_fit(
+    view: &super::ActorView<'_>,
+    slot: crate::sim::entity_store::EntitySlot,
+    id: u64,
+) -> Option<u8> {
     let world = &view.world;
     let entities = world.entities;
     let session = world.session;
@@ -775,17 +790,39 @@ fn building_sleep(
     if !idle {
         return None;
     }
-    // `MissionClass::AI @ 0x005B3060`'s dispatch timer: the Guard handler
-    // (`BuildingClass::Mission_Guard @ 0x004496B0`) runs when it is out.
-    let now = session.binary_frame();
-    let remaining = mission.dispatch_timer().remaining_if_pending(now)?;
-    let frames = u32::try_from(remaining).ok()?.min(SLEEP_CAP_FRAMES);
-    let wake_at = now.checked_add(frames)?;
-    // The turn at `now` has run; sleeping starts with the next frame.
-    (wake_at > now.saturating_add(1)).then_some((
-        wake_at,
-        power_note(world.power_states, session.binary_frame(), entity.owner()),
-    ))
+    Some(power_note(world.power_states, session.binary_frame(), entity.owner()))
+}
+
+/// Re-evaluate the complete certificate at its expiry. The admitted type
+/// can only dispatch the no-RNG, no-contact StupidGuard handler.
+pub(super) fn regional_building_renewal(
+    view: &super::ActorView<'_>,
+    slot: crate::sim::entity_store::EntitySlot,
+    id: u64,
+    expected_note: u8,
+) -> Option<(u32, Option<i32>)> {
+    let world = &view.world;
+    if building_guard_fit(view, slot, id)? != expected_note {
+        return None;
+    }
+    let entity = world.entities.get_slot(slot)?;
+    if !world.entities.status_at(slot).is_active()
+        || entity.building_body_queued()
+        || entity.in_construction_bstate()
+        || !entity.seldom.radio_contacts.is_empty()
+    {
+        return None;
+    }
+    let now = world.session.binary_frame();
+    let (frames, delay) = if world.entities.mission_handler_due_at(slot, now) {
+        let delay = super::techno_ai::building_missions::STUPID_GUARD_DELAY;
+        (u32::try_from(delay).ok()?, Some(delay))
+    } else {
+        let remaining = world.entities.mission_at(slot).dispatch_timer().remaining_if_pending(now)?;
+        (u32::try_from(remaining).ok()?, None)
+    };
+    let wake_at = now.checked_add(frames.min(SLEEP_CAP_FRAMES))?;
+    (wake_at > now.saturating_add(1)).then_some((wake_at, delay))
 }
 
 /// Something outside sleeping infantryman `id` that its next turn would

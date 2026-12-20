@@ -1836,7 +1836,7 @@ impl Simulation {
                     if matches!(plan, PreMovePlan::NonEntity) {
                         continue;
                     }
-                    if !sleep_counts.is_empty() && !matches!(plan, PreMovePlan::SleepCounted { .. }) {
+                    if !sleep_counts.is_empty() && !matches!(plan, PreMovePlan::SleepCounted { .. } | PreMovePlan::RegionalBuildingGuard { .. }) {
                         self.substrate.entities.commit_region_sleep_counts(&mut sleep_counts);
                     }
                     if matches!(plan, PreMovePlan::Deferred | PreMovePlan::DeferredFullAi) {
@@ -1939,6 +1939,35 @@ impl Simulation {
                                 }
                                 continue;
                             }
+                        }
+                        PreMovePlan::RegionalBuildingGuard { slot, wake_at, note, next_wake, delay } => {
+                            // No callback or later actor may observe the delayed mission write.
+                            // A single changed dependency, pending call, or live sound consumer
+                            // sends the visit through its original ordered AI path.
+                            if batch_sleep_counts
+                                && !invalidation.invalidates_building_renewal()
+                                && !object_ctx.effects.has_sound_boundary()
+                                && !self.has_call_follow_ups()
+                                && !has_world_follow_ups(&self.substrate.anims, &self.substrate.discovery_follow_ups)
+                                && DamageConsequences::no_fire(&self.map).is_none()
+                                && super::parallel_ai::try_commit_pure_sleeper(
+                                    &mut self.substrate.entities,
+                                    &self.bombs, &self.power_states, &self.unit_voice_visit_interest,
+                                    &mut self.idle_sleep, binary_frame,
+                                    invalidation.radiation_changed, phobos_rules, invalidation.building_entries_changed,
+                                    stable_id, slot, wake_at, note, EntityCategory::Structure, Some(&mut sleep_counts),
+                                )
+                            {
+                                let (actual_slot, _, work) = sleep_counts.last_mut().expect("admitted visit");
+                                self.substrate.entities.renew_region_building_sleep(
+                                    *actual_slot, stable_id, binary_frame, next_wake, note, delay.is_some(),
+                                );
+                                *work = crate::sim::entity_store::RegionMissionWork::Building {
+                                    now: binary_frame as i32, delay,
+                                };
+                                continue;
+                            }
+                            // The common fallback below flushes all earlier admitted writes.
                         }
                         PreMovePlan::SteadyFoot(visit) => {
                             #[cfg(any(test, feature = "test-support"))]

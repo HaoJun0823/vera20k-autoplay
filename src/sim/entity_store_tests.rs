@@ -588,15 +588,38 @@ fn regional_missions_remain_authoritative_across_migration_and_compaction() {
     // including repeated visits. Large enough to enlist the existing pool.
     let mut pending: Vec<_> = (0..64).map(|i| {
         let id = if i % 2 == 0 { 32 } else { 193 };
-        (regional.slot_of(id).unwrap(), id)
+        (regional.slot_of(id).unwrap(), id, super::RegionMissionWork::Count)
     }).collect();
-    for &(_, id) in &pending {
+    for &(_, id, _) in &pending {
         legacy.count_mission_ai_visit(id);
     }
     regional.commit_region_sleep_counts(&mut pending);
     assert!(pending.is_empty());
     assert_eq!(regional.actor_region_stats().sleep_visits, 64);
     assert_eq!(regional.actor_region_stats().sleep_jobs, 2);
+    assert_eq!(save(&legacy), save(&regional));
+    // Mix ordinary counts, cap renewals and dispatch epilogues across both
+    // resident pages, and compare the canonical mission wire form.
+    regional.enable_region_buildings(true);
+    let mut mixed = Vec::new();
+    for i in 0..64 {
+        let id = if i % 2 == 0 { 32 } else { 193 };
+        let work = match i % 4 {
+            0 => super::RegionMissionWork::Building { now: i, delay: Some(100) },
+            1 => super::RegionMissionWork::Building { now: i, delay: None },
+            _ => super::RegionMissionWork::Count,
+        };
+        legacy.count_mission_ai_visit(id);
+        if let super::RegionMissionWork::Building { now, delay: Some(delay) } = work {
+            legacy.mission_mut(id).unwrap().write_dispatch_epilogue(now, delay);
+        }
+        mixed.push((regional.slot_of(id).unwrap(), id, work));
+    }
+    regional.commit_region_sleep_counts(&mut mixed);
+    let stats = regional.actor_region_stats();
+    assert_eq!(stats.building_renewals, 32);
+    assert_eq!(stats.building_dispatches, 16);
+    assert_eq!(stats.building_worker_batches, 1);
     assert_eq!(save(&legacy), save(&regional));
     let cloned = regional.clone();
     assert_eq!(save(&cloned), save(&regional));

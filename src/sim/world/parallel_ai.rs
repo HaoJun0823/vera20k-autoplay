@@ -23,7 +23,7 @@ use crate::rules::sound_ini::SoundReference;
 use crate::sim::ares_firestorm::{FirestormHouses, ares_foot_firestorm_could_apply};
 use crate::sim::bomb::BombList;
 use crate::sim::combat::world_receiver::{radiation_reaches_building, radiation_reaches_foot};
-use crate::sim::entity_store::{EntitySlot, EntityStore};
+use crate::sim::entity_store::{EntitySlot, EntityStore, RegionMissionWork};
 use crate::sim::ext_modules::ExtModules;
 use crate::sim::intern::StringInterner;
 use crate::sim::mission::MissionId;
@@ -78,6 +78,12 @@ pub(super) struct Phase1WorldInvalidation {
 
 impl Phase1WorldInvalidation {
     #[inline]
+    pub(super) fn invalidates_building_renewal(self) -> bool {
+        self.radiation_changed || self.ownership_changed || self.bridge_state_changed
+            || self.building_entries_changed || self.destroyed_structure
+            || self.zone_grid_changed || self.house_heal_due || self.firestorm_active
+    }
+
     fn affects(self, plan_deps: u8) -> bool {
         (self.ownership_changed && (plan_deps & (DEP_HAS_TARGET | DEP_HAS_QUEUED | DEP_HURT)) != 0)
             || (self.bridge_state_changed
@@ -171,6 +177,14 @@ pub(super) enum PreMovePlan {
         wake_at: u32,
         note: u8,
         category: EntityCategory,
+    },
+    /// Expired idle building certificate, revalidated in worker planning.
+    RegionalBuildingGuard {
+        slot: EntitySlot,
+        wake_at: u32,
+        note: u8,
+        next_wake: u32,
+        delay: Option<i32>,
     },
     /// One visit with its clocks and any due mission or scan.
     SteadyFoot(FootVisit),
@@ -285,7 +299,7 @@ fn compute_pre_move_one(
         // would run at its Logic place on that peer and at the commit on
         // the others. The commit falls back to the full visit for it, at
         // the same place on every peer.
-        let sleeps_on = frame < wake_at
+        let sleeps_on = (frame < wake_at || (frame == wake_at && category == EntityCategory::Structure && world.entities.region_buildings_enabled()))
             && !world.bombs.has_bomb(stable_id)
             && match category {
                 EntityCategory::Structure => {
@@ -316,6 +330,14 @@ fn compute_pre_move_one(
                 ),
                 _ => false,
             };
+        if sleeps_on && frame == wake_at {
+            return match super::idle_sleep::regional_building_renewal(view, slot, stable_id, note) {
+                Some((next_wake, delay)) => PreMovePlan::RegionalBuildingGuard {
+                    slot, wake_at, note, next_wake, delay,
+                },
+                None => PreMovePlan::Deferred,
+            };
+        }
         return if sleeps_on {
             PreMovePlan::SleepCounted {
                 slot,
@@ -573,7 +595,7 @@ pub(super) fn try_commit_pure_sleeper(
     expected_wake_at: u32,
     expected_note: u8,
     category: EntityCategory,
-    pending_counts: Option<&mut Vec<(EntitySlot, u64)>>,
+    pending_counts: Option<&mut Vec<(EntitySlot, u64, RegionMissionWork)>>,
 ) -> bool {
     if bombs.has_bomb(stable_id) {
         entities.wake(stable_id);
@@ -600,7 +622,7 @@ pub(super) fn try_commit_pure_sleeper(
         return false;
     }
     if let Some(pending) = pending_counts {
-        pending.push((actual_slot, stable_id));
+        pending.push((actual_slot, stable_id, RegionMissionWork::Count));
     } else {
         entities.count_mission_ai_visit_at_slot(actual_slot, stable_id);
     }

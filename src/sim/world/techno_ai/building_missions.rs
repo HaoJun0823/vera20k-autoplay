@@ -182,7 +182,7 @@ pub(crate) use ares_prism_forwarding::ares_prism_change_owner;
 pub(crate) use ares_prism_forwarding::ares_prism_shot_damage_add;
 
 /// An unarmed HasStupidGuardMode building's Guard return (`0x004497F4`).
-const STUPID_GUARD_DELAY: i32 = 100;
+pub(in crate::sim::world) const STUPID_GUARD_DELAY: i32 = 100;
 /// The building anim slots of `ActiveAnim=` and `SpecialAnim=` (Building
 /// `+0x55C` + 4 x slot; their names at BuildingType `+0x1018` and `+0x11F4`).
 const ACTIVE_ANIM_SLOT: u8 = 3;

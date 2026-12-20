@@ -1,4 +1,4 @@
-# Experimental authority server — round 2b
+# Experimental authority server — round 4a
 
 This native, GPU-free target is intentionally separate from the normal game.
 It owns a single ordinary offline-skirmish SimRuntime and progresses it without
@@ -86,3 +86,23 @@ region-authority Cargo feature, whereas ordinary default builds omit the
 resident mission page variant and spatial ground-worker path. The final report
 includes resident rows, migrations, sleep batches/jobs/visits and
 ground batches/jobs/steps; these counters are not measurements of speedup.
+
+### Certified idle building guard renewal (Round 4a)
+
+`--region-buildings` implies `--region-actors`. Only a structure already
+certified by the upstream idle-sleep predicate is eligible. At its exact
+wake frame workers re-evaluate that predicate. If it is still fit, they
+plan a cap renewal or the original fixed-delay, no-RNG StupidGuard mission
+dispatch. The coordinator rejects invalidation, live sound, pending world
+calls, damage, changed identity, power, voice, or bomb. The batch writes
+the authoritative mission clocks to the resident pages; short runs use
+the serial local kernel. All unadmitted buildings run the original visit.
+Ordinary Guard, combat, factory, repair and production are NOT parallelized
+by this round. The scope is deliberately smaller than general building AI.
+
+The `authority_region_buildings` line reports renewal and dispatch counts
+and the number of multi-page batches with at least one renewal. This is
+coverage, not elapsed CPU time. Run a same-seed A/B with the previous flags
+unchanged, adding only `--region-buildings` to B. Require equal committed
+frames and hash before evaluating performance. Do not assume a speedup if
+the counter is small. No wire or save format change.
