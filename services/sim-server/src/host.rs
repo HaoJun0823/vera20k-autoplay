@@ -102,6 +102,11 @@ impl AuthorityHost {
         Ok((Self { inner }, LocalClient { inner: client }))
     }
 
+    pub(crate) fn new_federated(runtime: SimRuntime) -> Result<(Self, LocalClient), String> {
+        let (inner, client) = Host::new(Engine::new_federated(runtime)?);
+        Ok((Self { inner }, LocalClient { inner: client }))
+    }
+
     /// Standalone binary runs the same owner loop directly.
     pub fn run(self, config: RunConfig) -> Result<RunReport, String> {
         self.inner.run(config)

@@ -132,6 +132,28 @@ def compiled_layout(path):
 
 
 
+def collect_control_smoke(path, n, computers, ticks):
+    """Reject an incomplete or falsely successful in-process control smoke."""
+    roster = table(path/"control-roster.csv")
+    expected = [(r*(computers+1)+slot, r, slot, "Local" if slot == 0 else "Computer")
+                for r in range(n) for slot in range(computers+1)]
+    got = [(int(row["player"]),int(row["region"]),int(row["slot"]),row["kind"]) for row in roster]
+    if got != expected or any(not row["native_house"] for row in roster):
+        raise ValueError("control native House roster mismatch")
+    if len({(int(row["region"]),row["native_house"]) for row in roster}) != len(roster):
+        raise ValueError("duplicate region-native House mapping")
+    reports = table(path/"control-smoke.csv")
+    if len(reports) != n:
+        raise ValueError("missing control reports")
+    for i,row in enumerate(reports):
+        if not (int(row["region"]) == i and row["reason"] == "Limit"
+                and int(row["frames"]) == ticks and row["pass"] == "true"
+                and int(row["owner_admitted"]) == (1 if i == 0 else 0)
+                and int(row["owner_rejected"]) == (1 if i == 1 else 0)):
+            raise ValueError(f"control admission or detached progression failed: {row}")
+    return reports
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "ra2-dir", "out"):
@@ -144,16 +166,20 @@ def main():
     p.add_argument("--instances", type=int)
     p.add_argument("--computers", type=int)
     p.add_argument("--workers", type=int, default=4)
-    p.add_argument("--ticks", type=int, default=3000)
-    p.add_argument("--warmup", type=int, default=300)
+    p.add_argument("--ticks", type=int)
+    p.add_argument("--warmup", type=int)
     p.add_argument("--seed", type=int, default=24301)
     p.add_argument("--difficulty", choices=("mixed", "easy", "normal", "hard", "vera"), default="hard")
     p.add_argument("--grid", help="logical region grid COLSxROWS")
     p.add_argument("--tile-size", type=int, help="native square Map Size")
     p.add_argument("--viewport", help="U,V,W,H, defaults to whole grid")
+    p.add_argument("--control-smoke-only", action="store_true",
+                   help="short active local control test, no timing comparison")
     p.add_argument("--parallel-first", action="store_true", help="reverse order for a repeat")
     a = p.parse_args()
     try:
+        a.ticks = (60 if a.control_smoke_only else 3000) if a.ticks is None else a.ticks
+        a.warmup = (0 if a.control_smoke_only else 300) if a.warmup is None else a.warmup
         layout = None
         if a.layout:
             layout, a.map, starts = compiled_layout(a.layout.resolve())
@@ -193,6 +219,8 @@ def main():
                 0, 0, 2*a.tile_size*cols, 2*a.tile_size*rows)
             if len(view) != 4 or not all(0 <= v <= 2**32-1 for v in view) or min(view[2:]) == 0:
                 raise ValueError("invalid viewport")
+        if a.control_smoke_only and (grid is None or a.instances < 2 or a.source_map or a.viewport):
+            raise ValueError("control smoke requires a grid, >=2 regions, no source-map or viewport")
         actual = pin(cpus)
         exe, retail, out = a.exe.resolve(), a.ra2_dir.resolve(), a.out.resolve()
         maps = [m.resolve() for m in a.map]
@@ -207,6 +235,24 @@ def main():
             metadata["source_map"] = dict(path=str(a.source_map.resolve()),sha256=sha256(a.source_map))
         out.mkdir()
         (out / "inputs.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        if a.control_smoke_only:
+            command = [str(exe), "--ra2-dir", str(retail), "--out", str(out/"control"),
+                       "--instances", str(a.instances), "--computers", str(a.computers),
+                       "--workers", str(a.workers), "--ticks", str(a.ticks),
+                       "--seed", str(a.seed), "--difficulty", a.difficulty,
+                       "--grid", a.grid, "--tile-size", str(a.tile_size), "--control-smoke"]
+            for m in maps:
+                command.extend(("--map", str(m)))
+            log_path = out/"control.log"
+            with log_path.open("w", encoding="utf-8") as log:
+                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+            if "control_smoke_finished coordinator_checks=true all_regions_pass=true" not in log_path.read_text(encoding="utf-8"):
+                raise ValueError("missing coordinator control smoke success marker")
+            reports = collect_control_smoke(out/"control", a.instances, a.computers, a.ticks)
+            summary = dict(**metadata, control_smoke_passed=True, regions=reports)
+            (out/"control-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+            print(json.dumps(summary,indent=2))
+            return
         summaries, signatures, projections = {}, {}, {}
         order = ("parallel", "serial") if a.parallel_first else ("serial", "parallel")
         for mode in order:

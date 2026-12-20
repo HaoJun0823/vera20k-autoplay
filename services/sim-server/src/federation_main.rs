@@ -3,17 +3,20 @@
 
 use std::io::{BufWriter, Write};
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use vera20k_authority::federation::{self, Mode};
 use vera20k_authority::topology::{Grid, Viewport};
+use vera20k_authority::live::{Intent, LiveFederation, Presence, Refusal};
+use vera20k_authority::federation::SeatKind;
 use vera20k_authority::{Difficulty, LoadConfig, RunConfig, StopReason};
 use vera20k_core::headless_scenario::SIM_TICK_MS;
 
 const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DIR --out NEW_DIR
     [--instances N] [--computers N] [--workers N] [--ticks N]
     [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
+    [--control-smoke]
     [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel]
 One map can be replicated into N fully independent skirmishes, or specify N maps.
 All experimental region switches are off; every region has one passive local seat.
@@ -21,7 +24,10 @@ Defaults: 4 instances (one map), 29 computers/instance, 4 shared workers,
 3000 committed frames, seed 24301 + region ID, hard, parallel.
 Output directory must not exist. Optional grid places square native maps into
 one logical lattice and exports final offline diagnostic entity cells; no
-cross-region gameplay or authenticated view. Viewport defaults to whole grid.";
+cross-region gameplay or authenticated view. Viewport defaults to whole grid.
+--control-smoke uses active local seats, verifies trusted in-process routing
+and owner admission, detaches clients, then waits for a bounded paced run.
+Requires a grid of at least two regions; use --ticks 60 for a short check.";
 
 fn run() -> Result<(), String> {
     let mut maps = Vec::new();
@@ -34,6 +40,7 @@ fn run() -> Result<(), String> {
     let mut seed = 24301u32;
     let mut difficulty = Difficulty::Hard;
     let mut mode = Mode::Parallel;
+    let mut control_smoke = false;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
     let mut viewport: Option<Viewport> = None;
@@ -42,6 +49,10 @@ fn run() -> Result<(), String> {
         if flag == "--help" || flag == "-h" {
             println!("{USAGE}");
             return Ok(());
+        }
+        if flag == "--control-smoke" {
+            control_smoke = true;
+            continue;
         }
         let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
         match flag.as_str() {
@@ -101,6 +112,9 @@ fn run() -> Result<(), String> {
     {
         return Err("invalid map count, instances, computers, workers, ticks or seed".into());
     }
+    if control_smoke && (grid.is_none() || n < 2 || mode != Mode::Parallel || viewport.is_some()) {
+        return Err("--control-smoke requires a grid of >=2 regions, parallel mode and no viewport".into());
+    }
     if maps.len() == 1 {
         maps.resize(n, maps[0].clone());
     }
@@ -111,7 +125,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("configure shared worker pool: {e}"))?;
     let loads = maps.into_iter().enumerate().map(|(region, map)| LoadConfig {
         retail_dir: retail.clone(), map, seed: seed + region as u32, computers, difficulty,
-        passive_local: true,
+        passive_local: !control_smoke,
         region_flights: false, region_anims: false, region_events: false,
         region_receivers: false, region_damage: false, region_volley: false,
         region_actors: false, region_active: false, region_joint_crossings: false,
@@ -120,8 +134,11 @@ fn run() -> Result<(), String> {
     }).collect();
     let config = RunConfig {
         tick_ms: NonZeroU32::new(SIM_TICK_MS).ok_or("invalid native tick")?,
-        max_frames: Some(ticks), paced: false,
+        max_frames: Some(ticks), paced: control_smoke,
     };
+    if control_smoke {
+        return run_control_smoke(loads, config, grid.ok_or("grid required")?, &output);
+    }
     println!("federation_start mode={mode:?} instances={n} computers_per_instance={computers} shared_workers={workers} ticks={ticks} seed={seed} difficulty={difficulty:?}");
     let report = federation::run_with_grid(loads, config, mode, grid)?;
     let elapsed = report.elapsed.as_secs_f64() * 1000.0;
@@ -200,6 +217,85 @@ fn run() -> Result<(), String> {
     println!("federation_finished elapsed_ms={elapsed:.3} region_frames={total} all_completed={all_completed}");
     if !all_completed {
         return Err("at least one region ended before the requested frame limit; inspect CSV".into());
+    }
+    Ok(())
+}
+
+/// One deterministic pre-start ingress check followed by a detached run.
+/// Distinguish coordinator refusal from actual owner admission counters.
+fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, output: &Path) -> Result<(), String> {
+    let mut live = LiveFederation::prepare(loads, config, grid)?;
+    let mut roster = BufWriter::new(std::fs::File::create(output.join("control-roster.csv"))
+        .map_err(|e| e.to_string())?);
+    writeln!(roster, "player,region,slot,kind,native_house").map_err(|e| e.to_string())?;
+    for p in live.players() {
+        // CSV escaping for native House names.
+        writeln!(roster, "{},{},{},{:?},\"{}\"", p.seat.global_id, p.seat.region,
+                 p.seat.local_slot, p.seat.kind, p.native_house.replace('"', "\"\""))
+            .map_err(|e| e.to_string())?;
+    }
+    roster.flush().map_err(|e| e.to_string())?;
+    let local: Vec<_> = live.players().iter().filter(|p| p.seat.kind == SeatKind::Local)
+        .map(|p| p.seat.global_id).collect();
+    let ai = live.players().iter().find(|p| p.seat.kind == SeatKind::Computer)
+        .ok_or("no AI seat")?.seat.global_id;
+    if live.presence(local[0]) != Ok(Presence::Offline)
+        || !matches!(live.attach(ai), Err(Refusal::ComputerSeat))
+    {
+        return Err("invalid initial presence or AI attach admission".into());
+    }
+    let first = live.attach(local[0]).map_err(|e| format!("attach region 0: {e:?}"))?;
+    let second = live.attach(local[1]).map_err(|e| format!("attach region 1: {e:?}"))?;
+    let initial = live.initial_entities(&first).map_err(|e| format!("{e:?}"))?;
+    let owned = initial.iter().find(|e| matches!(e.type_name.as_str(), "AMCV" | "SMCV" | "PCV"))
+        .or_else(|| initial.first()).ok_or("no starting local entity")?.key;
+    let other = live.initial_entities(&second).map_err(|e| format!("{e:?}"))?
+        .first().ok_or("no starting entity in region 1")?.key;
+    if live.try_submit(&first, Intent::Stop { entity: other }) != Err(Refusal::WrongRegion) {
+        return Err("cross-region actor was not refused".into());
+    }
+    let foreign = live.smoke_foreign_id(&second).map_err(|e| format!("{e:?}"))?
+        .ok_or("no foreign entity for owner rejection test")?;
+    live.detach(&first).map_err(|e| format!("{e:?}"))?;
+    let replacement = live.attach(local[0]).map_err(|e| format!("{e:?}"))?;
+    if live.try_submit(&first, Intent::Stop { entity: owned }) != Err(Refusal::StaleSession) {
+        return Err("stale session was not rejected".into());
+    }
+    // Exactly one native command admitted in worker 0, one forged local
+    // identity queued in worker 1 but refused by its live ownership check.
+    live.try_submit(&replacement, Intent::Stop { entity: owned })
+        .map_err(|e| format!("queue valid stop: {e:?}"))?;
+    live.try_submit(&second, Intent::Stop { entity: foreign })
+        .map_err(|e| format!("queue foreign probe: {e:?}"))?;
+    live.detach(&replacement).map_err(|e| format!("{e:?}"))?;
+    live.detach(&second).map_err(|e| format!("{e:?}"))?;
+    for player in local {
+        if live.presence(player) != Ok(Presence::Offline) {
+            return Err("player should be offline before release".into());
+        }
+    }
+    live.start()?;
+    let reports = live.wait()?;
+    let expected = config.max_frames.ok_or("smoke requires finite limit")?.get();
+    let mut csv = BufWriter::new(std::fs::File::create(output.join("control-smoke.csv"))
+        .map_err(|e| e.to_string())?);
+    writeln!(csv, "region,reason,frames,tick,owner_admitted,owner_rejected,pass")
+        .map_err(|e| e.to_string())?;
+    let mut all_pass = true;
+    for (region, report) in reports.iter().enumerate() {
+        let p = report.final_projection;
+        let expected_admitted = if region == 0 { 1 } else { 0 };
+        let expected_rejected = if region == 1 { 1 } else { 0 };
+        let pass = report.reason == StopReason::Limit && p.committed_frames == expected
+            && p.queued_commands == expected_admitted && p.rejected_commands == expected_rejected;
+        all_pass &= pass;
+        writeln!(csv, "{},{:?},{},{},{},{},{}", region, report.reason, p.committed_frames,
+                 p.tick, p.queued_commands, p.rejected_commands, pass).map_err(|e| e.to_string())?;
+    }
+    csv.flush().map_err(|e| e.to_string())?;
+    println!("control_smoke_finished coordinator_checks=true all_regions_pass={all_pass}");
+    if !all_pass {
+        return Err("control smoke failed; inspect control-smoke.csv".into());
     }
     Ok(())
 }

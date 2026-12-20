@@ -65,37 +65,44 @@ pub struct Report {
     pub grid: Option<Grid>,
 }
 
-struct Pending<T> {
-    start: Sender<()>,
-    task: JoinHandle<Result<T, String>>,
+pub(crate) struct Pending<T> {
+    pub(crate) start: Sender<()>,
+    pub(crate) task: JoinHandle<Result<T, String>>,
 }
 
 /// Dropping an unreleased start token cancels a prepared task. All tasks are
 /// joined on initialization failure, even if some have already loaded.
-fn prepare<T: Send + 'static, F: FnOnce() -> Result<T, String>>(
+fn prepare<T: Send + 'static, F: FnOnce() -> Result<T, String> + 'static>(
     region: usize,
     initialize: impl FnOnce() -> Result<F, String> + Send + 'static,
 ) -> Result<Pending<T>, String> {
+    prepare_with_ready(region, move || initialize().map(|run| (run, ()))).map(|(task, ())| task)
+}
+
+pub(crate) fn prepare_with_ready<T: Send + 'static, F: FnOnce() -> Result<T, String> + 'static, M: Send + 'static>(
+    region: usize,
+    initialize: impl FnOnce() -> Result<(F, M), String> + Send + 'static,
+) -> Result<(Pending<T>, M), String> {
     let (ready_tx, ready_rx) = mpsc::channel();
     let (start, gate) = mpsc::channel();
     let task = thread::Builder::new()
         .name(format!("vera20k-region-{region}"))
         .stack_size(vera20k_core::util::GAME_STACK_BYTES)
         .spawn(move || {
-            let run = match initialize() {
-                Ok(run) => run,
+            let (run, metadata) = match initialize() {
+                Ok(pair) => pair,
                 Err(error) => {
                     let _ = ready_tx.send(Err(error.clone()));
                     return Err(error);
                 }
             };
-            ready_tx.send(Ok(())).map_err(|_| "coordinator gone".to_string())?;
+            ready_tx.send(Ok(metadata)).map_err(|_| "coordinator gone".to_string())?;
             gate.recv().map_err(|_| "region startup cancelled".to_string())?;
             run()
         })
         .map_err(|e| format!("spawn region {region}: {e}"))?;
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(Pending { start, task }),
+        Ok(Ok(metadata)) => Ok((Pending { start, task }, metadata)),
         status => {
             drop(start);
             let _ = task.join();
@@ -106,14 +113,14 @@ fn prepare<T: Send + 'static, F: FnOnce() -> Result<T, String>>(
     }
 }
 
-fn cancel<T>(tasks: Vec<Pending<T>>) {
+pub(crate) fn cancel<T>(tasks: Vec<Pending<T>>) {
     for Pending { start, task } in tasks {
         drop(start);
         let _ = task.join();
     }
 }
 
-fn finish<T>(task: JoinHandle<Result<T, String>>) -> Result<T, String> {
+pub(crate) fn finish<T>(task: JoinHandle<Result<T, String>>) -> Result<T, String> {
     task.join().map_err(|_| "region thread panicked".to_string())?
 }
 
@@ -148,6 +155,19 @@ pub fn run(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode) -> Result<Repo
     run_with_grid(loads, config, mode, None)
 }
 
+pub(crate) fn validate_grid(runtime: &vera20k_core::sim::runtime::SimRuntime, grid: Option<Grid>, region: usize) -> Result<(), String> {
+    if let Some(grid) = grid {
+        let sim = &runtime.simulation;
+        let n = grid.size() as i32;
+        if sim.playfield_bounds().is_none_or(|b| b.base != n)
+            || sim.playfield_size_height() != Some(n)
+        {
+            return Err(format!("region {region}: loaded map does not match declared square Size {n}"));
+        }
+    }
+    Ok(())
+}
+
 /// Optional logical placement + final diagnostic cells. The grid must match
 /// the actual square map sizes from the loaded native playfield.
 pub fn run_with_grid(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode, grid: Option<Grid>)
@@ -172,15 +192,7 @@ pub fn run_with_grid(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode, grid
     for (region, load) in loads.into_iter().enumerate() {
         let task = prepare(region, move || {
             let runtime = load_skirmish(&load)?;
-            if let Some(grid) = grid {
-                let sim = &runtime.simulation;
-                let n = grid.size() as i32;
-                if sim.playfield_bounds().is_none_or(|b| b.base != n)
-                    || sim.playfield_size_height() != Some(n)
-                {
-                    return Err(format!("region {region}: loaded map does not match declared square Size {n}"));
-                }
-            }
+            validate_grid(&runtime, grid, region)?;
             let (host, client) = AuthorityHost::new(runtime)?;
             Ok(move || {
                 let begin = Instant::now();
@@ -240,6 +252,18 @@ mod tests {
     fn serial_runs_in_region_order_and_keeps_owner_threads() {
         let tasks = (0..3).map(|region| prepare(region, move || Ok(move || Ok(region))).unwrap()).collect();
         assert_eq!(execute(tasks, Mode::Serial).unwrap(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn metadata_arrives_before_run_and_cancel_never_runs_owner() {
+        let (tx, rx) = mpsc::channel();
+        let (pending, metadata) = prepare_with_ready(0, move || {
+            Ok((move || { tx.send(()).unwrap(); Ok(()) }, 42))
+        }).unwrap();
+        assert_eq!(metadata, 42);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        cancel(vec![pending]);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     }
 
     #[test]

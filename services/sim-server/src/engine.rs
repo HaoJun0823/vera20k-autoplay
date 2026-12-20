@@ -13,6 +13,7 @@ use vera20k_core::map::source::load_map_ini_by_name_or_path_with_assets;
 use vera20k_core::map::waypoints::skirmish_player_capacity;
 use vera20k_core::sim::command::{Command, CommandEnvelope};
 use vera20k_core::sim::runtime::SimRuntime;
+use vera20k_core::sim::intern::InternedId;
 use vera20k_core::sim::scenario_session::ScenarioGameMode;
 use vera20k_core::sim::world::{FrameEffects, TickLane};
 use vera20k_core::skirmish_launch::{AiDifficulty, LaunchCountry, computer_house_name};
@@ -158,9 +159,16 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
 
 pub(crate) struct Engine {
     runtime: SimRuntime,
+    strict_owner: Option<InternedId>,
 }
 
 impl Engine {
+    pub(crate) fn new_federated(runtime: SimRuntime) -> Result<Self, String> {
+        let mut engine = Self::new(runtime)?;
+        engine.strict_owner = engine.runtime.simulation.session().current_house();
+        Ok(engine)
+    }
+
     pub(crate) fn entity_cells(&self) -> Vec<crate::topology::EntityCell> {
         self.runtime.simulation.entities().iter_sorted().map(|(stable_id, actor)| {
             crate::topology::EntityCell {
@@ -180,7 +188,7 @@ impl Engine {
         if runtime.simulation.session().current_house().is_none() {
             return Err("authority round 1 requires a local player seat".into());
         }
-        Ok(Self { runtime })
+        Ok(Self { runtime, strict_owner: None })
     }
 }
 
@@ -197,6 +205,30 @@ impl super::host::Driver for Engine {
         let Some(owner) = sim.session().current_house() else {
             return false;
         };
+        if let Some(bound_owner) = self.strict_owner {
+            if owner != bound_owner { return false; }
+            // Defense in depth: the coordinator maps global IDs, but only
+            // the live owner can decide whether a stable ID is still owned
+            // by its current House. No native records or arbitrary semantic
+            // commands are admitted through the federation endpoint.
+            let entity_id = match &payload {
+                Command::Move { entity_id, .. } | Command::Stop { entity_id }
+                    | Command::DeployMcv { entity_id } => *entity_id,
+                _ => return false,
+            };
+            if sim.entities().owner_of(entity_id) != Some(owner) {
+                return false;
+            }
+            if let Command::Move { target_rx, target_ry, .. } = &payload {
+                // Treat local playfield guards as unavailable for this
+                // federation prototype; native pathing still owns traversal.
+                if sim.playfield_bounds().is_none_or(|b|
+                    !b.contains_geometry_packed(i32::from(*target_rx), i32::from(*target_ry)))
+                {
+                    return false;
+                }
+            }
+        }
         if !sim.can_issue_local_command(&payload, &self.runtime.resources.rules) {
             return false;
         }
