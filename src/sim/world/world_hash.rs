@@ -1084,6 +1084,9 @@ fn hash_houses<'a>(
 ) {
     for (owner, house) in houses {
         owner.hash(hasher);
+        if house.federation_foreign() {
+            b"federation-foreign-house-v1".hash(hasher);
+        }
         if !house.permanent_factory_plans().is_empty() {
             b"ares-permanent-factory-plans-v1".hash(hasher);
             house.permanent_factory_plans().hash(hasher);

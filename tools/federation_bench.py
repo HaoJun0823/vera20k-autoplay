@@ -276,7 +276,8 @@ def collect_view_smoke(path, grid, computers, ticks, reports, expected_scope=Non
                     or not (1 <= x < pitch and 1 <= y < pitch and abs(x-y) < size and size < x+y <= 3*size)
                     or (u,v) != (r%cols*pitch+x-y+size, r//cols*pitch+x+y-size-1)
                     or not (u0 <= u < u0+width and v0 <= v < v0+height)
-                    or (row["local_slot"] and not 0 <= int(row["local_slot"]) <= computers)):
+                    or (row["local_slot"] and not 0 <= int(row["local_slot"]) <= computers)
+                    or row["global_player"] != (str(r*(computers+1)+int(row["local_slot"])) if row["local_slot"] else "")):
                 raise ValueError(f"invalid {phase} viewport entity: {row}")
             seen.add((r,entity))
             counts[r] += 1
@@ -512,7 +513,7 @@ def collect_native_staging(path, lifecycle):
     return dict(row, **values)
 
 
-def collect_native_async(path, grid, frame_limit):
+def collect_native_async(path, grid, frame_limit, foreign=False):
     """Cross-check independently ticking native disposable transfer receipts."""
     lifecycle = collect_native_probe(path, grid)
     rows = table(path/"native-async.csv")
@@ -575,7 +576,7 @@ def collect_native_async(path, grid, frame_limit):
         raise ValueError("native parking probe requires exactly one proxy receipt")
     proxy, = proxies
     before, after = int(proxy["houses_before"]), int(proxy["houses_after"])
-    if (proxy["scope"] != "disposable_parking" or int(proxy["player"]) != 0
+    if (proxy["scope"] != ("disposable_foreign" if foreign else "disposable_parking") or int(proxy["player"]) != 0
             or int(proxy["source_region"]) != int(a["region"])
             or int(proxy["destination_region"]) != int(b["region"])
             or proxy["source_home"] != a["native_owner"]
@@ -583,10 +584,24 @@ def collect_native_async(path, grid, frame_limit):
             or proxy["proxy_house"].upper() != "VERA_FED_PROXY_0"
             or not proxy["destination_home"] or proxy["destination_home"].upper() == proxy["proxy_house"].upper()
             or not proxy["country"] or before < 2 or after != before + 1
-            or any(proxy[k] != "true" for k in ("wallet_zero","passive","owner_verified","sole_actor"))):
+            or proxy["passive"] != str(not foreign).lower()
+            or any(proxy[k] != "true" for k in ("wallet_zero","owner_verified","sole_actor"))):
         raise ValueError("native parking proxy binding or wallet receipt invalid")
+    combat=None
+    if foreign:
+        combat_rows=table(path/"native-combat.csv")
+        if len(combat_rows)!=1:
+            raise ValueError("foreign unit requires one damage receipt")
+        record,=combat_rows
+        combat={k:int(record[k]) for k in ("region","attacker","target","before","after","frames")}
+        if (record["scope"]!="disposable_foreign" or combat["region"]!=int(b["region"])
+                or combat["target"]!=v["destination_id"] or combat["attacker"]<=0
+                or combat["attacker"] in (v["discarded_id"],v["destination_id"])
+                or combat["before"]!=v["health"] or not 0<combat["after"]<combat["before"]
+                or not 1<=combat["frames"]<=v["destination_frames"]):
+            raise ValueError("foreign combat damage receipt invalid")
     return dict(scope="disposable_native_async", lifecycle=lifecycle,
-                transfer=dict(row, **v), route=route, movement=m, parking_proxy=proxy, combat_proxy=False, gameplay_transfer=False,
+                transfer=dict(row, **v), route=route, movement=m, parking_proxy=proxy, combat_proxy=foreign, combat_damage=combat, gameplay_transfer=False,
                 performance_comparison=False)
 
 
@@ -615,6 +630,7 @@ def main():
                    help="two disposable native worlds; no timing comparison or live handoff")
     p.add_argument("--native-async-probe-only", action="store_true",
                    help="two independently ticking disposable native worlds; cancel and commit")
+    p.add_argument("--native-combat-proxy", action="store_true",help="with async probe: non-passive foreign role and local attack damage")
     p.add_argument("--stored-view-smoke", action="store_true",
                    help="with --control-smoke-only, use old whole-grid physical scan")
     p.add_argument("--parallel-first", action="store_true", help="reverse order for a repeat")
@@ -661,6 +677,8 @@ def main():
                 0, 0, 2*a.tile_size*cols, 2*a.tile_size*rows)
             if len(view) != 4 or not all(0 <= v <= 2**32-1 for v in view) or min(view[2:]) == 0:
                 raise ValueError("invalid viewport")
+        if a.native_combat_proxy and not a.native_async_probe_only:
+            raise ValueError("--native-combat-proxy requires --native-async-probe-only")
         if a.stored_view_smoke and not a.control_smoke_only:
             raise ValueError("--stored-view-smoke requires --control-smoke-only")
         if a.control_smoke_only and (grid is None or a.instances < 2 or a.source_map or a.viewport):
@@ -692,6 +710,8 @@ def main():
                        "--workers", str(a.workers), "--ticks", str(a.ticks), "--seed", str(a.seed),
                        "--difficulty", a.difficulty, "--grid", a.grid, "--tile-size", str(a.tile_size),
                        "--native-async-probe"]
+            if a.native_combat_proxy:
+                command.append("--native-combat-proxy")
             for m in maps:
                 command.extend(("--map", str(m)))
             log_path = out/"native-async.log"
@@ -699,7 +719,7 @@ def main():
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
             if "native_async_finished cancelled=true committed=true source_retired=true destination_active=true activation_before_retire=true scope=disposable" not in log_path.read_text(encoding="utf-8"):
                 raise ValueError("missing native async success marker")
-            report = collect_native_async(out/"native", grid, a.ticks)
+            report = collect_native_async(out/"native", grid, a.ticks,a.native_combat_proxy)
             summary = dict(**metadata, native_async=report)
             (out/"native-async-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
             print(json.dumps(summary,indent=2))

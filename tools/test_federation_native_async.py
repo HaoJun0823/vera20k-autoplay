@@ -32,7 +32,7 @@ def row():
 
 
 class NativeAsyncTests(unittest.TestCase):
-    def read(self, rows, limit=256, proxies=None, routes=None, movements=None):
+    def read(self, rows, limit=256, proxies=None, routes=None, movements=None, foreign=False, combat=None):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)
             native=receipts()
@@ -44,7 +44,9 @@ class NativeAsyncTests(unittest.TestCase):
             write(p/"native-proxy-house.csv",PROXY,[proxy_row()] if proxies is None else proxies)
             write(p/"native-route.csv",ROUTE,[route_row()] if routes is None else routes)
             write(p/"native-movement.csv",MOVEMENT,[movement_row()] if movements is None else movements)
-            return collect_native_async(p,(2,2,250),limit)
+            if combat is not None:
+                write(p/"native-combat.csv","scope,region,attacker,target,before,after,frames",combat)
+            return collect_native_async(p,(2,2,250),limit,foreign)
 
     def test_valid_cancel_commit_and_progress(self):
         result=self.read([row()])
@@ -90,3 +92,14 @@ class NativeAsyncTests(unittest.TestCase):
             m=movement_row();m[i]=val
             with self.assertRaises(ValueError):
                 self.read([row()],movements=[m])
+
+    def test_foreign_role_requires_damage_not_just_nonpassive(self):
+        p=proxy_row();p[0]="disposable_foreign";p[11]="false"
+        attack=["disposable_foreign",1,124,123,400,350,3]
+        result=self.read([row()],proxies=[p],foreign=True,combat=[attack])
+        self.assertTrue(result["combat_proxy"])
+        self.assertFalse(result["gameplay_transfer"])
+        for i,val in ((2,123),(3,124),(4,399),(5,400),(6,0)):
+            bad=attack.copy();bad[i]=val
+            with self.assertRaises(ValueError):
+                self.read([row()],proxies=[p],foreign=True,combat=[bad])

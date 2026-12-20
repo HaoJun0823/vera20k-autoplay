@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
 
-//! Disposable native House provisioning. This is NOT a combat-capable
-//! foreign House: MultiplayPassive changes targeting and other rules.
-//! Only the native diagnostic can construct this parking proxy.
+//! Disposable native House provisioning. Parking mode remains available;
+//! foreign mode uses the feature-gated authority role without passive immunity.
+//! Neither mode is enabled for live federation gameplay.
 use vera20k_core::sim::{house_state::HouseState, intern::InternedId, runtime::SimRuntime};
 
 #[derive(Debug, Clone)]
@@ -33,7 +33,8 @@ impl HomeProfile {
 }
 
 #[derive(Debug)]
-pub(super) struct ParkingProxy {
+pub(super) struct NativeProxy {
+    pub foreign: bool,
     pub id: InternedId,
     pub name: String,
     pub local_home: String,
@@ -41,8 +42,8 @@ pub(super) struct ParkingProxy {
     pub houses_before: usize,
 }
 
-impl ParkingProxy {
-    pub(super) fn provision(runtime: &mut SimRuntime, player: usize, profile: HomeProfile) -> Result<Self, String> {
+impl NativeProxy {
+    pub(super) fn provision(runtime: &mut SimRuntime, player: usize, profile: HomeProfile, foreign: bool) -> Result<Self, String> {
         let name = format!("VERA_FED_PROXY_{player}");
         let sim = &mut runtime.simulation;
         let local = sim.session().current_house().ok_or("missing destination home")?;
@@ -60,9 +61,13 @@ impl ParkingProxy {
         let id = sim.intern(&name);
         let mut house = HouseState::new(id, profile.side, Some(country), false, 0, profile.tech);
         house.project_country_mults(rules, sim.interner());
-        house.make_multiplay_passive();
+        if foreign {
+            if !house.mark_federation_foreign() {return Err("foreign role refused".into());}
+        } else {
+            house.make_multiplay_passive();
+        }
         sim.register_house(house);
-        let proxy = Self { id, name, local_home, profile, houses_before };
+        let proxy = Self { foreign, id, name, local_home, profile, houses_before };
         proxy.verify(runtime)?;
         if runtime.simulation.entities().iter_sorted().any(|(_, actor)| actor.owner() == id) {
             return Err("new proxy unexpectedly owns existing actors".into());
@@ -78,12 +83,33 @@ impl ParkingProxy {
         if local == self.id || sim.resolve(local) != self.local_home
             || sim.resolve(self.id) != self.name || sim.houses().len() != self.houses_before + 1
             || house.is_human() || house.player_control() || house.bot_seat()
-            || !house.multiplay_passive() || house.is_defeated()
+            || house.multiplay_passive() == self.foreign || house.federation_foreign()!=self.foreign || house.is_defeated()
             || house.side_index() != self.profile.side || house.tech_level() != self.profile.tech
             || house.country().map(|id| sim.resolve(id)) != Some(self.profile.country.as_str())
             || wallet.credits() != 0 || wallet.available_money() != 0 || wallet.spent_credits() != 0 {
-            return Err("native parking proxy identity, role or wallet invariant failed".into());
+            return Err("native diagnostic proxy identity, role or wallet invariant failed".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_role_does_not_use_passive_or_human_flags() {
+        let mut house=HouseState::new(InternedId::from_index(1),0,None,false,0,10);
+        assert!(!house.federation_foreign());
+        assert!(house.mark_federation_foreign());
+        assert!(house.federation_foreign());
+        assert!(!house.multiplay_passive());
+        assert!(!house.is_human());
+        assert!(!house.player_control());
+        let mut passive=HouseState::new(InternedId::from_index(2),0,None,false,0,10);
+        passive.make_multiplay_passive();
+        assert!(!passive.mark_federation_foreign());
+        let mut human=HouseState::new(InternedId::from_index(3),0,None,true,0,10);
+        assert!(!human.mark_federation_foreign());
     }
 }

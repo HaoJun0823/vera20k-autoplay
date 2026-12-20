@@ -17,7 +17,7 @@ use vera20k_core::headless_scenario::SIM_TICK_MS;
 const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DIR --out NEW_DIR
     [--instances N] [--computers N] [--workers N] [--ticks N]
     [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
-    [--control-smoke] [--stored-view-smoke] [--native-transfer-probe] [--native-async-probe]
+    [--control-smoke] [--stored-view-smoke] [--native-transfer-probe] [--native-async-probe] [--native-combat-proxy]
     [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel]
 One map can be replicated into N fully independent skirmishes, or specify N maps.
 All experimental region switches are off; every region has one passive local seat.
@@ -61,6 +61,7 @@ fn run() -> Result<(), String> {
     let mut stored_view_smoke = false;
     let mut native_probe = false;
     let mut native_async = false;
+    let mut native_combat_proxy = false;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
     let mut viewport: Option<Viewport> = None;
@@ -76,6 +77,10 @@ fn run() -> Result<(), String> {
         }
         if flag == "--native-async-probe" {
             native_async = true;
+            continue;
+        }
+        if flag == "--native-combat-proxy" {
+            native_combat_proxy = true;
             continue;
         }
         if flag == "--native-transfer-probe" {
@@ -144,6 +149,7 @@ fn run() -> Result<(), String> {
     {
         return Err("invalid map count, instances, computers, workers, ticks or seed".into());
     }
+    if native_combat_proxy && !native_async {return Err("--native-combat-proxy requires native async diagnostic".into());}
     if native_async && (native_probe || control_smoke || stored_view_smoke || grid.is_none() || n<2
         || mode!=Mode::Parallel || viewport.is_some()
         || !(vera20k_authority::native_probe::asynchronous::MIN_FRAMES..=vera20k_authority::native_probe::asynchronous::MAX_FRAMES).contains(&ticks.get())) {
@@ -178,7 +184,7 @@ fn run() -> Result<(), String> {
         max_frames: Some(ticks), paced: control_smoke,
     };
     if native_async {
-        let report=vera20k_authority::native_probe::asynchronous::run(loads,grid.ok_or("grid required")?,ticks.get())?;
+        let report=vera20k_authority::native_probe::asynchronous::run(loads,grid.ok_or("grid required")?,ticks.get(),native_combat_proxy)?;
         let mut file=BufWriter::new(std::fs::File::create(output.join("native-probe.csv")).map_err(|e|e.to_string())?);
         writeln!(file,"scope,region,peer,tangent,depth,u,v,x,y,candidates,native_owner,native_id,tick,initial_health,after_health,retired,active_after_frame").map_err(|e|e.to_string())?;
         for (gate,peer,count,owner,id,tick,after,retired,active) in [
@@ -213,12 +219,19 @@ fn run() -> Result<(), String> {
         movement.flush().map_err(|e|e.to_string())?;
         let mut proxy=BufWriter::new(std::fs::File::create(output.join("native-proxy-house.csv")).map_err(|e|e.to_string())?);
         writeln!(proxy,"scope,player,source_region,destination_region,source_home,destination_home,proxy_house,country,houses_before,houses_after,wallet_zero,passive,owner_verified,sole_actor").map_err(|e|e.to_string())?;
-        writeln!(proxy,"disposable_parking,0,{},{},\"{}\",\"{}\",\"{}\",\"{}\",{},{},true,true,true,true",
-            report.pair.source.region,report.pair.destination.region,
+        writeln!(proxy,"{},0,{},{},\"{}\",\"{}\",\"{}\",\"{}\",{},{},true,{},true,true",
+            if report.foreign {"disposable_foreign"} else {"disposable_parking"},report.pair.source.region,report.pair.destination.region,
             report.source_owner.replace('"', "\"\""),report.destination_home.replace('"', "\"\""),
             report.destination_owner.replace('"', "\"\""),report.proxy_country.replace('"', "\"\""),
-            report.houses_before,report.houses_before+1).map_err(|e|e.to_string())?;
+            report.houses_before,report.houses_before+1,!report.foreign).map_err(|e|e.to_string())?;
         proxy.flush().map_err(|e|e.to_string())?;
+        if let Some(combat)=report.combat {
+            let mut attack=BufWriter::new(std::fs::File::create(output.join("native-combat.csv")).map_err(|e|e.to_string())?);
+            writeln!(attack,"scope,region,attacker,target,before,after,frames").map_err(|e|e.to_string())?;
+            writeln!(attack,"disposable_foreign,{},{},{},{},{},{}",report.pair.destination.region,
+                combat.attacker,combat.target,combat.before,combat.after,combat.frames).map_err(|e|e.to_string())?;
+            attack.flush().map_err(|e|e.to_string())?;
+        }
         println!("native_async_finished cancelled=true committed=true source_retired=true destination_active=true activation_before_retire=true scope=disposable");
         return Ok(());
     }
@@ -349,20 +362,23 @@ fn write_economy(path: &Path, rows: &[PlayerEconomy]) -> std::io::Result<()> {
     csv.flush()
 }
 
-fn write_view(output: &Path, label: &str, view: &vera20k_authority::battle_view::Snapshot) -> std::io::Result<()> {
+fn write_view(output: &Path, label: &str, view: &vera20k_authority::battle_view::Snapshot, players: &[vera20k_authority::live::Player]) -> std::io::Result<()> {
+    let seat_map: std::collections::BTreeMap<_,_> = players.iter().map(|p|((p.seat.region,p.seat.local_slot),p.seat.global_id)).collect();
     let mut regions = BufWriter::new(std::fs::File::create(output.join(format!("view-{label}-regions.csv")))?);
     let mut entities = BufWriter::new(std::fs::File::create(output.join(format!("view-{label}-entities.csv")))?);
     writeln!(regions, "region,generation,frame,tick,total_slots,scanned,matched,rows,partial,lattice_positions,cell_queries,cell_members,air_members,cell_cap,air_cap")?;
-    writeln!(entities, "region,generation,local_id,x,y,u,v,type_index,local_slot")?;
+    writeln!(entities, "region,generation,local_id,x,y,u,v,type_index,local_slot,global_player")?;
     for sample in &view.regions {
         let index = sample.index.unwrap_or_default();
         writeln!(regions, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}", sample.region, sample.query.generation,
             sample.frame, sample.tick, sample.total_slots, sample.scanned, sample.matched, sample.rows.len(), sample.partial(),
             index.lattice_positions, index.cell_queries, index.cell_members, index.air_members, index.cell_cap, index.air_cap)?;
         for row in &sample.rows {
-            writeln!(entities, "{},{},{},{},{},{},{},{},{}", sample.region, sample.query.generation,
+            let global=row.local_slot.map(|slot|seat_map.get(&(sample.region,slot)).copied()
+                .ok_or_else(||std::io::Error::new(std::io::ErrorKind::InvalidData,"unknown native seat"))).transpose()?;
+            writeln!(entities, "{},{},{},{},{},{},{},{},{},{}", sample.region, sample.query.generation,
                 row.local_id, row.cell.x, row.cell.y, row.world.u, row.world.v, row.type_index,
-                row.local_slot.map(|slot| slot.to_string()).unwrap_or_default())?;
+                row.local_slot.map(|slot| slot.to_string()).unwrap_or_default(),global.map(|id|id.to_string()).unwrap_or_default())?;
         }
     }
     regions.flush()?;
@@ -519,8 +535,8 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
     if final_view.query != query || !final_view.pending.is_empty() || observed.query != query || observed.regions.is_empty() {
         return Err("viewport generation or final coverage mismatch".into());
     }
-    write_view(output, "live", &observed).map_err(|e| e.to_string())?;
-    write_view(output, "final", &final_view).map_err(|e| e.to_string())?;
+    write_view(output, "live", &observed,live.players()).map_err(|e| e.to_string())?;
+    write_view(output, "final", &final_view,live.players()).map_err(|e| e.to_string())?;
     let mut view_stats = BufWriter::new(std::fs::File::create(output.join("view-stats.csv")).map_err(|e| e.to_string())?);
     writeln!(view_stats, "region,captures,skipped_reads,skipped_publishes,scanned,published_rows,total_capture_ms,max_capture_ms,indexed_captures,lattice_positions,cell_queries,cell_members,air_members,partial_captures")
         .map_err(|e| e.to_string())?;

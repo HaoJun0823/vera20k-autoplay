@@ -5,7 +5,8 @@
 //! transactions (cancel then commit). The mock Node remains separate:
 //! its logical seam/cell admission cannot safely admit native actors.
 //! No waits for peer messages inside a native frame loop.
-//! 11F.2: destination uses an isolated, source-attributed parking House.
+//! 11F.2–5: source-attributed proxy, native receipts, actual approach.
+//! Optional foreign role tests local combat after transfer, not live seam combat.
 
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -127,6 +128,7 @@ struct DestinationReport {
     receipt:Receipt,
     source_retired_tick:u64,
     finalized_tick:u64,
+    combat:Option<CombatReceipt>,
 }
 
 /// Choose an adjacent native cell at startup; no relocation or path
@@ -170,6 +172,9 @@ fn approach(runtime:&mut SimRuntime,directory:&Directory,route:crate::identity::
         if (actor.position.rx(),actor.position.ry())==(cell.x,cell.y)
             && sim.entities().is_locomotor_resting(id)
             && sim.occupancy().contains_entity(cell.x,cell.y,id) {
+            if sim.pending_command_snapshot().iter().any(|c|matches!(&c.payload,Command::Move{entity_id,..} if *entity_id==id)) {
+                return Err("approach still has queued move at transfer boundary".into());
+            }
             return Ok(());
         }
     }
@@ -209,6 +214,7 @@ fn source_loop(runtime:&mut SimRuntime,grid:Grid,gate:Candidate,destination:usiz
                 return Err("native async mismatched response".into());
             }
             if reply.offer().tx.sequence<offer.tx.sequence {continue;} // late first transaction
+            if reply.offer()!=offer {return Err("native async mismatched transaction".into());}
             match (request,reply) {
                 (Request::Prepare(o),Reply::Ready(ready,native_id)) if o.tx.sequence==1 && ready==o=>{
                     let key=NativeKey{region:destination,local_id:native_id};
@@ -308,7 +314,52 @@ fn verify_arrived(runtime:&SimRuntime,owner:InternedId,id:u64,wanted:Snapshot)->
     Ok(())
 }
 
-fn destination_loop(runtime:&mut SimRuntime,proxy:&proxy::ParkingProxy,gate:Candidate,strength:i32,limit:u64,
+#[derive(Debug, Clone, Copy)]
+pub struct CombatReceipt {
+    pub attacker:u64,
+    pub target:u64,
+    pub before:i32,
+    pub after:i32,
+    pub frames:u64,
+}
+
+/// Only after finalization, test a real local command against the foreign
+/// actor. This is a targetability test, not cross-seam projectile combat.
+fn combat_probe(runtime:&mut SimRuntime,proxy:&proxy::NativeProxy,grid:Grid,gate:Candidate,target:u64,strength:i32,budget:&mut Budget)->Result<CombatReceipt,String> {
+    proxy.verify(runtime)?;
+    let local=runtime.simulation.session().current_house().ok_or("missing combat local house")?;
+    let sim=&runtime.simulation;
+    if sim.house_alliances().is_allied(sim.interner(),local,proxy.id)
+        || sim.house_alliances().is_allied(sim.interner(),proxy.id,local)
+        || sim.entities().owner_of(target)!=Some(proxy.id) {
+        return Err("foreign unit not hostile or wrong owner".into());
+    }
+    let start=approach_cell(runtime,grid,gate)?;
+    let attacker=spawn(runtime,start,strength)?;
+    let sim=&mut runtime.simulation;
+    let before=sim.entities().get_with_core(target).ok_or("combat target missing")?.1.health().current();
+    if before!=strength {return Err("foreign target changed before attack diagnostic".into());}
+    let attack=Command::Attack{attacker_id:attacker,target_id:target};
+    let tick=sim.session().tick();
+    if !sim.can_issue_local_command(&attack,&runtime.resources.rules)
+        || !sim.issue_local_command(CommandEnvelope::new(local,tick,attack)) {
+        return Err("native attack command refused".into());
+    }
+    let start_frame=budget.frames;
+    loop {
+        budget.step(runtime)?;
+        proxy.verify(runtime)?;
+        let sim=&runtime.simulation;
+        let (actor,core)=sim.entities().get_with_core(target).ok_or("combat target disappeared before damage evidence")?;
+        if actor.owner()!=proxy.id {return Err("combat target changed owner".into());}
+        let after=core.health().current();
+        if after>0 && after<before {
+            return Ok(CombatReceipt{attacker,target,before,after,frames:budget.frames-start_frame});
+        }
+    }
+}
+
+fn destination_loop(runtime:&mut SimRuntime,proxy:&proxy::NativeProxy,grid:Grid,gate:Candidate,strength:i32,limit:u64,
     requests:Receiver<Request>,replies:SyncSender<Reply>,progress:&AtomicU64)
     ->Result<DestinationReport,String> {
     let mut budget=Budget::new(limit);
@@ -343,7 +394,8 @@ fn destination_loop(runtime:&mut SimRuntime,proxy:&proxy::ParkingProxy,gate:Cand
         if let Some((receipt,source_retired_tick,finalized_tick))=finalized {
             if transmit(&replies,Reply::Finalized(receipt,source_retired_tick),&mut stats)? {
                 let (_,discarded_id)=cancelled.ok_or("native destination never cancelled first offer")?;
-                return Ok(DestinationReport{discarded_id,frames:budget.frames,
+                let combat=if proxy.foreign {Some(combat_probe(runtime,proxy,grid,gate,receipt.native_id,strength,&mut budget)?)} else {None};
+                return Ok(DestinationReport{combat,discarded_id,frames:budget.frames,
                     before_poll_frames,stats,receipt,source_retired_tick,finalized_tick});
             }
             budget.step(runtime)?;
@@ -358,6 +410,7 @@ fn destination_loop(runtime:&mut SimRuntime,proxy:&proxy::ParkingProxy,gate:Cand
                 || !(1..=2).contains(&offer.tx.sequence)
                 || offer.tx.id.match_id!=1 || offer.tx.id.origin!=offer.tx.from.region
                 || offer.tx.from.region==gate.region || offer.tx.destination!=gate.region
+                || crate::border::strip(grid,offer.tx.from.region,gate.region).is_none()
                 || offer.tx.from.local_id!=offer.snapshot.source_id || offer.tx.epoch.checked_add(1)!=Some(offer.tx.sequence) {
                 return Err("native async invalid narrow offer".into());
             }
@@ -461,6 +514,8 @@ pub struct AsyncReport {
     pub pair:GatePair,
     pub global_serial:u64,
     pub final_epoch:u64,
+    pub combat:Option<CombatReceipt>,
+    pub foreign:bool,
     pub source_start:LocalCell,
     pub movement_frames:u64,
     pub source_candidates:usize,
@@ -492,7 +547,7 @@ pub struct AsyncReport {
     pub rank:u16,
 }
 
-pub fn run(loads:Vec<LoadConfig>,grid:Grid,limit:u64)->Result<AsyncReport,String> {
+pub fn run(loads:Vec<LoadConfig>,grid:Grid,limit:u64,foreign:bool)->Result<AsyncReport,String> {
     if loads.len()!=grid.count() || loads.len()<2 || !(MIN_FRAMES..=MAX_FRAMES).contains(&limit) {
         return Err("native async probe requires matching 2+ region grid and bounded frame budget".into());
     }
@@ -529,11 +584,11 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid,limit:u64)->Result<AsyncReport,String
         let mut runtime=load_skirmish(&destination_load)?;
         let boot=inspect(&runtime,grid,destination,source)?;
         let strength=boot.strength;
-        let proxy=proxy::ParkingProxy::provision(&mut runtime,0,profile)?;
+        let proxy=proxy::NativeProxy::provision(&mut runtime,0,profile,foreign)?;
         let receipt=(proxy.name.clone(),proxy.local_home.clone(),proxy.profile.country.clone(),proxy.houses_before);
         Ok((move || {
             let gate=bg.get().ok_or("native async unselected gate")?.destination;
-            destination_loop(&mut runtime,&proxy,gate,strength,limit,request_rx,reply_tx,&progress)
+            destination_loop(&mut runtime,&proxy,grid,gate,strength,limit,request_rx,reply_tx,&progress)
         },(boot,receipt)))
     });
     let (b,b_boot)=match b_result {Ok(value)=>value,Err(e)=>{cancel(vec![a]);return Err(e);}};
@@ -564,7 +619,7 @@ pub fn run(loads:Vec<LoadConfig>,grid:Grid,limit:u64)->Result<AsyncReport,String
     if ar.receipt!=br.receipt || ar.retired_tick!=br.source_retired_tick || ar.first_wait_frames<STALL_FRAMES || ar.stats.full==0 || br.before_poll_frames==0 {
         return Err("native async receipt or stalled-source progress mismatch".into());
     }
-    Ok(AsyncReport{pair:selected,global_serial:ar.route.id.serial,final_epoch:ar.route.epoch,source_start:ar.start,movement_frames:ar.movement_frames,source_candidates:a_boot.candidates.len(),destination_candidates:b_boot.candidates.len(),
+    Ok(AsyncReport{pair:selected,combat:br.combat,foreign,global_serial:ar.route.id.serial,final_epoch:ar.route.epoch,source_start:ar.start,movement_frames:ar.movement_frames,source_candidates:a_boot.candidates.len(),destination_candidates:b_boot.candidates.len(),
         source_owner:a_boot.owner,destination_owner:proxy_name,destination_home,proxy_country,houses_before,source_id:ar.snapshot.source_id,
         restored_id:ar.restored_id,destination_id:br.receipt.native_id,discarded_id:br.discarded_id,
         source_frozen_tick:ar.frozen_tick,source_restored_tick:ar.restored_tick,

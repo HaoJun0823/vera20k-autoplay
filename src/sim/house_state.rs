@@ -687,6 +687,12 @@ pub struct HouseState {
     /// mutable `HouseClass` bytes — gamemd keeps this one on the house type.
     #[serde(default)]
     multiplay_passive: bool,
+    /// Disposable federation foreign House: its home region owns House policy.
+    /// Never used in ordinary matches or persisted; federation saves are not
+    /// supported until the coordinator can reconstruct these roles.
+    #[cfg(feature = "region-authority")]
+    #[serde(skip)]
+    federation_foreign: bool,
     // Keep the two historical wire fields for player saves. They occupy
     // no live house storage and always write the ordinary computer defaults.
     #[serde(default, rename = "command_driven")]
@@ -1297,6 +1303,25 @@ impl HouseState {
     /// native write changes it later.
     pub fn make_multiplay_passive(&mut self) {
         self.multiplay_passive = true;
+    }
+
+    /// Opt-in only, before a disposable native House is registered.
+    #[cfg(feature = "region-authority")]
+    pub fn mark_federation_foreign(&mut self) -> bool {
+        if self.is_human || self.player_control || self.bot_seat || self.multiplay_passive
+            || self.is_defeated || self.economy().credits() != 0 {
+            return false;
+        }
+        self.federation_foreign = true;
+        true
+    }
+
+    #[inline]
+    pub const fn federation_foreign(&self) -> bool {
+        #[cfg(feature = "region-authority")]
+        { self.federation_foreign }
+        #[cfg(not(feature = "region-authority"))]
+        { false }
     }
 
     /// Player control (`+0x1ED`): Create_Houses (`688109..10F`) grants it to
@@ -3593,6 +3618,8 @@ impl HouseState {
             bench_handicap: BenchHandicap::default(),
             bot_seat: false,
             multiplay_passive: false,
+            #[cfg(feature = "region-authority")]
+            federation_foreign: false,
             retired_controller: Default::default(),
             retired_policy: Default::default(),
             country_cost_mults: CountryCostMults::default(),

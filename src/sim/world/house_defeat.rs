@@ -374,6 +374,12 @@ impl Simulation {
         // EVA, defeat and production; no global half-body sweeps intervene.
         while index < self.houses.order().len() {
             let owner = self.houses.order()[index];
+            // Federation-only foreign Houses retain ordinary Techno combat
+            // ownership but must not start independent House AI or economy.
+            if self.houses[&owner].federation_foreign() {
+                index += 1;
+                continue;
+            }
             let kind = if let Some(kind) = resumed_kind.take() {
                 Some(kind)
             } else {
@@ -687,7 +693,7 @@ fn house_holds_nothing(
     let Some(house) = houses.get(&owner) else {
         return false;
     };
-    if house.is_defeated() || house.multiplay_passive() {
+    if house.is_defeated() || house.multiplay_passive() || house.federation_foreign() {
         return false;
     }
     // Pure lazy type lookups: retail consumes exactly three entries;
@@ -1052,7 +1058,7 @@ fn multiplayer_decision(
         .filter(|owner| {
             houses
                 .get(owner)
-                .is_some_and(|house| !house.is_defeated() && !house.multiplay_passive())
+                .is_some_and(|house| !house.is_defeated() && !house.multiplay_passive() && !house.federation_foreign())
         })
         .collect();
     // 0x004FC62C's final human scan checks only Defeated (+0x1F5) before
