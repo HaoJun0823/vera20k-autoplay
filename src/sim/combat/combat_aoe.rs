@@ -628,6 +628,32 @@ fn retained_overlay(
 impl AoECollector {
     pub fn begin(
         entities: &EntityStore,
+        impact_rx: u16, impact_ry: u16, base_damage: i32,
+        warhead: &WarheadType, rules: &RuleSet, interner: &StringInterner,
+        handles: Option<crate::sim::type_handle_table::ResolvedRuleHandles>,
+        origin: AoEDamageOrigin, layer_context: &AoEReadContext<'_>,
+        scenario_no_damage: bool, truce_harvesters: Vec<crate::sim::intern::InternedId>,
+    ) -> Option<Self> {
+        Self::begin_inner(entities,impact_rx,impact_ry,base_damage,warhead,rules,interner,
+            handles,origin,layer_context,scenario_no_damage,truce_harvesters,true)
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn begin_ground_fragment(
+        entities: &EntityStore, impact_rx: u16, impact_ry: u16, base_damage: i32,
+        warhead: &WarheadType, rules: &RuleSet, interner: &StringInterner,
+        handles: Option<crate::sim::type_handle_table::ResolvedRuleHandles>,
+        origin: AoEDamageOrigin, layer_context: &AoEReadContext<'_>,
+        scenario_no_damage: bool, truce_harvesters: Vec<crate::sim::intern::InternedId>,
+    ) -> Option<Self> {
+        // Remote fragment is deliberately restricted to ground Techno
+        // records. Do not run an airborne/dummy-center query.
+        Self::begin_inner(entities,impact_rx,impact_ry,base_damage,warhead,rules,interner,
+            handles,origin,layer_context,scenario_no_damage,truce_harvesters,false)
+    }
+
+    fn begin_inner(
+        entities: &EntityStore,
         impact_rx: u16,
         impact_ry: u16,
         base_damage: i32,
@@ -639,6 +665,7 @@ impl AoECollector {
         layer_context: &AoEReadContext<'_>,
         scenario_no_damage: bool,
         truce_harvesters: Vec<crate::sim::intern::InternedId>,
+        collect_air: bool,
     ) -> Option<Self> {
         // Apply_area_damage returns at entry for signed zero. Nothing downstream
         // observes CellSpread, wall routing, object lists, target detach, or RNG.
@@ -702,16 +729,16 @@ impl AoECollector {
                     .wrapping_mul(LEPTONS_PER_LEVEL as i32),
             });
 
-        result.object_list_layer = layer_context
-            .terrain
-            .map_or(ListLayer::Ground, |terrain| {
+        result.object_list_layer = if collect_air {
+            layer_context.terrain.map_or(ListLayer::Ground, |terrain| {
                 select_object_damage_layer(terrain, impact_rx, impact_ry, exact_impact)
-            });
+            })
+        } else { ListLayer::Ground };
 
         let native_occupancy = layer_context
             .occupancy
             .filter(|_| layer_context.terrain.is_some());
-        if native_occupancy.is_some() {
+        if collect_air && native_occupancy.is_some() {
             // Native enters the entire airborne query only when the exact impact
             // coordinate is strictly above GetGroundHeight at that same XY. Keep
             // this gate outside bucket materialization: equality observes no air
@@ -861,6 +888,21 @@ impl AoECollector {
             ListLayer::Ground => MovementLayer::Ground,
             ListLayer::Bridge => MovementLayer::Bridge,
         }
+    }
+
+    /// Server fragment: exact real CellClass identity only. No wall,
+    /// ore, terrain-object or shared-dummy mutation in this narrow profile.
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn capture_fragment_cell(&mut self,rx:u16,ry:u16,center:bool,
+        entities:&EntityStore,context:&AoEReadContext<'_>) {
+        let Some(terrain)=context.terrain else{return;};
+        let cells=NativeCellQuery::canonical(terrain);
+        let requested=(rx as i16,ry as i16);
+        let identity=cells.lookup(requested);
+        if !matches!(identity,NativeCellIdentity::Real(_))||cells.coord(identity)!=requested{return;}
+        let cell=AoESpreadCell{identity:Some(identity),real_coord:Some((rx,ry)),requested:(rx,ry),
+            target:WallPointerTarget::Real(rx,ry),initial_overlay_present:false,center,wall_destroyed_cells:Vec::new()};
+        self.capture_cell(&cell,entities,context,None);
     }
 
     pub fn capture_cell(

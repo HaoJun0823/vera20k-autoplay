@@ -69,6 +69,8 @@ impl Simulation {
                 object_placement_scope: self.object_placement_scope.clone(),
                 buildup_bypass: self.buildup_bypass,
                 reflected_warhead: self.reflected_warhead.clone(),
+                #[cfg(feature = "region-authority")]
+                federation_impacts: None,
                 ares_made_up_rules: self.ares_made_up_rules.clone(),
                 scenario_rng: self.scenario_rng.clone(),
                 main_rng: self.main_rng.clone(),

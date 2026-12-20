@@ -310,6 +310,8 @@ impl Simulation {
             object_placement_scope: Default::default(),
             buildup_bypass: false,
             reflected_warhead: Default::default(),
+            #[cfg(feature = "region-authority")]
+            federation_impacts: None,
             ares_made_up_rules: None,
             scenario_rng: SimRng::new(seed),
             main_rng: SimRng::new(seed),

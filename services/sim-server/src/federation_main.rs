@@ -318,8 +318,8 @@ fn run() -> Result<(), String> {
         let report=prepared.run()?;
         let audit=client.audit()?;
         let mut file=BufWriter::new(std::fs::File::create(output.join("playable-audit.csv")).map_err(|e|e.to_string())?);
-        writeln!(file,"global_committed,actors,native_admitted,native_refused,crossed,travel_rejected,travel_retried,combat_started,combat_ai_started,combat_cancelled,combat_dispatched,combat_latched,combat_refused,halo_partial").map_err(|e|e.to_string())?;
-        writeln!(file,"{},{},{},{},{},{},{},{},{},{},{},{},{},{}",audit.committed,audit.actors,audit.admitted,audit.refused,audit.crossed,audit.travel_rejected,audit.travel_retried,audit.combat_started,audit.combat_ai_started,audit.combat_cancelled,audit.combat_dispatched,audit.combat_latched,audit.combat_refused,audit.halo_partial).map_err(|e|e.to_string())?;
+        writeln!(file,"global_committed,actors,native_admitted,native_refused,crossed,travel_rejected,travel_retried,combat_started,combat_ai_started,combat_cancelled,combat_dispatched,combat_latched,combat_refused,halo_partial,impact_emitted,impact_unsupported,impact_routed,impact_delivered,impact_empty,impact_records,impact_excluded,impact_retired,impact_unattributed,impact_pending").map_err(|e|e.to_string())?;
+        writeln!(file,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",audit.committed,audit.actors,audit.admitted,audit.refused,audit.crossed,audit.travel_rejected,audit.travel_retried,audit.combat_started,audit.combat_ai_started,audit.combat_cancelled,audit.combat_dispatched,audit.combat_latched,audit.combat_refused,audit.halo_partial,audit.impact_emitted,audit.impact_unsupported,audit.impact_routed,audit.impact_delivered,audit.impact_empty,audit.impact_records,audit.impact_excluded,audit.impact_retired,audit.impact_unattributed,audit.impact_pending).map_err(|e|e.to_string())?;
         file.flush().map_err(|e|e.to_string())?;
         report
     } else { federation::run_with_grid(loads, config, mode, grid)? };

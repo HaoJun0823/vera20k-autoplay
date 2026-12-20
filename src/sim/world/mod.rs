@@ -1030,6 +1030,11 @@ pub struct Simulation {
     /// Synchronous, never saved or hashed.
     #[serde(skip, default)]
     pub(crate) reflected_warhead: gated::ReflectedWarhead,
+    /// Opt-in server-owned ordinary projectile impact journal. Not saved,
+    /// hashed or active in the legacy simulation.
+    #[cfg(feature = "region-authority")]
+    #[serde(skip)]
+    pub(crate) federation_impacts: Option<crate::sim::combat::world_receiver::federation_impact::Journal>,
     /// Ares CanMakeStuffUp's RulesClass writes (100677B0, hook 0x687C16),
     /// drawn once at scenario start; saved and hashed. See
     /// `sim::ares_make_stuff_up`.

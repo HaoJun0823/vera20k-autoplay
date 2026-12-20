@@ -465,6 +465,8 @@ pub(crate) fn collect_area(
 
 mod area_damage;
 pub use area_damage::apply_area_damage;
+#[cfg(feature = "region-authority")]
+pub mod federation_impact;
 
 /// What one [`apply_area_damage`] or [`apply_area_damage_in_run`] changed
 /// besides its receivers.
@@ -556,6 +558,12 @@ pub(crate) fn apply_area_damage_in_run(
         warhead,
         origin,
     );
+    // Non-Bullet area entries are not relayed in the first profile. Audit
+    // near-seam omissions rather than silently claiming full equivalence.
+    #[cfg(feature = "region-authority")]
+    if let Some(journal)=world.federation_impacts.as_mut(){
+        journal.note_unsupported(impact,warhead.cell_spread_f64,context.entered);
+    }
     // Observe the shared entry, including Bullet and nested receiver calls;
     // an external-only wrapper misses those paths and must not double-count.
     #[cfg(any(test, feature = "test-support"))]
@@ -3832,6 +3840,13 @@ fn emit_detonation_receivers<'r>(
                 run.effects(),
             );
             context.object_list_layer = aoe.object_list_layer;
+            // Only an actual ordinary native Bullet detonation exports a
+            // fragment. Incoming fragments never run this entry themselves.
+            #[cfg(feature = "region-authority")]
+            if let Some(journal)=world.federation_impacts.as_mut(){
+                journal.observe(rules, warhead, detonation, source_house, damage,
+                    context.entered, &aoe.receivers);
+            }
             #[cfg(any(test, feature = "test-support"))]
             append_fixture_tiberium(
                 &mut world.receiver_fixture,
@@ -3870,6 +3885,10 @@ fn emit_detonation_receivers<'r>(
             (Some(context), crit_active)
         }
         claimed => {
+            #[cfg(feature = "region-authority")]
+            if let Some(journal)=world.federation_impacts.as_mut(){
+                journal.note_unsupported(detonation.impact,warhead.cell_spread_f64,true);
+            }
             let mut current = *detonation;
             let mut crit_active = false;
             if rules.phobos() && super::crit::at_impact(rules, warhead) {

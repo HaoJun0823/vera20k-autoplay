@@ -131,6 +131,17 @@ impl Travel{
         }
         cells.into_iter().map(|(x,y)|LocalCell{x,y}).collect()
     }
+    /// Only used after all three pre-step handoff phases have completed.
+    /// Directory routes are still fenced until global commit.
+    pub(super) fn post_handoff_native(&self,id:GlobalId)->Option<(usize,NativeKey)>{
+        let h=self.handoffs.get(&id)?;
+        if !h.retired{return None;}
+        let key=match h.admitted?{
+            Some(local_id)=>NativeKey{region:h.tx.destination,local_id},
+            None=>h.tx.from,
+        };
+        Some((h.player,key))
+    }
     pub(super) fn required_bindings(&self)->BTreeSet<(usize,usize)>{
         self.journeys.values().filter_map(|j|j.gate.map(|g|(g.destination.region,j.route.player))).collect()
     }

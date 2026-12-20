@@ -18,6 +18,8 @@ use crate::host::Driver;
 use travel::{Travel,Approach,Status};
 #[path="playable_combat.rs"] mod combat;
 use combat::Combat;
+#[path="playable_impact.rs"] mod impact;
+use impact::Relay;
 use crate::native_probe::{proxy::{HomeProfile,NativeProxy},Candidate};
 
 const MAX_ACTORS: usize = 262_144;
@@ -43,6 +45,7 @@ pub enum Intent {
     Stop { actor:GlobalId, epoch:u64 },
     Deploy { actor:GlobalId, epoch:u64 },
     Attack { actor:GlobalId, epoch:u64, target:GlobalId, target_epoch:u64 },
+    ForceAttackCell { actor:GlobalId, epoch:u64, target:WorldCell },
     QueueProduction { type_name:String },
     PlaceBuilding { type_name:String, cell:WorldCell },
 }
@@ -57,6 +60,9 @@ pub struct Audit {
     pub crossed:u64,pub travel_rejected:u64,pub travel_retried:u64,
     pub combat_started:u64,pub combat_ai_started:u64,pub combat_cancelled:u64,
     pub combat_dispatched:u64,pub combat_latched:u64,pub combat_refused:u64,pub halo_partial:u64,
+    pub impact_emitted:u64,pub impact_unsupported:u64,pub impact_routed:u64,pub impact_delivered:u64,
+    pub impact_empty:u64,pub impact_records:u64,pub impact_excluded:u64,pub impact_retired:u64,
+    pub impact_unattributed:u64,pub impact_pending:u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Actor { pub route:Route, pub type_name:String }
@@ -68,7 +74,7 @@ pub(crate) struct Delta { pub full:bool, pub changes:Vec<Change> }
 struct Pending { admission:Admission, intent:Intent }
 #[derive(Clone, Debug)]
 pub(crate) enum NativeIntent {
-    Travel(Route,WorldCell), Pursue(Route,Route), Move(Route,LocalCell), Stop(Route), Deploy(Route), Attack(Route,Route),
+    Travel(Route,WorldCell), Pursue(Route,Route), Move(Route,LocalCell), Stop(Route), Deploy(Route), Attack(Route,Route), ForceAttackCell(Route,LocalCell),
     QueueProduction(String), PlaceBuilding(String,LocalCell),
 }
 struct Staged { frame:u64, delta:Delta, receipts:Vec<Receipt> }
@@ -80,7 +86,7 @@ pub(crate) struct Book {
     pending:BTreeMap<u64,Vec<Pending>>,
     staged:Vec<Option<Staged>>, receipts:Vec<Receipt>, admitted:u64,refused:u64,
     attached:Option<Arc<()>>, ever_attached:bool, failed:bool,
-    travel:Travel, combat:Combat, planned_frame:u64,
+    travel:Travel, combat:Combat, relay:Relay, planned_frame:u64,
     profiles:BTreeMap<usize,HomeProfile>,
     proxy_receipts:Vec<crate::identity::ProxyBinding>,
     ai_journeys:BTreeMap<GlobalId,(Route,WorldCell)>,
@@ -125,7 +131,12 @@ impl Client {
         let b=lock(&self.shared)?;self.verify(&b)?;
         Ok(Audit{committed:b.committed,actors:b.actors.len(),admitted:b.admitted,refused:b.refused,crossed:b.travel.crossed,travel_rejected:b.travel.rejected,travel_retried:b.travel.retried,
             combat_started:b.combat.committed.started,combat_ai_started:b.combat.committed.ai_started,combat_cancelled:b.combat.committed.cancelled,
-            combat_dispatched:b.combat.committed.dispatched,combat_latched:b.combat.committed.latched,combat_refused:b.combat.committed.refused,halo_partial:b.combat.committed.halo_partial})
+            combat_dispatched:b.combat.committed.dispatched,combat_latched:b.combat.committed.latched,combat_refused:b.combat.committed.refused,halo_partial:b.combat.committed.halo_partial,
+            impact_emitted:b.relay.committed.emitted,impact_unsupported:b.relay.committed.unsupported,
+            impact_routed:b.relay.committed.routed,impact_delivered:b.relay.committed.delivered,
+            impact_empty:b.relay.committed.empty,impact_records:b.relay.committed.records,
+            impact_excluded:b.relay.committed.excluded,impact_retired:b.relay.committed.retired,
+            impact_unattributed:b.relay.committed.unattributed,impact_pending:b.relay.committed.pending})
     }
     pub fn take_receipts(&self)->Result<Vec<Receipt>> {
         let mut b=lock(&self.shared)?;self.verify(&b)?;Ok(std::mem::take(&mut b.receipts))
@@ -153,7 +164,7 @@ impl Book {
         let bindings=HouseBindings::new(grid,&players,proxies).map_err(|e|format!("{e:?}"))?;
         let mut book=Self{grid,players,directory:Directory::new(bindings,match_id,MAX_ACTORS).map_err(|e|format!("{e:?}"))?,
             actors:BTreeMap::new(),by_region:vec![BTreeSet::new();grid.count()],committed:0,limit,sequence:0,
-            pending:BTreeMap::new(),staged:(0..grid.count()).map(|_|None).collect(),receipts:Vec::new(),admitted:0,refused:0,attached:None,ever_attached:false,failed:false,travel,combat:Combat::new(grid.count()),planned_frame:0,profiles:BTreeMap::new(),proxy_receipts:vec![],ai_journeys:BTreeMap::new(),
+            pending:BTreeMap::new(),staged:(0..grid.count()).map(|_|None).collect(),receipts:Vec::new(),admitted:0,refused:0,attached:None,ever_attached:false,failed:false,travel,combat:Combat::new(grid.count()),relay:Relay::new(grid.count()),planned_frame:0,profiles:BTreeMap::new(),proxy_receipts:vec![],ai_journeys:BTreeMap::new(),
             orders:vec![vec![];grid.count()],refusals:vec![vec![];grid.count()],approaches:vec![vec![];grid.count()]};
         for (region,delta) in initial.into_iter().enumerate() {book.apply(region,delta)?;}
         Ok(Arc::new(Mutex::new(book)))
@@ -224,6 +235,13 @@ impl Book {
                     if !self.can_pursue(r,target){return Err("unsupported remote attack pursuit".into());}
                     (r.native.region,NativeIntent::Pursue(r,target))
                 }else{(r.native.region,NativeIntent::Attack(r,target))}
+            }
+            Intent::ForceAttackCell{actor,epoch,target}=>{
+                let r=own(*actor,*epoch)?;let(region,cell)=locate(*target)?;
+                if region!=r.native.region||self.travel.active(r.id)||self.combat.active(r.id){
+                    return Err("force-fire requires a local non-travelling actor and cell".into());
+                }
+                (region,NativeIntent::ForceAttackCell(r,cell))
             }
             Intent::QueueProduction{type_name}=>{
                 if type_name.is_empty()||type_name.len()>64{return Err("invalid type name".into());}
@@ -304,6 +322,13 @@ impl Book {
         if b.failed || b.committed+1!=frame || b.staged.iter().any(|s|s.as_ref().is_none_or(|v|v.frame!=frame)){
             b.failed=true;return Err("incomplete playable commit".into());
         }
+        // Native foreign House creation is owner-local; coordinator accepts
+        // only the receipts at the global commit, before fencing a departure.
+        let mut proxies=std::mem::take(&mut b.proxy_receipts);
+        proxies.sort_by_key(|p|(p.region,p.player));
+        for proxy in proxies{
+            if let Err(e)=b.directory.add_proxy(proxy){b.failed=true;return Err(format!("{e:?}"));}
+        }
         if let Err(e)=b.finalize_handoffs(frame){b.failed=true;return Err(e);}
         for region in 0..b.staged.len(){
             let stage=b.staged[region].take().expect("verified stage");
@@ -318,13 +343,7 @@ impl Book {
             }
             if b.attached.is_some(){b.receipts.extend(stage.receipts);}
         }
-        // Native foreign House creation is owner-local; coordinator accepts
-        // only the receipts at the global commit, before fencing a departure.
-        let mut proxies=std::mem::take(&mut b.proxy_receipts);
-        proxies.sort_by_key(|p|(p.region,p.player));
-        for proxy in proxies{
-            if let Err(e)=b.directory.add_proxy(proxy){b.failed=true;return Err(format!("{e:?}"));}
-        }
+        if let Err(e)=b.commit_impacts(frame){b.failed=true;return Err(e);}
         let proposals=std::mem::take(&mut b.ai_journeys);
         if frame<b.limit{
             for (_, (route,target)) in proposals{
@@ -346,21 +365,32 @@ impl Book {
 
 /// Owner-local adapter: native IDs and interned type IDs never leave this boundary.
 pub(crate) struct Lane { pub region:usize,pub houses:Vec<(InternedId,usize)>,pub shared:Shared, receipts:Vec<Receipt>, approaches:Vec<(Approach,bool)>,
-    grid:Grid,gate_cells:Vec<LocalCell>,attack_checks:Vec<(Route,Route,bool)> }
+    grid:Grid,gate_cells:Vec<LocalCell>,attack_checks:Vec<(Route,Route,bool)>,impact_receipts:Vec<impact::Receipt> }
 impl Lane {
     pub(crate) fn new(region:usize,houses:Vec<(InternedId,usize)>,shared:Shared)->Result<Self>{
         let (grid,gate_cells)={let b=lock(&shared)?;(b.grid,b.travel.gate_cells(region))};
-        Ok(Self{region,houses,shared,receipts:vec![],approaches:vec![],grid,gate_cells,attack_checks:vec![]})
+        Ok(Self{region,houses,shared,receipts:vec![],approaches:vec![],grid,gate_cells,attack_checks:vec![],impact_receipts:vec![]})
     }
     fn house(&self,player:usize)->Option<InternedId>{self.houses.iter().find(|(_,p)|*p==player).map(|(id,_)|*id)}
+    fn ensure_proxy(&mut self,engine:&mut Engine,player:usize,profile:HomeProfile)->Result<InternedId>{
+        if let Some(id)=self.house(player){return Ok(id);}
+        let proxy=NativeProxy::provision(engine.runtime_mut(),player,profile,true)?;
+        self.houses.push((proxy.id,player));
+        lock(&self.shared)?.proxy_receipts.push(crate::identity::ProxyBinding{region:self.region,player,native_house:proxy.name});
+        Ok(proxy.id)
+    }
     pub(crate) fn begin(&mut self,engine:&mut Engine,frame:u64,gate:&mut crate::frame_gate::Owner)->Result<()> {
         travel::perform(&self.shared,self.region,engine,&self.houses,frame,gate)?;
         let owner=self.house(0);
         let(orders,mut receipts)=Book::begin(&self.shared,self.region,frame)?;
         for (player,profile) in Book::proxy_requests(&self.shared,self.region)?{
-            let proxy=NativeProxy::provision(engine.runtime_mut(),player,profile,true)?;
-            self.houses.push((proxy.id,player));
-            lock(&self.shared)?.proxy_receipts.push(crate::identity::ProxyBinding{region:self.region,player,native_house:proxy.name});
+            self.ensure_proxy(engine,player,profile)?;
+        }
+        // Immutable F-1 deliveries, after all handoff phases, before native
+        // orders and step. No lock held during native receiver execution.
+        for delivery in Book::take_impacts(&self.shared,self.region,frame)?{
+            let receipt=delivery.execute(self,engine)?;
+            self.impact_receipts.push(receipt);
         }
         for (admission,intent) in orders {
             let admitted=owner.is_some_and(|owner|submit_native(engine,owner,intent));
@@ -413,7 +443,10 @@ impl Lane {
             (accepted,latched)
         }).collect();
         let halo=combat::observe(engine,self.grid,self.region,&self.houses,&self.gate_cells,frame);
+        let source_batch=impact::source_batch(engine.runtime_mut().simulation.take_federation_impacts()
+            .ok_or("native impact journal not enabled")?,&self.houses);
         {let mut b=lock(&self.shared)?;
+            b.relay.stage(self.region,frame,source_batch,std::mem::take(&mut self.impact_receipts))?;
             for(id,status)in results{b.travel.record(id,status)?;}
             for(accepted,latched)in checks{b.combat.note(accepted,latched);}
             if let Some(halo)=halo{b.combat.publish(self.region,halo)?;}
@@ -458,6 +491,8 @@ fn submit_native_order(engine:&mut Engine,owner:InternedId,intent:NativeIntent,t
         NativeIntent::Deploy(r) if home&&owns(r)=>Command::DeployMcv{entity_id:r.native.local_id},
         NativeIntent::Attack(r,t) if owns(r)&&sim.entities().contains(t.native.local_id)
             && !sim.object_is_pending_delete(t.native.local_id)=>Command::Attack{attacker_id:r.native.local_id,target_id:t.native.local_id},
+        NativeIntent::ForceAttackCell(r,c) if owns(r)&&valid_cell(c)=>Command::ForceAttackCell{
+            attacker_id:r.native.local_id,target_rx:c.x,target_ry:c.y},
         NativeIntent::QueueProduction(name) if home=>{let Some(type_id)=sim.interner().get(&name) else{return false;};
             Command::QueueProduction{type_id}}
         NativeIntent::PlaceBuilding(name,c) if home&&valid_cell(c)=>{let Some(type_id)=sim.interner().get(&name) else{return false;};
@@ -576,6 +611,7 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
             }
             let mut engine=Engine::new(runtime)?;
             engine.runtime_mut().simulation.enable_federation_lifecycle();
+            engine.runtime_mut().simulation.enable_federation_impacts(impact::window(grid,region));
             let initial=capture(&mut engine,&bindings)?;
             Ok((move||{
                 let book=common.get().ok_or("playable coordinator not initialized")?.clone();

@@ -317,12 +317,12 @@ The point remains regional whole-Simulation parallelism with explicit
 interfaces. Prefer original rule implementations and a strict single
 authority per object. Keep build/runtime overhead opt-in.
 
-Current checkpoint: 11J–11M source increments implemented, including the
-11M pursuit/committed contact slice; see
-[FEDERATION_11M_COMBAT_PURSUIT.md](FEDERATION_11M_COMBAT_PURSUIT.md).
-Next safe increment: 11M.1 direct projectile/impact seam semantics on the
-same strict ownership path. An attack pursuit now can lead to native
-combat in the target's region, but firing across two owners, splash and
-shot/transfer races are not complete. AI contact is a limited FFA policy;
-general strategy/global alliances/fog remain 11N obligations. Do not
+Current checkpoint: 11J–11M.1 source increments implemented; see
+[FEDERATION_11M1_NATIVE_IMPACTS.md](FEDERATION_11M1_NATIVE_IMPACTS.md).
+11M pursuit and the narrow ordinary AP/HE ground splash relay use the same
+strict ownership path, with explicit next-frame receipt/exclusion semantics.
+Next safe increment: 11M.2 direct cross-owner object-target fire and flight
+semantics (narrow native profile). Full splash/credit/weapon compatibility
+is not yet established. AI contact is a limited FFA policy; general strategy,
+global alliances/fog and player ledger remain 11N obligations. Do not
 revisit full checkpoint rendering as the primary task.
