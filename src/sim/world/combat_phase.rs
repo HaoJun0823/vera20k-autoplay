@@ -27,7 +27,19 @@ impl Simulation {
                 &post_view, candidates, changes,
             );
         }
-        {
+        // Keep any sound edge in the original motion phase. Only the
+        // no-edge case may fuse post-motion and pure post-turn row writes.
+        let fused = if self.substrate.entities.region_fused_enabled() {
+            let _area = crate::sim::frame_profile::area(crate::sim::frame_profile::phase::FIRING);
+            changes.try_apply_fused(
+                &mut self.substrate.entities,
+                candidates,
+                self.session.binary_frame(),
+                self.idle_sleep.is_on(),
+                &mut self.fire_answers,
+            )
+        } else { false };
+        if !fused {
             let _area = crate::sim::frame_profile::area(crate::sim::frame_profile::phase::MOVEMENT);
             changes.apply_motion(&mut self.substrate.entities, candidates);
             for (idx, sound) in changes.sounds() {
@@ -48,13 +60,15 @@ impl Simulation {
         }
         {
             let _area = crate::sim::frame_profile::area(crate::sim::frame_profile::phase::FIRING);
-            changes.apply_turns(
-                &mut self.substrate.entities,
-                candidates,
-                self.session.binary_frame(),
-                self.idle_sleep.is_on(),
-                &mut self.fire_answers,
-            );
+            if !fused {
+                changes.apply_turns(
+                    &mut self.substrate.entities,
+                    candidates,
+                    self.session.binary_frame(),
+                    self.idle_sleep.is_on(),
+                    &mut self.fire_answers,
+                );
+            }
             // A pure infantryman in the playfield sets his team's
             // leaving-map byte again, as his serial turn would, in candidate
             // order and, like the pure plans' other writes, ahead of the

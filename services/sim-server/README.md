@@ -1,4 +1,4 @@
-# Experimental authority server — round 5b
+# Experimental authority server — round 6a
 
 This native, GPU-free target is intentionally separate from the normal game.
 It owns a single ordinary offline-skirmish SimRuntime and progresses it without
@@ -146,3 +146,25 @@ combat or world callbacks. Small batches and repeated resolved actor slots
 use the original ordered path; jumpjet facing edits are not staged.
 `authority_region_post` counts batches, multi-region worker submissions,
 jobs and actual infantry/facing edits. This is coverage, not a speed claim.
+
+### Fused regional motion/post commits (Round 6a)
+
+`--region-fused` implies `--region-post` and `--region-actors`, but not
+`--region-planning`. Reuses the same Phase 3 region row lease to apply
+body animation, move-sound countdown, turret animation and ion-lift clearance
+together with the pure infantry/facing writes. Only a frame with no
+Start/Release sound edge, no planned jumpjet update, unique exact candidate
+slots and sufficient edit density can fuse the whole motion/post boundary.
+Otherwise motion and sound remain ordered; the eligible post-only batch can
+still fuse its own turret/lift clocks and action edits. All global tail,
+team, sound-loop and deferred fire work remains in the original order.
+Fused write jobs hold at most 128 independent rows per region job; crowded
+regions can supply multiple jobs to the same existing pool. No actor copies.
+The multi-region threshold still requires more than one actual region.
+
+`authority_region_fused` reports full and post-only batches/worker batches,
+actual clock and mixed-row writes, accumulated distinct-per-batch regions/jobs,
+largest job and reasons the full path was rejected (sound, jumpjet,
+identity/density admission). No world event or RNG runs on these jobs.
+Full fused work is timed inside FIRING; MOVEMENT/FIRING subphase numbers
+are not directly comparable when this flag is toggled. Compare total frame work.

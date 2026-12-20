@@ -447,6 +447,10 @@ impl Simulation {
         self.substrate.entities.enable_region_actors(enabled);
     }
 
+    pub fn enable_region_fused(&mut self, enabled: bool) {
+        self.substrate.entities.enable_region_fused(enabled);
+    }
+
     pub fn enable_region_post(&mut self, enabled: bool) {
         self.substrate.entities.enable_region_post(enabled);
     }

@@ -14,7 +14,7 @@ use super::{
     PostTurnPlan, PreparedShot, PureFacingWrite,
 };
 use crate::map::resolved_terrain::{DetachedRun, SharedCellDummy};
-use crate::sim::entity_store::{EntityStore, RegionPostBatch, RegionPostEdit};
+use crate::sim::entity_store::{EntityStore, RegionClockEdit, RegionFusionBarrier, RegionPostBatch, RegionPostEdit};
 
 type Mask = u128;
 const WIDTH: usize = Mask::BITS as usize;
@@ -234,7 +234,11 @@ impl Page {
         // None of them enter the hand-out journals.
         for offset in members(self.turrets) {
             let c = candidates[offset];
-            entities.advance_turret_anim_frame_at_slot(c.slot, c.id);
+            if let Some(batch) = regional.as_deref_mut().filter(|b| b.fuses_clocks()) {
+                batch.stage_clock(entities, c.slot, c.id, RegionClockEdit::TurretFrame);
+            } else {
+                entities.advance_turret_anim_frame_at_slot(c.slot, c.id);
+            }
         }
         if sleep {
             for offset in members(self.clear_sleep) {
@@ -268,7 +272,11 @@ impl Page {
             } else {
                 let edit = units.next().expect("one update per marked vehicle");
                 if edit.clear_lift {
-                    entities.clear_ion_blast_lift_at_slot(c.slot, c.id);
+                    if let Some(batch) = regional.as_deref_mut().filter(|b| b.fuses_clocks()) {
+                        batch.stage_clock(entities, c.slot, c.id, RegionClockEdit::ClearLift);
+                    } else {
+                        entities.clear_ion_blast_lift_at_slot(c.slot, c.id);
+                    }
                 }
                 if let Some(write) = edit.aim {
                     // Jumpjet edits use the ordinary actor hand-out and may
@@ -345,6 +353,57 @@ impl Batch {
             .flat_map(|page| page.sounds.iter().copied())
     }
 
+    /// Do not cross the Start/Release sound barrier (it may draw Main RNG and
+    /// observe current body/move-sound state). Jumpjet hand-outs also retain
+    /// the old phase order. With no such edges, the same region lease can
+    /// write both motion clocks and post-turn fields before any live reader.
+    pub(crate) fn try_apply_fused(
+        &self,
+        entities: &mut EntityStore,
+        candidates: &[MoveCandidate],
+        frame: u32,
+        sleep: bool,
+        answers: &mut FireAnswers,
+    ) -> bool {
+        if !entities.region_fused_enabled()
+            || !self.pages.iter().any(|p| p.bodies != 0 || p.counts != 0)
+            || !self.pages.iter().any(|p| p.turrets != 0 || p.edits != 0)
+        { return false; }
+        if self.sounds().next().is_some() {
+            entities.note_region_fusion_barrier(RegionFusionBarrier::Sound);
+            return false;
+        }
+        if !self.fusion_safe() {
+            entities.note_region_fusion_barrier(RegionFusionBarrier::Jumpjet);
+            return false;
+        }
+        let eligible = self.pages.iter().map(|p| {
+            (p.bodies | p.counts | p.turrets | p.edits).count_ones() as usize
+        }).sum();
+        let Some(mut regional) = RegionPostBatch::new_fused(
+            entities, eligible, true, candidates.iter().map(|c| (c.slot, c.id)),
+        ) else {
+            entities.note_region_fusion_barrier(RegionFusionBarrier::Admission);
+            return false;
+        };
+        for (page, actors) in self.pages.iter().zip(candidates.chunks(WIDTH)) {
+            for offset in members(page.bodies) {
+                let c = actors[offset];
+                regional.stage_clock(entities, c.slot, c.id, RegionClockEdit::BodyFrame);
+            }
+            for (offset, &count) in members(page.counts).zip(&page.countdowns) {
+                let c = actors[offset];
+                regional.stage_clock(entities, c.slot, c.id, RegionClockEdit::MoveCountdown(count));
+            }
+        }
+        self.apply_turns_with_batch(entities, candidates, frame, sleep, answers, Some(regional));
+        true
+    }
+
+    fn fusion_safe(&self) -> bool {
+        self.pages.iter().all(|page| page.units.iter().all(|u| u.jumpjet.is_none()))
+    }
+
     pub(crate) fn apply_turns(
         &self,
         entities: &mut EntityStore,
@@ -353,7 +412,14 @@ impl Batch {
         sleep: bool,
         answers: &mut FireAnswers,
     ) {
-        let mut regional = if entities.region_post_enabled() {
+        // If a sound edge forced the motion boundary to remain, fuse the
+        // turret/lift and post-action edits after that boundary instead.
+        let fused = if entities.region_fused_enabled() && self.fusion_safe() {
+            let eligible = self.pages.iter().map(|p| (p.turrets | p.edits).count_ones() as usize).sum();
+            RegionPostBatch::new_fused(entities, eligible, false, candidates.iter().map(|c| (c.slot, c.id)))
+        } else { None };
+        let regional = fused.or_else(|| {
+            if !entities.region_post_enabled() { return None; }
             let eligible = self.pages.iter().map(|page| {
                 let actions = page.actions.iter().filter(|a| {
                     a.decrement_fear || a.clear_latch || a.snap.is_some() || a.action.is_some()
@@ -364,7 +430,19 @@ impl Batch {
                 actions + aims
             }).sum();
             RegionPostBatch::new(entities, eligible, candidates.iter().map(|c| (c.slot, c.id)))
-        } else { None };
+        });
+        self.apply_turns_with_batch(entities, candidates, frame, sleep, answers, regional);
+    }
+
+    fn apply_turns_with_batch(
+        &self,
+        entities: &mut EntityStore,
+        candidates: &[MoveCandidate],
+        frame: u32,
+        sleep: bool,
+        answers: &mut FireAnswers,
+        mut regional: Option<RegionPostBatch>,
+    ) {
         for (page, actors) in self.pages.iter().zip(candidates.chunks(WIDTH)) {
             answers.finished_loops += u64::from(page.loops);
             answers.blocked_men += u64::from(page.blocked);
@@ -509,6 +587,106 @@ mod tests {
         }
         batch.collect_deferred();
         assert_eq!(batch.deferred_mut().len(), 35);
+    }
+
+    #[cfg(feature = "region-authority")]
+    #[test]
+    fn fused_motion_and_post_commit_matches_split_and_preserves_sound_boundary() {
+        use crate::map::entities::EntityCategory;
+        let mut initial = EntityStore::new();
+        let mut actors = Vec::new();
+        for id in 1..=384u64 {
+            let category = if id % 2 == 0 { EntityCategory::Infantry } else { EntityCategory::Unit };
+            initial.insert(crate::sim::game_entity::GameEntity::test_default_of_category(
+                id, if id % 2 == 0 { "E1" } else { "MTNK" }, "Americans",
+                if id <= 260 { 5 } else { 70 }, 5, category,
+            ));
+            if id % 2 != 0 { initial.lift_by_ion_blast(id, 3); }
+            actors.push(MoveCandidate::new(id, initial.slot_of(id).unwrap(), false));
+        }
+        let dummy = SharedCellDummy::default();
+        for sound_edge in [false, true] {
+            let mut ordered = initial.clone();
+            let mut regional = initial.clone();
+            regional.enable_region_actors(true);
+            regional.enable_region_post(true);
+            regional.enable_region_fused(true);
+            let mut batch = Batch::default();
+            batch.build_into(&actors, &dummy, |_, index| {
+                let c = actors[index];
+                let motion = PostMovePlan {
+                    body_frame_due: true,
+                    move_sound: if sound_edge && index == 0 { MoveSoundPlan::Start }
+                        else { MoveSoundPlan::UpdateCountdown(2) },
+                };
+                let turn = if c.id % 2 == 0 {
+                    PostTurnPlan::PureInfantry {
+                        slot: c.slot, decrement_fear: true, clear_firing_latch: true,
+                        snap_facing: Some(2), action: Some((0, 3)), sleep: Some((100, 1)),
+                        loop_over: false, blocked: false, latch_team: false,
+                    }
+                } else {
+                    let mut hull = initial.body_facing_at(c.slot);
+                    hull.snap(0x4000, 40);
+                    PostTurnPlan::PureUnit {
+                        slot: c.slot, clear_ion_lift: true, advance_turret_anim: true,
+                        facing_write: Some(PureFacingWrite::new(hull, Some(hull), true, true, true)),
+                        jumpjet_facing: None, gattling: None, disguiser: false,
+                    }
+                };
+                (Some(motion), turn)
+            });
+            let mut a = FireAnswers::default();
+            let mut b = FireAnswers::default();
+            // Duplicate and stale identities cannot enter full fusion.
+            if !sound_edge {
+                let mut bad = actors.clone();
+                bad[1] = bad[0];
+                assert!(!batch.try_apply_fused(&mut regional, &bad, 40, true, &mut b));
+                bad[1] = actors[1];
+                bad[1].slot = actors[2].slot;
+                assert!(!batch.try_apply_fused(&mut regional, &bad, 40, true, &mut b));
+            }
+            assert_eq!(regional.actor_region_stats().post.fused.batches, 0);
+
+            ordered.begin_pass();
+            regional.begin_pass();
+            batch.apply_motion(&mut ordered, &actors);
+            batch.apply_turns(&mut ordered, &actors, 40, true, &mut a);
+            let did_full = batch.try_apply_fused(&mut regional, &actors, 40, true, &mut b);
+            assert_eq!(did_full, !sound_edge);
+            if !did_full {
+                assert_eq!(regional.actor_region_stats().post.fused.batches, 0);
+                batch.apply_motion(&mut regional, &actors);
+                // The sound action itself is the live world's responsibility.
+                // Here both variants model only the pure component commits.
+                batch.apply_turns(&mut regional, &actors, 40, true, &mut b);
+            }
+            let stats = regional.actor_region_stats().post.fused;
+            assert_eq!(stats.batches, 1);
+            assert_eq!(stats.worker_batches, 1);
+            assert_eq!(stats.full_worker_batches, u64::from(!sound_edge));
+            assert_eq!(stats.sound_barriers, u64::from(sound_edge));
+            assert_eq!(stats.admission_fallbacks, if sound_edge { 0 } else { 2 });
+            assert_eq!(stats.body_frames, if sound_edge { 0 } else { 384 });
+            assert_eq!(stats.countdowns, if sound_edge { 0 } else { 384 });
+            assert_eq!(stats.turret_frames, 192);
+            assert_eq!(stats.lift_clears, 192);
+            assert_eq!(stats.mixed_rows, if sound_edge { 192 } else { 384 });
+            assert_eq!(stats.regions, 2);
+            assert_eq!(stats.jobs, 4);
+            assert_eq!(stats.largest_job, 128);
+            assert_eq!(ordered.hand_outs(), regional.hand_outs());
+            assert_eq!(
+                crate::util::save_codec::serialize(&ordered).unwrap(),
+                crate::util::save_codec::serialize(&regional).unwrap(),
+            );
+            for c in &actors {
+                assert_eq!(object_after(&ordered, c.id), object_after(&regional, c.id));
+            }
+            regional.enable_region_post(false);
+            assert!(!regional.region_fused_enabled());
+        }
     }
 
     #[test]

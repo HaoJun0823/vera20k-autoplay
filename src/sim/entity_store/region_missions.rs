@@ -490,7 +490,10 @@ impl EntityStore {
         #[cfg(feature = "region-authority")]
         {
             self.region_ground_stats = ActorRegionStats::default();
-            if !enabled { self.region_post_enabled = false; }
+            if !enabled {
+                self.region_post_enabled = false;
+                self.region_fused_enabled = false;
+            }
         }
     }
 

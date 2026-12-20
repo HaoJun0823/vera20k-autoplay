@@ -456,6 +456,22 @@ pub(super) struct PostRow<'a> {
 }
 
 impl PostRow<'_> {
+    #[cfg(feature = "region-authority")]
+    pub(super) fn apply_clocks(&mut self, clocks: super::region_post::RegionClocks) {
+        if clocks.body {
+            crate::sim::animation_state::tick_foot_body_frame_counter(&mut self.aux.body_frame_counter, true);
+        }
+        if let Some(count) = clocks.countdown {
+            self.aux.move_sound.update_countdown(count);
+        }
+        if clocks.turret {
+            self.aux.turret_anim_frame.advance();
+        }
+        if clocks.clear_lift {
+            self.core.ion_blast_lift = 0;
+        }
+    }
+
     pub(super) fn apply(self, actor: Option<&mut super::GameEntity>, edit: super::RegionPostEdit) {
         use super::RegionPostEdit;
         match edit {
