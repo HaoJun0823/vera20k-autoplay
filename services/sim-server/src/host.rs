@@ -104,6 +104,12 @@ impl AuthorityHost {
         Ok((Self { inner }, LocalClient { inner: client }))
     }
 
+    pub(crate) fn from_playable_engine(engine: Engine) -> Self {
+        let (inner, client)=Host::new(engine);
+        drop(client);
+        Self { inner }
+    }
+
     pub(crate) fn new_federated(runtime: SimRuntime) -> Result<(Self, LocalClient), String> {
         let (inner, client) = Host::new(Engine::new_federated(runtime)?);
         Ok((Self { inner }, LocalClient { inner: client }))
@@ -198,14 +204,20 @@ impl AuthorityHost {
 
     /// Finite 11J diagnostic: same Engine and owner loop, strict global fence.
     /// There is no exposed live ingress until tick-tagged commands are added.
-    pub(crate) fn run_strict_sampled(mut self, config: RunConfig, mut gate: crate::frame_gate::Owner,
+    pub(crate) fn run_strict_sampled(self, config: RunConfig, gate: crate::frame_gate::Owner,
         cells: bool) -> Result<(RunReport, Vec<FrameSample>, Option<Vec<crate::topology::EntityCell>>), String> {
+        self.run_playable_sampled(config,gate,cells,None)
+    }
+
+    pub(crate) fn run_playable_sampled(mut self, config: RunConfig, mut gate: crate::frame_gate::Owner,
+        cells: bool, mut lane: Option<crate::playable::Lane>) -> Result<(RunReport, Vec<FrameSample>, Option<Vec<crate::topology::EntityCell>>), String> {
         let limit = config.max_frames.map(NonZeroU64::get)
             .filter(|&n| n <= MAX_SAMPLED_FRAMES)
             .ok_or("strict sampling requires a finite limit of at most 1000000 frames")?;
         let mut samples = Vec::new();
         samples.try_reserve_exact(limit as usize).map_err(|e| e.to_string())?;
-        let report = self.inner.run_coordinated(config, Some(&mut samples), None, None, Some(&mut gate))?;
+        let hooks=lane.as_mut().map(|lane|lane as &mut dyn CoordinatedHooks<Engine>);
+        let report = self.inner.run_coordinated_lane(config, Some(&mut samples), None, None, Some(&mut gate), hooks)?;
         gate.finish()?;
         let cells = cells.then(|| self.inner.driver.entity_cells());
         Ok((report, samples, cells))
@@ -220,6 +232,12 @@ impl AuthorityHost {
             .stack_size(vera20k_core::util::GAME_STACK_BYTES)
             .spawn(move || self.run(config))
     }
+}
+
+pub(crate) trait CoordinatedHooks<D> {
+    fn begin(&mut self,driver:&mut D,frame:u64)->Result<(),String>;
+    fn stage(&mut self,driver:&mut D,frame:u64)->Result<(),String>;
+    fn commit(&mut self,frame:u64)->Result<(),String>;
 }
 
 // Internal engine seam makes scheduler invariants testable without retail files.
@@ -352,11 +370,21 @@ impl<D: Driver> Host<D> {
         self.run_coordinated(config, samples, observer, boundary, None)
     }
 
-    fn run_coordinated(&mut self, config: RunConfig, mut samples: Option<&mut Vec<FrameSample>>,
+    fn run_coordinated(&mut self, config: RunConfig, samples: Option<&mut Vec<FrameSample>>,
+        observer: Option<&mut dyn FnMut(&D, Projection)>,
+        boundary: Option<&mut dyn FnMut(&mut D,Projection)->Result<(),String>>,
+        gate: Option<&mut crate::frame_gate::Owner>,
+    ) -> Result<RunReport, String> {
+        self.run_coordinated_lane(config,samples,observer,boundary,gate,None)
+    }
+
+    fn run_coordinated_lane(&mut self, config: RunConfig, mut samples: Option<&mut Vec<FrameSample>>,
         mut observer: Option<&mut dyn FnMut(&D, Projection)>,
         mut boundary: Option<&mut dyn FnMut(&mut D,Projection)->Result<(),String>>,
         mut gate: Option<&mut crate::frame_gate::Owner>,
+        mut hooks: Option<&mut dyn CoordinatedHooks<D>>,
     ) -> Result<RunReport, String> {
+        if hooks.is_some() && gate.is_none() {return Err("coordinated hooks require strict gate".into());}
         if let Some(owner) = gate.as_ref() {
             if config.paced || observer.is_some() || boundary.is_some()
                 || self.driver.tick() != 0 || self.projection.committed_frames != 0
@@ -382,6 +410,9 @@ impl<D: Driver> Host<D> {
             let next_frame = self.projection.committed_frames + 1;
             if let Some(owner) = gate.as_ref() {
                 owner.check_next(next_frame)?;
+                if let Some(hooks)=hooks.as_mut(){
+                    hooks.begin(&mut self.driver,next_frame).map_err(|e|owner.fail(e))?;
+                }
             } else {
                 if let Some(pump)=boundary.as_mut() {pump(&mut self.driver,self.projection)?;}
                 self.drain_ingress();
@@ -402,7 +433,10 @@ impl<D: Driver> Host<D> {
                 if self.driver.tick() != next_frame {
                     return Err(owner.fail(format!("native tick {} != expected {next_frame}", self.driver.tick())));
                 }
-                owner.arrive(next_frame)?
+                if let Some(hooks)=hooks.as_mut(){
+                    hooks.stage(&mut self.driver,next_frame).map_err(|e|owner.fail(e))?;
+                    owner.arrive_with(next_frame,|frame|hooks.commit(frame))?
+                } else {owner.arrive(next_frame)?}
             } else {
                 Duration::ZERO
             };

@@ -157,6 +157,8 @@ impl EntityStore {
     /// No-op if the entity is absent or already owned by `new_owner`.
     pub fn change_owner(&mut self, stable_id: u64, new_owner: InternedId) {
         self.touched.note(stable_id, self.len());
+        #[cfg(feature = "region-authority")]
+        self.note_federation_lifecycle(stable_id);
         if let Some(idx) = self.slot(stable_id) {
             self.blocker_changes.mark(idx);
             self.cols.rest.wake(idx);

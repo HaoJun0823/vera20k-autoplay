@@ -29,3 +29,5 @@ pub mod migration_transport;
 pub mod identity;
 
 pub mod native_view;
+
+pub mod playable;

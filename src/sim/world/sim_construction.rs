@@ -566,6 +566,17 @@ impl Simulation {
     }
 }
 
+#[cfg(feature = "region-authority")]
+impl Simulation {
+    pub fn enable_federation_lifecycle(&mut self) {
+        self.substrate.entities.enable_federation_lifecycle();
+    }
+
+    pub fn take_federation_lifecycle(&mut self) -> Option<crate::sim::Touched> {
+        self.substrate.entities.take_federation_lifecycle()
+    }
+}
+
 /// The objects that may draw differently since the last take, leaving
 /// none: for the presentation's atlas check, which then checks only
 /// those. The simulation never reads these logs.

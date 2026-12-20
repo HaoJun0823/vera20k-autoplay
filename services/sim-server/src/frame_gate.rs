@@ -108,6 +108,13 @@ impl Owner {
     /// failure. A fast owner cannot start the next native step before this
     /// returns. Waiting time is measured separately from host work.
     pub(crate) fn arrive(&mut self, frame: u64) -> Result<Duration, String> {
+        self.arrive_with(frame, |_| Ok(()))
+    }
+
+    /// Last owner runs a bounded metadata-only commit, before releasing peers.
+    /// Callers must never call back into this gate or acquire a native world.
+    pub(crate) fn arrive_with(&mut self, frame: u64,
+        commit: impl FnOnce(u64) -> Result<(), String>) -> Result<Duration, String> {
         let started = Instant::now();
         let mut state = self.shared.lock();
         if let Some(error) = &state.failure {
@@ -123,6 +130,10 @@ impl Owner {
         }
         state.arrived |= bit;
         if state.arrived == self.shared.mask {
+            if let Err(error) = commit(frame) {
+                drop(state);
+                return Err(self.fail(error));
+            }
             state.committed = frame;
             state.arrived = 0;
             self.shared.changed.notify_all();

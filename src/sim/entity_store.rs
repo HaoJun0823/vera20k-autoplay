@@ -117,6 +117,9 @@ pub struct EntityStore {
     /// in-place type and disguise writers call [`Self::note_look`]. The
     /// simulation never reads it; never saved, compared or hashed.
     looks: TouchLog,
+    /// Optional headless federation reader; not saved or hashed.
+    #[cfg(feature = "region-authority")]
+    federation_lifecycle: Option<TouchLog>,
     /// The empty stand-in of a presentation copy of the world
     /// ([`Self::detached`]), whose objects are in the presentation frame
     /// instead. Debug builds refuse reads of it.
@@ -388,6 +391,26 @@ impl EntityStore {
     /// or a disguise it puts on.
     pub fn note_look(&mut self, stable_id: u64) {
         self.looks.note(stable_id, self.cols.slots.len());
+        #[cfg(feature = "region-authority")]
+        self.note_federation_lifecycle(stable_id);
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn enable_federation_lifecycle(&mut self) {
+        self.federation_lifecycle = Some(TouchLog::default());
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn take_federation_lifecycle(&mut self) -> Option<Touched> {
+        self.federation_lifecycle.as_mut().map(TouchLog::take)
+    }
+
+    #[cfg(feature = "region-authority")]
+    fn note_federation_lifecycle(&mut self, stable_id: u64) {
+        let stored = self.len();
+        if let Some(log) = self.federation_lifecycle.as_mut() {
+            log.note(stable_id, stored);
+        }
     }
 
     /// Hint at an upcoming awake actor without touching its marks or focus.

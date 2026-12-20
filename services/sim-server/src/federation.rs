@@ -18,6 +18,8 @@ pub enum Mode {
     Parallel,
     /// Independent owners with a common strict frame commit.
     Strict,
+    /// Strict owner frames with experimental competitive roster and identity plane.
+    Playable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,12 +128,12 @@ pub(crate) fn finish<T>(task: JoinHandle<Result<T, String>>) -> Result<T, String
     task.join().map_err(|_| "region thread panicked".to_string())?
 }
 
-fn execute<T>(tasks: Vec<Pending<T>>, mode: Mode) -> Result<Vec<T>, String> {
+pub(crate) fn execute<T>(tasks: Vec<Pending<T>>, mode: Mode) -> Result<Vec<T>, String> {
     let mut results = Vec::with_capacity(tasks.len());
     // Release all parallel owners before joining any; Strict has its own
     // recurring fence inside the owner loop.
     match mode {
-        Mode::Parallel | Mode::Strict => {
+        Mode::Parallel | Mode::Strict | Mode::Playable => {
             let handles: Vec<_> = tasks.into_iter().map(|Pending { start, task }| {
                 let _ = start.send(());
                 task
@@ -176,6 +178,10 @@ pub(crate) fn validate_grid(runtime: &vera20k_core::sim::runtime::SimRuntime, gr
 pub fn run_with_grid(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode, grid: Option<Grid>)
     -> Result<Report, String>
 {
+    if mode==Mode::Playable {
+        let (prepared,_client)=crate::playable::prepare(loads,config,grid.ok_or("playable mode requires grid")?,1)?;
+        return prepared.run();
+    }
     if grid.is_some_and(|g| g.count() != loads.len()) {
         return Err("grid region count differs from map count".into());
     }

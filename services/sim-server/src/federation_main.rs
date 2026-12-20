@@ -20,7 +20,7 @@ const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DI
     [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
     [--control-smoke] [--stored-view-smoke] [--native-transfer-probe] [--native-async-probe] [--native-combat-proxy]
     [--joint-live-smoke | --joint-local | --joint-performance | --joint-observe] [--active-local]
-    [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel|strict]
+    [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel|strict|playable]
 One map can be replicated into N fully independent skirmishes, or specify N maps.
 All experimental region switches are off; every region has one passive local seat by default.
 Defaults: 4 instances (one map), 29 computers/instance, 4 shared workers,
@@ -41,6 +41,7 @@ Requires a grid of at least two regions; use --ticks 60 for a short check.
 --native-view (with --joint-observe) exports region 0 native view checkpoints.
 --joint-observe writes bounded paced native entity observations to observer.jsonl for the local tactical viewer.
 --mode strict requires every independent owner to commit the same frame; no shared-world interactions.
+--mode playable is the 11K finite identity/roster experiment, not a playable game.
 --active-local enables an active but unattended home seat for ordinary runs.";
 
 fn run() -> Result<(), String> {
@@ -147,6 +148,7 @@ fn run() -> Result<(), String> {
                 "serial" => Mode::Serial,
                 "parallel" => Mode::Parallel,
                 "strict" => Mode::Strict,
+                "playable" => Mode::Playable,
                 _ => return Err("invalid mode".into()),
             },
             _ => return Err(format!("unknown option {flag}")),
@@ -189,6 +191,9 @@ fn run() -> Result<(), String> {
     if control_smoke && (grid.is_none() || n < 2 || mode != Mode::Parallel || viewport.is_some()) {
         return Err("--control-smoke requires a grid of >=2 regions, parallel mode and no viewport".into());
     }
+    if mode==Mode::Playable && (grid.is_none() || computers>29 || n.checked_mul(computers+1).is_none_or(|count|count>120)) {
+        return Err("11K playable identity mode requires grid, <=29 home AI and <=120 competitive seats".into());
+    }
     if maps.len() == 1 {
         maps.resize(n, maps[0].clone());
     }
@@ -198,8 +203,8 @@ fn run() -> Result<(), String> {
     vera20k_core::sim::parallel::worker_pool().num_threads(workers).build_global()
         .map_err(|e| format!("configure shared worker pool: {e}"))?;
     let loads = maps.into_iter().enumerate().map(|(region, map)| LoadConfig {
-        retail_dir: retail.clone(), map, seed: seed + region as u32, computers, difficulty,
-        passive_local: !(control_smoke || active_local || joint_performance || joint_observe),
+        retail_dir: retail.clone(), map, seed: seed + region as u32, computers: computers + usize::from(mode==Mode::Playable && region!=0), difficulty,
+        passive_local: !(control_smoke || active_local || joint_performance || joint_observe || mode==Mode::Playable),
         region_flights: false, region_anims: false, region_events: false,
         region_receivers: false, region_damage: false, region_volley: false,
         region_actors: false, region_active: false, region_joint_crossings: false,
@@ -308,6 +313,15 @@ fn run() -> Result<(), String> {
         }
         file.flush().map_err(|e|e.to_string())?;
         report
+    } else if mode==Mode::Playable {
+        let (prepared,client)=vera20k_authority::playable::prepare(loads,config,grid.ok_or("grid required")?,1)?;
+        let report=prepared.run()?;
+        let audit=client.audit()?;
+        let mut file=BufWriter::new(std::fs::File::create(output.join("playable-audit.csv")).map_err(|e|e.to_string())?);
+        writeln!(file,"global_committed,actors,native_admitted,native_refused").map_err(|e|e.to_string())?;
+        writeln!(file,"{},{},{},{}",audit.committed,audit.actors,audit.admitted,audit.refused).map_err(|e|e.to_string())?;
+        file.flush().map_err(|e|e.to_string())?;
+        report
     } else { federation::run_with_grid(loads, config, mode, grid)? };
     let elapsed = report.elapsed.as_secs_f64() * 1000.0;
     let total: u64 = report.regions.iter().map(|r| r.report.final_projection.committed_frames).sum();
@@ -337,7 +351,7 @@ fn run() -> Result<(), String> {
                     s.host_work.as_secs_f64()*1000.0, s.world_tick, s.objects)?;
             }
             csv.flush()?;
-            if mode == Mode::Strict {
+            if matches!(mode, Mode::Strict | Mode::Playable) {
                 let mut sync = BufWriter::new(std::fs::File::create(output.join(format!("strict-sync-{}.csv", r.region)))?);
                 writeln!(sync, "tick,wait_ms")?;
                 for s in &r.samples {
@@ -347,7 +361,7 @@ fn run() -> Result<(), String> {
             }
         }
         summary.flush()?;
-        if mode == Mode::Strict {
+        if matches!(mode, Mode::Strict | Mode::Playable) {
             let mut global = BufWriter::new(std::fs::File::create(output.join("strict-commit.csv"))?);
             writeln!(global, "global_committed,owners")?;
             writeln!(global, "{},{}", report.regions[0].report.final_projection.committed_frames, report.regions.len())?;
@@ -392,8 +406,8 @@ fn run() -> Result<(), String> {
         let mut manifest = BufWriter::new(std::fs::File::create(output.join("run.csv"))?);
         writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local")?;
         writeln!(manifest, "{mode:?},{n},{workers},{},{},{ticks},{elapsed:.3},{total},{all_completed},{},{}",
-            report.seats.len(), n * computers,
-            if joint_performance {"joint_idle"} else if mode == Mode::Strict {"strict_independent"} else {"ordinary"}, !(active_local || joint_performance))?;
+            report.seats.len(), report.seats.iter().filter(|s|s.kind==SeatKind::Computer).count(),
+            if joint_performance {"joint_idle"} else if mode == Mode::Strict {"strict_independent"} else if mode == Mode::Playable {"strict_roster_identity"} else {"ordinary"}, !(active_local || joint_performance || mode == Mode::Playable))?;
         manifest.flush()
     };
     write().map_err(|e| format!("write benchmark output: {e}"))?;

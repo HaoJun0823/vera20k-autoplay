@@ -94,6 +94,11 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
 }
 
 pub(crate) fn load_skirmish_with_hash(config: &LoadConfig) -> Result<(SimRuntime, u64), String> {
+    load_region(config, false, false)
+}
+
+/// Observer is a native observer, not a competitive human or dummy AI.
+pub(crate) fn load_region(config: &LoadConfig, observer: bool, playable: bool) -> Result<(SimRuntime, u64), String> {
     if config.computers == 0 || config.computers > MAX_COMPUTERS {
         return Err("computers must be 1..=119".into());
     }
@@ -105,7 +110,7 @@ pub(crate) fn load_skirmish_with_hash(config: &LoadConfig) -> Result<(SimRuntime
             &config.retail_dir, &config.map, &assets,
         )
         .map_err(|e| format!("read map {}: {e}", config.map))?;
-        usize::try_from(skirmish_player_capacity(&map.ini).saturating_sub(1))
+        usize::try_from(skirmish_player_capacity(&map.ini).saturating_sub(if observer { 0 } else { 1 }))
             .unwrap_or(0)
             .min(MAX_COMPUTERS)
     };
@@ -115,7 +120,20 @@ pub(crate) fn load_skirmish_with_hash(config: &LoadConfig) -> Result<(SimRuntime
             config.map
         ));
     }
-    let launch = battle_session(&config.map, &roster(config.computers, config.difficulty));
+    let mut launch = battle_session(&config.map, &roster(config.computers, config.difficulty));
+    if observer {
+        use vera20k_core::rules::skirmish_colors::OBSERVER_PRIORITY;
+        launch.humans[0].set_observer(true);
+        launch.humans[0].slot.color_index = OBSERVER_PRIORITY;
+    }
+    if playable {
+        use vera20k_core::rules::skirmish_colors::OBSERVER_PRIORITY;
+        // Reserve observer priority 8 and the human's priority 0 at home.
+        for (index, ai) in launch.opponents.iter_mut().enumerate() {
+            let index = index as u8 + u8::from(!observer);
+            ai.color_index = if index >= OBSERVER_PRIORITY { index + 1 } else { index };
+        }
+    }
     let scene = headless_scenario::load_session(
         &config.retail_dir, &config.map, config.seed, launch,
     )?;
@@ -156,7 +174,10 @@ pub(crate) fn load_skirmish_with_hash(config: &LoadConfig) -> Result<(SimRuntime
     sim.enable_region_claims(config.region_claims || config.region_joint_claims);
     sim.enable_region_joint_claims(config.region_joint_claims);
     sim.hash_state_every(NonZeroU64::new(15).expect("constant is nonzero"));
-    if config.passive_local {
+    if observer && !sim.session().is_observer_house(local) {
+        return Err("AI-only region failed to launch a native observer".into());
+    }
+    if config.passive_local && !observer {
         sim.make_house_multiplay_passive(local);
     }
     Ok((runtime, map_hash))

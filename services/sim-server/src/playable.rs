@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
+
+//! 11K local trusted command/identity plane for strict owners.
+//! No socket protocol or presentation yet. Native gameplay remains in Engine.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use crate::federation::{Seat, SeatKind};
+use crate::identity::{Directory, GlobalId, HouseBindings, NativeKey, Route};
+use crate::live::Player;
+use crate::topology::{Grid, WorldCell, LocalCell};
+use crate::engine::Engine;
+use vera20k_core::sim::intern::InternedId;
+use vera20k_core::sim::command::Command;
+use crate::host::Driver;
+
+const MAX_ACTORS: usize = 262_144;
+const MAX_BATCH: usize = 128;
+const MAX_RECEIPTS: usize = 4096;
+type Result<T> = std::result::Result<T,String>;
+
+/// Actual competitive seats only; non-home workers use a native observer.
+pub fn roster(computers: &[usize]) -> Vec<Seat> {
+    let mut result = Vec::new();
+    for (region, &n) in computers.iter().enumerate() {
+        for slot in (if region == 0 { 0 } else { 1 })..=n {
+            result.push(Seat { global_id:result.len(),region,local_slot:slot,
+                kind:if region==0 && slot==0 {SeatKind::Local} else {SeatKind::Computer} });
+        }
+    }
+    result
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Intent {
+    Move { actor:GlobalId, epoch:u64, target:WorldCell },
+    Stop { actor:GlobalId, epoch:u64 },
+    Deploy { actor:GlobalId, epoch:u64 },
+    Attack { actor:GlobalId, epoch:u64, target:GlobalId, target_epoch:u64 },
+    QueueProduction { type_name:String },
+    PlaceBuilding { type_name:String, cell:WorldCell },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Admission { pub sequence:u64, pub frame:u64 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Receipt { pub admission:Admission, pub admitted:bool }
+#[derive(Clone,Copy,Debug)]
+pub struct Audit {
+    pub committed:u64,pub actors:usize,pub admitted:u64,pub refused:u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Actor { pub route:Route, pub type_name:String }
+#[derive(Clone, Debug)]
+pub(crate) struct Change { pub local_id:u64, pub value:Option<(Option<usize>,String)> }
+#[derive(Debug)]
+pub(crate) struct Delta { pub full:bool, pub changes:Vec<Change> }
+#[derive(Clone, Debug)]
+struct Pending { admission:Admission, intent:Intent }
+#[derive(Clone, Debug)]
+pub(crate) enum NativeIntent {
+    Move(Route,LocalCell), Stop(Route), Deploy(Route), Attack(Route,Route),
+    QueueProduction(String), PlaceBuilding(String,LocalCell),
+}
+struct Staged { frame:u64, delta:Delta, receipts:Vec<Receipt> }
+
+pub(crate) struct Book {
+    grid:Grid, players:Vec<Player>, directory:Directory,
+    actors:BTreeMap<GlobalId,Actor>, by_region:Vec<BTreeSet<u64>>,
+    committed:u64, limit:u64, sequence:u64,
+    pending:BTreeMap<u64,Vec<Pending>>,
+    staged:Vec<Option<Staged>>, receipts:Vec<Receipt>, admitted:u64,refused:u64,
+    attached:Option<Arc<()>>, ever_attached:bool, failed:bool,
+}
+pub(crate) type Shared = Arc<Mutex<Book>>;
+
+/// Process-local capability, intentionally not a remote authentication token.
+#[derive(Clone)]
+pub struct Client { shared:Shared, proof:Arc<()> }
+
+fn lock(shared:&Shared)->Result<std::sync::MutexGuard<'_,Book>> {
+    shared.lock().map_err(|_|"playable coordinator poisoned".into())
+}
+impl Client {
+    fn verify(&self,b:&Book)->Result<()> {
+        if b.failed || !b.attached.as_ref().is_some_and(|p|Arc::ptr_eq(p,&self.proof)) {
+            return Err("stale or failed session".into());
+        }
+        Ok(())
+    }
+    pub fn submit(&self, client_sequence:u64, intent:Intent)->Result<Admission> {
+        let mut b=lock(&self.shared)?;
+        self.verify(&b)?;
+        // The next frame may already be executing. Always select C+2 while
+        // holding the same lock used by commit; scheduling cannot alter it.
+        let frame=b.committed.checked_add(2).filter(|f|*f<=b.limit)
+            .ok_or("no future command frame")?;
+        if b.sequence.checked_add(1)!=Some(client_sequence) {return Err("duplicate or out-of-order client sequence".into());}
+        b.resolve(&intent)?;
+        if b.pending.get(&frame).is_some_and(|v|v.len()>=MAX_BATCH) {
+            return Err("command frame full".into());
+        }
+        let sequence=b.sequence.checked_add(1).ok_or("sequence exhausted")?;
+        b.sequence=sequence;
+        let admission=Admission{sequence,frame};
+        b.pending.entry(frame).or_default().push(Pending{admission,intent});
+        Ok(admission)
+    }
+    pub fn committed(&self)->Result<u64> { let b=lock(&self.shared)?;self.verify(&b)?;Ok(b.committed) }
+    pub fn audit(&self)->Result<Audit>{
+        let b=lock(&self.shared)?;self.verify(&b)?;
+        Ok(Audit{committed:b.committed,actors:b.actors.len(),admitted:b.admitted,refused:b.refused})
+    }
+    pub fn take_receipts(&self)->Result<Vec<Receipt>> {
+        let mut b=lock(&self.shared)?;self.verify(&b)?;Ok(std::mem::take(&mut b.receipts))
+    }
+    pub fn detach(&self)->Result<()> {
+        let mut b=lock(&self.shared)?;self.verify(&b)?;b.attached=None;b.receipts.clear();Ok(())
+    }
+    // Trusted local diagnostic only. Do not expose hidden actors to transport.
+    pub fn own_actors(&self)->Result<Vec<Actor>> {
+        let b=lock(&self.shared)?;self.verify(&b)?;
+        Ok(b.actors.values().filter(|a|a.route.player==0).cloned().collect())
+    }
+}
+
+impl Book {
+    pub(crate) fn new(grid:Grid,players:Vec<Player>,match_id:u64,limit:u64,
+        initial:Vec<Delta>)->Result<Shared> {
+        if players.first().is_none_or(|p|p.seat.global_id!=0 || p.seat.kind!=SeatKind::Local)
+            || players.iter().filter(|p|p.seat.kind==SeatKind::Local).count()!=1
+            || initial.len()!=grid.count() || limit==0 {return Err("invalid playable roster".into());}
+        let bindings=HouseBindings::new(grid,&players,&[]).map_err(|e|format!("{e:?}"))?;
+        let mut book=Self{grid,players,directory:Directory::new(bindings,match_id,MAX_ACTORS).map_err(|e|format!("{e:?}"))?,
+            actors:BTreeMap::new(),by_region:vec![BTreeSet::new();grid.count()],committed:0,limit,sequence:0,
+            pending:BTreeMap::new(),staged:(0..grid.count()).map(|_|None).collect(),receipts:Vec::new(),admitted:0,refused:0,attached:None,ever_attached:false,failed:false};
+        for (region,delta) in initial.into_iter().enumerate() {book.apply(region,delta)?;}
+        Ok(Arc::new(Mutex::new(book)))
+    }
+    pub(crate) fn attach(shared:&Shared)->Result<Client> {
+        let mut b=lock(shared)?;
+        if b.failed || b.ever_attached {return Err("cannot attach or reconnect in 11K".into());}
+        let proof=Arc::new(());b.attached=Some(proof.clone());b.ever_attached=true;
+        Ok(Client{shared:shared.clone(),proof})
+    }
+    fn apply(&mut self,region:usize,delta:Delta)->Result<()> {
+        let mut changes=BTreeMap::new();
+        for change in delta.changes {
+            if change.local_id==0 || changes.insert(change.local_id,change.value).is_some() {
+                return Err("duplicate or zero lifecycle ID".into());
+            }
+        }
+        if delta.full {
+            for id in &self.by_region[region] {changes.entry(*id).or_insert(None);}
+        }
+        for (local_id,value) in changes {
+            let key=NativeKey{region,local_id};
+            let prior=self.directory.by_native(key).map_err(|e|format!("{e:?}"))?;
+            match value {
+                Some((player,type_name))=>{
+                    let route=match prior {
+                        Some(prior)=>self.directory.rebind_owner(prior.id,player),
+                        None=>match player {
+                            Some(p)=>self.directory.register(p,key),
+                            None=>self.directory.register_unowned(key)
+                        }
+                    }.map_err(|e|format!("{e:?}"))?;
+                    self.by_region[region].insert(local_id);
+                    self.actors.insert(route.id,Actor{route,type_name});
+                }
+                None=>if let Some(prior)=prior {
+                    self.directory.remove(prior.player,prior.id,prior.epoch).map_err(|e|format!("{e:?}"))?;
+                    self.by_region[region].remove(&local_id);
+                    self.actors.remove(&prior.id);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn resolve(&self,intent:&Intent)->Result<(usize,NativeIntent)> {
+        let own=|id,epoch|self.directory.route(0,id,epoch).map_err(|e|format!("{e:?}"));
+        let locate=|target|self.grid.unproject(target).ok_or_else(||"invalid world cell".to_string());
+        let (region,native)=match intent {
+            Intent::Move{actor,epoch,target}=>{
+                let r=own(*actor,*epoch)?;let (region,cell)=locate(*target)?;
+                if region!=r.native.region{return Err("cross-region move not implemented".into());}
+                (region,NativeIntent::Move(r,cell))
+            }
+            Intent::Stop{actor,epoch}=>{let r=own(*actor,*epoch)?;(r.native.region,NativeIntent::Stop(r))}
+            Intent::Deploy{actor,epoch}=>{let r=own(*actor,*epoch)?;(r.native.region,NativeIntent::Deploy(r))}
+            Intent::Attack{actor,epoch,target,target_epoch}=>{
+                let r=own(*actor,*epoch)?;let target=self.directory.current(*target).map_err(|e|format!("{e:?}"))?;
+                if r.native.region!=target.native.region || target.epoch!=*target_epoch {
+                    return Err("cross-region or stale attack target".into());
+                }
+                (r.native.region,NativeIntent::Attack(r,target))
+            }
+            Intent::QueueProduction{type_name}=>{
+                if type_name.is_empty()||type_name.len()>64{return Err("invalid type name".into());}
+                (self.players[0].seat.region,NativeIntent::QueueProduction(type_name.clone()))
+            }
+            Intent::PlaceBuilding{type_name,cell}=>{
+                let(region,cell)=locate(*cell)?;
+                if region!=self.players[0].seat.region || type_name.is_empty() || type_name.len()>64 {
+                    return Err("invalid home building placement".into());
+                }
+                (region,NativeIntent::PlaceBuilding(type_name.clone(),cell))
+            }
+        };
+        Ok((region,native))
+    }
+    pub(crate) fn begin(shared:&Shared,region:usize,frame:u64)->Result<(Vec<(Admission,NativeIntent)>,Vec<Receipt>)> {
+        let mut b=lock(shared)?;
+        if b.failed || frame!=b.committed+1 {return Err("playable frame mismatch".into());}
+        // 11K supports one human home region only. Do not drain its commands
+        // on another owner. Migrated remote-owned actors need 11L routing.
+        if region!=b.players[0].seat.region{return Ok((vec![],vec![]));}
+        let batch=b.pending.remove(&frame).unwrap_or_default();
+        let mut orders=Vec::new();let mut refusals=Vec::new();
+        for p in batch {
+            match b.resolve(&p.intent) {
+                Ok((dest,intent)) if dest==region=>orders.push((p.admission,intent)),
+                _=>refusals.push(Receipt{admission:p.admission,admitted:false}),
+            }
+        }
+        Ok((orders,refusals))
+    }
+    pub(crate) fn stage(shared:&Shared,region:usize,frame:u64,delta:Delta,receipts:Vec<Receipt>)->Result<()> {
+        let mut b=lock(shared)?;
+        if b.failed || b.committed+1!=frame || b.staged[region].is_some() {return Err("duplicate or stale frame delta".into());}
+        b.staged[region]=Some(Staged{frame,delta,receipts});Ok(())
+    }
+    pub(crate) fn commit(shared:&Shared,frame:u64)->Result<()> {
+        let mut b=lock(shared)?;
+        if b.failed || b.committed+1!=frame || b.staged.iter().any(|s|s.as_ref().is_none_or(|v|v.frame!=frame)){
+            b.failed=true;return Err("incomplete playable commit".into());
+        }
+        for region in 0..b.staged.len(){
+            let stage=b.staged[region].take().expect("verified stage");
+            if let Err(e)=b.apply(region,stage.delta){b.failed=true;return Err(e);}
+            for receipt in &stage.receipts {
+                if receipt.admitted {b.admitted+=1;} else {b.refused+=1;}
+            }
+            if b.receipts.len()+stage.receipts.len()>MAX_RECEIPTS {
+                // Slow client must not hold the game. Invalidate session rather
+                // than silently lose an accepted-command receipt.
+                b.attached=None;b.receipts.clear();
+            }
+            if b.attached.is_some(){b.receipts.extend(stage.receipts);}
+        }
+        b.receipts.sort_by_key(|r|r.admission.sequence);
+        b.committed=frame;Ok(())
+    }
+}
+
+/// Owner-local adapter: native IDs and interned type IDs never leave this boundary.
+pub(crate) struct Lane { pub region:usize,pub houses:Vec<(InternedId,usize)>,pub shared:Shared, receipts:Vec<Receipt> }
+impl Lane {
+    pub(crate) fn new(region:usize,houses:Vec<(InternedId,usize)>,shared:Shared)->Self{
+        Self{region,houses,shared,receipts:vec![]}
+    }
+    pub(crate) fn begin(&mut self,engine:&mut Engine,frame:u64)->Result<()> {
+        let(orders,mut receipts)=Book::begin(&self.shared,self.region,frame)?;
+        for (admission,intent) in orders {
+            let admitted=submit_native(engine,intent);
+            receipts.push(Receipt{admission,admitted});
+        }
+        self.receipts=receipts;Ok(())
+    }
+    pub(crate) fn stage(&mut self,engine:&mut Engine,frame:u64)->Result<()> {
+        let delta=capture(engine,&self.houses)?;
+        Book::stage(&self.shared,self.region,frame,delta,std::mem::take(&mut self.receipts))
+    }
+}
+pub(crate) fn capture(engine:&mut Engine,houses:&[(InternedId,usize)])->Result<Delta>{
+    use vera20k_core::sim::Touched;
+    let sim=&mut engine.runtime_mut().simulation;
+    let touched=sim.take_federation_lifecycle().ok_or("lifecycle journal not enabled")?;
+    let (full,ids)=match touched{
+        Touched::All=>(true,sim.entities().iter_sorted().map(|(id,_)|id).collect::<Vec<_>>()),
+        Touched::Ids(mut ids)=>{ids.sort_unstable();ids.dedup();(false,ids)}
+    };
+    let changes=ids.into_iter().map(|local_id|{
+        let value=sim.entities().get(local_id).map(|actor|{
+            let player=houses.iter().find(|(id,_)|*id==actor.owner()).map(|(_,p)|*p);
+            (player,sim.resolve(actor.type_ref()).to_owned())
+        });
+        Change{local_id,value}
+    }).collect();
+    Ok(Delta{full,changes})
+}
+fn submit_native(engine:&mut Engine,intent:NativeIntent)->bool{
+    let sim=&engine.runtime().simulation;
+    let Some(owner)=sim.session().current_house() else{return false;};
+    let owns=|r:Route| sim.entities().owner_of(r.native.local_id)==Some(owner)
+        && !sim.object_is_pending_delete(r.native.local_id);
+    let valid_cell=|cell:LocalCell|sim.playfield_bounds().is_some_and(|b|
+        b.contains_geometry_packed(i32::from(cell.x),i32::from(cell.y)));
+    let command=match intent{
+        NativeIntent::Move(r,c) if owns(r)&&valid_cell(c)=>Command::Move{entity_id:r.native.local_id,target_rx:c.x,target_ry:c.y},
+        NativeIntent::Stop(r) if owns(r)=>Command::Stop{entity_id:r.native.local_id},
+        NativeIntent::Deploy(r) if owns(r)=>Command::DeployMcv{entity_id:r.native.local_id},
+        NativeIntent::Attack(r,t) if owns(r)&&sim.entities().contains(t.native.local_id)
+            && !sim.object_is_pending_delete(t.native.local_id)=>Command::Attack{attacker_id:r.native.local_id,target_id:t.native.local_id},
+        NativeIntent::QueueProduction(name)=>{let Some(type_id)=sim.interner().get(&name) else{return false;};
+            Command::QueueProduction{type_id}}
+        NativeIntent::PlaceBuilding(name,c) if valid_cell(c)=>{let Some(type_id)=sim.interner().get(&name) else{return false;};
+            Command::PlaceReadyBuilding{type_id,rx:c.x,ry:c.y}}
+        _=>return false,
+    };
+    engine.submit(command)
+}
+
+impl crate::host::CoordinatedHooks<Engine> for Lane {
+    fn begin(&mut self,driver:&mut Engine,frame:u64)->Result<()> {Lane::begin(self,driver,frame)}
+    fn stage(&mut self,driver:&mut Engine,frame:u64)->Result<()> {Lane::stage(self,driver,frame)}
+    fn commit(&mut self,frame:u64)->Result<()> {Book::commit(&self.shared,frame)}
+}
+
+/// Prepared native owners and a local capability. No frame runs before
+/// all region boot metadata has been verified and the Book initialized.
+pub struct Prepared {
+    tasks:Vec<crate::federation::Pending<crate::federation::RegionReport>>,
+    control:crate::frame_gate::Controller,
+    shared:Shared,
+    seats:Vec<Seat>,
+    grid:Grid,
+    limit:u64,
+}
+impl Prepared {
+    pub fn run(mut self)->Result<crate::federation::Report>{
+        let start=std::time::Instant::now();
+        let result=crate::federation::execute(std::mem::take(&mut self.tasks),crate::federation::Mode::Playable);
+        let regions=match result {
+            Ok(regions)=>regions,
+            Err(error)=>{
+                if let Ok(mut b)=lock(&self.shared){b.failed=true;}
+                return Err(self.control.abort(error));
+            }
+        };
+        let committed=lock(&self.shared)?.committed;
+        if committed!=self.limit||self.control.committed()!=self.limit{
+            if let Ok(mut b)=lock(&self.shared){b.failed=true;}
+            return Err(self.control.abort("playable final watermark mismatch".into()));
+        }
+        Ok(crate::federation::Report{elapsed:start.elapsed(),seats:self.seats.clone(),regions,grid:Some(self.grid)})
+    }
+}
+impl Drop for Prepared {
+    fn drop(&mut self){
+        if !self.tasks.is_empty(){
+            self.control.abort("prepared playable session cancelled".into());
+            if let Ok(mut b)=lock(&self.shared){b.failed=true;}
+            crate::federation::cancel(std::mem::take(&mut self.tasks));
+        }
+    }
+}
+
+/// Loads ordinary regional Simulation instances with competitive seat counts.
+/// In regions other than home, the native local seat is an observer, not
+/// counted as a competitor. No remote clients or arbitrary map profiles yet.
+pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,match_id:u64)->Result<(Prepared,Client)> {
+    use crate::federation::{prepare_with_ready,cancel,validate_grid,RegionReport};
+    let limit=config.max_frames.ok_or("11K requires finite frames")?.get();
+    if limit>1_000_000 || config.paced || loads.len()!=grid.count()
+        || loads.iter().any(|l|l.computers==0 || l.computers>119 || l.passive_local) {
+        return Err("invalid playable owner configuration".into());
+    }
+    let seats=roster(&loads.iter().map(|l|l.computers).collect::<Vec<_>>());
+    if seats.len()>120 || loads.iter().any(|l|l.computers>30) || loads[0].computers>29 {
+        return Err("11K supports at most 120 competitors and 30 AI per region".into());
+    }
+    let(control,tickets)=crate::frame_gate::Controller::new(loads.len(),limit)?;
+    let shared=Arc::new(std::sync::OnceLock::<Shared>::new());
+    let mut tasks=Vec::new();let mut players=Vec::new();let mut initial=Vec::new();
+    for (region,(load,ticket)) in loads.into_iter().zip(tickets).enumerate(){
+        let assigned:Vec<_>=seats.iter().filter(|s|s.region==region).copied().collect();
+        let common=shared.clone();
+        let loaded=prepare_with_ready(region,move||{
+            let (runtime,_)=crate::engine::load_region(&load,region!=0,true)?;
+            validate_grid(&runtime,Some(grid),region)?;
+            let (boot,ids)=crate::live::inspect_boot(&runtime,region,load.computers)?;
+            let mut bindings=Vec::new();let mut resolved=Vec::new();
+            for seat in assigned{
+                let house=*ids.get(seat.local_slot).ok_or("missing house binding")?;
+                let state=runtime.simulation.houses().get(&house).ok_or("missing competitive house")?;
+                if state.is_human()!=(seat.kind==SeatKind::Local)
+                    || runtime.simulation.session().is_observer_house(house){
+                    return Err("competitive house role mismatch".into());
+                }
+                bindings.push((house,seat.global_id));
+                resolved.push(Player{seat,native_house:boot.houses[seat.local_slot].clone()});
+            }
+            let mut engine=Engine::new(runtime)?;
+            engine.runtime_mut().simulation.enable_federation_lifecycle();
+            let initial=capture(&mut engine,&bindings)?;
+            Ok((move||{
+                let book=common.get().ok_or("playable coordinator not initialized")?.clone();
+                let lane=Lane::new(region,bindings,book);
+                let host=crate::AuthorityHost::from_playable_engine(engine);
+                let start=std::time::Instant::now();
+                let(report,samples,cells)=host.run_playable_sampled(config,ticket,true,Some(lane))?;
+                Ok(RegionReport{region,elapsed:start.elapsed(),report,samples,cells})
+            },(resolved,initial)))
+        });
+        match loaded{
+            Ok((task,(resolved,delta)))=>{tasks.push(task);players.extend(resolved);initial.push(delta);}
+            Err(error)=>{control.abort(error.clone());cancel(tasks);return Err(error);}
+        }
+    }
+    let book=match Book::new(grid,players,match_id,limit,initial){
+        Ok(book)=>book,Err(error)=>{control.abort(error.clone());cancel(tasks);return Err(error);}
+    };
+    let client=match Book::attach(&book){
+        Ok(client)=>client,Err(error)=>{control.abort(error.clone());cancel(tasks);return Err(error);}
+    };
+    if shared.set(book.clone()).is_err(){control.abort("duplicate book".into());cancel(tasks);return Err("duplicate book".into());}
+    Ok((Prepared{tasks,control,shared:book,seats,grid,limit},client))
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn delta(full:bool,records:&[(u64,Option<usize>)])->Delta{
+        Delta{full,changes:records.iter().map(|&(local_id,player)|Change{
+            local_id,value:Some((player,"TEST".into()))}).collect()}
+    }
+    fn fixture()->(Shared,Client){
+        let grid=Grid::new(2,1,32).unwrap();
+        let players=roster(&[1,2]).into_iter().map(|seat|Player{
+            seat,native_house:format!("House{}",seat.local_slot)}).collect();
+        let book=Book::new(grid,players,91,10,vec![delta(true,&[(7,Some(0)),(9,Some(1)),(10,None)]),
+            delta(true,&[(7,Some(2))])]).unwrap();
+        let client=Book::attach(&book).unwrap();
+        (book,client)
+    }
+    #[test]
+    fn competitive_roster_is_one_human_119_ai(){
+        let seats=roster(&[29,30,30,30]);
+        assert_eq!(seats.len(),120);
+        assert_eq!(seats.iter().filter(|s|s.kind==SeatKind::Local).count(),1);
+        assert_eq!(seats.iter().filter(|s|s.kind==SeatKind::Computer).count(),119);
+        assert!(seats.iter().filter(|s|s.region!=0).all(|s|s.local_slot!=0));
+    }
+    #[test]
+    fn lifecycle_preserves_capture_identity_and_refuses_stale_epochs(){
+        let(book,client)=fixture();
+        let actor=client.own_actors().unwrap()[0].route;
+        {
+            let mut b=lock(&book).unwrap();
+            assert_ne!(actor.id,b.directory.by_native(NativeKey{region:1,local_id:7}).unwrap().unwrap().id);
+            b.apply(0,delta(false,&[(7,Some(1)),(10,Some(0))])).unwrap();
+            let captured=b.directory.current(actor.id).unwrap();
+            assert_eq!(captured.epoch,1);assert_eq!(captured.player,1);
+            assert!(b.directory.route(0,actor.id,0).is_err());
+            let recovered=b.directory.by_native(NativeKey{region:0,local_id:10}).unwrap().unwrap();
+            assert_eq!(recovered.epoch,1);
+            b.apply(0,Delta{full:false,changes:vec![Change{local_id:7,value:None}]}).unwrap();
+            assert!(b.directory.current(actor.id).is_err());
+            b.apply(0,delta(false,&[(7,Some(0))])).unwrap();
+            assert_ne!(b.directory.by_native(actor.native).unwrap().unwrap().id,actor.id);
+        }
+    }
+    #[test]
+    fn tick_assignment_receipts_and_duplicate_rejection(){
+        let(book,client)=fixture();let r=client.own_actors().unwrap()[0].route;
+        let order=Intent::Stop{actor:r.id,epoch:r.epoch};
+        let a=client.submit(1,order.clone()).unwrap();assert_eq!(a.frame,2);
+        assert!(client.submit(1,order).is_err());
+        assert!(Book::begin(&book,0,1).unwrap().0.is_empty());
+        for region in 0..2{Book::stage(&book,region,1,delta(false,&[]),vec![]).unwrap();}
+        Book::commit(&book,1).unwrap();
+        let(orders,refused)=Book::begin(&book,0,2).unwrap();
+        assert_eq!(orders.len(),1);assert!(refused.is_empty());
+        assert!(Book::begin(&book,1,2).unwrap().0.is_empty());
+        Book::stage(&book,0,2,delta(false,&[]),vec![Receipt{admission:a,admitted:true}]).unwrap();
+        assert!(client.take_receipts().unwrap().is_empty());
+        Book::stage(&book,1,2,delta(false,&[]),vec![]).unwrap();
+        Book::commit(&book,2).unwrap();
+        assert_eq!(client.take_receipts().unwrap(),vec![Receipt{admission:a,admitted:true}]);
+        assert_eq!(client.committed().unwrap(),2);
+        client.detach().unwrap();assert!(client.committed().is_err());
+    }
+    #[test]
+    fn command_is_revalidated_at_assigned_frame(){
+        let(book,client)=fixture();let r=client.own_actors().unwrap()[0].route;
+        let a=client.submit(1,Intent::Stop{actor:r.id,epoch:r.epoch}).unwrap();
+        Book::stage(&book,0,1,delta(false,&[(7,Some(1))]),vec![]).unwrap();
+        Book::stage(&book,1,1,delta(false,&[]),vec![]).unwrap();
+        Book::commit(&book,1).unwrap();
+        let(orders,receipts)=Book::begin(&book,0,2).unwrap();
+        assert!(orders.is_empty());assert_eq!(receipts,vec![Receipt{admission:a,admitted:false}]);
+    }
+    #[test]
+    fn incomplete_commit_fails_closed(){
+        let(book,client)=fixture();
+        Book::stage(&book,0,1,delta(false,&[]),vec![]).unwrap();
+        assert!(Book::commit(&book,1).is_err());assert!(client.committed().is_err());
+    }
+}

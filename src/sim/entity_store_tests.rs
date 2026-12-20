@@ -1622,3 +1622,26 @@ fn the_blocker_filter_never_filters_pointer_expiry_or_unclassified_edits() {
     assert_eq!(store.take_blocker_sources(true), Touched::Ids(vec![3]));
     assert_eq!(store.take_expiry_touches_for_test(), Touched::Ids(vec![3]));
 }
+
+#[cfg(feature = "region-authority")]
+#[test]
+fn federation_lifecycle_journal_is_opt_in_and_keeps_removals() {
+    let mut store = store_of(1..=20);
+    assert!(store.take_federation_lifecycle().is_none());
+    store.enable_federation_lifecycle();
+    assert_eq!(store.take_federation_lifecycle(), Some(Touched::All));
+    store.take_looks();
+    store.remove(1);
+    store.insert(make_entity(21));
+    store.change_owner(2, crate::sim::intern::test_intern("Russians"));
+    store.note_look(3);
+    let Some(Touched::Ids(ids)) = store.take_federation_lifecycle() else {
+        panic!("small lifecycle batch should be incremental");
+    };
+    let ids: BTreeSet<_> = ids.into_iter().collect();
+    assert!(ids.contains(&1));
+    assert!(ids.contains(&21));
+    assert!(ids.contains(&2));
+    assert!(ids.contains(&3));
+    assert_eq!(store.take_federation_lifecycle(), Some(Touched::Ids(vec![])));
+}

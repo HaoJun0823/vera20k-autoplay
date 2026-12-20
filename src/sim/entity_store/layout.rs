@@ -51,6 +51,8 @@ impl EntityStore {
         let stored = self.len();
         self.touched.note(id, stored);
         self.looks.note(id, stored);
+        #[cfg(feature = "region-authority")]
+        self.note_federation_lifecycle(id);
         let (index, changed_owner) = self.cols.put(id, entity, hot);
         if changed_owner {
             self.owner_changes = self.owner_changes.wrapping_add(1);
@@ -62,6 +64,8 @@ impl EntityStore {
     /// Remove one live actor. Leave its row in place until compaction.
     pub fn remove(&mut self, stable_id: u64) -> Option<GameEntity> {
         let slot = self.cols.slots.remove(stable_id)?;
+        #[cfg(feature = "region-authority")]
+        self.note_federation_lifecycle(stable_id);
         self.removals = self.removals.wrapping_add(1);
         self.cols.rest.wake(slot);
         self.blocker_changes.mark(slot);

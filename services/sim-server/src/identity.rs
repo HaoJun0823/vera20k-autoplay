@@ -120,6 +120,14 @@ impl Directory {
     }
     pub fn register(&mut self,player:usize,native:NativeKey)->Result<Route,Error> {
         if self.bindings.house(native.region,player).is_none() {return Err(Error::MissingBinding);}
+        self.register_inner(player,native)
+    }
+    /// Noncompetitive actors still have identity but never a player command capability.
+    pub(crate) fn register_unowned(&mut self,native:NativeKey)->Result<Route,Error> {
+        self.register_inner(usize::MAX,native)
+    }
+    fn register_inner(&mut self,player:usize,native:NativeKey)->Result<Route,Error> {
+        if self.bindings.grid.tile(native.region).is_none() {return Err(Error::WrongRegion);}
         if native.local_id==0 || self.native.contains_key(&native) {return Err(Error::Conflict);}
         if self.actors.len()>=self.capacity {return Err(Error::Exhausted);}
         let serial=self.births[native.region].checked_add(1).ok_or(Error::Exhausted)?;
@@ -130,6 +138,30 @@ impl Directory {
         self.native.insert(native,id);
         Ok(route)
     }
+    pub(crate) fn current(&self,id:GlobalId)->Result<Route,Error> {
+        let record=self.record(id)?;
+        if record.pending.is_some() {return Err(Error::Busy);}
+        Ok(record.route)
+    }
+
+    pub(crate) fn by_native(&self,key:NativeKey)->Result<Option<Route>,Error> {
+        self.native.get(&key).map(|id| self.current(*id)).transpose()
+    }
+
+    /// A native capture changes authority generation without changing identity.
+    pub(crate) fn rebind_owner(&mut self,id:GlobalId,player:Option<usize>)->Result<Route,Error> {
+        let old=self.current(id)?;
+        let player=player.unwrap_or(usize::MAX);
+        if player!=usize::MAX && self.bindings.house(old.native.region,player).is_none() {
+            return Err(Error::MissingBinding);
+        }
+        if old.player==player {return Ok(old);}
+        let r=self.actors.get_mut(&id).ok_or(Error::Unknown)?;
+        r.route.epoch=r.route.epoch.checked_add(1).ok_or(Error::Exhausted)?;
+        r.route.player=player;
+        Ok(r.route)
+    }
+
     fn record(&self,id:GlobalId)->Result<&Record,Error> {
         if id.match_id!=self.match_id {return Err(Error::WrongMatch);}
         self.actors.get(&id).ok_or(Error::Unknown)
