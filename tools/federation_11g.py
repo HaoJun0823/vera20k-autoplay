@@ -7,6 +7,8 @@ and does not stop the independent stages.
 """
 import argparse
 import json
+import math
+import re
 import platform
 from pathlib import Path
 import subprocess
@@ -54,6 +56,76 @@ def analyze(path, name, ticks, warmup, region_workers, mono_workers):
                 raise ValueError("joint owner telemetry/idle path mismatch")
         data["joint_owner_audit"]=audit
     return data, signature
+
+
+def analyze_natural_end(path, name, ticks, warmup, region_workers, mono_workers):
+    """Validate legitimate early game completion, never invent missing frames."""
+    n,computers,workers=(1,119,mono_workers) if name=="monolithic" else (4,29,region_workers)
+    manifest,=table(path/"run.csv")
+    expected=dict(mode="Serial" if name=="partition_serial" else "Parallel",
+                  instances=str(n),shared_workers=str(workers),seats="120",computers=str(n*computers),
+                  ticks=str(ticks),all_completed="false",scope="joint_idle" if name=="joint_idle" else "ordinary",
+                  passive_local="false")
+    if any(manifest.get(k)!=v for k,v in expected.items()):
+        raise ValueError("natural-end manifest mismatch")
+    elapsed=float(manifest["elapsed_ms"])
+    if not math.isfinite(elapsed) or elapsed<=0:
+        raise ValueError("invalid elapsed")
+    planned=[dict(global_id=str(r*(computers+1)+i),region=str(r),local_slot=str(i),kind="Local" if i==0 else "Computer")
+             for r in range(n) for i in range(computers+1)]
+    if table(path/"seats.csv")!=planned:
+        raise ValueError("natural-end roster mismatch")
+    rows=table(path/"regions.csv")
+    if len(rows)!=n:
+        raise ValueError("missing natural-end regions")
+    ends=[]
+    for i,r in enumerate(rows):
+        count=int(r["frames"])
+        if int(r["region"])!=i or not ((r["reason"]=="Limit" and count==ticks) or
+                (r["reason"]=="MatchEnded" and 0<count<ticks)):
+            raise ValueError("not a valid natural completion")
+        samples=read_samples(path/f"region-{i}.csv",count,"federation")
+        if (int(r["world_tick"]),int(r["objects"]))!=(samples[-1]["world_tick"],samples[-1]["objects"]) or not re.fullmatch("[0-9a-f]{16}",r["hash"]):
+            raise ValueError("natural-end final sample mismatch")
+        if not math.isfinite(float(r["elapsed_ms"])) or float(r["elapsed_ms"])<=0:
+            raise ValueError("invalid owner elapsed")
+        ends.append(count)
+    if not any(c<ticks for c in ends) or sum(ends)!=int(manifest["total_frames"]):
+        raise ValueError("natural-end counts mismatch")
+    if name=="joint_idle":
+        audit=table(path/"joint-benchmark-audit.csv")
+        if len(audit)!=n: raise ValueError("missing joint audit")
+        for i,(r,count) in enumerate(zip(audit,ends)):
+            expected_captures=1+count//15+int(count==ticks and count%15!=0)
+            expected_frame=count if count==ticks else count//15*15
+            if (int(r["region"])!=i or int(r["economy_captures"])!=expected_captures
+                    or int(r["economy_last_frame"])!=expected_frame
+                    or not 0<=int(r["economy_skips"])<=expected_captures
+                    or int(r["economy_work_us"])<0 or any(int(r[k])!=0 for k in ("view_captures","queued","rejected"))):
+                raise ValueError("natural-end audit mismatch")
+    return dict(scope="natural_end_only",elapsed_ms=elapsed,owner_frames=ends,
+                reasons=[r["reason"] for r in rows],final_aggregate_objects=sum(int(r["objects"]) for r in rows),
+                fixed_work_comparison=False)
+
+
+def common_prefix(out, results, natural, ticks, warmup):
+    """Compare sample distributions on the actual common committed prefix.
+    No prefix completion wall-clock estimate: the old CSV lacks frame stamps."""
+    names=list(results)+list(natural)
+    if len(names)<2 or not natural: return None
+    end=min([ticks]+[min(data["owner_frames"]) for data in natural.values()])
+    start=max(warmup,end//2)
+    if start>=end: return dict(frames=end,insufficient_after_warmup=True)
+    data={}
+    for name in names:
+        counts=natural[name]["owner_frames"] if name in natural else [ticks]*(1 if name=="monolithic" else 4)
+        samples=[read_samples(out/name/f"region-{i}.csv",count,"federation") for i,count in enumerate(counts)]
+        stats_by_region=[stats([s["host_ms"] for s in row[start:end]]) for row in samples]
+        data[name]=dict(worst_p95_ms=max(r["p95_ms"] for r in stats_by_region),
+                        worst_p99_ms=max(r["p99_ms"] for r in stats_by_region),
+                        aggregate_objects_mean=sum(sum(row[f]["objects"] for row in samples) for f in range(start,end))/(end-start))
+    return dict(frames=end,late_start_frame=start+1,late_end_frame=end,results=data,
+                prefix_wall_completion_available=False,equivalent_gameplay=False)
 
 
 def assess(results, signatures, ticks):
@@ -105,6 +177,14 @@ def render(summary):
                   "", "## Ratios and diagnostic gates", ""])
     for k,v in summary["assessment"].items():
         lines.append(f"- {k}: {v:.4f}" if isinstance(v,float) else f"- {k}: {v}")
+    if summary.get("natural_ends"):
+        lines.extend(["","## Natural match endings (not fixed-work results)","",
+                      "| Case | Actual owner frame counts | Wall completion (s) |","|---|---|---:|"])
+        for name,d in summary["natural_ends"].items():
+            lines.append(f"| {name} | {d['owner_frames']} | {d['elapsed_ms']/1000:.3f} |")
+        lines.extend(["","Natural completion is valid, but does not reach the specified fixed workload. No extrapolated wall speedup.",
+                      "Common-prefix frame-work statistics, if available (not equal gameplay):",
+                      "```json",json.dumps(summary.get("common_prefix"),indent=2),"```"])
     lines.extend(["", f"Joint migration roundtrip: {summary['stages'].get('joint_smoke',{}).get('status','not run')}",
                   "", "## Stage status", ""])
     for name, info in summary["stages"].items():
@@ -173,11 +253,12 @@ def main():
         summary=dict(cpus=actual,platform=platform.platform(),processor=platform.processor(),
                      profile=a.profile,executable_sha256=sha256(exe),layout_sha256=sha256(layout_path),
                      compiled_layout=layout,source_sha256=sha256(source),ticks=a.ticks,warmup=a.warmup,
-                     seed=a.seed,difficulty=a.difficulty,commands=commands,results={},stages={},assessment={})
+                     seed=a.seed,difficulty=a.difficulty,commands=commands,results={},natural_ends={},stages={},assessment={})
         (out/"inputs.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
         signatures={}
         def checkpoint():
             summary["assessment"]=assess(summary["results"],signatures,a.ticks)
+            summary["common_prefix"]=common_prefix(out,summary["results"],summary["natural_ends"],a.ticks,a.warmup)
             (out/"11g-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
             (out/"11g-wip-report.md").write_text(render(summary),encoding="utf-8")
         for name,command in commands.items():
@@ -187,7 +268,16 @@ def main():
             checkpoint()
             try:
                 with (out/f"{name}.log").open("w",encoding="utf-8") as log:
-                    subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,check=True)
+                    completed=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,check=False)
+                if completed.returncode!=0:
+                    log_text=(out/f"{name}.log").read_text(encoding="utf-8",errors="replace")
+                    if (name!="joint_smoke" and completed.returncode==1
+                            and re.search(r"federation_finished .*all_completed=false",log_text)
+                            and "at least one region ended before the requested frame limit" in log_text):
+                        summary["natural_ends"][name]=analyze_natural_end(out/name,name,a.ticks,a.warmup,a.region_workers,a.mono_workers)
+                        info["status"]="natural_end"
+                        continue
+                    raise subprocess.CalledProcessError(completed.returncode,command)
                 if name=="joint_smoke":
                     marker="joint_live_finished roundtrip=true stale_refused=true detached=true scope=live_fixture"
                     if marker not in (out/f"{name}.log").read_text(encoding="utf-8"):
@@ -202,7 +292,7 @@ def main():
                 info["process_wall_seconds"]=time.monotonic()-start
                 checkpoint()
         print(out/"11g-wip-report.md")
-        return 1 if any(s["status"]!="passed" for s in summary["stages"].values()) else 0
+        return 1 if any(s["status"] not in ("passed","natural_end") for s in summary["stages"].values()) else 0
     except (ValueError,KeyError,OSError) as e:
         p.error(str(e))
 
