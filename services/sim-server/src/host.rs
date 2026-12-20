@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
+
+use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use vera20k_core::sim::command::Command;
+use vera20k_core::sim::runtime::SimRuntime;
+
+use crate::engine::Engine;
+
+const INBOX_CAPACITY: usize = 1024;
+const COMMANDS_PER_FRAME: usize = 128;
+
+/// Diagnostic projection only: no hidden objects or writable world reference.
+/// The gameplay projection with entity deltas is a later milestone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Projection {
+    pub tick: u64,
+    pub objects: usize,
+    pub committed_frames: u64,
+    pub queued_commands: u64,
+    pub rejected_commands: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RunConfig {
+    pub tick_ms: NonZeroU32,
+    /// Relative limit of committed frames for this run; None is unbounded.
+    pub max_frames: Option<NonZeroU64>,
+    pub paced: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    Limit,
+    MatchEnded,
+    Requested,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RunReport {
+    pub reason: StopReason,
+    pub final_projection: Projection,
+    pub final_hash: u64,
+    /// Time inside frame/ingress/diagnostic projection work, excluding pacing.
+    pub total_work: Duration,
+    pub max_frame_work: Duration,
+    pub projection_skips: u64,
+}
+
+/// In-process trusted endpoint, not a remote authentication interface.
+/// Submissions never wait on the simulation; full/disconnected is explicit.
+pub struct LocalClient {
+    inner: Client<Command>,
+}
+
+impl LocalClient {
+    pub fn try_submit(&self, order: Command) -> Result<(), TrySendError<Command>> {
+        self.inner.sender.try_send(order)
+    }
+
+    /// None means the publisher is busy or poisoned; keep the previous view.
+    pub fn latest(&self) -> Option<Projection> {
+        self.inner.latest()
+    }
+
+    pub fn request_stop(&self) {
+        self.inner.stop.store(true, Ordering::Release);
+    }
+}
+
+/// The sole owner of an actual VERA20k runtime for the entire run.
+/// No runtime borrow, mutable world handle or full-world copy escapes.
+pub struct AuthorityHost {
+    inner: Host<Engine>,
+}
+
+impl AuthorityHost {
+    pub fn new(runtime: SimRuntime) -> Result<(Self, LocalClient), String> {
+        let (inner, client) = Host::new(Engine::new(runtime)?);
+        Ok((Self { inner }, LocalClient { inner: client }))
+    }
+
+    /// Standalone binary runs the same owner loop directly.
+    pub fn run(self, config: RunConfig) -> Result<RunReport, String> {
+        self.inner.run(config)
+    }
+
+    /// The integrated client can instead move the owner onto a dedicated
+    /// thread. Dropping the client does not stop the host. Call request_stop
+    /// then join when ending a local match; do not join on the render loop.
+    pub fn spawn(self, config: RunConfig) -> std::io::Result<JoinHandle<Result<RunReport, String>>> {
+        thread::Builder::new()
+            .name("vera20k-authority".into())
+            .stack_size(vera20k_core::util::GAME_STACK_BYTES)
+            .spawn(move || self.run(config))
+    }
+}
+
+// Internal engine seam makes scheduler invariants testable without retail files.
+// It is not a second simulation implementation.
+pub(crate) trait Driver {
+    type Order;
+    fn submit(&mut self, order: Self::Order) -> bool;
+    fn step(&mut self, tick_ms: u32) -> Result<bool, String>;
+    fn tick(&self) -> u64;
+    fn objects(&self) -> usize;
+    fn state_hash(&self) -> u64;
+}
+
+struct Client<O> {
+    sender: SyncSender<O>,
+    snapshot: Arc<Mutex<Projection>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl<O> Client<O> {
+    fn latest(&self) -> Option<Projection> {
+        self.snapshot.try_lock().ok().map(|value| *value)
+    }
+}
+
+struct Host<D: Driver> {
+    driver: D,
+    inbox: Receiver<D::Order>,
+    snapshot: Arc<Mutex<Projection>>,
+    stop: Arc<AtomicBool>,
+    projection: Projection,
+    projection_skips: u64,
+}
+
+impl<D: Driver> Host<D> {
+    fn new(driver: D) -> (Self, Client<D::Order>) {
+        let (sender, inbox) = sync_channel(INBOX_CAPACITY);
+        let projection = Projection {
+            tick: driver.tick(),
+            objects: driver.objects(),
+            ..Projection::default()
+        };
+        let snapshot = Arc::new(Mutex::new(projection));
+        let stop = Arc::new(AtomicBool::new(false));
+        let client = Client {
+            sender,
+            snapshot: Arc::clone(&snapshot),
+            stop: Arc::clone(&stop),
+        };
+        (Self {
+            driver,
+            inbox,
+            snapshot,
+            stop,
+            projection,
+            projection_skips: 0,
+        }, client)
+    }
+
+    fn drain_ingress(&mut self) {
+        for _ in 0..COMMANDS_PER_FRAME {
+            let Ok(order) = self.inbox.try_recv() else {
+                // Both Empty and Disconnected are "no more input now".
+                break;
+            };
+            if self.driver.submit(order) {
+                self.projection.queued_commands += 1;
+            } else {
+                self.projection.rejected_commands += 1;
+            }
+        }
+    }
+
+    fn publish(&mut self) {
+        self.projection.tick = self.driver.tick();
+        self.projection.objects = self.driver.objects();
+        match self.snapshot.try_lock() {
+            Ok(mut latest) => *latest = self.projection,
+            Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => {
+                // A slow/dead reader cannot hold the authoritative thread.
+                // The next committed projection replaces this skipped view.
+                self.projection_skips += 1;
+            }
+        }
+    }
+
+    fn run(mut self, config: RunConfig) -> Result<RunReport, String> {
+        let step = Duration::from_millis(u64::from(config.tick_ms.get()));
+        let mut total = Duration::ZERO;
+        let mut max = Duration::ZERO;
+        let reason = loop {
+            if self.stop.load(Ordering::Acquire) {
+                break StopReason::Requested;
+            }
+            if config.max_frames.is_some_and(|n| self.projection.committed_frames >= n.get()) {
+                break StopReason::Limit;
+            }
+
+            let start = Instant::now();
+            self.drain_ingress();
+            if !self.driver.step(config.tick_ms.get())? {
+                // Never publish an uncommitted/failed frame as a committed tick.
+                break StopReason::MatchEnded;
+            }
+            self.projection.committed_frames += 1;
+            self.publish();
+            let work = start.elapsed();
+            total += work;
+            max = max.max(work);
+
+            if config.paced && !self.stop.load(Ordering::Acquire)
+                && !config.max_frames.is_some_and(|n| self.projection.committed_frames >= n.get())
+            {
+                // No unbounded catch-up loop when a frame exceeds its deadline.
+                // A stop is observed no later than the next bounded sleep slice.
+                while let Some(remaining) = step.checked_sub(start.elapsed()) {
+                    if self.stop.load(Ordering::Acquire) || remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+            }
+        };
+        Ok(RunReport {
+            reason,
+            final_projection: self.projection,
+            final_hash: self.driver.state_hash(),
+            total_work: total,
+            max_frame_work: max,
+            projection_skips: self.projection_skips,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Fake {
+        ticks: u64,
+        commands: u64,
+        stop_after: Option<u64>,
+        fail: bool,
+    }
+
+    impl Driver for Fake {
+        type Order = i64;
+        fn submit(&mut self, n: i64) -> bool {
+            if n < 0 { return false; }
+            self.commands += n as u64;
+            true
+        }
+        fn step(&mut self, _: u32) -> Result<bool, String> {
+            if self.fail { return Err("frame error".into()); }
+            if self.stop_after == Some(self.ticks) { return Ok(false); }
+            self.ticks += 1;
+            Ok(true)
+        }
+        fn tick(&self) -> u64 { self.ticks }
+        fn objects(&self) -> usize { 42 }
+        fn state_hash(&self) -> u64 { self.commands }
+    }
+
+    fn config(frames: u64) -> RunConfig {
+        RunConfig {
+            tick_ms: NonZeroU32::new(67).unwrap(),
+            max_frames: NonZeroU64::new(frames),
+            paced: false,
+        }
+    }
+
+    #[test]
+    fn silent_and_disconnected_clients_do_not_stop_authority() {
+        let (host, client) = Host::new(Fake::default());
+        let run = host.run(config(3)).unwrap();
+        assert_eq!(run.final_projection.tick, 3);
+        assert_eq!(client.latest().unwrap().tick, 3);
+
+        let (host, client) = Host::new(Fake::default());
+        drop(client);
+        assert_eq!(host.run(config(3)).unwrap().final_projection.tick, 3);
+    }
+
+    #[test]
+    fn ingress_capacity_and_per_frame_budget_are_bounded() {
+        let (host, client) = Host::new(Fake::default());
+        for _ in 0..INBOX_CAPACITY {
+            client.sender.try_send(1).unwrap();
+        }
+        assert_eq!(client.sender.try_send(1), Err(TrySendError::Full(1)));
+        let run = host.run(config(2)).unwrap();
+        assert_eq!(run.final_projection.queued_commands, (2 * COMMANDS_PER_FRAME) as u64);
+        assert_eq!(run.final_hash, (2 * COMMANDS_PER_FRAME) as u64);
+    }
+
+    #[test]
+    fn slow_projection_reader_does_not_block_ticks() {
+        let (host, client) = Host::new(Fake::default());
+        let locked = client.snapshot.lock().unwrap();
+        let run = host.run(config(4)).unwrap();
+        assert_eq!(run.final_projection.tick, 4);
+        assert_eq!(run.projection_skips, 4);
+        assert_eq!(locked.tick, 0);
+    }
+
+    #[test]
+    fn refused_orders_and_match_end_are_not_false_commits() {
+        let (host, client) = Host::new(Fake { stop_after: Some(2), ..Fake::default() });
+        client.sender.try_send(-1).unwrap();
+        client.sender.try_send(7).unwrap();
+        let run = host.run(config(10)).unwrap();
+        assert_eq!(run.reason, StopReason::MatchEnded);
+        assert_eq!(run.final_projection.committed_frames, 2);
+        assert_eq!(run.final_projection.rejected_commands, 1);
+        assert_eq!(run.final_hash, 7);
+
+        let (host, client) = Host::new(Fake { fail: true, ..Fake::default() });
+        assert!(host.run(config(1)).is_err());
+        assert_eq!(client.latest().unwrap().tick, 0);
+    }
+
+    #[test]
+    fn explicit_stop_is_not_in_the_bounded_command_queue() {
+        let (host, client) = Host::new(Fake::default());
+        for _ in 0..INBOX_CAPACITY {
+            client.sender.try_send(1).unwrap();
+        }
+        client.stop.store(true, Ordering::Release);
+        let run = host.run(config(100)).unwrap();
+        assert_eq!(run.reason, StopReason::Requested);
+        assert_eq!(run.final_projection.committed_frames, 0);
+    }
+}

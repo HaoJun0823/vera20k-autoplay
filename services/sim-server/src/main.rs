@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
+
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use vera20k_authority::{AuthorityHost, Difficulty, LoadConfig, RunConfig, load_skirmish};
+use vera20k_core::headless_scenario::SIM_TICK_MS;
+
+const USAGE: &str = "\
+vera20k-server --map NAME --ra2-dir DIR [--computers 1..119] [--seed N]
+    [--difficulty mixed|easy|normal|hard|vera] [--workers N] [--ticks N]
+    [--tick-ms N] [--paced] [--passive-local]
+
+Round 1: standalone offline authority prototype, no network listener.
+Defaults: computers=1, seed=24301, workers=6, ticks=3000, native default tick-ms.
+--paced follows wall time; otherwise run as fast as possible. Local seat is
+active unless --passive-local (headless benchmark-style).
+";
+
+struct Args {
+    load: LoadConfig,
+    run: RunConfig,
+    workers: usize,
+}
+
+fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut map = None;
+    let mut retail = std::env::var_os("RA2_DIR").map(PathBuf::from);
+    let mut computers = 1;
+    let mut difficulty = Difficulty::Mixed;
+    let mut seed = 0x5eed;
+    let mut workers = 6;
+    let mut ticks = NonZeroU64::new(3000).unwrap();
+    let mut tick_ms = NonZeroU32::new(SIM_TICK_MS).ok_or("invalid native default tick")?;
+    let mut paced = false;
+    let mut passive_local = false;
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("missing value for {flag}"));
+        match flag.as_str() {
+            "--map" => map = Some(value()?),
+            "--ra2-dir" => retail = Some(PathBuf::from(value()?)),
+            "--computers" => computers = value()?.parse().map_err(|_| "invalid computers")?,
+            "--workers" => workers = value()?.parse().map_err(|_| "invalid workers")?,
+            "--ticks" => ticks = value()?.parse().map_err(|_| "ticks must be positive")?,
+            "--tick-ms" => tick_ms = value()?.parse().map_err(|_| "tick-ms must be positive")?,
+            "--seed" => {
+                let raw = value()?;
+                seed = if let Some(hex) = raw.strip_prefix("0x") {
+                    u32::from_str_radix(hex, 16)
+                } else { raw.parse() }.map_err(|_| "invalid seed")?;
+            }
+            "--difficulty" => difficulty = match value()?.as_str() {
+                "mixed" => Difficulty::Mixed,
+                "easy" => Difficulty::Easy,
+                "normal" => Difficulty::Normal,
+                "hard" => Difficulty::Hard,
+                "vera" => Difficulty::Vera,
+                _ => return Err("invalid difficulty".into()),
+            },
+            "--paced" => paced = true,
+            "--passive-local" => passive_local = true,
+            _ => return Err(format!("unknown argument {flag}")),
+        }
+    }
+    if !(1..=119).contains(&computers) {
+        return Err("--computers must be 1..=119".into());
+    }
+    if !(1..=128).contains(&workers) {
+        return Err("--workers must be 1..=128".into());
+    }
+    Ok(Args {
+        load: LoadConfig {
+            retail_dir: retail.ok_or("set --ra2-dir or RA2_DIR")?,
+            map: map.ok_or("--map is required")?,
+            computers, seed, difficulty, passive_local,
+        },
+        run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
+        workers,
+    })
+}
+
+fn run(args: Args) -> Result<(), String> {
+    // The existing process-wide pool, not an additional pool per region.
+    vera20k_core::sim::parallel::worker_pool()
+        .num_threads(args.workers)
+        .build_global()
+        .map_err(|e| format!("configure worker pool: {e}"))?;
+    let runtime = load_skirmish(&args.load)?;
+    let (host, client) = AuthorityHost::new(runtime)?;
+    println!(
+        "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={}",
+        args.load.map, args.load.computers, args.workers, args.run.tick_ms, args.run.paced
+    );
+    // Intentionally keep a silent local client alive during the run. The
+    // authority must progress without any request, poll or ACK from this client.
+    let report = host.run(args.run)?;
+    drop(client);
+    let view = report.final_projection;
+    let mean = if view.committed_frames == 0 { 0.0 }
+        else { report.total_work.as_secs_f64() * 1000.0 / view.committed_frames as f64 };
+    println!(
+        "authority_finished reason={:?} committed_frames={} tick={} objects={} \
+         queued={} rejected={} projection_skips={} mean_work_ms={mean:.3} max_work_ms={:.3} hash={:016x}",
+        report.reason, view.committed_frames, view.tick, view.objects,
+        view.queued_commands, view.rejected_commands, report.projection_skips,
+        report.max_frame_work.as_secs_f64() * 1000.0, report.final_hash,
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    match parse(args.into_iter()).and_then(run) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("vera20k-server: {error}\n{USAGE}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_large_skirmish_with_explicit_limits() {
+        let args = parse([
+            "--ra2-dir", "retail", "--map", "large.map", "--computers", "119",
+            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced",
+        ].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(args.load.computers, 119);
+        assert_eq!(args.load.seed, 0x1234);
+        assert_eq!(args.run.max_frames.unwrap().get(), 30);
+        assert!(args.run.paced);
+    }
+}

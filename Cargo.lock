@@ -4322,6 +4322,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vera20k-authority"
+version = "0.1.0"
+dependencies = [
+ "vera20k-core",
+]
+
+[[package]]
 name = "vera20k-core"
 version = "0.5.1"
 dependencies = [

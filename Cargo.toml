@@ -71,6 +71,7 @@ members = [
     "crates/wasm-ext",
     "services/relay-protocol",
     "services/relay",
+    "services/sim-server",
     "android/lib_main",
     "android/lib_mappic",
 ]

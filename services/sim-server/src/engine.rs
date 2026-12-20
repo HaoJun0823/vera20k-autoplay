@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
+
+//! Reuse production scenario loading and ordinary frame execution. The
+//! authority never asks a client to service a network/voice/movie wait.
+
+use std::num::NonZeroU64;
+use std::path::PathBuf;
+
+use vera20k_core::assets::asset_manager::{AssetManager, MediaArchiveMode};
+use vera20k_core::headless_scenario::{self, battle_session};
+use vera20k_core::map::source::load_map_ini_by_name_or_path_with_assets;
+use vera20k_core::map::waypoints::skirmish_player_capacity;
+use vera20k_core::sim::command::{Command, CommandEnvelope};
+use vera20k_core::sim::runtime::SimRuntime;
+use vera20k_core::sim::scenario_session::ScenarioGameMode;
+use vera20k_core::sim::world::{FrameEffects, TickLane};
+use vera20k_core::skirmish_launch::{AiDifficulty, LaunchCountry, computer_house_name};
+
+pub const MAX_COMPUTERS: usize = 119;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Difficulty {
+    #[default]
+    Mixed,
+    Easy,
+    Normal,
+    Hard,
+    Vera,
+}
+
+#[derive(Debug)]
+pub struct LoadConfig {
+    pub retail_dir: PathBuf,
+    pub map: String,
+    pub seed: u32,
+    pub computers: usize,
+    pub difficulty: Difficulty,
+    /// Match the headless benchmark's passive local seat when requested.
+    pub passive_local: bool,
+}
+
+fn roster(computers: usize, difficulty: Difficulty) -> Vec<(LaunchCountry, AiDifficulty)> {
+    // Same country/difficulty rotation as sim_bench_match::COMPUTER_ROSTER.
+    const COUNTRIES: [LaunchCountry; 10] = [
+        LaunchCountry::Russia,
+        LaunchCountry::France,
+        LaunchCountry::Yuri,
+        LaunchCountry::Iraq,
+        LaunchCountry::Korea,
+        LaunchCountry::Cuba,
+        LaunchCountry::GreatBritain,
+        LaunchCountry::America,
+        LaunchCountry::Germany,
+        LaunchCountry::Libya,
+    ];
+    const MIXED: [AiDifficulty; 3] =
+        [AiDifficulty::Hard, AiDifficulty::Normal, AiDifficulty::Easy];
+    (0..computers)
+        .map(|i| {
+            let level = match difficulty {
+                Difficulty::Mixed => MIXED[i % MIXED.len()],
+                Difficulty::Easy => AiDifficulty::Easy,
+                Difficulty::Normal => AiDifficulty::Normal,
+                Difficulty::Hard => AiDifficulty::Hard,
+                Difficulty::Vera => AiDifficulty::Vera,
+            };
+            (COUNTRIES[i % COUNTRIES.len()], level)
+        })
+        .collect()
+}
+
+/// Load the same ordinary Battle scenario entry point as sim-bench.
+/// This is intentionally not a benchmark binary or a second rules engine.
+pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
+    if config.computers == 0 || config.computers > MAX_COMPUTERS {
+        return Err("computers must be 1..=119".into());
+    }
+    // Scope assets before the real loader to avoid retaining two asset owners.
+    let capacity = {
+        let assets = AssetManager::new(&config.retail_dir, MediaArchiveMode::STOCK_DIGITAL)
+            .map_err(|e| format!("open retail assets: {e}"))?;
+        let map = load_map_ini_by_name_or_path_with_assets(
+            &config.retail_dir, &config.map, &assets,
+        )
+        .map_err(|e| format!("read map {}: {e}", config.map))?;
+        usize::try_from(skirmish_player_capacity(&map.ini).saturating_sub(1))
+            .unwrap_or(0)
+            .min(MAX_COMPUTERS)
+    };
+    if config.computers > capacity {
+        return Err(format!(
+            "{} admits at most {capacity} AI opponents beside the local seat",
+            config.map
+        ));
+    }
+    let launch = battle_session(&config.map, &roster(config.computers, config.difficulty));
+    let scene = headless_scenario::load_session(
+        &config.retail_dir, &config.map, config.seed, launch,
+    )?;
+    let mut runtime = scene.runtime;
+    let sim = &mut runtime.simulation;
+    let local = sim.session().current_house().ok_or("no local seat after launch")?;
+    // Verify each requested seat actually exists; neutral/system Houses may also exist.
+    for index in 0..config.computers {
+        let name = computer_house_name(index);
+        if !sim.houses().order().iter().any(|&owner| sim.resolve(owner) == name) {
+            return Err(format!("requested AI seat {name} missing after launch"));
+        }
+    }
+    if sim.session().game_mode() != ScenarioGameMode::Skirmish {
+        return Err("authority round 1 requires ordinary offline skirmish".into());
+    }
+    // These are the real match/bench handoff settings, not experimental chunk logic.
+    sim.batch_path_searches();
+    sim.batch_target_scans();
+    sim.present_effect_anims();
+    sim.separate_turn_streams(true);
+    sim.sleep_idle_objects(true);
+    sim.hash_state_every(NonZeroU64::new(15).expect("constant is nonzero"));
+    if config.passive_local {
+        sim.make_house_multiplay_passive(local);
+    }
+    Ok(runtime)
+}
+
+pub(crate) struct Engine {
+    runtime: SimRuntime,
+}
+
+impl Engine {
+    pub(crate) fn new(runtime: SimRuntime) -> Result<Self, String> {
+        if runtime.simulation.session().game_mode() != ScenarioGameMode::Skirmish {
+            return Err("authority round 1 only supports offline skirmish".into());
+        }
+        if runtime.simulation.session().current_house().is_none() {
+            return Err("authority round 1 requires a local player seat".into());
+        }
+        Ok(Self { runtime })
+    }
+}
+
+impl super::host::Driver for Engine {
+    type Order = Command;
+
+    fn submit(&mut self, payload: Command) -> bool {
+        // Trusted in-process intents only. Reject native records supplied by
+        // the caller: their authoritative header bypasses envelope metadata.
+        if matches!(&payload, Command::SynchronizedRecord { .. }) {
+            return false;
+        }
+        let sim = &mut self.runtime.simulation;
+        let Some(owner) = sim.session().current_house() else {
+            return false;
+        };
+        if !sim.can_issue_local_command(&payload, &self.runtime.resources.rules) {
+            return false;
+        }
+        let tick = sim.session().tick();
+        let envelope = match payload {
+            Command::DeployMcv { entity_id } => {
+                // Match vera20k-play's native deploy admission.
+                let Some(record) = sim.encode_deploy_record(owner, entity_id) else {
+                    return false;
+                };
+                CommandEnvelope::synchronized(record, tick)
+            }
+            payload => CommandEnvelope::new(owner, tick, payload),
+        };
+        sim.issue_local_command(envelope)
+    }
+
+    fn step(&mut self, tick_ms: u32) -> Result<bool, String> {
+        let frame = self.runtime.advance_frame(
+            &[], tick_ms, TickLane::Ordinary, &mut FrameEffects::default(),
+        ).map_err(|e| e.to_string())?;
+        if frame.network_waiting || frame.network_failure.is_some()
+            || frame.outcome_waiting || frame.trigger_movie_waiting
+        {
+            return Err("authority frame unexpectedly suspended; no committed projection published".into());
+        }
+        // Same no-commit end detection as the existing headless play driver.
+        // Rich effects/render events are NOT yet exported by this diagnostic host.
+        Ok(frame.tick.frame_committed)
+    }
+
+    fn tick(&self) -> u64 {
+        self.runtime.simulation.session().tick()
+    }
+
+    fn objects(&self) -> usize {
+        self.runtime.simulation.entities().len()
+    }
+
+    fn state_hash(&self) -> u64 {
+        self.runtime.simulation.state_hash()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roster_supports_119_ai_and_preserves_rotation() {
+        let entries = roster(119, Difficulty::Mixed);
+        assert_eq!(entries.len(), 119);
+        assert_eq!(entries[0], entries[30]);
+        assert_eq!(roster(119, Difficulty::Hard).len(), 119);
+    }
+}
