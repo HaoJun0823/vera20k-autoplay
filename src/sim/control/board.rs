@@ -648,6 +648,20 @@ impl ControlBoard {
         // Facts remain in the engine, but an older authority generation may
         // not advance a withdrawn policy commitment.
         let total=executed.len();
+        // AP072: observe even stale dispatches before discarding them from
+        // policy feedback. The diagnostic never restores authority.
+        if log::log_enabled!(target:"skylyn_ap072_native",log::Level::Debug){
+            for receipt in &executed {
+                log::debug!(target:"skylyn_ap072_native","auto play: ap072_native {}",serde_json::json!({
+                    "event":"executed","house":receipt.attempt.owner.index(),
+                    "attempt":receipt.attempt.id.0,"issued_at":receipt.attempt.issued_at,"tick":receipt.tick,
+                    "authority":receipt.attempt.authority,"current_authority":self.authority_generation,
+                    "stale":receipt.attempt.authority!=self.authority_generation,
+                    "actor":actor_of(&receipt.command),"command":format!("{:?}",receipt.command),
+                    "status":format!("{:?}",receipt.status),"native_product":receipt.product
+                }));
+            }
+        }
         executed.retain(|receipt| receipt.attempt.authority == self.authority_generation);
         self.native_stale=self.native_stale.saturating_add((total-executed.len()) as u64);
         for receipt in &executed {
@@ -968,6 +982,17 @@ impl ControlBoard {
         }
 
         if !self.accepted_attempts.is_empty() {
+            if log::log_enabled!(target:"skylyn_ap072_native",log::Level::Debug){
+                for receipt in &self.accepted_attempts {
+                    log::debug!(target:"skylyn_ap072_native","auto play: ap072_native {}",serde_json::json!({
+                        "event":"admitted","house":receipt.attempt.owner.index(),
+                        "attempt":receipt.attempt.id.0,"issued_at":receipt.attempt.issued_at,
+                        "tick":receipt.attempt.issued_at,"authority":receipt.attempt.authority,
+                        "actor":actor_of(&receipt.command),"command":format!("{:?}",receipt.command),
+                        "status":"Queued"
+                    }));
+                }
+            }
             self.brain.native_admissions(&self.accepted_attempts);
             self.accepted_attempts.clear();
         }

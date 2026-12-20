@@ -501,28 +501,51 @@ pub(super) fn native_capture_target(obs:&Observation<'_>,unit:&Unit)->Option<u64
         .or_else(||obs.attack_target(unit.entity_id))
 }
 
-fn capture_approach(rules:&RuleSet,obs:&Observation<'_>,actor:u64,target:u64,
-    engineer:bool,visible:&[EnemyEntity],remembered:Option<Cell>,risk:Option<&CaptureRisk>)->bool {
-    let Some(from)=obs.observed_object_cell(actor) else{return false;};
-    let Some(ty)=obs.entity_type(rules,actor) else{return false;};
+/// First failed predicate of the existing capture approach. This is a
+/// diagnostic, not a new admission policy; unchecked predicates stay unknown.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+enum CaptureCheck {
+    Allowed, NotCapture, UnsupportedActor, ActorUnobserved, ActorTypeUnknown,
+    TargetUnobserved, RememberedCellVisible, LearnedRoute, NativeIneligible,
+    SiteUnsafe, PerimeterUnreachable, DirectSiteUnsafe, GarrisonIneligible,
+    RouteUnsafe, SpyRouteUnsafe,
+}
+impl CaptureCheck {
+    fn allowed(self)->bool {self==Self::Allowed}
+    fn from_route(clear:bool)->Self {
+        if clear {Self::Allowed} else {Self::RouteUnsafe}
+    }
+}
+
+fn capture_approach_check(rules:&RuleSet,obs:&Observation<'_>,actor:u64,target:u64,
+    engineer:bool,visible:&[EnemyEntity],remembered:Option<Cell>,risk:Option<&CaptureRisk>)->CaptureCheck {
+    use CaptureCheck::*;
+    let Some(from)=obs.observed_object_cell(actor) else{return ActorUnobserved;};
+    let Some(ty)=obs.entity_type(rules,actor) else{return ActorTypeUnknown;};
     let route_ok=|to|risk.map_or_else(||capture_leg_safe(rules,obs,actor,from,to,visible),
         |known|known.route(from,to));
     let Some(to)=obs.observed_object_cell(target) else {
-        // A continuing native click may pass out of current sight. The
-        // remembered coordinate is not a new click or a hidden entity query.
-        // A visible empty/invalid site cannot use this exception.
-        return remembered.is_some_and(|to|!obs.is_cell_visible(to.0,to.1)&&route_ok(to));
+        // The old native click may use a remembered, currently unseen cell.
+        let Some(to)=remembered else{return TargetUnobserved;};
+        if obs.is_cell_visible(to.0,to.1){return RememberedCellVisible;}
+        return CaptureCheck::from_route(route_ok(to));
     };
     if engineer {
-        let reachable=orders::building_perimeter_reachable(
-            rules,obs,ty.movement_zone,from,target);
-        if !reachable || !super::site_risk::capture_direct_safe(rules,obs,target,to,visible) {
-            return false;
+        if !orders::building_perimeter_reachable(rules,obs,ty.movement_zone,from,target){
+            return PerimeterUnreachable;
+        }
+        if !super::site_risk::capture_direct_safe(rules,obs,target,to,visible){
+            return DirectSiteUnsafe;
         }
     } else if !obs.can_garrison(rules,actor,target) {
-        return false;
+        return GarrisonIneligible;
     }
-    route_ok(to)
+    CaptureCheck::from_route(route_ok(to))
+}
+
+fn capture_approach(rules:&RuleSet,obs:&Observation<'_>,actor:u64,target:u64,
+    engineer:bool,visible:&[EnemyEntity],remembered:Option<Cell>,risk:Option<&CaptureRisk>)->bool {
+    capture_approach_check(rules,obs,actor,target,engineer,visible,remembered,risk).allowed()
 }
 
 pub(super) fn specialist_approach_safe(rules:&RuleSet,obs:&Observation<'_>,
@@ -2922,27 +2945,34 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                 }
                 risk
             });
-            let capture_valid=|g:Goal,continuing:bool| {
-                let Goal::Capture{target}=g else{return false;};
-                if !unit.traits.engineer && !garrison_entry && !agent {return false;}
+            let capture_check=|g:Goal,continuing:bool| {
+                use CaptureCheck::*;
+                let Goal::Capture{target}=g else{return NotCapture;};
+                if !unit.traits.engineer && !garrison_entry && !agent {return UnsupportedActor;}
                 let remembered=if continuing && actual_capture==Some(target) {
                     job.filter(|j|j.target==Some(target)).and_then(|j|j.cell)
                 } else {None};
                 if (agent||unit.traits.engineer)&&obs.observed_object_cell(target).or(remembered)
                     .is_some_and(|p|!brain.safety.specialist_route(agent,unit.cell,p)){
-                    return false;
+                    return LearnedRoute;
                 }
                 if agent {
-                    return orders::spy_capture_route_safe(rules,obs,id,unit.cell,target,remembered,guns);
+                    return if orders::spy_capture_route_safe(rules,obs,id,unit.cell,target,remembered,guns){
+                        Allowed
+                    }else{SpyRouteUnsafe};
                 }
-                if obs.observed_object_cell(target).is_some() && unit.traits.engineer
-                    && (!obs.can_take_building(rules,id,target)
-                        || !super::site_risk::capture_site_safe(&brain.census,rules,obs,target,&visible))
-                {return false;}
-                capture_approach(rules,obs,id,target,unit.traits.engineer,&visible,remembered,capture_risk.as_ref())
+                if obs.observed_object_cell(target).is_some() && unit.traits.engineer {
+                    if !obs.can_take_building(rules,id,target){return NativeIneligible;}
+                    if !super::site_risk::capture_site_safe(&brain.census,rules,obs,target,&visible){
+                        return SiteUnsafe;
+                    }
+                }
+                capture_approach_check(rules,obs,id,target,unit.traits.engineer,&visible,remembered,capture_risk.as_ref())
             };
-            let safe_next_capture=next.is_some_and(|g|capture_valid(g,false));
-            let safe_native_capture=native.is_some_and(|g|capture_valid(g,true));
+            let next_check=next.map_or(CaptureCheck::NotCapture,|g|capture_check(g,false));
+            let native_check=native.map_or(CaptureCheck::NotCapture,|g|capture_check(g,true));
+            let safe_next_capture=next_check.allowed();
+            let safe_native_capture=native_check.allowed();
             let unsafe_order=|g:Goal,continuing:bool| {
                 if matches!(g,Goal::Capture{..}) && (unit.traits.engineer || garrison_entry || agent) {
                     !(if continuing {safe_native_capture} else {safe_next_capture})
@@ -2998,7 +3028,30 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                 ||(native==Some(Goal::Move{cell:post})&&!native_bad));
             let exposed=!leg(unit.cell,false)
                 &&!(safe_native_capture&&!route_bad)&&!(safe_next_capture&&!next_bad)&&!safe_waypoint;
+            let capture_review=unit.traits.engineer&&(matches!(native,Some(Goal::Capture{..}))
+                ||matches!(next,Some(Goal::Capture{..})));
+            let capture_duty=if capture_review{brain.tasking.duty_snapshot(id)}else{None};
+            let trace_capture_veto=|disposition:&str,replacement:Option<Goal>| {
+                if !capture_review{return;}
+                // Read only the predicates already evaluated by this pass.
+                // The replacement is a candidate, not an admission receipt.
+                log::info!("auto play: ap072_capture_veto {}",serde_json::json!({
+                    "tick":tick,"house":obs.house().index(),"actor":id,
+                    "task":capture_duty.map(|(task,_,_)|task.0),
+                    "lease":capture_duty.map(|(_,spec,_)|spec.lease.id),
+                    "job":job.map(|j|j.id.0),
+                    "native_target":actual_capture,
+                    "native":native.map(|g|format!("{g:?}")),
+                    "proposed":next.map(|g|format!("{g:?}")),
+                    "native_check":format!("{native_check:?}"),
+                    "proposed_check":format!("{next_check:?}"),
+                    "native_bad":native_bad,"proposed_bad":next_bad,
+                    "route_bad":route_bad,"exposed":exposed,"disposition":disposition,
+                    "replacement_candidate":replacement.map(|g|format!("{g:?}"))
+                }));
+            };
             if next_bad&&!native_bad&&!exposed {
+                trace_capture_veto("ProposalOnly",None);
                 // Preserve the observed native job. Drop only the rejected
                 // proposal's resumable primary; never abandon a safe walk.
                 if let Some(g)=next.filter(|g|Some(*g)!=native){
@@ -3043,6 +3096,7 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
             let idle_escape=idle_exposed.then(||
                 brain.safety.escape_post(rules,obs,unit,guns,rear,shooting(rules,obs,id)));
             if idle_escape.is_some_and(|escape|escape.is_none()) {
+                trace_capture_veto("NoExit",None);
                 if let Some(g)=next {
                     brain.tracked.discard_unsubmitted(tick,id,g);
                     if let Goal::Capture{target}=g {
@@ -3115,6 +3169,7 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                 if unit.traits.engineer && (matches!(native,Some(Goal::Capture{..}))
                     ||matches!(next,Some(Goal::Capture{..}))) {
                     log::info!("auto play: ap020_capture_review tick={tick} actor={id} native={native:?} proposed={next:?} native_capture_safe={safe_native_capture} proposed_capture_safe={safe_next_capture} route_bad={route_bad} exposed={exposed}");
+                    trace_capture_veto("NativeOrExposure",replacement);
                 }
                 if unit.traits.engineer && super::trace_enabled("AUTOPLAY_V56_TRACE") {
                     let reason=match bad_target {
@@ -3564,6 +3619,19 @@ mod tests {
         out.resolve();
         review(&mut brain,&rules,&obs,&mut out);
         assert!(out.orders.iter().any(|o|o.actor==actor && o.goal==(Goal::Capture{target})));
+    }
+
+    #[test]
+    fn ap072_capture_check_unknown_target_is_not_a_route_failure() {
+        let (mut sim,rules)=scene();
+        let owner=sim.interner.intern("Americans");
+        let actor=sim.spawn_object("ENG","Americans",8,20,255,&rules).unwrap();
+        let obs=Observation::new(&sim,owner);
+        let visible:Vec<_>=obs.visible_enemy_entities().collect();
+        let result=capture_approach_check(&rules,&obs,actor,u64::MAX,true,&visible,None,None);
+        assert_eq!(result,CaptureCheck::TargetUnobserved);
+        assert!(!result.allowed());
+        assert!(!specialist_approach_safe(&rules,&obs,actor,u64::MAX));
     }
 
     #[test]

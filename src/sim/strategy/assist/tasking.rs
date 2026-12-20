@@ -281,6 +281,22 @@ pub(super) fn sync(brain:&mut AssistBrain,obs:&Observation<'_>){
         match c{
             Change::Retired{spec,id,reason}=>{
                 let actor=spec.lease.actor;
+                if let Some(next)=state.book.get(actor){
+                    let old=spec.lease.demand;
+                    let new=next.spec.lease.demand;
+                    log::info!("auto play: ap072_duty_replace {}",serde_json::json!({
+                        "tick":now,"house":obs.house().index(),"actor":actor,
+                        "previous_task":id.0,"next_task":next.id.0,
+                        "previous_lease":spec.lease.id,"next_lease":next.spec.lease.id,
+                        "previous_decision":[old.decision.id.0,u64::from(old.decision.revision),u64::from(old.slot)],
+                        "next_decision":[new.decision.id.0,u64::from(new.decision.revision),u64::from(new.slot)],
+                        "previous_goal":format!("{:?}",spec.goal),"next_goal":format!("{:?}",next.spec.goal),
+                        "previous_threshold":spec.threshold,"next_threshold":next.spec.threshold,
+                        "previous_deadline":spec.deadline,"next_deadline":next.spec.deadline,
+                        "retirement_reason":format!("{reason:?}"),
+                        "continuation_candidate":continuation.contains_key(&actor)
+                    }));
+                }
                 state.pending.remove(&actor);
                 state.moves.remove(&actor);state.recovery.remove(&actor);state.survey_failure_at.remove(&actor);state.excluded_post.remove(&actor);
                 state.siege_effect.remove(&actor);state.front_moves.remove(&actor);state.front_excluded.remove(&actor);state.approaches.remove(&actor);
@@ -811,10 +827,13 @@ fn capture(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut O
     };
     // Re-evaluate current individual exposure, legal entry and actual
     // perimeter route. No blanket permanent dangerous-district veto.
-    let safe=obs.can_take_building(rules,id,target)
-        &&(bridge||super::site_risk::capture_site_safe(&brain.census,rules,obs,target,visible))
-        &&safety::specialist_approach_safe(rules,obs,id,target)
-        &&safety::capture_leg_safe(rules,obs,id,u.cell,site,visible);
+    // Keep the original short-circuit order. None means not evaluated,
+    // not safe and not unsafe. The final safety pass has its own witness.
+    let native_legal=obs.can_take_building(rules,id,target);
+    let site_safe=native_legal.then(||bridge||super::site_risk::capture_site_safe(&brain.census,rules,obs,target,visible));
+    let approach_safe=(site_safe==Some(true)).then(||safety::specialist_approach_safe(rules,obs,id,target));
+    let leg_safe=(approach_safe==Some(true)).then(||safety::capture_leg_safe(rules,obs,id,u.cell,site,visible));
+    let safe=leg_safe==Some(true);
     if !safe||brain.safety.specialist_returning(id){
         // A bad direct leg is NOT proof that no safe route exists. Only
         // current legal entry and real site safety permit an alternate path.
@@ -822,6 +841,14 @@ fn capture(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut O
             &&obs.can_take_building(rules,id,target)
             &&super::site_risk::capture_site_safe(&brain.census,rules,obs,target,visible)
             &&capture_detour(brain,rules,obs,out,u,target,site,visible){return;}
+        let duty=brain.tasking.duty_snapshot(id);
+        log::info!("auto play: ap072_capture_preflight {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"actor":id,"target":target,
+            "task":duty.map(|(t,_,_)|t.0),"lease":duty.map(|(_,s,_)|s.lease.id),
+            "native_legal":native_legal,"site_safe":site_safe,
+            "approach_safe":approach_safe,"leg_safe":leg_safe,
+            "returning":brain.safety.specialist_returning(id),"bridge":bridge
+        }));
         log::info!("auto play: ap035_capture_review tick={now} actor={id} target={target} reason=preflight_safe_failure native_legal={} site_safe={} route_safe={} returning={}",
             obs.can_take_building(rules,id,target),bridge||super::site_risk::capture_site_safe(&brain.census,rules,obs,target,visible),
             safety::specialist_approach_safe(rules,obs,id,target)&&safety::capture_leg_safe(rules,obs,id,u.cell,site,visible),

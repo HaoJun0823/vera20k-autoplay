@@ -34,6 +34,9 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
             "phase":duty.map(|(_,_,p)|format!("{p:?}")),
             "manual":manual,"controllable":u.controllable(),"service":service,"handoff":handoff,
             "rotating":rotating,"idle_sample":idle,"field_post":field_post,
+            "idle_context":idle.then(||if orders.contains_key(&id){"OrderProposed"}else if field_post.is_some_and(|at|super::advance::cell_distance(u.cell,at)<=1){"AtFieldPost"}
+                else if duty.is_some_and(|(_,_,p)|p==vera20k_skylyn_core::assignment::Phase::AwaitReview){"AwaitReview"}
+                else if duty.is_some(){"DutyWithoutObservedMotion"}else if lease.is_some(){"LeaseWithoutDuty"}else{"NoDutyObserved"}),
             "field_distance":field_post.map(|at|super::advance::cell_distance(u.cell,at)),"native_mission":format!("{:?}",u.mission),
             "mining_phase":phase,"destination":dest,"object":object,"target":target,
             "final_proposal":orders.get(&id).map(|g|format!("{g:?}"))})
@@ -81,7 +84,7 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
     }
     let income_count=income.len();income.truncate(128);
     log::info!("auto play: ap068_snapshot {}",serde_json::json!({
-        "tick":now,"house":obs.house().index(),"version":"AP-071","forces":obs.forces_enabled(),
+        "tick":now,"house":obs.house().index(),"version":"AP-072","forces":obs.forces_enabled(),
         "production":obs.production_enabled(),"credits":obs.credits(),"unit_count":unit_count,
         "actors":actors,"lines":lines,"producer_count":producer_count,"producers":producers,"ready":ready,"income_count":income_count,"income":income,
         "final_intent_count":out.intents.len(),"final_order_count":out.orders.len()}));

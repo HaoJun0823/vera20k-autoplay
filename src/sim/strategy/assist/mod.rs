@@ -2120,7 +2120,17 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-071 parent=AP-069 contract=5",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=AP-072 parent=AP-071 contract=5",obs.tick());
+            // Report actual runtime configuration, not v2.0 certification.
+            log::info!("auto play: ap072_host_profile {}",serde_json::json!({
+                "tick":obs.tick(),"house":obs.house().index(),"adapter":"Vera20kNative",
+                "baseline":"AP-072","interaction":"in_process_borrowed",
+                "rule_source_hash":rules.source_ini_hash(),"census_honest":self.honest,
+                "production":obs.production_enabled(),"forces":obs.forces_enabled(),
+                "abilities":obs.abilities_enabled(),"decision_profile":obs.decision_profile_enabled(),
+                "feedback":"native_attempt_admission_execution",
+                "external_transport":"not_wired","async_high_level":false
+            }));
             log::info!("auto play: skylyn_commitment_policy tick={} enabled={}",obs.tick(),commitment_enabled());
             log::info!("auto play: skylyn_tempo_policy tick={} enabled={}",obs.tick(),tempo_enabled());
             log::info!("auto play: skylyn_combat_value_policy tick={} enabled={}",obs.tick(),combat_value_enabled());
