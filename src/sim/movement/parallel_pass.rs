@@ -587,10 +587,45 @@ impl MovementScratch {
                 )
             };
         }
+        #[cfg(feature = "region-authority")]
+        let joint_enabled = entities.region_joint_crossings_enabled() && occupancy.regions_enabled();
+        #[cfg(feature = "region-authority")]
+        let mut joint = Vec::new();
+        #[cfg(feature = "region-authority")]
+        macro_rules! flush_joint {
+            () => {
+                commit_joint_walk_run(&mut joint, entities, occupancy, hidden_occupation)
+            };
+        }
         for (page_idx, page) in pages.iter().enumerate() {
             *locomotor_rests += u64::from(page.rests);
             let base = page_idx * WIDTH;
             for &action in &page.actions {
+                #[cfg(feature = "region-authority")]
+                if joint_enabled {
+                    if let Action::Ordered(offset, ordered_idx) = action {
+                        let candidate = &candidates[base + usize::from(offset)];
+                        let (slot, update) = &page.ordered[usize::from(ordered_idx)];
+                        if let &PureMove::WalkCrossCell {
+                            old_cell, old_layer, new_cell, new_layer, new_sub_cell, ..
+                        } = update {
+                            let m = crate::sim::occupancy::RegionCrossing {
+                                old_cell, old_layer, new_cell, new_layer, id: candidate.id,
+                                slot: *slot, new_sub_cell,
+                            };
+                            if m.is_local() {
+                                // An earlier reservation/list run must be fully
+                                // visible before any joint lease is staged.
+                                flush_claims!();
+                                occupancy.commit_region_crossings(&mut crossings);
+                                joint.push((m, update));
+                                continue;
+                            }
+                        }
+                    }
+                    // A boundary crossing or any other action is a barrier.
+                    flush_joint!();
+                }
                 #[cfg(feature = "region-authority")]
                 if raw_cell_occupation.region_claims_enabled() {
                     if let Action::Ordered(offset, ordered_idx) = action {
@@ -729,6 +764,8 @@ impl MovementScratch {
                 }
             }
         }
+        #[cfg(feature = "region-authority")]
+        flush_joint!();
         #[cfg(feature = "region-authority")]
         flush_claims!();
         #[cfg(feature = "region-authority")]
@@ -3037,6 +3074,72 @@ fn commit_region_claim_run(
     }
 }
 
+/// The actor half of an admitted infantry crossing, identical for an
+/// ordered visit and a joint region job.
+fn apply_walk_crossing_actor(
+    entity: &mut GameEntity,
+    mut hot: crate::sim::entity_store::MovementHotMut<'_>,
+    update: &PureMove,
+) {
+    let &PureMove::WalkCrossCell { new_pos, new_facing, bridge_update, new_sub_cell, .. } = update
+    else { unreachable!("walk crossing actor edit") };
+    if let Some(loco) = entity.locomotor.as_mut() {
+        loco.begin_walk_motion();
+    }
+    entity.foot_speed.set_speed_fraction(SIM_ONE);
+    *hot.body_facing_mut() = new_facing;
+    entity.position = new_pos;
+    super::movement_bridge::apply_bridge_layer_state(
+        &mut entity.locomotor, hot.on_bridge_mut(), bridge_update,
+    );
+    entity.seldom.sub_cell.hold(new_sub_cell);
+    let runtime = entity.navigation.path_runtime_mut();
+    runtime.clear_blockage();
+    runtime.clear_scold_latch();
+}
+
+#[cfg(feature = "region-authority")]
+fn commit_joint_walk_run(
+    pending: &mut Vec<(crate::sim::occupancy::RegionCrossing, &PureMove)>,
+    entities: &mut EntityStore,
+    occupancy: &mut OccupancyGrid,
+    hidden: &HiddenOccupationGrid,
+) {
+    if pending.is_empty() { return; }
+    let preserve = |m: &crate::sim::occupancy::RegionCrossing| {
+        hidden.entry_count() == 0 || hidden.count(m.new_cell.0, m.new_cell.1) == 0
+    };
+    // At least two independent pages are needed for a useful joint job.
+    let first = pending[0].0.old_cell;
+    let several_regions = pending.iter().any(|(m, _)| {
+        (m.old_cell.0 >> 6, m.old_cell.1 >> 6) != (first.0 >> 6, first.1 >> 6)
+    });
+    if pending.len() >= 64 && several_regions {
+        let requests: Vec<_> = pending.iter().map(|(m, _)| (m.slot, m.id, preserve(m))).collect();
+        if let Some(rows) = entities.lease_region_movement_rows(&requests) {
+            let edits: Vec<_> = pending.drain(..).zip(rows)
+                .map(|((m, update), (entity, hot))| (m, (entity, hot, update))).collect();
+            occupancy.commit_joint_crossings(edits, |(entity, hot, update)| {
+                #[cfg(debug_assertions)]
+                let unread = entity.names_unread();
+                apply_walk_crossing_actor(entity, hot, update);
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(unread, entity.names_unread());
+            });
+            return;
+        }
+    }
+    // Same original actor commit and list mailbox path, no partial lease.
+    let mut crossings = Vec::with_capacity(pending.len());
+    for (m, update) in pending.drain(..) {
+        entities.edit_movement(m.slot, m.id, preserve(&m), |entity, hot| {
+            apply_walk_crossing_actor(entity, hot, update);
+        });
+        crossings.push(m);
+    }
+    occupancy.commit_region_crossings(&mut crossings);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_pure_one(
     entities: &mut EntityStore,
@@ -3128,10 +3231,8 @@ fn apply_pure_one(
             old_layer,
             new_cell,
             new_layer,
-            new_pos,
-            new_facing,
-            bridge_update,
             new_sub_cell,
+            ..
         } => {
             #[cfg(feature = "region-authority")]
             let regional = occupancy.regions_enabled();
@@ -3140,22 +3241,8 @@ fn apply_pure_one(
             if !regional {
                 occupancy.remove_on_layer(old_cell.0, old_cell.1, id, old_layer);
             }
-            entities.edit_movement(slot, id, cell_unhidden(new_cell), |entity, mut hot| {
-                if let Some(loco) = entity.locomotor.as_mut() {
-                    loco.begin_walk_motion();
-                }
-                entity.foot_speed.set_speed_fraction(SIM_ONE);
-                *hot.body_facing_mut() = new_facing;
-                entity.position = new_pos;
-                super::movement_bridge::apply_bridge_layer_state(
-                    &mut entity.locomotor,
-                    hot.on_bridge_mut(),
-                    bridge_update,
-                );
-                entity.seldom.sub_cell.hold(new_sub_cell);
-                let runtime = entity.navigation.path_runtime_mut();
-                runtime.clear_blockage();
-                runtime.clear_scold_latch();
+            entities.edit_movement(slot, id, cell_unhidden(new_cell), |entity, hot| {
+                apply_walk_crossing_actor(entity, hot, update);
             });
             #[cfg(feature = "region-authority")]
             if regional {

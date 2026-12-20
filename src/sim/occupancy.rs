@@ -1427,6 +1427,24 @@ impl OccupancyGrid {
         pending.clear();
     }
 
+    /// Joint worker lease for an admitted same-region crossing run. The
+    /// coordinator publishes derived indexes in the original order.
+    #[cfg(feature = "region-authority")]
+    pub fn commit_joint_crossings<T: Send>(
+        &mut self, moves: Vec<(RegionCrossing, T)>, apply_actor: impl Fn(T) + Sync,
+    ) {
+        for (m, _) in &moves {
+            assert!(m.is_local());
+            for (x, y) in [m.old_cell, m.new_cell] {
+                self.bump_generation();
+                self.entry_dirty.note(x, y);
+                self.targets.note(x, y);
+            }
+        }
+        let removed = self.cells.commit_joint_crossings(moves, apply_actor);
+        self.building_changes = self.building_changes.wrapping_add(removed);
+    }
+
     /// Keep cached `CellOccupant.slot` hints aligned with `entities`'s current
     /// layout version after `EntityStore::compact()`. O(1) no-op on ticks
     /// without compaction or unresolved entries.

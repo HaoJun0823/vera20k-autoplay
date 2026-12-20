@@ -25,6 +25,10 @@ pub struct RegionOccupancyStats {
     pub crossings: u64,
     pub serial_crossings: u64,
     pub boundary_crossings: u64,
+    pub joint_batches: u64,
+    pub joint_worker_batches: u64,
+    pub joint_rows: u64,
+    pub joint_jobs: u64,
 }
 
 /// An already-admitted list migration; no raw occupation claim is implied.
@@ -37,6 +41,10 @@ pub struct RegionCrossing {
     pub id: u64,
     pub slot: EntitySlot,
     pub new_sub_cell: u8,
+}
+
+impl RegionCrossing {
+    pub fn is_local(self) -> bool { region(self.old_cell) == region(self.new_cell) }
 }
 
 #[derive(Clone)]
@@ -194,6 +202,69 @@ impl OccupancyCells<CellOccupancy> {
         r.stats.serial_crossings += moves.len() as u64;
         r.stats.boundary_crossings += moves.iter().filter(|m|
             region(m.old_cell) != region(m.new_cell)).count() as u64;
+    }
+
+    /// Each job owns both the ordered cell lists and the caller's disjoint
+    /// actor rows for one region. No raw reservation or boundary edit enters.
+    pub(super) fn commit_joint_crossings<T: Send>(
+        &mut self, moves: Vec<(RegionCrossing, T)>, apply_actor: impl Fn(T) + Sync,
+    ) -> u64 {
+        let Self::Regional(r) = self else { unreachable!("region mode required") };
+        let count = moves.len();
+        let mut mail = BTreeMap::<Region, Vec<(RegionCrossing, T)>>::new();
+        for (m, row) in moves {
+            assert!(m.is_local());
+            r.presence.get_or_insert_with(m.new_cell, || ());
+            mail.entry(region(m.old_cell)).or_default().push((m, row));
+        }
+        let mut jobs: Vec<_> = mail.into_iter().map(|(key, rows)| {
+            (key, r.pages.remove(&key).unwrap_or_default(), rows, Vec::<Cell>::new(), 0u64)
+        }).collect();
+        let job_count = jobs.len();
+        let work = |(_, page, rows, touched, removed): &mut (Region, Page, Vec<(RegionCrossing, T)>, Vec<Cell>, u64)| {
+            for (m, row) in rows.drain(..) {
+                if let Some(cell) = page.get_mut(&m.old_cell) {
+                    let mut building = false;
+                    cell.occupants.retain(|o| {
+                        let remove = o.entity_id == m.id && o.layer == m.old_layer;
+                        building |= remove && o.is_building;
+                        !remove
+                    });
+                    *removed += u64::from(building);
+                    if cell.is_empty() { page.remove(&m.old_cell); }
+                    else if cell.len() == 1 { cell.occupants.shrink_to_fit(); }
+                }
+                apply_actor(row);
+                page.entry(m.new_cell).or_default().insert_occupant(CellOccupant {
+                    entity_id: m.id, layer: m.new_layer, sub_cell: Some(m.new_sub_cell),
+                    is_building: false, slot: Some(m.slot),
+                }, CellListInsertion::PrependNonBuilding);
+                touched.extend([m.old_cell, m.new_cell]);
+            }
+        };
+        r.stats.batches += 1;
+        r.stats.crossings += count as u64;
+        r.stats.jobs += job_count as u64;
+        r.stats.joint_batches += 1;
+        r.stats.joint_rows += count as u64;
+        r.stats.joint_jobs += job_count as u64;
+        if job_count > 1 {
+            r.stats.worker_batches += 1;
+            r.stats.joint_worker_batches += 1;
+            crate::sim::parallel::for_each_mut(&mut jobs, work);
+        } else {
+            r.stats.serial_crossings += count as u64;
+            jobs.iter_mut().for_each(work);
+        }
+        let mut removed = 0u64;
+        for (key, page, _, touched, changes) in jobs {
+            removed = removed.wrapping_add(changes);
+            for cell in touched {
+                if !page.contains_key(&cell) { r.presence.remove(&cell); }
+            }
+            if !page.is_empty() { r.pages.insert(key, page); }
+        }
+        removed
     }
 
     /// Workers own distinct mutable page leases. Ordering within a page is

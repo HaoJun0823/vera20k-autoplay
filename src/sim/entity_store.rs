@@ -139,6 +139,8 @@ pub struct EntityStore {
     #[cfg(feature = "region-authority")]
     region_active_enabled: bool,
     #[cfg(feature = "region-authority")]
+    region_joint_crossings_enabled: bool,
+    #[cfg(feature = "region-authority")]
     region_receivers_enabled: bool,
     #[cfg(feature = "region-authority")]
     region_damage_enabled: bool,

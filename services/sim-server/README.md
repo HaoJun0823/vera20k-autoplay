@@ -257,3 +257,36 @@ For the next combined benchmark keep `--region-actors` in both A/B runs
 and add only `--region-active` to B. Compare the committed frame count,
 state hash and work times. Worker submissions do not establish actual
 parallel overlap or speedup.
+
+### Joint local infantry crossing leases (Round 9b)
+
+`--region-joint-crossings` implies `--region-actors` and
+`--region-occupancy`, and is disabled by default. Phase 2 already admits
+callback-free infantry cell crossings using its existing movement planner.
+For a contiguous run of at least 64 such same-region crossings over at
+least two 64x64 regions, the coordinator validates every live generational
+slot and rejects duplicate slots before handing out any mutable rows.
+It issues the existing dirty/wake notifications in visit order, then
+leases the real entity/core rows and matching ordered CellClass page to the
+same region job. Each job removes the old list entry, applies the shared
+actor crossing routine and inserts the new list entry in original page
+order. The coordinator publishes the derived presence index and journals
+at the barrier, with no intervening global reader. Raw reservations,
+pathfinding, lifecycle, transition callbacks and cross-region moves remain
+on the existing paths. Small runs, one-region runs and stale/duplicate
+slots also use the original actor and list commits.
+
+`authority_region_joint_crossings` counts admitted joint batches, worker
+submissions, rows and jobs; these counters measure coverage, not speed.
+This is not a persistent full-actor shard or an independent region tick.
+A crowded single page cannot be divided without a finer conflict proof.
+
+Focused live movement-commit equivalence test:
+
+```sh
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib --features region-authority,tests-sim-movement regional_joint_walk_crossings_match_ordered_actor_and_cell_lists
+```
+
+In a 120-seat A/B test both runs should enable `--region-actors` and
+`--region-occupancy`; B adds only `--region-joint-crossings`.
+Check committed ticks, hash, timing and joint path counters.

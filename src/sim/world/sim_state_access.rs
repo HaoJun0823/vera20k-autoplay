@@ -447,6 +447,10 @@ impl Simulation {
         self.substrate.entities.enable_region_actors(enabled);
     }
 
+    pub fn enable_region_joint_crossings(&mut self, enabled: bool) {
+        self.substrate.entities.enable_region_joint_crossings(enabled);
+    }
+
     pub fn enable_region_active(&mut self, enabled: bool) {
         self.substrate.entities.enable_region_active(enabled);
     }

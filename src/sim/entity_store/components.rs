@@ -821,7 +821,10 @@ pub struct MovementHotMut<'a> {
     core: &'a mut HotCore,
 }
 
-impl MovementHotMut<'_> {
+impl<'a> MovementHotMut<'a> {
+    #[cfg(feature = "region-authority")]
+    pub(super) fn from_core(core: &'a mut HotCore) -> Self { Self { core } }
+
     #[inline]
     pub fn status(&self) -> HotStatus {
         self.core.status

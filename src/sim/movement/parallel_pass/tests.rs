@@ -1594,3 +1594,69 @@ fn regional_claim_run_replays_entities_in_order() {
     assert_eq!(crate::util::save_codec::serialize(&regional.substrate.occupancy).unwrap(),
         crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap());
 }
+
+#[cfg(feature = "region-authority")]
+#[test]
+fn regional_joint_walk_crossings_match_ordered_actor_and_cell_lists() {
+    let mut sim = Simulation::new();
+    let mut candidates = Vec::new();
+    let mut plans = Vec::new();
+    for id in 1..=83u64 {
+        let x = if id == 81 { 63 } else if id % 2 == 0 { 74 } else { 10 };
+        let y = 10 + ((id % 8) as u16);
+        let mut actor = GameEntity::test_default_of_category(
+            id, "E1", "Americans", x, y, EntityCategory::Infantry,
+        );
+        actor.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Walk));
+        let mut new_pos = actor.position;
+        new_pos.put_location(DriveCoord::cell(x + 1, y, 0));
+        sim.substrate.entities.insert(actor);
+        let slot = sim.substrate.entities.slot_of(id).unwrap();
+        sim.substrate.occupancy.add_with_slot(x, y, id, Some(slot),
+            MovementLayer::Ground, Some(0), CellListInsertion::PrependNonBuilding);
+        candidates.push(MoveCandidate::new(id, slot, false));
+        plans.push(MovePlan::Pure {
+            slot,
+            update: PureMove::WalkCrossCell {
+                old_cell: (x, y), old_layer: MovementLayer::Ground,
+                new_cell: (x + 1, y), new_layer: MovementLayer::Ground,
+                new_pos, new_facing: FacingClass::new(id as u16, 5),
+                bridge_update: BridgeStateUpdate::Unchanged,
+                new_sub_cell: (id % 5) as u8,
+            },
+        });
+    }
+    // The input order is intentionally different from mutable slot order.
+    candidates[..80].reverse();
+    plans[..80].reverse();
+    let mut joint = sim.clone();
+    for world in [&mut sim, &mut joint] {
+        world.enable_region_actors(true);
+        world.enable_region_occupancy(true);
+        let _ = world.substrate.entities.take_blocker_sources(false);
+        world.substrate.entities.begin_pass();
+    }
+    joint.enable_region_joint_crossings(true);
+    let mut a = 0;
+    let mut b = 0;
+    assert_eq!(
+        commit(&mut sim, false, &candidates, MovementScratch::pack(&plans), &mut a),
+        commit(&mut joint, false, &candidates, MovementScratch::pack(&plans), &mut b),
+    );
+    assert_eq!(a, b);
+    assert_eq!(joint.substrate.occupancy.generation(), sim.substrate.occupancy.generation());
+    assert_eq!(crate::util::save_codec::serialize(&joint.substrate.entities).unwrap(),
+        crate::util::save_codec::serialize(&sim.substrate.entities).unwrap());
+    assert_eq!(crate::util::save_codec::serialize(&joint.substrate.occupancy).unwrap(),
+        crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap());
+    assert_eq!(joint.substrate.raw_cell_occupation, sim.substrate.raw_cell_occupation);
+    assert_eq!(joint.substrate.entities.take_blocker_sources(false),
+        sim.substrate.entities.take_blocker_sources(false));
+    let stats = joint.substrate.occupancy.region_stats();
+    assert_eq!(stats.joint_batches, 1);
+    assert_eq!(stats.joint_worker_batches, 1);
+    assert_eq!(stats.joint_rows, 80);
+    assert_eq!(stats.joint_jobs, 2);
+    assert_eq!(stats.crossings, 83);
+    assert_eq!(stats.boundary_crossings, 1);
+}

@@ -267,3 +267,44 @@ impl<'a> GroundSteps<'a> {
         self.count = 0;
     }
 }
+
+#[cfg(feature = "region-authority")]
+impl EntityStore {
+    /// Validate the entire run before issuing a single dirty/wake mark.
+    /// Return disjoint real rows in original issue order; no lifecycle or
+    /// index mutation is possible while these borrows are outstanding.
+    pub fn lease_region_movement_rows(
+        &mut self,
+        requests: &[(EntitySlot, u64, bool)],
+    ) -> Option<Vec<(&mut GameEntity, super::MovementHotMut<'_>)>> {
+        let mut order: Vec<_> = requests.iter().enumerate().map(|(i, &(slot, _, _))| (slot.index(), i)).collect();
+        order.sort_unstable();
+        if order.windows(2).any(|w| w[0].0 == w[1].0)
+            || requests.iter().any(|&(slot, id, _)| {
+                !self.slot_matches(slot) || self.cols.slots.ids()[slot.index()] != id
+            })
+        { return None; }
+        for &(slot, id, preserve_steady) in requests {
+            let idx = slot.index();
+            self.note_hand_out_without_expiry(id, idx);
+            if preserve_steady { self.cols.rest.wake_preserving_steady(idx); }
+            else { self.cols.rest.wake(idx); }
+        }
+        let mut actors = self.cols.entities.as_mut_slice();
+        let mut cores = self.cols.hot.ground_cores_mut();
+        let mut base = 0;
+        let mut rows = Vec::with_capacity(order.len());
+        for (idx, original) in order {
+            let (_, tail) = actors.split_at_mut(idx - base);
+            let (row, tail) = tail.split_first_mut().expect("live actor slot");
+            actors = tail;
+            let (_, tail) = cores.split_at_mut(idx - base);
+            let (core, tail) = tail.split_first_mut().expect("live movement core");
+            cores = tail;
+            base = idx + 1;
+            rows.push((original, (row.as_mut().expect("live actor"), super::MovementHotMut::from_core(core))));
+        }
+        rows.sort_unstable_by_key(|r| r.0);
+        Some(rows.into_iter().map(|(_, row)| row).collect())
+    }
+}
