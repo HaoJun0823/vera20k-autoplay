@@ -10,8 +10,10 @@ use std::thread::JoinHandle;
 
 use vera20k_core::sim::command::Command;
 use vera20k_core::sim::runtime::SimRuntime;
+use vera20k_core::sim::intern::InternedId;
 use vera20k_core::skirmish_launch::computer_house_name;
 
+use crate::economy_view::{Book, EconomyReport, Reader, Wallet};
 use crate::federation::{Seat, SeatKind, cancel, finish, prepare_with_ready, seat_directory, validate_grid};
 use crate::topology::{Grid, LocalCell, WorldCell};
 use crate::{AuthorityHost, LoadConfig, LocalClient, Projection, RunConfig, RunReport, load_skirmish};
@@ -62,6 +64,22 @@ pub enum Presence {
 pub struct Player {
     pub seat: Seat,
     pub native_house: String,
+}
+
+/// Coordinator projection, not a writable wallet. Tick/frame belong to the
+/// player's own region. Missing wallet is distinct from zero credits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayerEconomy {
+    pub seat: Seat,
+    pub presence: Presence,
+    pub frame: u64,
+    pub tick: u64,
+    pub wallet: Option<Wallet>,
+}
+
+pub struct LiveRunReport {
+    pub run: RunReport,
+    pub economy: EconomyReport,
 }
 
 #[derive(Clone, Debug)]
@@ -146,10 +164,11 @@ impl Directory {
     }
 }
 
-fn inspect_boot(runtime: &SimRuntime, region: usize, computers: usize) -> Result<Boot, String> {
+fn inspect_boot(runtime: &SimRuntime, region: usize, computers: usize) -> Result<(Boot, Vec<InternedId>), String> {
     let sim = &runtime.simulation;
     let local = sim.session().current_house().ok_or("missing native local house")?;
     let mut houses = vec![sim.resolve(local).to_owned()];
+    let mut house_ids = vec![local];
     for slot in 0..computers {
         let name = computer_house_name(slot);
         let owner = sim.houses().order().iter().copied()
@@ -159,6 +178,7 @@ fn inspect_boot(runtime: &SimRuntime, region: usize, computers: usize) -> Result
             return Err("duplicate native house binding".into());
         }
         houses.push(sim.resolve(owner).to_owned());
+        house_ids.push(owner);
     }
     let mut local_entities = Vec::new();
     let mut foreign_id = None;
@@ -173,13 +193,14 @@ fn inspect_boot(runtime: &SimRuntime, region: usize, computers: usize) -> Result
             foreign_id = Some(local_id);
         }
     }
-    Ok(Boot { houses, local_entities, foreign_id })
+    Ok((Boot { houses, local_entities, foreign_id }, house_ids))
 }
 
 struct Owner {
     client: LocalClient,
     boot: Boot,
-    task: Option<JoinHandle<Result<RunReport, String>>>,
+    task: Option<JoinHandle<Result<LiveRunReport, String>>>,
+    economy: Reader,
     start: Option<Sender<()>>,
 }
 
@@ -196,6 +217,7 @@ pub struct LiveFederation {
     directory: Directory,
     owners: Vec<Owner>,
     started: bool,
+    economy: Book,
 }
 
 impl LiveFederation {
@@ -222,9 +244,13 @@ impl LiveFederation {
             let result = prepare_with_ready(region, move || {
                 let runtime = load_skirmish(&load)?;
                 validate_grid(&runtime, Some(grid), region)?;
-                let boot = inspect_boot(&runtime, region, load.computers)?;
+                let (boot, house_ids) = inspect_boot(&runtime, region, load.computers)?;
                 let (host, client) = AuthorityHost::new_federated(runtime)?;
-                Ok((move || host.run(config), (client, boot)))
+                let (publisher, reader) = host.economy_mailbox(region, &house_ids);
+                Ok((move || {
+                    let (run, economy) = host.run_with_economy(config, region, house_ids, publisher)?;
+                    Ok(LiveRunReport { run, economy })
+                }, (client, boot, reader)))
             });
             match result {
                 Ok((task, data)) => {
@@ -241,10 +267,19 @@ impl LiveFederation {
             native_house: metadata[seat.region].1.houses[seat.local_slot].clone(),
             seat,
         }).collect();
-        let owners = tasks.into_iter().zip(metadata).map(|(task, (client, boot))| {
-            Owner { client, boot, task: Some(task.task), start: Some(task.start) }
+        let mut economy = Book::new(counts.iter().map(|&n| n+1).collect());
+        for (region, (_, _, reader)) in metadata.iter().enumerate() {
+            let result = reader.latest().ok_or_else(|| "missing boot economy sample".to_string())
+                .and_then(|sample| economy.insert(region, sample));
+            if let Err(error) = result {
+                cancel(tasks);
+                return Err(error);
+            }
+        }
+        let owners = tasks.into_iter().zip(metadata).map(|(task, (client, boot, reader))| {
+            Owner { client, boot, economy: reader, task: Some(task.task), start: Some(task.start) }
         }).collect();
-        Ok(Self { directory: Directory::new(players, grid), owners, started: false })
+        Ok(Self { directory: Directory::new(players, grid), owners, started: false, economy })
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -317,6 +352,41 @@ impl LiveFederation {
         self.owners.get(region)?.client.latest()
     }
 
+    fn refresh_economy(&mut self, region: usize) -> Result<(), String> {
+        // After joining, the owner report is definitive even if a final
+        // publication was skipped. Its older mailbox must not overwrite it.
+        if self.owners[region].task.is_none() { return Ok(()); }
+        if let Some(sample) = self.owners[region].economy.latest() {
+            self.economy.insert(region, sample)?;
+        }
+        Ok(())
+    }
+
+    fn economy_row(&self, seat: Seat) -> Result<PlayerEconomy, String> {
+        let sample = self.economy.get(seat.region).ok_or("missing region economy sample")?;
+        Ok(PlayerEconomy {
+            seat, presence: self.presence(seat.global_id).map_err(|e| format!("{e:?}"))?,
+            tick: sample.tick, frame: sample.frame,
+            wallet: *sample.wallets.get(seat.local_slot).ok_or("missing local wallet row")?,
+        })
+    }
+
+    /// Trusted operator-only telemetry: independent region time stamps,
+    /// not an atomic global snapshot. A busy reader keeps its prior sample.
+    pub fn operator_economy(&mut self) -> Result<Vec<PlayerEconomy>, String> {
+        for region in 0..self.owners.len() {
+            self.refresh_economy(region)?;
+        }
+        self.directory.players.iter().map(|p| self.economy_row(p.seat)).collect()
+    }
+
+    /// Player-facing path exposes only the attached player's own wallet.
+    pub fn my_economy(&mut self, session: &Session) -> Result<PlayerEconomy, String> {
+        let seat = self.directory.authenticate(session).map_err(|e| format!("{e:?}"))?;
+        self.refresh_economy(seat.region)?;
+        self.economy_row(seat)
+    }
+
     pub fn request_stop(&self) {
         for owner in &self.owners {
             owner.client.request_stop();
@@ -324,14 +394,23 @@ impl LiveFederation {
     }
 
     pub fn wait(&mut self) -> Result<Vec<RunReport>, String> {
+        self.wait_with_economy().map(|reports| reports.into_iter().map(|r| r.run).collect())
+    }
+
+    pub fn wait_with_economy(&mut self) -> Result<Vec<LiveRunReport>, String> {
         if !self.started {
             return Err("federation not started; release gates or drop coordinator".into());
         }
-        // Join every owner before propagating any failure.
+        // Join every owner before propagating any failure. Ingest the final
+        // captured sample even if its latest-slot publish was skipped.
         let reports: Vec<_> = self.owners.iter_mut().map(|owner| {
             owner.task.take().ok_or_else(|| "owner already joined".to_string()).and_then(finish)
         }).collect();
-        reports.into_iter().collect()
+        let reports: Vec<LiveRunReport> = reports.into_iter().collect::<Result<_, _>>()?;
+        for (region, report) in reports.iter().enumerate() {
+            self.economy.insert(region, Arc::clone(&report.economy.last))?;
+        }
+        Ok(reports)
     }
 
     /// Offline diagnostic only, used to exercise owner-side foreign-ID

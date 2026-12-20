@@ -154,6 +154,53 @@ def collect_control_smoke(path, n, computers, ticks):
     return reports
 
 
+def collect_economy_smoke(path, n, computers, ticks, reports):
+    """Validate native-wallet observations, not a synthetic global balance."""
+    expected = [(r*(computers+1)+slot, r, slot) for r in range(n)
+                for slot in range(computers+1)]
+    start = table(path/"economy-start.csv")
+    final = table(path/"economy-final.csv")
+    stats_rows = table(path/"economy-regions.csv")
+    if len(stats_rows) != n or len(reports) != n:
+        raise ValueError("missing economy region statistics")
+    for phase, rows, frame in (("start",start,0),("final",final,ticks)):
+        got = [(int(row["player"]),int(row["region"]),int(row["slot"])) for row in rows]
+        if got != expected:
+            raise ValueError(f"{phase}: economy roster mismatch")
+        for row in rows:
+            r, slot = int(row["region"]), int(row["slot"])
+            presence = "RegionStopped" if phase == "final" else ("Offline" if slot == 0 else "Computer")
+            if (row["presence"] != presence or int(row["frame"]) != frame
+                    or row["present"] != "true" or row["defeated"] not in ("true","false")):
+                raise ValueError(f"{phase}: invalid wallet or presence")
+            for field in ("cash","available","spent","score"):
+                value = int(row[field])
+                if not -(2**31) <= value < 2**31:
+                    raise ValueError(f"{phase}: out-of-range native wallet value")
+            if phase == "final" and int(row["tick"]) != int(reports[r]["tick"]):
+                raise ValueError("economy final tick mismatch")
+    expected_captures = 1+ticks//15+int(ticks%15 != 0)
+    timings = []
+    for r, row in enumerate(stats_rows):
+        if (int(row["region"]) != r or int(row["frame"]) != ticks
+                or int(row["tick"]) != int(reports[r]["tick"])
+                or int(row["captures"]) != expected_captures
+                or not 0 <= int(row["skipped"]) < expected_captures):
+            raise ValueError("economy sample count or stamp mismatch")
+        total, maximum = float(row["total_capture_ms"]), float(row["max_capture_ms"])
+        if not (math.isfinite(total) and math.isfinite(maximum) and 0 <= maximum <= total):
+            raise ValueError("invalid economy sample timing")
+        region_start = start[r*(computers+1):(r+1)*(computers+1)]
+        initial_ticks = {int(p["tick"]) for p in region_start}
+        if len(initial_ticks) != 1 or not 0 <= next(iter(initial_ticks)) <= int(row["tick"]):
+            raise ValueError("economy boot tick mismatch")
+        timings.append(dict(region=r,captures=expected_captures,skipped=int(row["skipped"]),
+                            total_capture_ms=total,max_capture_ms=maximum,
+                            amortized_capture_ms_per_frame=total/ticks))
+    return dict(players=len(final),changed_cash=sum(a["cash"] != b["cash"] for a,b in zip(start,final)),
+                regions=timings)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "ra2-dir", "out"):
@@ -249,7 +296,9 @@ def main():
             if "control_smoke_finished coordinator_checks=true all_regions_pass=true" not in log_path.read_text(encoding="utf-8"):
                 raise ValueError("missing coordinator control smoke success marker")
             reports = collect_control_smoke(out/"control", a.instances, a.computers, a.ticks)
-            summary = dict(**metadata, control_smoke_passed=True, regions=reports)
+            economy = collect_economy_smoke(out/"control", a.instances, a.computers, a.ticks, reports)
+            summary = dict(**metadata, control_smoke_passed=True, economy_projection_passed=True,
+                           regions=reports, economy=economy)
             (out/"control-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
             print(json.dumps(summary,indent=2))
             return

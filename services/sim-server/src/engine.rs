@@ -169,6 +169,23 @@ impl Engine {
         Ok(engine)
     }
 
+    pub(crate) fn economy_snapshot(
+        &self, region: usize, house_ids: &[InternedId], frame: u64,
+    ) -> crate::economy_view::RegionEconomy {
+        let sim = &self.runtime.simulation;
+        let wallets = house_ids.iter().map(|id| sim.houses().get(id).map(|house| {
+            let wallet = house.economy();
+            crate::economy_view::Wallet {
+                cash: wallet.credits(),
+                available: wallet.available_money(),
+                spent: wallet.spent_credits(),
+                score: wallet.score(),
+                defeated: house.is_defeated(),
+            }
+        })).collect();
+        crate::economy_view::RegionEconomy { region, frame, tick: sim.session().tick(), wallets }
+    }
+
     pub(crate) fn entity_cells(&self) -> Vec<crate::topology::EntityCell> {
         self.runtime.simulation.entities().iter_sorted().map(|(stable_id, actor)| {
             crate::topology::EntityCell {

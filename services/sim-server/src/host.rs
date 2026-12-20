@@ -107,6 +107,32 @@ impl AuthorityHost {
         Ok((Self { inner }, LocalClient { inner: client }))
     }
 
+    /// Create telemetry on the owner after ordinary scenario loading.
+    pub(crate) fn economy_mailbox(&self, region: usize,
+        house_ids: &[vera20k_core::sim::intern::InternedId],
+    ) -> (crate::economy_view::Publisher, crate::economy_view::Reader) {
+        crate::economy_view::mailbox(self.inner.driver.economy_snapshot(region, house_ids, 0))
+    }
+
+    /// Live federation only. One bounded latest-value snapshot every 15
+    /// committed frames and at the configured frame limit. Do not capture
+    /// after an uncommitted native end/error.
+    pub(crate) fn run_with_economy(mut self, config: RunConfig, region: usize,
+        house_ids: Vec<vera20k_core::sim::intern::InternedId>,
+        mut publisher: crate::economy_view::Publisher,
+    ) -> Result<(RunReport, crate::economy_view::EconomyReport), String> {
+        let report = {
+            let mut observe = |engine: &Engine, projection: Projection| {
+                let frame = projection.committed_frames;
+                if frame % 15 == 0 || config.max_frames.is_some_and(|n| n.get() == frame) {
+                    publisher.capture(|| engine.economy_snapshot(region, &house_ids, frame));
+                }
+            };
+            self.inner.run_inner(config, None, Some(&mut observe))?
+        };
+        Ok((report, publisher.finish()))
+    }
+
     /// Standalone binary runs the same owner loop directly.
     pub fn run(self, config: RunConfig) -> Result<RunReport, String> {
         self.inner.run(config)
@@ -237,7 +263,7 @@ impl<D: Driver> Host<D> {
     }
 
     fn run(mut self, config: RunConfig) -> Result<RunReport, String> {
-        self.run_inner(config, None)
+        self.run_inner(config, None, None)
     }
 
     fn run_sampled(mut self, config: RunConfig) -> Result<(RunReport, Vec<FrameSample>), String> {
@@ -250,11 +276,13 @@ impl<D: Driver> Host<D> {
             .ok_or("CSV sampling requires a finite limit of at most 1000000 frames")?;
         let mut samples = Vec::new();
         samples.try_reserve_exact(limit as usize).map_err(|e| e.to_string())?;
-        let report = self.run_inner(config, Some(&mut samples))?;
+        let report = self.run_inner(config, Some(&mut samples), None)?;
         Ok((report, samples))
     }
 
-    fn run_inner(&mut self, config: RunConfig, mut samples: Option<&mut Vec<FrameSample>>) -> Result<RunReport, String> {
+    fn run_inner(&mut self, config: RunConfig, mut samples: Option<&mut Vec<FrameSample>>,
+        mut observer: Option<&mut dyn FnMut(&D, Projection)>,
+    ) -> Result<RunReport, String> {
         let step = Duration::from_millis(u64::from(config.tick_ms.get()));
         let mut total = Duration::ZERO;
         let mut max = Duration::ZERO;
@@ -277,6 +305,9 @@ impl<D: Driver> Host<D> {
             }
             self.projection.committed_frames += 1;
             self.publish();
+            if let Some(observe) = observer.as_mut() {
+                observe(&self.driver, self.projection);
+            }
             let work = start.elapsed();
             total += work;
             max = max.max(work);
@@ -405,6 +436,17 @@ mod tests {
         let (host, client) = Host::new(Fake { fail: true, ..Fake::default() });
         assert!(host.run(config(1)).is_err());
         assert_eq!(client.latest().unwrap().tick, 0);
+    }
+
+    #[test]
+    fn observer_sees_only_committed_frames_and_not_end_attempt() {
+        let (mut host, _client) = Host::new(Fake { stop_after: Some(2), ..Fake::default() });
+        let mut observed = Vec::new();
+        let report = host.run_inner(config(10), None, Some(&mut |driver: &Fake, p: Projection| {
+            observed.push((driver.tick(), p.committed_frames, p.tick));
+        })).unwrap();
+        assert_eq!(report.reason, StopReason::MatchEnded);
+        assert_eq!(observed, vec![(1,1,1),(2,2,2)]);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use vera20k_authority::federation::{self, Mode};
 use vera20k_authority::topology::{Grid, Viewport};
-use vera20k_authority::live::{Intent, LiveFederation, Presence, Refusal};
+use vera20k_authority::live::{Intent, LiveFederation, PlayerEconomy, Presence, Refusal};
 use vera20k_authority::federation::SeatKind;
 use vera20k_authority::{Difficulty, LoadConfig, RunConfig, StopReason};
 use vera20k_core::headless_scenario::SIM_TICK_MS;
@@ -221,10 +221,28 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// Offline operator-only economy projection. Missing native House is a
+/// distinct row, not zero funds.
+fn write_economy(path: &Path, rows: &[PlayerEconomy]) -> std::io::Result<()> {
+    let mut csv = BufWriter::new(std::fs::File::create(path)?);
+    writeln!(csv, "player,region,slot,presence,frame,tick,present,cash,available,spent,score,defeated")?;
+    for row in rows {
+        write!(csv, "{},{},{},{:?},{},{},", row.seat.global_id, row.seat.region,
+            row.seat.local_slot, row.presence, row.frame, row.tick)?;
+        match row.wallet {
+            Some(w) => writeln!(csv, "true,{},{},{},{},{}", w.cash,w.available,w.spent,w.score,w.defeated)?,
+            None => writeln!(csv, "false,,,,,")?,
+        }
+    }
+    csv.flush()
+}
+
 /// One deterministic pre-start ingress check followed by a detached run.
 /// Distinguish coordinator refusal from actual owner admission counters.
 fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, output: &Path) -> Result<(), String> {
     let mut live = LiveFederation::prepare(loads, config, grid)?;
+    let initial_economy = live.operator_economy()?;
+    write_economy(&output.join("economy-start.csv"), &initial_economy).map_err(|e| e.to_string())?;
     let mut roster = BufWriter::new(std::fs::File::create(output.join("control-roster.csv"))
         .map_err(|e| e.to_string())?);
     writeln!(roster, "player,region,slot,kind,native_house").map_err(|e| e.to_string())?;
@@ -246,6 +264,14 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
     }
     let first = live.attach(local[0]).map_err(|e| format!("attach region 0: {e:?}"))?;
     let second = live.attach(local[1]).map_err(|e| format!("attach region 1: {e:?}"))?;
+    // Player-scoped query reads precisely its bound wallet, not AI or
+    // another region's wallet. The diagnostic operator view is separate.
+    let own = live.my_economy(&first)?;
+    if own.seat.global_id != local[0] || own.presence != Presence::Attached
+        || own.wallet != initial_economy[local[0]].wallet
+    {
+        return Err("player economy binding mismatch".into());
+    }
     let initial = live.initial_entities(&first).map_err(|e| format!("{e:?}"))?;
     let owned = initial.iter().find(|e| matches!(e.type_name.as_str(), "AMCV" | "SMCV" | "PCV"))
         .or_else(|| initial.first()).ok_or("no starting local entity")?.key;
@@ -257,6 +283,9 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
     let foreign = live.smoke_foreign_id(&second).map_err(|e| format!("{e:?}"))?
         .ok_or("no foreign entity for owner rejection test")?;
     live.detach(&first).map_err(|e| format!("{e:?}"))?;
+    if live.my_economy(&first).is_ok() {
+        return Err("stale session could read player economy".into());
+    }
     let replacement = live.attach(local[0]).map_err(|e| format!("{e:?}"))?;
     if live.try_submit(&first, Intent::Stop { entity: owned }) != Err(Refusal::StaleSession) {
         return Err("stale session was not rejected".into());
@@ -275,7 +304,13 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
         }
     }
     live.start()?;
-    let reports = live.wait()?;
+    let reports = live.wait_with_economy()?;
+    let final_economy = live.operator_economy()?;
+    write_economy(&output.join("economy-final.csv"), &final_economy).map_err(|e| e.to_string())?;
+    let mut telemetry = BufWriter::new(std::fs::File::create(output.join("economy-regions.csv"))
+        .map_err(|e| e.to_string())?);
+    writeln!(telemetry, "region,frame,tick,captures,skipped,total_capture_ms,max_capture_ms")
+        .map_err(|e| e.to_string())?;
     let expected = config.max_frames.ok_or("smoke requires finite limit")?.get();
     let mut csv = BufWriter::new(std::fs::File::create(output.join("control-smoke.csv"))
         .map_err(|e| e.to_string())?);
@@ -283,16 +318,25 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
         .map_err(|e| e.to_string())?;
     let mut all_pass = true;
     for (region, report) in reports.iter().enumerate() {
-        let p = report.final_projection;
+        let p = report.run.final_projection;
+        let eco = &report.economy;
+        let expected_captures = 1 + expected/15 + if expected%15 != 0 { 1 } else { 0 };
+        let economy_pass = eco.last.region == region && eco.last.frame == expected && eco.last.tick == p.tick
+            && eco.captures == expected_captures && eco.skipped < eco.captures
+            && eco.last.wallets.iter().all(Option::is_some);
+        writeln!(telemetry, "{},{},{},{},{},{:.6},{:.6}", region, eco.last.frame, eco.last.tick,
+            eco.captures, eco.skipped, eco.total_work.as_secs_f64()*1000.0,
+            eco.max_work.as_secs_f64()*1000.0).map_err(|e| e.to_string())?;
         let expected_admitted = if region == 0 { 1 } else { 0 };
         let expected_rejected = if region == 1 { 1 } else { 0 };
-        let pass = report.reason == StopReason::Limit && p.committed_frames == expected
-            && p.queued_commands == expected_admitted && p.rejected_commands == expected_rejected;
+        let pass = report.run.reason == StopReason::Limit && p.committed_frames == expected
+            && economy_pass && p.queued_commands == expected_admitted && p.rejected_commands == expected_rejected;
         all_pass &= pass;
-        writeln!(csv, "{},{:?},{},{},{},{},{}", region, report.reason, p.committed_frames,
+        writeln!(csv, "{},{:?},{},{},{},{},{}", region, report.run.reason, p.committed_frames,
                  p.tick, p.queued_commands, p.rejected_commands, pass).map_err(|e| e.to_string())?;
     }
     csv.flush().map_err(|e| e.to_string())?;
+    telemetry.flush().map_err(|e| e.to_string())?;
     println!("control_smoke_finished coordinator_checks=true all_regions_pass={all_pass}");
     if !all_pass {
         return Err("control smoke failed; inspect control-smoke.csv".into());
