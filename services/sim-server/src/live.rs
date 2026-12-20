@@ -82,6 +82,7 @@ pub struct LiveRunReport {
     pub run: RunReport,
     pub economy: EconomyReport,
     pub view: battle_view::Report,
+    pub border: Option<crate::border::Report>,
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +235,15 @@ impl LiveFederation {
     /// Load and bind owners but keep their one-time startup gates closed.
     /// Useful for deterministic pre-start commands; not a per-frame barrier.
     pub fn prepare(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid) -> Result<Self, String> {
+        Self::prepare_inner(loads, config, grid, false)
+    }
+
+    /// Experimental direct owner-to-owner observation exchange.
+    pub fn prepare_with_borders(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid) -> Result<Self, String> {
+        Self::prepare_inner(loads, config, grid, true)
+    }
+
+    fn prepare_inner(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, borders: bool) -> Result<Self, String> {
         if loads.len() != grid.count() || loads.iter().any(|l| l.passive_local || !(1..=119).contains(&l.computers)) {
             return Err("live federation needs matching grid and active local seats".into());
         }
@@ -245,7 +255,9 @@ impl LiveFederation {
         let mut tasks = Vec::new();
         let mut metadata = Vec::new();
         let requests = battle_view::RequestSlot::default();
+        let mut ports = borders.then(|| crate::border::ports(grid).into_iter());
         for (region, load) in loads.into_iter().enumerate() {
+            let mut port = ports.as_mut().and_then(|p| p.next());
             let region_requests = requests.clone();
             let result = prepare_with_ready(region, move || {
                 let runtime = load_skirmish(&load)?;
@@ -254,9 +266,10 @@ impl LiveFederation {
                 let (host, client) = AuthorityHost::new_federated(runtime)?;
                 let (publisher, reader) = host.economy_mailbox(region, &house_ids);
                 let (view, view_reader) = battle_view::mailbox(region_requests);
+                if let Some(port) = port.as_mut() { host.boot_borders(grid, region, &house_ids, port); }
                 Ok((move || {
-                    let (run, economy, view) = host.run_with_views(config, region, grid, house_ids, publisher, view)?;
-                    Ok(LiveRunReport { run, economy, view })
+                    let (run, economy, view, border) = host.run_with_views(config, region, grid, house_ids, publisher, view, port)?;
+                    Ok(LiveRunReport { run, economy, view, border })
                 }, (client, boot, reader, view_reader)))
             });
             match result {

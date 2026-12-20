@@ -265,10 +265,45 @@ fn write_view(output: &Path, label: &str, view: &vera20k_authority::battle_view:
     entities.flush()
 }
 
+/// Dump only the last captured and last consumed summaries, never history.
+fn write_borders(output: &Path, reports: &[vera20k_authority::live::LiveRunReport]) -> Result<(), String> {
+    let mut links = BufWriter::new(std::fs::File::create(output.join("border-links.csv")).map_err(|e| e.to_string())?);
+    let mut rows = BufWriter::new(std::fs::File::create(output.join("border-entities.csv")).map_err(|e| e.to_string())?);
+    writeln!(links,"owner,peer,captures,skipped_publishes,polls,busy_reads,updates,capture_ms,poll_ms,tx_frame,tx_tick,tx_lattice,tx_members,tx_rows,tx_partial,rx_frame,rx_tick,rx_lattice,rx_members,rx_rows,rx_partial").map_err(|e| e.to_string())?;
+    writeln!(rows,"owner,peer,direction,source,destination,frame,tick,local_id,x,y,u,v,local_slot,type_index").map_err(|e| e.to_string())?;
+    for (owner, report) in reports.iter().enumerate() {
+        let border = report.border.as_ref().ok_or("missing border report")?;
+        if border.region != owner { return Err("border report owner mismatch".into()); }
+        for link in &border.links {
+            let tx = link.last_capture.as_ref().ok_or("missing border capture")?;
+            let rx = link.received.as_ref();
+            let fields = |sample: &vera20k_authority::border::Summary| format!("{},{},{},{},{},{}",
+                sample.frame,sample.tick,sample.lattice_positions,sample.cell_members,sample.rows.len(),sample.partial);
+            writeln!(links,"{},{},{},{},{},{},{},{:.6},{:.6},{},{}",owner,link.peer,link.captures,
+                link.skipped_publishes,link.polls,link.busy_reads,link.updates,
+                link.capture_work.as_secs_f64()*1000.0,link.poll_work.as_secs_f64()*1000.0,
+                fields(tx),rx.map(|sample| fields(sample)).unwrap_or_else(|| ",,,,,".into())).map_err(|e| e.to_string())?;
+            for (direction, summary) in [("capture",Some(tx)),("received",rx)] {
+                if let Some(summary) = summary {
+                    for row in &summary.rows {
+                        writeln!(rows,"{},{},{},{},{},{},{},{},{},{},{},{},{},{}",owner,link.peer,direction,
+                            summary.source,summary.destination,summary.frame,summary.tick,row.local_id,row.cell.x,row.cell.y,
+                            row.world.u,row.world.v,row.local_slot.map(|n| n.to_string()).unwrap_or_default(),row.type_index)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+    }
+    links.flush().map_err(|e|e.to_string())?;
+    rows.flush().map_err(|e|e.to_string())?;
+    Ok(())
+}
+
 /// One deterministic pre-start ingress check followed by a detached run.
 /// Distinguish coordinator refusal from actual owner admission counters.
 fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, output: &Path, stored_view: bool) -> Result<(), String> {
-    let mut live = LiveFederation::prepare(loads, config, grid)?;
+    let mut live = LiveFederation::prepare_with_borders(loads, config, grid)?;
     let initial_economy = live.operator_economy()?;
     write_economy(&output.join("economy-start.csv"), &initial_economy).map_err(|e| e.to_string())?;
     let mut roster = BufWriter::new(std::fs::File::create(output.join("control-roster.csv"))
@@ -359,6 +394,7 @@ fn run_control_smoke(loads: Vec<LoadConfig>, config: RunConfig, grid: Grid, outp
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
     let reports = live.wait_with_economy()?;
+    write_borders(output, &reports)?;
     let final_view = live.operator_view().ok_or("missing final view")?;
     if final_view.query != query || !final_view.pending.is_empty() || observed.query != query || observed.regions.is_empty() {
         return Err("viewport generation or final coverage mismatch".into());

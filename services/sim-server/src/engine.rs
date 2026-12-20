@@ -189,6 +189,21 @@ impl Engine {
     pub(crate) fn battle_view(&self, grid: crate::topology::Grid, region: usize,
         house_ids: &[InternedId], frame: u64, query: crate::battle_view::Query,
     ) -> crate::battle_view::Sample {
+        self.view_sample(grid, region, house_ids, frame, query, true)
+    }
+
+    /// Border scope is cell-list only: no repeated map-wide air tracker walk.
+    /// Never expose its Sample as an ordinary indexed viewport.
+    pub(crate) fn border_sample(&self, grid: crate::topology::Grid, region: usize,
+        house_ids: &[InternedId], frame: u64, rect: crate::topology::Viewport,
+    ) -> crate::battle_view::Sample {
+        use crate::battle_view::{Query, Scope};
+        self.view_sample(grid, region, house_ids, frame, Query {generation:0,rect,scope:Scope::Indexed}, false)
+    }
+
+    fn view_sample(&self, grid: crate::topology::Grid, region: usize,
+        house_ids: &[InternedId], frame: u64, query: crate::battle_view::Query, include_air: bool,
+    ) -> crate::battle_view::Sample {
         use crate::topology::LocalCell;
         let sim = &self.runtime.simulation;
         use crate::battle_view::{self, Scope};
@@ -207,7 +222,7 @@ impl Engine {
             return battle_view::collect_indexed(grid, region, query, frame, sim.session().tick(), store.slot_count(),
                 move |cell| occupancy.get(cell.x, cell.y).into_iter().flat_map(|occupants| occupants.iter())
                     .map(|member| member.entity_id),
-                store.airborne_ids(),
+                store.airborne_ids().take(if include_air { usize::MAX } else { 0 }),
                 |id| store.get(id).and_then(|actor| row_for(id, actor)));
         }
         // Cap physical slot visits, including holes in a long-running match.

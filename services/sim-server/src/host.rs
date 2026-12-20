@@ -114,6 +114,12 @@ impl AuthorityHost {
         crate::economy_view::mailbox(self.inner.driver.economy_snapshot(region, house_ids, 0))
     }
 
+    pub(crate) fn boot_borders(&self, grid: crate::topology::Grid, region: usize,
+        house_ids: &[vera20k_core::sim::intern::InternedId], port: &mut crate::border::Port,
+    ) {
+        port.capture(|rect| self.inner.driver.border_sample(grid, region, house_ids, 0, rect));
+    }
+
     /// Live federation only: economy every 15 committed frames; subscribed
     /// viewport every 6. Both at configured limit. Never capture after
     /// an uncommitted native end/error.
@@ -122,7 +128,11 @@ impl AuthorityHost {
         house_ids: Vec<vera20k_core::sim::intern::InternedId>,
         mut publisher: crate::economy_view::Publisher,
         mut view: crate::battle_view::Publisher,
-    ) -> Result<(RunReport, crate::economy_view::EconomyReport, crate::battle_view::Report), String> {
+        mut border: Option<crate::border::Port>,
+    ) -> Result<(RunReport, crate::economy_view::EconomyReport, crate::battle_view::Report, Option<crate::border::Report>), String> {
+        // All peers publish boot summaries before the one-time release.
+        // Poll before the first native frame; never require a response.
+        if let Some(port) = border.as_mut() { port.poll(); }
         let tile = grid.tile(region).ok_or("invalid view region")?;
         let report = {
             let mut observe = |engine: &Engine, projection: Projection| {
@@ -130,13 +140,19 @@ impl AuthorityHost {
                 if frame % 15 == 0 || config.max_frames.is_some_and(|n| n.get() == frame) {
                     publisher.capture(|| engine.economy_snapshot(region, &house_ids, frame));
                 }
+                if let Some(port) = border.as_mut() {
+                    if frame % crate::border::INTERVAL == 0 || config.max_frames.is_some_and(|n| n.get() == frame) {
+                        port.capture(|rect| engine.border_sample(grid, region, &house_ids, frame, rect));
+                        port.poll();
+                    }
+                }
                 if frame % crate::battle_view::INTERVAL == 0 || config.max_frames.is_some_and(|n| n.get() == frame) {
                     view.capture(tile, |query| engine.battle_view(grid, region, &house_ids, frame, query));
                 }
             };
             self.inner.run_inner(config, None, Some(&mut observe))?
         };
-        Ok((report, publisher.finish(), view.finish()))
+        Ok((report, publisher.finish(), view.finish(), border.map(crate::border::Port::finish)))
     }
 
     /// Standalone binary runs the same owner loop directly.

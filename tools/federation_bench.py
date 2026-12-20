@@ -317,6 +317,94 @@ def collect_view_smoke(path, grid, computers, ticks, reports, expected_scope=Non
     return result
 
 
+def border_strip(grid, source, dest):
+    cols, rows, size = grid
+    pitch = 2*size
+    x,y = source%cols,source//cols
+    dx,dy = dest%cols-x,dest//cols-y
+    if abs(dx)+abs(dy) != 1:
+        return None
+    u,v = x*pitch,y*pitch
+    if dx:
+        return (u+(pitch-4 if dx>0 else 0),v,4,pitch)
+    return (u,v+(pitch-4 if dy>0 else 0),pitch,4)
+
+
+def collect_border_smoke(path, grid, computers, ticks, reports):
+    """Validate direct owner observations without assuming synchronized ticks."""
+    cols,rows,size = grid
+    n,pitch = cols*rows,2*size
+    expected = {(a,b) for a in range(n) for b in range(n) if border_strip(grid,a,b)}
+    cadence = 1+ticks//6+int(ticks%6 != 0)  # boot + committed samples
+    links, samples = {}, {}
+    def sample(row,prefix,source,required):
+        fields = [row[prefix+"_"+k] for k in ("frame","tick","lattice","members","rows","partial")]
+        if all(x=="" for x in fields) and not required:
+            return None
+        frame,tick,lattice,members,count = map(int,fields[:5])
+        partial = fields[5]
+        if (not 0<=frame<=ticks or (frame not in (0,ticks) and frame%6)
+                or not 0<=tick<=int(reports[source]["tick"]) or not 0<=lattice<=4*pitch
+                or not 0<=members<=8192 or not 0<=count<=min(members,2048)
+                or partial not in ("true","false")
+                or (partial=="false" and lattice!=4*pitch)):
+            raise ValueError("invalid border sample")
+        return (frame,tick,lattice,members,count,partial)
+    for row in table(path/"border-links.csv"):
+        owner,peer = int(row["owner"]),int(row["peer"])
+        key=(owner,peer)
+        if key not in expected or key in links:
+            raise ValueError("invalid border link")
+        captures,skipped,polls,busy,updates = (int(row[k]) for k in
+            ("captures","skipped_publishes","polls","busy_reads","updates"))
+        times = [float(row[k]) for k in ("capture_ms","poll_ms")]
+        if (captures!=cadence or polls!=cadence or not 0<=skipped<captures
+                or not 0<=busy<=polls or not 0<=updates<=polls-busy
+                or not all(math.isfinite(t) and t>=0 for t in times)):
+            raise ValueError("invalid border counters")
+        tx=sample(row,"tx",owner,True)
+        rx=sample(row,"rx",peer,updates>0)
+        if tx[:2] != (ticks,int(reports[owner]["tick"])) or (rx is None)!=(updates==0):
+            raise ValueError("invalid border stamps")
+        if rx is None and busy!=polls:
+            raise ValueError("border boot sample should be available on successful read")
+        links[key]=dict(owner=owner,peer=peer,captures=captures,skipped_publishes=skipped,
+                        polls=polls,busy_reads=busy,updates=updates,capture_ms=times[0],poll_ms=times[1],
+                        received_frame=rx[0] if rx else None,received_rows=rx[4] if rx else None)
+        samples[owner,peer,"capture"]=tx
+        if rx is not None:
+            samples[owner,peer,"received"]=rx
+    if set(links)!=expected:
+        raise ValueError("missing border links")
+    payloads={k:{} for k in samples}
+    for row in table(path/"border-entities.csv"):
+        owner,peer,source,dest,frame,tick,entity,x,y,u,v,typ = (int(row[k]) for k in
+            ("owner","peer","source","destination","frame","tick","local_id","x","y","u","v","type_index"))
+        direction=row["direction"]
+        key=(owner,peer,direction)
+        if key not in samples or (source,dest)!=((owner,peer) if direction=="capture" else (peer,owner)):
+            raise ValueError("invalid border entity route")
+        a,b,w,h=border_strip(grid,source,dest)
+        if ((frame,tick)!=samples[key][:2] or entity in payloads[key] or not 0<=entity<2**64
+                or not 0<=typ<2**32 or not (1<=x<pitch and 1<=y<pitch and abs(x-y)<size and size<x+y<=3*size)
+                or (u,v)!=(source%cols*pitch+x-y+size,source//cols*pitch+x+y-size-1)
+                or not (a<=u<a+w and b<=v<b+h)
+                or (row["local_slot"] and not 0<=int(row["local_slot"])<=computers)):
+            raise ValueError("invalid border entity projection")
+        payloads[key][entity]=(x,y,u,v,row["local_slot"],typ)
+    for key,s in samples.items():
+        if len(payloads[key])!=s[4]:
+            raise ValueError("border row count mismatch")
+        a,b,direction=key
+        if direction=="received" and s[0]==ticks:
+            other=(b,a,"capture")
+            if s!=samples[other] or payloads[key]!=payloads[other]:
+                raise ValueError("final received border summary differs from source")
+    return dict(directed_links=len(links),all_received=all(l["updates"]>0 for l in links.values()),
+                nonempty_received_links=sum((l["received_rows"] or 0)>0 for l in links.values()),
+                links=list(links.values()))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "ra2-dir", "out"):
@@ -421,8 +509,9 @@ def main():
             economy = collect_economy_smoke(out/"control", a.instances, a.computers, a.ticks, reports)
             viewport = collect_view_smoke(out/"control", grid, a.computers, a.ticks, reports,
                                           "Stored" if a.stored_view_smoke else "Indexed")
+            border = collect_border_smoke(out/"control", grid, a.computers, a.ticks, reports)
             summary = dict(**metadata, control_smoke_passed=True, economy_projection_passed=True,
-                           viewport_projection_passed=True, regions=reports, economy=economy, live_view=viewport)
+                           viewport_projection_passed=True, border_exchange_validated=True, regions=reports, economy=economy, live_view=viewport, border=border)
             (out/"control-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
             print(json.dumps(summary,indent=2))
             return
