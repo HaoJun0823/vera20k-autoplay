@@ -18,3 +18,7 @@ vera20k-core = { path = "../../src", features = ["region-authority"] }
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "vera20k-federation"
+path = "src/federation_main.rs"
