@@ -7,6 +7,10 @@ use super::gates::{evaluate_early_gates, evaluate_late_gates};
 use super::kernel::{DamageWarhead, apply_warhead_damage};
 use super::{DamageGate, DamageOutcome, DefenceDivisors, ImmunityInputs, TargetDamageView};
 use crate::util::native_x87::MaskedX87Chop53 as X;
+#[cfg(feature = "region-authority")]
+mod region_volley;
+#[cfg(feature = "region-authority")]
+pub(crate) use region_volley::DamageVolleyCache;
 
 /// `TechnoClass::ReceiveDamage @ 0x00701900`'s defence divides for a
 /// defended, non-negative hit (`0x00701939..0x007019E3`), each an x87 divide
@@ -56,11 +60,14 @@ pub(crate) struct DamageMathInput {
 pub(crate) struct PreparedDamageMath {
     input: DamageMathInput,
     defended: i32,
-    delta: i32,
+    delta: Option<i32>,
     pub attempted: bool,
     pub divides_reused: bool,
     pub kernel_reused: bool,
 }
+
+type DivideKey = (i32, u32, u64, u64, Option<u64>);
+type RecipeKey = (DivideKey, u64, u64, u64, i32, bool, i32);
 
 impl DamageMathInput {
     pub(crate) fn prepare(self) -> PreparedDamageMath {
@@ -68,23 +75,30 @@ impl DamageMathInput {
         let delta = apply_warhead_damage(defended, self.warhead.cell_spread,
             self.warhead.percent_at_max, self.warhead.armor_multiplier,
             self.distance, self.no_damage, self.max_damage);
-        PreparedDamageMath { input: self, defended, delta,
+        PreparedDamageMath { input: self, defended, delta: Some(delta),
             attempted: false, divides_reused: false, kernel_reused: false }
     }
 
-    // Bit equality, including signed zeros and NaN payloads.
+    // The live-revalidation and cross-volley lookup use the SAME canonical
+    // bit keys, including signed zeros and NaN payloads.
+    fn divide_key(self) -> DivideKey {
+        let d = self.divisors;
+        (self.incoming, d.house_type_armor.bits(), d.unit_armor.bits(),
+            d.ae_armor.to_bits(), d.rank_armor.map(|v| v.bits()))
+    }
+
+    fn recipe_key(self) -> RecipeKey {
+        (self.divide_key(), self.warhead.cell_spread.to_bits(),
+            self.warhead.percent_at_max.to_bits(), self.warhead.armor_multiplier.bits(),
+            self.distance, self.no_damage, self.max_damage)
+    }
+
     fn matches(&self, incoming: i32, warhead: Option<DamageWarhead>,
         divisors: &DefenceDivisors, distance: i32, no_damage: bool, max_damage: i32) -> bool {
-        let Some(w) = warhead else { return false; };
-        self.incoming == incoming && self.distance == distance
-            && self.no_damage == no_damage && self.max_damage == max_damage
-            && self.warhead.cell_spread.to_bits() == w.cell_spread.to_bits()
-            && self.warhead.percent_at_max.to_bits() == w.percent_at_max.to_bits()
-            && self.warhead.armor_multiplier.bits() == w.armor_multiplier.bits()
-            && self.divisors.house_type_armor.bits() == divisors.house_type_armor.bits()
-            && self.divisors.unit_armor.bits() == divisors.unit_armor.bits()
-            && self.divisors.ae_armor.to_bits() == divisors.ae_armor.to_bits()
-            && self.divisors.rank_armor.map(|v| v.bits()) == divisors.rank_armor.map(|v| v.bits())
+        let Some(warhead) = warhead else { return false; };
+        self.recipe_key() == (DamageMathInput {
+            incoming, warhead, divisors: *divisors, distance, no_damage, max_damage,
+        }).recipe_key()
     }
 }
 
@@ -166,9 +180,11 @@ pub(crate) fn receive_damage_with_math(
     let mut kernel_damage = |damage, distance| {
         if let Some(p) = proposed.as_deref_mut() {
             // RelativeDamage and Psychedelic can substitute the packet/distance.
-            if damage == p.defended && distance == p.input.distance {
+            if damage == p.defended && distance == p.input.distance
+                && let Some(delta) = p.delta
+            {
                 p.kernel_reused = true;
-                return p.delta;
+                return delta;
             }
         }
         warhead.map_or(0, |warhead| {

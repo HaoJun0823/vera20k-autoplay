@@ -2294,6 +2294,10 @@ impl Simulation {
                         .overlay_grid
                         .as_ref()
                         .map(|grid| grid.blocker_plane_epoch());
+                    #[cfg(feature = "region-authority")]
+                    crate::sim::combat::world_receiver::prepare_region_volley(
+                        self, rules, &post_flight_bullets,
+                    );
                     for step in post_flight_bullets {
                         use crate::sim::projectile::RegionEventOutcome;
                         let stable_id = step.id();
@@ -2357,6 +2361,10 @@ impl Simulation {
                             break;
                         }
                     }
+                    // Also clear on the error/break path; never carry arithmetic
+                    // candidates past this terminal dispatch window.
+                    #[cfg(feature = "region-authority")]
+                    self.substrate.entities.clear_region_volley();
                     outcome.bridge_state_changed |= flight.bridge_state_changed;
                     outcome.destroyed_structure |= flight.destroyed_structure;
                     outcome.ownership_changed |= flight.ownership_changed;

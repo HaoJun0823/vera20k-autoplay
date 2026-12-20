@@ -812,6 +812,45 @@ pub(crate) fn commit_area_with_dispatch(
     (effects, result)
 }
 
+/// Build a frame-local arithmetic cache from all prepared terminal bullets.
+/// Predicted target/distance is only a source of candidate numeric values;
+/// never used to decide whether a real target is hit.
+#[cfg(feature = "region-authority")]
+pub(crate) fn prepare_region_volley(
+    world: &mut Simulation,
+    rules: &RuleSet,
+    turns: &[super::parallel_bullets::BulletPostFlight],
+) {
+    use super::parallel_bullets::BulletPostFlight;
+    if !world.substrate.entities.region_volley_enabled() || turns.len() < 64
+        || rules.ares() || rules.phobos()
+    {
+        return;
+    }
+    let frame = ReceiverFrame::capture(&world.session, &world.debug_tools, &world.receiver_fixture);
+    if frame.debug_damage_active || frame.scenario_no_damage { return; }
+    let mut candidates = Vec::new();
+    for turn in turns {
+        let BulletPostFlight::Prepared(_, turn) = turn else { continue; };
+        for detonation in turn.predicted_detonations() {
+            let crate::sim::projectile::ProjectileTarget::Entity(target) = detonation.target else { continue; };
+            // Distance zero is only a candidate, not a geometry prediction.
+            // The defence recipe can still be reused for another distance.
+            let event = EntityDamageEvent::area(target, detonation.payload.base_damage, 0,
+                detonation.source_id, None, detonation.payload.warhead);
+            if let Some(candidate) = super::receiver_call::snapshot_damage_math(
+                &event, &world.substrate.entities, rules, &world.interner, &world.houses,
+                frame.scenario_no_damage,
+            ) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    if let Some((cache, stats)) = damage::receive::DamageVolleyCache::build(&candidates) {
+        world.substrate.entities.install_region_volley(cache, stats);
+    }
+}
+
 // Large AoE batches only: group copied numeric recipes by actor anchor.
 // A crowded region may contribute several jobs. No worker reads the world.
 #[cfg(feature = "region-authority")]
@@ -1787,6 +1826,7 @@ fn commit_entity(
             || shield_receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt.remaining == 0);
+        let mut volley_use = None;
         let receiver_outcome = resolve_receive_damage_with_input(
             event,
             &world.substrate.entities,
@@ -1801,7 +1841,13 @@ fn commit_entity(
             skip_low_damage_check,
             receiver_ae_armor,
             proposed_math,
-        ); // Techno701ADB..701B62 precedes bunker/warhead/Object gates, even
+            &mut volley_use,
+        );
+        #[cfg(feature = "region-authority")]
+        if let Some((hit, divides, kernel)) = volley_use {
+            world.substrate.entities.note_region_volley_query(hit, divides, kernel);
+        }
+        // Techno701ADB..701B62 precedes bunker/warhead/Object gates, even
         // when those gates suppress the HP write. It also runs for healing
         // and IgnoreDefenses; only the earlier receiver exits skip it.
         if let Some(damage) =

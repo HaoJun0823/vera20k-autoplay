@@ -474,6 +474,10 @@ impl Simulation {
         self.substrate.raw_cell_occupation.enable_region_claims(enabled);
     }
 
+    pub fn enable_region_volley(&mut self, enabled: bool) {
+        self.substrate.entities.enable_region_volley(enabled);
+    }
+
     pub fn enable_region_damage(&mut self, enabled: bool) {
         self.substrate.entities.enable_region_damage(enabled);
     }

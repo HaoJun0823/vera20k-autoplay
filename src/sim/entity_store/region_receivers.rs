@@ -75,7 +75,72 @@ pub struct RegionDamageStats {
     pub kernel_reused: u64,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RegionVolleyStats {
+    pub batches: u64,
+    pub candidates: u64,
+    pub recipes: u64,
+    pub divide_keys: u64,
+    pub jobs: u64,
+    pub worker_batches: u64,
+    pub queries: u64,
+    pub hits: u64,
+    pub divides_reused: u64,
+    pub kernel_reused: u64,
+}
+
 impl EntityStore {
+    pub fn enable_region_volley(&mut self, enabled: bool) {
+        #[cfg(feature = "region-authority")]
+        {
+            self.region_volley_enabled = enabled;
+            self.region_volley_stats = RegionVolleyStats::default();
+            self.region_volley = None;
+        }
+        #[cfg(not(feature = "region-authority"))]
+        assert!(!enabled, "regional volley requires region-authority");
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn region_volley_enabled(&self) -> bool { self.region_volley_enabled }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn region_volley_active(&self) -> bool { self.region_volley.is_some() }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn install_region_volley(
+        &mut self, cache: crate::sim::combat::damage::receive::DamageVolleyCache, batch: RegionVolleyStats,
+    ) {
+        debug_assert!(self.region_volley.is_none());
+        self.region_volley = Some(cache);
+        let total = &mut self.region_volley_stats;
+        total.batches += batch.batches;
+        total.candidates += batch.candidates;
+        total.recipes += batch.recipes;
+        total.divide_keys += batch.divide_keys;
+        total.jobs += batch.jobs;
+        total.worker_batches += batch.worker_batches;
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn clear_region_volley(&mut self) { self.region_volley = None; }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn region_volley_proposal(&self, input: crate::sim::combat::damage::receive::DamageMathInput)
+        -> Option<crate::sim::combat::damage::receive::PreparedDamageMath>
+    {
+        self.region_volley.as_ref()?.lookup(input)
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn note_region_volley_query(&mut self, hit: bool, divides: bool, kernel: bool) {
+        let total = &mut self.region_volley_stats;
+        total.queries += 1;
+        total.hits += u64::from(hit);
+        total.divides_reused += u64::from(divides);
+        total.kernel_reused += u64::from(kernel);
+    }
+
     pub fn enable_region_damage(&mut self, enabled: bool) {
         #[cfg(feature = "region-authority")]
         {

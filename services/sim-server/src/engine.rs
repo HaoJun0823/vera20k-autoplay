@@ -42,6 +42,7 @@ pub struct LoadConfig {
     pub region_events: bool,
     pub region_receivers: bool,
     pub region_damage: bool,
+    pub region_volley: bool,
     pub region_actors: bool,
     pub region_buildings: bool,
     pub region_planning: bool,
@@ -132,6 +133,7 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
     sim.enable_region_events(config.region_events);
     sim.enable_region_receivers(config.region_receivers);
     sim.enable_region_damage(config.region_damage);
+    sim.enable_region_volley(config.region_volley);
     sim.enable_region_actors(config.region_actors || config.region_buildings || config.region_planning || config.region_post || config.region_fused);
     sim.enable_region_buildings(config.region_buildings);
     sim.enable_region_planning(config.region_planning);

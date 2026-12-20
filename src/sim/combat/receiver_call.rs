@@ -445,6 +445,7 @@ pub(super) fn resolve_receive_damage(
         false,
         ae_armor,
         None,
+        &mut None,
     )
 }
 
@@ -465,6 +466,7 @@ pub(super) fn resolve_receive_damage_with_input(
     skip_low_damage_check: bool,
     ae_armor: Option<f64>,
     proposed_math: Option<&mut damage::receive::PreparedDamageMath>,
+    _volley_use: &mut Option<(bool, bool, bool)>,
 ) -> Option<ResolvedReceiveDamage> {
     let distance_leptons = event.distance_leptons;
     let receiver_flags = event.receiver_flags;
@@ -685,6 +687,24 @@ pub(super) fn resolve_receive_damage_with_input(
     // `arg6` stays on the ordered call: its Unit-class consumer is the crew
     // block, which the concrete death reads from the killing event.
     let numeric = warhead.map(|warhead| numeric_warhead(warhead, target_type));
+    // Prefer a packet-local 7B proposal when present; otherwise look up the
+    // frame's immutable numeric cache using fully resolved LIVE operands.
+    #[cfg(feature = "region-authority")]
+    let volley_query = proposed_math.is_none() && entities.region_volley_active()
+        && receiver_input > 0 && !gates.ignore_defenses && !gates.skip_low_damage_check
+        && numeric.is_some();
+    #[cfg(feature = "region-authority")]
+    let mut cached = if volley_query {
+        numeric.and_then(|warhead| entities.region_volley_proposal(damage::receive::DamageMathInput {
+            incoming: receiver_input, warhead, divisors, distance: distance_leptons,
+            no_damage: scenario_no_damage, max_damage: rules.combat_damage.max_damage,
+        }))
+    } else { None };
+    #[cfg(feature = "region-authority")]
+    let mut provided = proposed_math;
+    #[cfg(feature = "region-authority")]
+    let proposed_math = provided.as_deref_mut().or(cached.as_mut());
+
     let outcome = match proposed_math {
         Some(proposal) => damage::receive::receive_damage_with_math(
             receiver_input, numeric, &target_view, &divisors, &gates,
@@ -696,6 +716,11 @@ pub(super) fn resolve_receive_damage_with_input(
             distance_leptons, scenario_no_damage, rules.combat_damage.max_damage,
         ),
     };
+    #[cfg(feature = "region-authority")]
+    if volley_query {
+        *_volley_use = Some((cached.is_some(), cached.is_some_and(|p| p.divides_reused),
+            cached.is_some_and(|p| p.kernel_reused)));
+    }
     // Ares TechnoClass_ReceiveDamage_IronCurtainFlash (10053B50, hook
     // 0x701A5C): `IronCurtain.Flash=` (default `[AudioVisual]
     // IronCurtainFlash=`) off goes to 0x701A98, the zero packet without the

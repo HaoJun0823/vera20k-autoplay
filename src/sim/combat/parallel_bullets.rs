@@ -59,6 +59,11 @@ impl PreparedBulletTurn {
         &self.before == stored
     }
 
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn predicted_detonations(&self) -> &[ProjectileDetonation] {
+        &self.detonations
+    }
+
     pub(crate) fn into_commit(self) -> (Projectile, Vec<ProjectileDetonation>) {
         (self.updated, self.detonations)
     }
