@@ -123,12 +123,25 @@ impl AuthorityHost {
     /// Live federation only: economy every 15 committed frames; subscribed
     /// viewport every 6. Both at configured limit. Never capture after
     /// an uncommitted native end/error.
-    pub(crate) fn run_with_views(mut self, config: RunConfig, region: usize,
+    pub(crate) fn run_with_views(self, config: RunConfig, region: usize,
+        grid: crate::topology::Grid,
+        house_ids: Vec<vera20k_core::sim::intern::InternedId>,
+        publisher: crate::economy_view::Publisher,
+        view: crate::battle_view::Publisher,
+        border: Option<crate::border::Port>,
+    ) -> Result<(RunReport, crate::economy_view::EconomyReport, crate::battle_view::Report, Option<crate::border::Report>), String> {
+        self.run_with_joint_views(config,region,grid,house_ids,publisher,view,border,None)
+    }
+
+    /// Experimental live owner lane. The ordinary host loop remains the
+    /// sole frame driver; a bounded protocol pump runs at frame boundaries.
+    pub(crate) fn run_with_joint_views(mut self, config: RunConfig, region: usize,
         grid: crate::topology::Grid,
         house_ids: Vec<vera20k_core::sim::intern::InternedId>,
         mut publisher: crate::economy_view::Publisher,
         mut view: crate::battle_view::Publisher,
         mut border: Option<crate::border::Port>,
+        mut joint: Option<crate::native_probe::joint::Worker>,
     ) -> Result<(RunReport, crate::economy_view::EconomyReport, crate::battle_view::Report, Option<crate::border::Report>), String> {
         // All peers publish boot summaries before the one-time release.
         // Poll before the first native frame; never require a response.
@@ -150,7 +163,11 @@ impl AuthorityHost {
                     view.capture(tile, |query| engine.battle_view(grid, region, &house_ids, frame, query));
                 }
             };
-            self.inner.run_inner(config, None, Some(&mut observe))?
+            if let Some(worker)=joint.as_mut() {
+                self.inner.run_inner_with_boundary(config,None,Some(&mut observe),Some(&mut |engine:&mut Engine,p|worker.pump(engine.runtime_mut(),p.committed_frames)))?
+            } else {
+                self.inner.run_inner(config, None, Some(&mut observe))?
+            }
         };
         Ok((report, publisher.finish(), view.finish(), border.map(crate::border::Port::finish)))
     }
@@ -302,8 +319,15 @@ impl<D: Driver> Host<D> {
         Ok((report, samples))
     }
 
-    fn run_inner(&mut self, config: RunConfig, mut samples: Option<&mut Vec<FrameSample>>,
+    fn run_inner(&mut self, config: RunConfig, samples: Option<&mut Vec<FrameSample>>,
+        observer: Option<&mut dyn FnMut(&D, Projection)>,
+    ) -> Result<RunReport, String> {
+        self.run_inner_with_boundary(config,samples,observer,None)
+    }
+
+    fn run_inner_with_boundary(&mut self, config: RunConfig, mut samples: Option<&mut Vec<FrameSample>>,
         mut observer: Option<&mut dyn FnMut(&D, Projection)>,
+        mut boundary: Option<&mut dyn FnMut(&mut D,Projection)->Result<(),String>>,
     ) -> Result<RunReport, String> {
         let step = Duration::from_millis(u64::from(config.tick_ms.get()));
         let mut total = Duration::ZERO;
@@ -317,6 +341,7 @@ impl<D: Driver> Host<D> {
             }
 
             let start = Instant::now();
+            if let Some(pump)=boundary.as_mut() {pump(&mut self.driver,self.projection)?;}
             self.drain_ingress();
             let sim_start = samples.is_some().then(Instant::now);
             let committed = self.driver.step(config.tick_ms.get())?;
@@ -469,6 +494,35 @@ mod tests {
         })).unwrap();
         assert_eq!(report.reason, StopReason::MatchEnded);
         assert_eq!(observed, vec![(1,1,1),(2,2,2)]);
+    }
+
+    #[test]
+    fn joint_boundary_runs_only_on_owner_before_each_step() {
+        let (mut host, client) = Host::new(Fake::default());
+        let mut before=Vec::new();
+        let mut after=Vec::new();
+        let result=host.run_inner_with_boundary(config(4),None,
+            Some(&mut |d:&Fake,p:Projection| after.push((p.committed_frames,d.commands))),
+            Some(&mut |d:&mut Fake,p:Projection|{
+                assert_eq!(d.tick(),p.committed_frames);
+                before.push(p.committed_frames);
+                d.commands+=1;
+                Ok(())
+            })).unwrap();
+        assert_eq!(before,vec![0,1,2,3]);
+        assert_eq!(after,vec![(1,1),(2,2),(3,3),(4,4)]);
+        assert_eq!(result.final_hash,4);
+        assert_eq!(client.latest().unwrap().tick,4);
+    }
+
+    #[test]
+    fn boundary_failure_cannot_publish_a_false_commit() {
+        let (mut host,client)=Host::new(Fake::default());
+        let result=host.run_inner_with_boundary(config(4),None,None,Some(&mut |_:&mut Fake,p:Projection|{
+            if p.committed_frames==2 {Err("owner protocol failed".into())}else{Ok(())}
+        }));
+        assert!(result.is_err());
+        assert_eq!(client.latest().unwrap().committed_frames,2);
     }
 
     #[test]

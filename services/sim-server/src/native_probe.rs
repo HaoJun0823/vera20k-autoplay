@@ -5,7 +5,8 @@
 //! Resolve legal interior gate candidates on two owners, retire a fresh
 //! stock test unit on source, and only then construct one on destination.
 //! The two native test houses are intentionally different local bindings.
-//! Never call this from a live owner frame.
+//! The old probe runners are disposable; the joint owner reuses only
+//! bounded native lifecycle helpers at committed frame boundaries.
 
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
@@ -17,6 +18,7 @@ use crate::topology::{Grid, LocalCell, WorldCell};
 use crate::federation::{prepare_with_ready, cancel, finish, validate_grid};
 
 pub mod asynchronous;
+pub mod joint;
 mod proxy;
 use vera20k_core::sim::intern::InternedId;
 

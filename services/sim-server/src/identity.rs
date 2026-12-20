@@ -4,7 +4,7 @@
 //! 11F.1: coordinator-owned identity and routing contract.
 //! Only explicit, trusted owner receipts may mutate this directory.
 //! No Simulation references, per-frame scans, locks, wire changes or
-//! automatic foreign House creation. Not connected to gameplay ingress.
+//! automatic foreign House creation. Used by the opt-in joint owner ingress.
 
 use std::collections::{BTreeMap, BTreeSet};
 use crate::live::Player;

@@ -605,6 +605,56 @@ def collect_native_async(path, grid, frame_limit, foreign=False):
                 performance_comparison=False)
 
 
+def collect_joint_live(path, grid, computers):
+    """Check actual server evidence, not benchmark comparability."""
+    cols, rows, size = grid
+    n, pitch = cols*rows, 2*size
+    roster = table(path/"joint-roster.csv")
+    if len(roster) != n*(computers+1):
+        raise ValueError("joint home roster count mismatch")
+    names = set()
+    for i, p in enumerate(roster):
+        region, slot = divmod(i, computers+1)
+        key = region, p["native_house"].strip().lower()
+        if (int(p["player"]), int(p["region"]), int(p["local_slot"]), p["kind"]) != (
+                i, region, slot, "Local" if slot == 0 else "Computer") or not key[1] or key in names:
+            raise ValueError("joint home roster identity mismatch")
+        names.add(key)
+    routes = table(path/"joint-route.csv")
+    if [r["leg"] for r in routes] != ["seed", "outbound", "inside", "return"]:
+        raise ValueError("joint roundtrip evidence missing")
+    peer = int(routes[1]["region"])
+    if peer not in {1 if cols>1 else -1, cols if rows>1 else -1}:
+        raise ValueError("joint non-cardinal seam")
+    for i, r in enumerate(routes):
+        region = peer if i in (1,2) else 0
+        epoch = (0,1,1,2)[i]
+        u,v = int(r["u"]),int(r["v"])
+        lu,lv = u-region%cols*pitch,v-region//cols*pitch
+        if (int(r["match_id"]),int(r["origin"]),int(r["serial"]),int(r["player"]),
+                int(r["epoch"]),int(r["region"])) != (1,0,1,0,epoch,region):
+            raise ValueError("joint identity/epoch mismatch")
+        x,y=(lu+lv+1)//2,(lv-lu+2*size+1)//2
+        if (not (0<=lu<pitch and 0<=lv<pitch and 1<=x<pitch and 1<=y<pitch
+                and abs(x-y)<size and size<x+y<=3*size) or (lu+lv+1)%2!=0
+                or int(r["native_id"])<=0 or int(r["health"])<=0
+                or r["health"]!=routes[0]["health"] or r["stale_refused"]!=str(i in (1,3)).lower()):
+            raise ValueError("joint observed cell, life or stale fence mismatch")
+    if (routes[1]["u"],routes[1]["v"]) == (routes[2]["u"],routes[2]["v"]) or routes[1]["native_id"] != routes[2]["native_id"]:
+        raise ValueError("joint destination continuation not proven")
+    regions = table(path/"joint-regions.csv")
+    if len(regions)!=n:
+        raise ValueError("joint missing owner report")
+    for i,r in enumerate(regions):
+        if (int(r["region"])!=i or r["reason"]!="Requested" or min(int(r[k]) for k in
+                ("frames","tick","objects","total_work_us","max_frame_work_us"))<=0
+                or int(r["max_frame_work_us"])>int(r["total_work_us"])):
+            raise ValueError("joint owner termination or progress mismatch")
+    return dict(scope="live_fixture",roundtrip=True,stale_refused=True,
+                home_seats=len(roster),regions=regions,routes=routes,
+                performance_comparison=False,complete_gameplay=False)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "ra2-dir", "out"):
@@ -630,6 +680,7 @@ def main():
                    help="two disposable native worlds; no timing comparison or live handoff")
     p.add_argument("--native-async-probe-only", action="store_true",
                    help="two independently ticking disposable native worlds; cancel and commit")
+    p.add_argument("--joint-live-smoke-only", action="store_true", help="live native roundtrip fixture; no timing comparison")
     p.add_argument("--native-combat-proxy", action="store_true",help="with async probe: non-passive foreign role and local attack damage")
     p.add_argument("--stored-view-smoke", action="store_true",
                    help="with --control-smoke-only, use old whole-grid physical scan")
@@ -637,7 +688,7 @@ def main():
     a = p.parse_args()
     try:
         a.ticks = (256 if a.native_async_probe_only else 2 if a.native_transfer_probe_only else 60 if a.control_smoke_only else 3000) if a.ticks is None else a.ticks
-        a.warmup = (0 if a.control_smoke_only or a.native_transfer_probe_only or a.native_async_probe_only else 300) if a.warmup is None else a.warmup
+        a.warmup = (0 if a.control_smoke_only or a.native_transfer_probe_only or a.native_async_probe_only or a.joint_live_smoke_only else 300) if a.warmup is None else a.warmup
         layout = None
         if a.layout:
             layout, a.map, starts = compiled_layout(a.layout.resolve())
@@ -677,6 +728,10 @@ def main():
                 0, 0, 2*a.tile_size*cols, 2*a.tile_size*rows)
             if len(view) != 4 or not all(0 <= v <= 2**32-1 for v in view) or min(view[2:]) == 0:
                 raise ValueError("invalid viewport")
+        if a.joint_live_smoke_only and (a.control_smoke_only or a.native_transfer_probe_only
+                or a.native_async_probe_only or a.native_combat_proxy or a.stored_view_smoke
+                or grid is None or a.instances < 2 or a.source_map or a.viewport or a.warmup):
+            raise ValueError("joint smoke needs exclusive grid mode (>=2 regions), no source-map/viewport/warmup")
         if a.native_combat_proxy and not a.native_async_probe_only:
             raise ValueError("--native-combat-proxy requires --native-async-probe-only")
         if a.stored_view_smoke and not a.control_smoke_only:
@@ -698,12 +753,32 @@ def main():
                         instances=a.instances, computers=a.computers, workers=a.workers,
                         ticks=a.ticks, warmup=a.warmup, seed=a.seed, difficulty=a.difficulty)
         metadata.update(grid=grid, viewport=view)
+        if a.joint_live_smoke_only:
+            metadata.update(ticks=None,viewport=None,termination="explicit roundtrip shutdown")
         if layout:
             metadata.update(compiled_layout=layout, layout_sha256=sha256(a.layout))
         if a.source_map:
             metadata["source_map"] = dict(path=str(a.source_map.resolve()),sha256=sha256(a.source_map))
         out.mkdir()
         (out / "inputs.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        if a.joint_live_smoke_only:
+            command = [str(exe), "--ra2-dir", str(retail), "--out", str(out/"joint"),
+                       "--instances", str(a.instances), "--computers", str(a.computers),
+                       "--workers", str(a.workers), "--seed", str(a.seed),
+                       "--difficulty", a.difficulty, "--grid", a.grid, "--tile-size", str(a.tile_size),
+                       "--joint-live-smoke"]
+            for m in maps:
+                command.extend(("--map", str(m)))
+            log_path=out/"joint-live.log"
+            with log_path.open("w", encoding="utf-8") as log:
+                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+            if "joint_live_finished roundtrip=true stale_refused=true detached=true scope=live_fixture" not in log_path.read_text(encoding="utf-8"):
+                raise ValueError("missing live roundtrip success marker")
+            result=collect_joint_live(out/"joint",grid,a.computers)
+            summary=dict(**metadata,joint_live=result)
+            (out/"joint-live-summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+            print(json.dumps(summary,indent=2))
+            return
         if a.native_async_probe_only:
             command = [str(exe), "--ra2-dir", str(retail), "--out", str(out/"native"),
                        "--instances", str(a.instances), "--computers", str(a.computers),

@@ -133,7 +133,7 @@ struct DestinationReport {
 
 /// Choose an adjacent native cell at startup; no relocation or path
 /// teleport. The native Move command owns actual traversal and arrival.
-fn approach_cell(runtime:&SimRuntime,grid:Grid,gate:Candidate)->Result<Candidate,String> {
+pub(super) fn approach_cell(runtime:&SimRuntime,grid:Grid,gate:Candidate)->Result<Candidate,String> {
     for (dx,dy) in [(1,0),(0,1),(-1,0),(0,-1),(1,1),(-1,-1),(1,-1),(-1,1)] {
         let (Ok(x),Ok(y))=(u16::try_from(i32::from(gate.local.x)+dx),u16::try_from(i32::from(gate.local.y)+dy)) else {continue;};
         let local=LocalCell{x,y};

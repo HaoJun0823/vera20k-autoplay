@@ -163,6 +163,7 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
+    pub(crate) fn runtime_mut(&mut self)->&mut SimRuntime {&mut self.runtime}
     pub(crate) fn new_federated(runtime: SimRuntime) -> Result<Self, String> {
         let mut engine = Self::new(runtime)?;
         engine.strict_owner = engine.runtime.simulation.session().current_house();

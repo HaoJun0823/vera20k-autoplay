@@ -93,8 +93,8 @@ pub struct InitialEntity {
 }
 
 #[derive(Debug)]
-struct Boot {
-    houses: Vec<String>,
+pub(crate) struct Boot {
+    pub(crate) houses: Vec<String>,
     local_entities: Vec<InitialEntity>,
     // Only for the offline hostile-input smoke check; not exposed by a
     // player projection or a network API.
@@ -167,7 +167,7 @@ impl Directory {
     }
 }
 
-fn inspect_boot(runtime: &SimRuntime, region: usize, computers: usize) -> Result<(Boot, Vec<InternedId>), String> {
+pub(crate) fn inspect_boot(runtime: &SimRuntime, region: usize, computers: usize) -> Result<(Boot, Vec<InternedId>), String> {
     let sim = &runtime.simulation;
     let local = sim.session().current_house().ok_or("missing native local house")?;
     let mut houses = vec![sim.resolve(local).to_owned()];

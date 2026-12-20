@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
 
-//! Disposable native House provisioning. Parking mode remains available;
+//! Experimental native House provisioning. Parking mode remains available;
 //! foreign mode uses the feature-gated authority role without passive immunity.
-//! Neither mode is enabled for live federation gameplay.
+//! The opt-in joint live fixture also uses the foreign role; legacy gameplay does not.
 use vera20k_core::sim::{house_state::HouseState, intern::InternedId, runtime::SimRuntime};
 
 #[derive(Debug, Clone)]

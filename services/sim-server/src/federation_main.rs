@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
 
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -18,6 +18,7 @@ const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DI
     [--instances N] [--computers N] [--workers N] [--ticks N]
     [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
     [--control-smoke] [--stored-view-smoke] [--native-transfer-probe] [--native-async-probe] [--native-combat-proxy]
+    [--joint-live-smoke | --joint-local]
     [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel]
 One map can be replicated into N fully independent skirmishes, or specify N maps.
 All experimental region switches are off; every region has one passive local seat.
@@ -32,7 +33,9 @@ Uses a small indexed view by default; --stored-view-smoke selects the old whole-
 Requires a grid of at least two regions; use --ticks 60 for a short check.
 --migration-smoke-only runs mock state machine, threaded transport and identity smoke without retail assets.
 --native-transfer-probe loads two disposable owner worlds; freeze/thaw and staged admission (no performance comparison).
---native-async-probe runs cancel/commit in two independently ticking disposable native owners; --ticks is a 16..1024 per-owner frame limit.";
+--native-async-probe runs cancel/commit in two independently ticking disposable native owners; --ticks is a 16..1024 per-owner frame limit.
+--joint-live-smoke starts all regular owner hosts and routes one native fixture across a seam and back.
+--joint-local starts the same unbounded owners with a local coordinator console (not a graphical client).";
 
 fn run() -> Result<(), String> {
     if std::env::args().skip(1).eq(["--migration-smoke-only".to_string()]) {
@@ -62,6 +65,8 @@ fn run() -> Result<(), String> {
     let mut native_probe = false;
     let mut native_async = false;
     let mut native_combat_proxy = false;
+    let mut joint_smoke = false;
+    let mut joint_local = false;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
     let mut viewport: Option<Viewport> = None;
@@ -71,6 +76,8 @@ fn run() -> Result<(), String> {
             println!("{USAGE}");
             return Ok(());
         }
+        if flag == "--joint-live-smoke" {joint_smoke=true;continue;}
+        if flag == "--joint-local" {joint_local=true;continue;}
         if flag == "--control-smoke" {
             control_smoke = true;
             continue;
@@ -149,6 +156,11 @@ fn run() -> Result<(), String> {
     {
         return Err("invalid map count, instances, computers, workers, ticks or seed".into());
     }
+    if (joint_smoke || joint_local) && (joint_smoke && joint_local || native_probe || native_async
+        || native_combat_proxy || control_smoke || stored_view_smoke || grid.is_none() || n<2
+        || mode!=Mode::Parallel || viewport.is_some()) {
+        return Err("joint mode requires exclusive parallel grid mode of >=2 regions, no viewport".into());
+    }
     if native_combat_proxy && !native_async {return Err("--native-combat-proxy requires native async diagnostic".into());}
     if native_async && (native_probe || control_smoke || stored_view_smoke || grid.is_none() || n<2
         || mode!=Mode::Parallel || viewport.is_some()
@@ -183,6 +195,9 @@ fn run() -> Result<(), String> {
         tick_ms: NonZeroU32::new(SIM_TICK_MS).ok_or("invalid native tick")?,
         max_frames: Some(ticks), paced: control_smoke,
     };
+    if joint_smoke || joint_local {
+        return run_joint_mode(loads,grid.ok_or("grid required")?,&output,joint_local);
+    }
     if native_async {
         let report=vera20k_authority::native_probe::asynchronous::run(loads,grid.ok_or("grid required")?,ticks.get(),native_combat_proxy)?;
         let mut file=BufWriter::new(std::fs::File::create(output.join("native-probe.csv")).map_err(|e|e.to_string())?);
@@ -604,4 +619,100 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+
+// Standalone, opt-in coordinator. No client/render thread is used for RPC.
+fn run_joint_mode(loads:Vec<LoadConfig>,grid:Grid,out:&Path,interactive:bool)->Result<(),String>{
+    use vera20k_authority::identity::Route;
+    use vera20k_authority::native_probe::joint::JointFederation;
+    use vera20k_authority::topology::WorldCell;
+    let config=RunConfig{tick_ms:NonZeroU32::new(SIM_TICK_MS).ok_or("invalid native tick")?,max_frames:None,paced:true};
+    let mut joint=JointFederation::launch(loads,config,grid,1)?;
+    let session=joint.attach()?;
+    let mut roster=BufWriter::new(std::fs::File::create(out.join("joint-roster.csv")).map_err(|e|e.to_string())?);
+    writeln!(roster,"player,region,local_slot,kind,native_house").map_err(|e|e.to_string())?;
+    for p in joint.players(){
+        writeln!(roster,"{},{},{},{:?},\"{}\"",p.seat.global_id,p.seat.region,p.seat.local_slot,p.seat.kind,p.native_house.replace('"',"\"\"")).map_err(|e|e.to_string())?;
+    }
+    roster.flush().map_err(|e|e.to_string())?;
+    let mut routes=BufWriter::new(std::fs::File::create(out.join("joint-route.csv")).map_err(|e|e.to_string())?);
+    writeln!(routes,"leg,match_id,origin,serial,player,epoch,region,native_id,u,v,health,stale_refused").map_err(|e|e.to_string())?;
+    let mut record=|leg:&str,route:Route,cell:WorldCell,health:i32,stale:bool|->Result<(),String>{
+        writeln!(routes,"{},{},{},{},{},{},{},{},{},{},{},{}",leg,route.id.match_id,route.id.origin,route.id.serial,route.player,
+            route.epoch,route.native.region,route.native.local_id,cell.u,cell.v,health,stale).map_err(|e|e.to_string())?;
+        routes.flush().map_err(|e|e.to_string())
+    };
+    if interactive{
+        let mut route:Option<Route>=None;
+        println!("joint_local_ready players={} regions={}; commands: seed PEER | move U V | status | quit",joint.players().len(),grid.count());
+        for line in std::io::stdin().lock().lines(){
+            let line=line.map_err(|e|e.to_string())?;
+            let words:Vec<_>=line.split_whitespace().collect();
+            match words.as_slice(){
+                ["quit"]=>break,
+                ["status"]=>println!("route={route:?} projections={:?} home_wallet={:?}",joint.projections(),joint.home_wallet(&session)?),
+                ["seed",peer] if route.is_none()=>{
+                    let r=joint.seed_vehicle(&session,peer.parse().map_err(|_|"invalid peer")?)?;
+                    let (cell,health)=joint.inspect(&session,r.id,r.epoch)?;
+                    record("seed",r,cell,health,false)?;route=Some(r);println!("seeded {r:?} at {cell:?}");
+                }
+                ["move",u,v]=>{
+                    let old=route.ok_or("seed first")?;
+                    let target=WorldCell{u:u.parse().map_err(|_|"invalid U")?,v:v.parse().map_err(|_|"invalid V")?};
+                    let travel=joint.move_to(&session,old.id,old.epoch,target)?;
+                    let r=travel.route;let (cell,health)=joint.inspect(&session,r.id,r.epoch)?;
+                    let stale=r.epoch!=old.epoch && joint.route(&session,old.id,old.epoch).is_err();
+                    record(if travel.rolled_back{"rollback"}else{"move"},r,cell,health,stale)?;
+                    route=Some(r);println!("{travel:?} observed={cell:?} health={health}");
+                }
+                _=>println!("commands: seed PEER | move U V | status | quit"),
+            }
+        }
+    }else{
+        let peer=(1..grid.count()).find(|&r|joint.entry_target(0,r).is_some() && joint.entry_target(r,0).is_some()).ok_or("no bidirectional joint seam")?;
+        let mut route=joint.seed_vehicle(&session,peer)?;
+        let (cell,health)=joint.inspect(&session,route.id,route.epoch)?;
+        record("seed",route,cell,health,false)?;
+        for (leg,dest) in [("outbound",peer),("return",0)]{
+            let target=joint.entry_target(route.native.region,dest).ok_or("missing seam")?;
+            let old=route;
+            let travel=joint.move_to(&session,old.id,old.epoch,target)?;
+            if !travel.reached || travel.rolled_back{return Err(format!("joint {leg} rolled back"));}
+            route=travel.route;
+            let (observed,after)=joint.inspect(&session,route.id,route.epoch)?;
+            let stale=joint.route(&session,old.id,old.epoch).is_err();
+            if observed!=target || route.id!=old.id || route.epoch!=old.epoch+1 || route.native.region!=dest || !stale || health!=after {
+                return Err(format!("joint {leg} postcommit proof failed"));
+            }
+            record(leg,route,observed,after,stale)?;
+            if leg=="outbound" {
+                let interior=joint.continuation_target(&session,route.id,route.epoch,0)?;
+                let moved=joint.move_to(&session,route.id,route.epoch,interior)?;
+                let (cell,after)=joint.inspect(&session,route.id,route.epoch)?;
+                if !moved.reached || moved.rolled_back || moved.route!=route || cell!=interior || cell==observed || after!=health {
+                    return Err("joint destination native continuation not proven".into());
+                }
+                record("inside",route,cell,after,false)?;
+            }
+        }
+        joint.detach(&session)?;
+        if joint.route(&session,route.id,route.epoch).is_ok(){return Err("detached joint session accepted".into());}
+    }
+    let reports=joint.shutdown()?;
+    let mut regions=BufWriter::new(std::fs::File::create(out.join("joint-regions.csv")).map_err(|e|e.to_string())?);
+    writeln!(regions,"region,reason,frames,tick,objects,total_work_us,max_frame_work_us").map_err(|e|e.to_string())?;
+    for (region,r) in reports.iter().enumerate(){
+        let run=r.run;let p=run.final_projection;
+        writeln!(regions,"{},{:?},{},{},{},{},{}",region,run.reason,p.committed_frames,p.tick,p.objects,
+            run.total_work.as_micros(),run.max_frame_work.as_micros()).map_err(|e|e.to_string())?;
+    }
+    regions.flush().map_err(|e|e.to_string())?;
+    if !interactive{
+        if reports.len()!=grid.count() || reports.iter().any(|r|r.run.reason!=StopReason::Requested || r.run.final_projection.committed_frames==0){
+            return Err("joint smoke lost an owner or owner did not advance".into());
+        }
+        println!("joint_live_finished roundtrip=true stale_refused=true detached=true scope=live_fixture");
+    }
+    Ok(())
 }
