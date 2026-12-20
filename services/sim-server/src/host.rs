@@ -130,7 +130,7 @@ impl AuthorityHost {
         view: crate::battle_view::Publisher,
         border: Option<crate::border::Port>,
     ) -> Result<(RunReport, crate::economy_view::EconomyReport, crate::battle_view::Report, Option<crate::border::Report>), String> {
-        self.run_with_joint_views(config,region,grid,house_ids,publisher,view,border,None)
+        self.run_with_joint_views(config,region,grid,house_ids,publisher,view,border,None,None)
     }
 
     /// Experimental live owner lane. The ordinary host loop remains the
@@ -142,6 +142,7 @@ impl AuthorityHost {
         mut view: crate::battle_view::Publisher,
         mut border: Option<crate::border::Port>,
         mut joint: Option<crate::native_probe::joint::Worker>,
+        samples: Option<&mut Vec<FrameSample>>,
     ) -> Result<(RunReport, crate::economy_view::EconomyReport, crate::battle_view::Report, Option<crate::border::Report>), String> {
         // All peers publish boot summaries before the one-time release.
         // Poll before the first native frame; never require a response.
@@ -164,9 +165,9 @@ impl AuthorityHost {
                 }
             };
             if let Some(worker)=joint.as_mut() {
-                self.inner.run_inner_with_boundary(config,None,Some(&mut observe),Some(&mut |engine:&mut Engine,p|worker.pump(engine.runtime_mut(),p.committed_frames)))?
+                self.inner.run_inner_with_boundary(config,samples,Some(&mut observe),Some(&mut |engine:&mut Engine,p|worker.pump(engine.runtime_mut(),p.committed_frames)))?
             } else {
-                self.inner.run_inner(config, None, Some(&mut observe))?
+                self.inner.run_inner(config, samples, Some(&mut observe))?
             }
         };
         Ok((report, publisher.finish(), view.finish(), border.map(crate::border::Port::finish)))

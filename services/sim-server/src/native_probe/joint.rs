@@ -280,9 +280,13 @@ impl Worker {
     }
 }
 
+struct OwnerRun {
+    live:LiveRunReport, samples:Vec<crate::FrameSample>, elapsed:Duration,
+}
+
 struct Endpoint {
     send:SyncSender<Request>, recv:Receiver<Receipt>,
-    client:LocalClient, task:Option<JoinHandle<Result<LiveRunReport,String>>>,
+    client:LocalClient, task:Option<JoinHandle<Result<OwnerRun,String>>>,
     view:battle_view::Reader, economy:crate::economy_view::Reader, last_frame:u64,
 }
 struct BootData {
@@ -298,11 +302,19 @@ pub struct Session {proof:Arc<()>}
 #[derive(Clone,Copy,Debug)]
 pub struct Travel {pub route:Route,pub reached:bool,pub rolled_back:bool}
 
+/// Diagnostic proof that the timed owner path ran its regular publishers.
+pub struct BenchmarkAudit {
+    pub region:usize, pub economy_captures:u64, pub economy_last_frame:u64,
+    pub economy_skips:u64, pub economy_work_us:u128, pub view_captures:u64,
+    pub queued:u64, pub rejected:u64,
+}
+
 pub struct JointFederation {
     grid:Grid, owners:Vec<Endpoint>, players:Vec<Player>,
     gates:BTreeMap<(usize,usize),GatePair>, directory:Directory,
     session:Option<Arc<()>>, serial:u64, poisoned:bool, seeded:bool,
     view:battle_view::Book,
+    started:Instant,
 }
 
 fn route_error(e:crate::identity::Error)->String {format!("joint route: {e:?}")}
@@ -314,6 +326,37 @@ impl JointFederation {
         if loads.len()!=grid.count() || grid.count()<2 || !config.paced
             || config.max_frames.is_some() || match_id==0 {
             return Err("joint mode needs >=2 matching regions, paced unbounded owners and nonzero match ID".into());
+        }
+        Self::launch_inner(loads,config,grid,match_id,false)
+    }
+
+    /// Bounded, unpaced timing of the actual live owner lane with its
+    /// foreign Houses, mailbox pump and periodic telemetry, no migrations.
+    /// Uses the same startup and owner driver as the interactive mode.
+    pub fn benchmark(loads:Vec<LoadConfig>,config:RunConfig,grid:Grid)->Result<(crate::federation::Report,Vec<BenchmarkAudit>),String>{
+        if config.paced || !config.max_frames.is_some_and(|n|n.get()<=1_000_000) {
+            return Err("joint benchmark needs unpaced bounded frames".into());
+        }
+        let mut joint=Self::launch_inner(loads,config,grid,1,true)?;
+        let seats=joint.players.iter().map(|p|p.seat).collect();
+        // No client commands or stop requests; all owners must reach Limit.
+        let runs=joint.join_owners()?;
+        let elapsed=joint.started.elapsed();
+        let audit=runs.iter().enumerate().map(|(region,r)|BenchmarkAudit{
+            region,economy_captures:r.live.economy.captures,economy_last_frame:r.live.economy.last.frame,
+            economy_skips:r.live.economy.skipped,economy_work_us:r.live.economy.total_work.as_micros(),
+            view_captures:r.live.view.captures,queued:r.live.run.final_projection.queued_commands,
+            rejected:r.live.run.final_projection.rejected_commands,
+        }).collect();
+        let regions=runs.into_iter().enumerate().map(|(region,r)|crate::federation::RegionReport{
+            region,elapsed:r.elapsed,report:r.live.run,samples:r.samples,cells:None
+        }).collect();
+        Ok((crate::federation::Report{elapsed,seats,regions,grid:None},audit))
+    }
+
+    fn launch_inner(loads:Vec<LoadConfig>,config:RunConfig,grid:Grid,match_id:u64,sampled:bool)->Result<Self,String>{
+        if loads.len()!=grid.count() || grid.count()<2 || match_id==0 {
+            return Err("invalid joint region count or match ID".into());
         }
         let seats=seat_directory(&loads.iter().map(|l|l.computers).collect::<Vec<_>>());
         let requests=battle_view::RequestSlot::default();
@@ -347,8 +390,11 @@ impl JointFederation {
                 let (publisher,economy)=host.economy_mailbox(region,&house_ids);
                 let (view,reader)=battle_view::mailbox(view_requests);
                 Ok((move || {
-                    let (run,economy,view,border)=host.run_with_joint_views(config,region,grid,house_ids,publisher,view,None,Some(worker))?;
-                    Ok(LiveRunReport{run,economy,view,border})
+                    let mut samples=Vec::new();
+                    if sampled {samples.try_reserve_exact(config.max_frames.ok_or("missing joint sample bound")?.get() as usize).map_err(|e|e.to_string())?;}
+                    let start=Instant::now();
+                    let (run,economy,view,border)=host.run_with_joint_views(config,region,grid,house_ids,publisher,view,None,Some(worker),sampled.then_some(&mut samples))?;
+                    Ok(OwnerRun{live:LiveRunReport{run,economy,view,border},samples,elapsed:start.elapsed()})
                 },(send,recv,client,reader,economy,BootData{houses:boot.houses,profile:source_profile,proxy_name,candidates})))
             });
             match result {
@@ -374,11 +420,12 @@ impl JointFederation {
         };
         let mut owners=Vec::new();
         let mut failed=false;
+        let started=Instant::now();
         for (task,(send,recv,client,view,economy,_)) in tasks.into_iter().zip(data){
             if task.start.send(()).is_err(){failed=true;}
             owners.push(Endpoint{send,recv,client,task:Some(task.task),view,economy,last_frame:0});
         }
-        let mut joint=Self{grid,owners,players,gates,directory,session:None,serial:0,poisoned:false,seeded:false,view:battle_view::Book::new(grid,requests)};
+        let mut joint=Self{grid,owners,players,gates,directory,session:None,serial:0,poisoned:false,seeded:false,view:battle_view::Book::new(grid,requests),started};
         if failed {joint.request_stop();let _=joint.shutdown();return Err("joint start failed".into());}
         Ok(joint)
     }
@@ -529,6 +576,9 @@ impl JointFederation {
     pub fn request_stop(&self){for owner in &self.owners{owner.client.request_stop();}}
     pub fn shutdown(&mut self)->Result<Vec<LiveRunReport>,String>{
         self.request_stop();self.poisoned=true;
+        Ok(self.join_owners()?.into_iter().map(|r|r.live).collect())
+    }
+    fn join_owners(&mut self)->Result<Vec<OwnerRun>,String>{
         let results:Vec<_>=self.owners.iter_mut().filter_map(|o|o.task.take()).map(finish).collect();
         results.into_iter().collect()
     }

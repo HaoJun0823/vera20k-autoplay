@@ -18,10 +18,10 @@ const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DI
     [--instances N] [--computers N] [--workers N] [--ticks N]
     [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
     [--control-smoke] [--stored-view-smoke] [--native-transfer-probe] [--native-async-probe] [--native-combat-proxy]
-    [--joint-live-smoke | --joint-local]
+    [--joint-live-smoke | --joint-local | --joint-performance] [--active-local]
     [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel]
 One map can be replicated into N fully independent skirmishes, or specify N maps.
-All experimental region switches are off; every region has one passive local seat.
+All experimental region switches are off; every region has one passive local seat by default.
 Defaults: 4 instances (one map), 29 computers/instance, 4 shared workers,
 3000 committed frames, seed 24301 + region ID, hard, parallel.
 Output directory must not exist. Optional grid places square native maps into
@@ -35,7 +35,9 @@ Requires a grid of at least two regions; use --ticks 60 for a short check.
 --native-transfer-probe loads two disposable owner worlds; freeze/thaw and staged admission (no performance comparison).
 --native-async-probe runs cancel/commit in two independently ticking disposable native owners; --ticks is a 16..1024 per-owner frame limit.
 --joint-live-smoke starts all regular owner hosts and routes one native fixture across a seam and back.
---joint-local starts the same unbounded owners with a local coordinator console (not a graphical client).";
+--joint-local starts the same unbounded owners with a local coordinator console (not a graphical client).
+--joint-performance times actual joint owners, bounded and unpaced, without migration or viewport demand.
+--active-local enables an active but unattended home seat for ordinary runs.";
 
 fn run() -> Result<(), String> {
     if std::env::args().skip(1).eq(["--migration-smoke-only".to_string()]) {
@@ -67,6 +69,8 @@ fn run() -> Result<(), String> {
     let mut native_combat_proxy = false;
     let mut joint_smoke = false;
     let mut joint_local = false;
+    let mut joint_performance = false;
+    let mut active_local = false;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
     let mut viewport: Option<Viewport> = None;
@@ -78,6 +82,8 @@ fn run() -> Result<(), String> {
         }
         if flag == "--joint-live-smoke" {joint_smoke=true;continue;}
         if flag == "--joint-local" {joint_local=true;continue;}
+        if flag == "--joint-performance" {joint_performance=true;continue;}
+        if flag == "--active-local" {active_local=true;continue;}
         if flag == "--control-smoke" {
             control_smoke = true;
             continue;
@@ -156,7 +162,7 @@ fn run() -> Result<(), String> {
     {
         return Err("invalid map count, instances, computers, workers, ticks or seed".into());
     }
-    if (joint_smoke || joint_local) && (joint_smoke && joint_local || native_probe || native_async
+    if (joint_smoke || joint_local || joint_performance) && ((joint_smoke as usize)+(joint_local as usize)+(joint_performance as usize)>1 || native_probe || native_async
         || native_combat_proxy || control_smoke || stored_view_smoke || grid.is_none() || n<2
         || mode!=Mode::Parallel || viewport.is_some()) {
         return Err("joint mode requires exclusive parallel grid mode of >=2 regions, no viewport".into());
@@ -184,7 +190,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("configure shared worker pool: {e}"))?;
     let loads = maps.into_iter().enumerate().map(|(region, map)| LoadConfig {
         retail_dir: retail.clone(), map, seed: seed + region as u32, computers, difficulty,
-        passive_local: !control_smoke,
+        passive_local: !(control_smoke || active_local || joint_performance),
         region_flights: false, region_anims: false, region_events: false,
         region_receivers: false, region_damage: false, region_volley: false,
         region_actors: false, region_active: false, region_joint_crossings: false,
@@ -280,7 +286,16 @@ fn run() -> Result<(), String> {
         return run_control_smoke(loads, config, grid.ok_or("grid required")?, &output, stored_view_smoke);
     }
     println!("federation_start mode={mode:?} instances={n} computers_per_instance={computers} shared_workers={workers} ticks={ticks} seed={seed} difficulty={difficulty:?}");
-    let report = federation::run_with_grid(loads, config, mode, grid)?;
+    let report = if joint_performance {
+        let (report,audit)=vera20k_authority::native_probe::joint::JointFederation::benchmark(loads,config,grid.ok_or("grid required")?)?;
+        let mut file=BufWriter::new(std::fs::File::create(output.join("joint-benchmark-audit.csv")).map_err(|e|e.to_string())?);
+        writeln!(file,"region,economy_captures,economy_last_frame,economy_skips,economy_work_us,view_captures,queued,rejected").map_err(|e|e.to_string())?;
+        for a in audit {
+            writeln!(file,"{},{},{},{},{},{},{},{}",a.region,a.economy_captures,a.economy_last_frame,a.economy_skips,a.economy_work_us,a.view_captures,a.queued,a.rejected).map_err(|e|e.to_string())?;
+        }
+        file.flush().map_err(|e|e.to_string())?;
+        report
+    } else { federation::run_with_grid(loads, config, mode, grid)? };
     let elapsed = report.elapsed.as_secs_f64() * 1000.0;
     let total: u64 = report.regions.iter().map(|r| r.report.final_projection.committed_frames).sum();
     let all_completed = report.regions.iter().all(|r| {
@@ -348,9 +363,10 @@ fn run() -> Result<(), String> {
         }
         // Write the manifest last: a missing manifest denotes an incomplete run.
         let mut manifest = BufWriter::new(std::fs::File::create(output.join("run.csv"))?);
-        writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed")?;
-        writeln!(manifest, "{mode:?},{n},{workers},{},{},{ticks},{elapsed:.3},{total},{all_completed}",
-            report.seats.len(), n * computers)?;
+        writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local")?;
+        writeln!(manifest, "{mode:?},{n},{workers},{},{},{ticks},{elapsed:.3},{total},{all_completed},{},{}",
+            report.seats.len(), n * computers,
+            if joint_performance {"joint_idle"} else {"ordinary"}, !(active_local || joint_performance))?;
         manifest.flush()
     };
     write().map_err(|e| format!("write benchmark output: {e}"))?;
