@@ -511,12 +511,25 @@ impl EntityStore {
                 self.region_fused_enabled = false;
                 self.region_active_enabled = false;
                 self.region_joint_crossings_enabled = false;
+                self.region_joint_claims_enabled = false;
             }
         }
     }
 
     pub fn region_actors_enabled(&self) -> bool {
         self.cols.hot.region_missions_enabled()
+    }
+
+    pub fn enable_region_joint_claims(&mut self, enabled: bool) {
+        assert!(!enabled || self.region_actors_enabled(), "joint claims require regional actors");
+        #[cfg(feature = "region-authority")]
+        { self.region_joint_claims_enabled = enabled; }
+    }
+    pub fn region_joint_claims_enabled(&self) -> bool {
+        #[cfg(feature = "region-authority")]
+        { self.region_joint_claims_enabled && self.region_actors_enabled() }
+        #[cfg(not(feature = "region-authority"))]
+        { false }
     }
 
     pub fn enable_region_joint_crossings(&mut self, enabled: bool) {

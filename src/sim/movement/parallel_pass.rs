@@ -3029,6 +3029,68 @@ fn region_claim_message(
     }
 }
 
+/// Complete the actor-local half of a fresh infantry head reservation.
+fn finish_walk_claim_actor(
+    entity: &mut GameEntity, mut hot: crate::sim::entity_store::MovementHotMut<'_>,
+    bridge_mismatch: bool, head: DriveCoord, binary_frame: u32, alive: bool,
+) {
+    if bridge_mismatch { entity.seldom.runtime_bridge_transition.latch(); }
+    if let Some(loco) = entity.locomotor.as_mut() { loco.set_step_head(Some(head)); }
+    super::walk_head::finish_fresh_head(entity, alive, hot.body_facing_mut(), binary_frame);
+}
+
+fn apply_track_start_latch(entity: &mut GameEntity, family: TrackFamily, latch: Option<bool>) {
+    if let Some(latched) = latch && let Some(loco) = entity.locomotor.as_mut() {
+        loco.store_track_turn_latched(family, latched);
+    }
+}
+
+fn accept_track_start_actor(entity: &mut GameEntity, start: &TrackStart) {
+    if start.bridge_mismatch { entity.seldom.runtime_bridge_transition.latch(); }
+    entity.navigation.path_runtime_mut().clear_scold_latch();
+    entity.navigation.path_replay_mut().accept(start.accepted_cell, usize::from(start.consumed));
+}
+
+#[cfg(feature = "region-authority")]
+fn joint_claim_actor_safe(update: &PureMove) -> bool {
+    match update {
+        PureMove::WalkFreshAccept { install_batched_path: false, .. } => true,
+        PureMove::Track { step, start: Some(start) } => {
+            !start.install_batched_path && start.latch != Some(false)
+                && step.slope.is_none() && step.crossing.is_none()
+                && step.unmark_start.is_none() && step.unmark_handoff.is_none()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "region-authority")]
+fn apply_joint_claim_actor(
+    entity: &mut GameEntity, mut hot: crate::sim::entity_store::MovementHotMut<'_>,
+    update: &PureMove, binary_frame: u32, ares_form: bool,
+) {
+    debug_assert!(joint_claim_actor_safe(update));
+    match update {
+        &PureMove::WalkFreshAccept { bridge_mismatch, head, .. } => {
+            let alive = hot.status().is_object_alive();
+            finish_walk_claim_actor(entity, hot, bridge_mismatch, head, binary_frame, alive);
+        }
+        PureMove::Track { step, start: Some(start) } => {
+            apply_track_start_latch(entity, step.family, start.latch);
+            accept_track_start_actor(entity, start);
+            // The raw page job already marks the reservation planes. Only
+            // the actor-side Ares last-plane latch belongs in this row edit.
+            if ares_form {
+                for (_, layer) in start.handoff_plane.into_iter().chain([start.claim_plane]) {
+                    entity.mark_ares_alt_occupation(layer == MovementLayer::Bridge);
+                }
+            }
+            step.apply_motion(GroundPoseMut::borrow(entity, hot.body_facing_mut()), Some(start));
+        }
+        _ => unreachable!("validated joint claim actor"),
+    }
+}
+
 #[cfg(feature = "region-authority")]
 #[allow(clippy::too_many_arguments)]
 fn commit_region_claim_run(
@@ -3050,8 +3112,61 @@ fn commit_region_claim_run(
     crossings: &mut Vec<crate::sim::occupancy::RegionCrossing>,
 ) {
     if pending.is_empty() { return; }
+    // A joint lease is all-or-nothing for the run. The original claim
+    // scheduler may still fall back to serial if everything is connected.
+    let mut attempted_joint = false;
+    if entities.region_joint_claims_enabled() && pending.len() >= 64
+        && pending.iter().all(|&(_, page, ordered, _)| {
+            joint_claim_actor_safe(&pages[page].ordered[ordered].1)
+        })
+    {
+        let requests: Vec<_> = pending.iter().map(|entry| entry.3).collect();
+        let actor_requests: Vec<_> = pending.iter().map(|&(idx, page, ordered, _)| {
+            (pages[page].ordered[ordered].0, candidates[idx].id, true)
+        }).collect();
+        let joint_answers = match entities.lease_unadmitted_region_movement_rows(&actor_requests) {
+            Some(rows) => {
+                attempted_joint = true;
+                let payloads: Vec<_> = pending.iter().zip(rows).map(|(&(_, page, ordered, _), (actor, hot))| {
+                    (actor, hot, &pages[page].ordered[ordered].1)
+                }).collect();
+                raw_cell_occupation.commit_joint_region_claims(
+                    &requests, payloads, |(actor, hot, update)| {
+                        #[cfg(debug_assertions)]
+                        let unread = actor.names_unread();
+                        apply_joint_claim_actor(actor, hot, update, binary_frame, ares_form);
+                        #[cfg(debug_assertions)]
+                        debug_assert_eq!(unread, actor.names_unread());
+                    },
+                )
+            }
+            None => None,
+        };
+        if let Some(answers) = joint_answers {
+            // Actor edits are invisible to the admission graph. The
+            // original dirty/wake journals and transient claim ownership
+            // are published only for accepted rows, in visit order.
+            for ((idx, page, ordered, claim), accepted) in pending.drain(..).zip(answers) {
+                let candidate = &mut candidates[idx];
+                if accepted {
+                    let slot = pages[page].ordered[ordered].0;
+                    entities.publish_admitted_region_movement_row(slot, candidate.id);
+                    if let crate::sim::occupancy::RegionClaim::Vehicle { claim, handoff, corner, .. } = claim {
+                        claimed_vehicle_cells.extend([Some(claim), handoff, corner].into_iter().flatten().map(|(at, _)| at));
+                    }
+                } else {
+                    candidate.outcome = Motion::Skipped;
+                    deferred.push(idx);
+                }
+            }
+            return;
+        }
+    }
     // Small runs retain the original serial admission and entity edits.
-    let answers = if pending.len() >= 64 {
+    // A failed joint scheduling attempt already counted its serial fallback.
+    let answers = if attempted_joint {
+        None
+    } else if pending.len() >= 64 {
         let requests: Vec<_> = pending.iter().map(|entry| entry.3).collect();
         raw_cell_occupation.commit_region_claims(&requests)
     } else {
@@ -3392,7 +3507,7 @@ fn apply_pure_one(
                     true,
                 );
             }
-            entities.edit_movement(slot, id, true, |entity, mut hot| {
+            entities.edit_movement(slot, id, true, |entity, hot| {
                 let status = hot.status();
                 if install_batched_path {
                     install_batched_route(
@@ -3406,18 +3521,7 @@ fn apply_pure_one(
                         BatchedPathInstall::FreshRoute,
                     );
                 }
-                if bridge_mismatch {
-                    entity.seldom.runtime_bridge_transition.latch();
-                }
-                if let Some(loco) = entity.locomotor.as_mut() {
-                    loco.set_step_head(Some(head));
-                }
-                super::walk_head::finish_fresh_head(
-                    entity,
-                    status.is_object_alive(),
-                    hot.body_facing_mut(),
-                    binary_frame,
-                );
+                finish_walk_claim_actor(entity, hot, bridge_mismatch, head, binary_frame, status.is_object_alive());
             });
         }
         &PureMove::TrackTail { slope, .. }
@@ -3649,23 +3753,9 @@ fn apply_pure_one(
                             binary_frame,
                         );
                     }
-                    if let Some(TrackStart {
-                        latch,
-                        bridge_mismatch,
-                        accepted_cell,
-                        consumed,
-                        claim_plane,
-                        handoff_plane,
-                        install_batched_path,
-                        ..
-                    }) = *start
-                    {
-                        if let Some(new_latched) = latch
-                            && let Some(loco) = entity.locomotor.as_mut()
-                        {
-                            loco.store_track_turn_latched(family, new_latched);
-                        }
-                        if install_batched_path {
+                    if let Some(start) = start {
+                        apply_track_start_latch(entity, family, start.latch);
+                        if start.install_batched_path {
                             install_batched_route(
                                 path_batch,
                                 occupancy,
@@ -3677,17 +3767,10 @@ fn apply_pure_one(
                                 BatchedPathInstall::FreshRoute,
                             );
                         }
-                        if bridge_mismatch {
-                            entity.seldom.runtime_bridge_transition.latch();
-                        }
-                        entity.navigation.path_runtime_mut().clear_scold_latch();
-                        entity
-                            .navigation
-                            .path_replay_mut()
-                            .accept(accepted_cell, usize::from(consumed));
+                        accept_track_start_actor(entity, start);
                         // Ares keeps the last plane marked. A two-point
                         // turn reserves the handoff before its final cell.
-                        for (at, layer) in handoff_plane.into_iter().chain([claim_plane]) {
+                        for (at, layer) in start.handoff_plane.into_iter().chain([start.claim_plane]) {
                             raw_mark_track_on_entity(
                                 raw_cell_occupation,
                                 entity,

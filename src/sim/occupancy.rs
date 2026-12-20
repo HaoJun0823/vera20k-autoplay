@@ -383,6 +383,15 @@ impl RawCellOccupationGrid {
         regions::raw_claims::commit(self, requests)
     }
 
+    /// Same conflict-component admission, with exclusive actor rows alongside
+    /// raw page leases. On None all rows and raw state are still unchanged.
+    #[cfg(feature = "region-authority")]
+    pub fn commit_joint_region_claims<T: Send>(
+        &mut self, requests: &[RegionClaim], rows: Vec<T>, apply_actor: impl Fn(T) + Sync,
+    ) -> Option<Vec<bool>> {
+        regions::raw_claims::commit_with(self, requests, Some(rows), apply_actor)
+    }
+
     /// Monotonic counter bumped on every raw occupation mutation.
     #[inline]
     pub const fn writes(&self) -> u64 {

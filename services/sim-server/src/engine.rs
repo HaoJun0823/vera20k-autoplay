@@ -47,6 +47,7 @@ pub struct LoadConfig {
     pub region_actors: bool,
     pub region_active: bool,
     pub region_joint_crossings: bool,
+    pub region_joint_claims: bool,
     pub region_buildings: bool,
     pub region_planning: bool,
     pub region_post: bool,
@@ -138,7 +139,7 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
     sim.enable_region_receivers(config.region_receivers);
     sim.enable_region_damage(config.region_damage);
     sim.enable_region_volley(config.region_volley);
-    sim.enable_region_actors(config.region_actors || config.region_buildings || config.region_planning || config.region_post || config.region_fused || config.region_active || config.region_joint_crossings);
+    sim.enable_region_actors(config.region_actors || config.region_buildings || config.region_planning || config.region_post || config.region_fused || config.region_active || config.region_joint_crossings || config.region_joint_claims);
     sim.enable_region_buildings(config.region_buildings);
     sim.enable_region_planning(config.region_planning);
     sim.enable_region_post(config.region_post || config.region_fused);
@@ -146,7 +147,8 @@ pub fn load_skirmish(config: &LoadConfig) -> Result<SimRuntime, String> {
     sim.enable_region_active(config.region_active);
     sim.enable_region_occupancy(config.region_occupancy || config.region_joint_crossings);
     sim.enable_region_joint_crossings(config.region_joint_crossings);
-    sim.enable_region_claims(config.region_claims);
+    sim.enable_region_claims(config.region_claims || config.region_joint_claims);
+    sim.enable_region_joint_claims(config.region_joint_claims);
     sim.hash_state_every(NonZeroU64::new(15).expect("constant is nonzero"));
     if config.passive_local {
         sim.make_house_multiplay_passive(local);

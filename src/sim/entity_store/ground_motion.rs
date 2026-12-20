@@ -277,6 +277,26 @@ impl EntityStore {
         &mut self,
         requests: &[(EntitySlot, u64, bool)],
     ) -> Option<Vec<(&mut GameEntity, super::MovementHotMut<'_>)>> {
+        self.lease_region_movement_rows_impl(requests, true)
+    }
+
+    /// Admission is not yet known. Workers may edit accepted rows only;
+    /// the caller MUST publish their marks in original order at the barrier.
+    pub fn lease_unadmitted_region_movement_rows(
+        &mut self, requests: &[(EntitySlot, u64, bool)],
+    ) -> Option<Vec<(&mut GameEntity, super::MovementHotMut<'_>)>> {
+        self.lease_region_movement_rows_impl(requests, false)
+    }
+
+    pub fn publish_admitted_region_movement_row(&mut self, slot: EntitySlot, id: u64) {
+        assert!(self.slot_matches(slot) && self.cols.slots.ids()[slot.index()] == id);
+        self.note_hand_out_without_expiry(id, slot.index());
+        self.cols.rest.wake_preserving_steady(slot.index());
+    }
+
+    fn lease_region_movement_rows_impl(
+        &mut self, requests: &[(EntitySlot, u64, bool)], mark: bool,
+    ) -> Option<Vec<(&mut GameEntity, super::MovementHotMut<'_>)>> {
         let mut order: Vec<_> = requests.iter().enumerate().map(|(i, &(slot, _, _))| (slot.index(), i)).collect();
         order.sort_unstable();
         if order.windows(2).any(|w| w[0].0 == w[1].0)
@@ -284,11 +304,13 @@ impl EntityStore {
                 !self.slot_matches(slot) || self.cols.slots.ids()[slot.index()] != id
             })
         { return None; }
-        for &(slot, id, preserve_steady) in requests {
-            let idx = slot.index();
-            self.note_hand_out_without_expiry(id, idx);
-            if preserve_steady { self.cols.rest.wake_preserving_steady(idx); }
-            else { self.cols.rest.wake(idx); }
+        if mark {
+            for &(slot, id, preserve_steady) in requests {
+                let idx = slot.index();
+                self.note_hand_out_without_expiry(id, idx);
+                if preserve_steady { self.cols.rest.wake_preserving_steady(idx); }
+                else { self.cols.rest.wake(idx); }
+            }
         }
         let mut actors = self.cols.entities.as_mut_slice();
         let mut cores = self.cols.hot.ground_cores_mut();

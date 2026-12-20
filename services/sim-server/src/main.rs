@@ -11,9 +11,9 @@ use vera20k_core::headless_scenario::SIM_TICK_MS;
 const USAGE: &str = "\
 vera20k-server --map NAME --ra2-dir DIR [--computers 1..119] [--seed N]
     [--difficulty mixed|easy|normal|hard|vera] [--workers N] [--ticks N]
-    [--tick-ms N] [--paced] [--passive-local] [--region-flights] [--region-anims] [--region-events] [--region-receivers] [--region-damage] [--region-volley] [--region-actors] [--region-active] [--region-joint-crossings] [--region-occupancy] [--region-claims] [--region-buildings] [--region-planning] [--region-post] [--region-fused]
+    [--tick-ms N] [--paced] [--passive-local] [--region-flights] [--region-anims] [--region-events] [--region-receivers] [--region-damage] [--region-volley] [--region-actors] [--region-active] [--region-joint-crossings] [--region-joint-claims] [--region-occupancy] [--region-claims] [--region-buildings] [--region-planning] [--region-post] [--region-fused]
 
-Round 9b: standalone offline authority, experimental resident actor missions.
+Round 10a: standalone offline authority, experimental resident actor missions.
 Defaults: computers=1, seed=24301, workers=6, ticks=3000, native default tick-ms.
 --paced follows wall time; otherwise run as fast as possible. Local seat is
 active unless --passive-local (headless benchmark-style).
@@ -26,6 +26,7 @@ active unless --passive-local (headless benchmark-style).
 --region-actors enables resident mission pages and regional local actor writes.
 --region-active leases sparse active pose rows and bounds hot-region jobs (implies --region-actors).
 --region-joint-crossings commits local infantry crossings with their ordered cell lists (implies --region-actors and --region-occupancy).
+--region-joint-claims commits simple fresh claims with their actor rows (implies --region-actors and --region-claims).
 --region-buildings enables certified idle Guard renewal and Rate dispatch (implies --region-actors).
 --region-planning schedules existing scan/path-admission jobs by resident actor page (implies --region-actors).
 --region-post enables worker commits of pure infantry action and unit facing (implies --region-actors).
@@ -60,6 +61,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut region_actors = false;
     let mut region_active = false;
     let mut region_joint_crossings = false;
+    let mut region_joint_claims = false;
     let mut region_buildings = false;
     let mut region_planning = false;
     let mut region_post = false;
@@ -99,6 +101,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--region-anims" => region_anims = true,
             "--region-flights" => region_flights = true,
             "--region-actors" => region_actors = true,
+            "--region-joint-claims" => { region_actors = true; region_claims = true; region_joint_claims = true; },
             "--region-joint-crossings" => { region_actors = true; region_occupancy = true; region_joint_crossings = true; },
             "--region-active" => { region_actors = true; region_active = true; },
             "--region-buildings" => { region_actors = true; region_buildings = true; },
@@ -120,7 +123,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         load: LoadConfig {
             retail_dir: retail.ok_or("set --ra2-dir or RA2_DIR")?,
             map: map.ok_or("--map is required")?,
-            computers, seed, difficulty, passive_local, region_flights, region_anims, region_events, region_receivers, region_damage, region_volley, region_actors, region_active, region_joint_crossings, region_occupancy, region_claims, region_buildings, region_planning, region_post, region_fused,
+            computers, seed, difficulty, passive_local, region_flights, region_anims, region_events, region_receivers, region_damage, region_volley, region_actors, region_active, region_joint_crossings, region_joint_claims, region_occupancy, region_claims, region_buildings, region_planning, region_post, region_fused,
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,
@@ -136,8 +139,8 @@ fn run(args: Args) -> Result<(), String> {
     let runtime = load_skirmish(&args.load)?;
     let (host, client) = AuthorityHost::new(runtime)?;
     println!(
-        "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={} region_flights={} region_anims={} region_events={} region_receivers={} region_damage={} region_volley={} region_actors={} region_active={} region_joint_crossings={} region_occupancy={} region_claims={} region_buildings={} region_planning={} region_post={} region_fused={}",
-        args.load.map, args.load.computers, args.workers, args.run.tick_ms, args.run.paced, args.load.region_flights, args.load.region_anims, args.load.region_events, args.load.region_receivers, args.load.region_damage, args.load.region_volley, args.load.region_actors, args.load.region_active, args.load.region_joint_crossings, args.load.region_occupancy, args.load.region_claims, args.load.region_buildings, args.load.region_planning, args.load.region_post, args.load.region_fused
+        "authority_ready map={:?} requested_computers={} workers={} tick_ms={} paced={} region_flights={} region_anims={} region_events={} region_receivers={} region_damage={} region_volley={} region_actors={} region_active={} region_joint_crossings={} region_joint_claims={} region_occupancy={} region_claims={} region_buildings={} region_planning={} region_post={} region_fused={}",
+        args.load.map, args.load.computers, args.workers, args.run.tick_ms, args.run.paced, args.load.region_flights, args.load.region_anims, args.load.region_events, args.load.region_receivers, args.load.region_damage, args.load.region_volley, args.load.region_actors, args.load.region_active, args.load.region_joint_crossings, args.load.region_joint_claims, args.load.region_occupancy, args.load.region_claims, args.load.region_buildings, args.load.region_planning, args.load.region_post, args.load.region_fused
     );
     // Intentionally keep a silent local client alive during the run. The
     // authority must progress without any request, poll or ACK from this client.
@@ -230,6 +233,8 @@ fn run(args: Args) -> Result<(), String> {
         stats.regions, stats.cells, stats.batches, stats.worker_batches, stats.jobs, stats.largest_job,
         stats.requests, stats.accepted, stats.rejected, stats.boundary_requests, stats.serial_candidates, stats.single_component_runs
     );
+    println!("authority_region_joint_claims batches={} jobs={} requests={} accepted={}",
+        stats.joint_batches, stats.joint_jobs, stats.joint_requests, stats.joint_accepted);
     Ok(())
 }
 
@@ -259,13 +264,14 @@ mod tests {
         assert!(!args.load.region_anims);
         assert!(!args.load.region_active);
         assert!(!args.load.region_joint_crossings);
+        assert!(!args.load.region_joint_claims);
     }
 
     #[test]
     fn parses_large_skirmish_with_explicit_limits() {
         let args = parse([
             "--ra2-dir", "retail", "--map", "large.map", "--computers", "119",
-            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced", "--region-flights", "--region-anims", "--region-events", "--region-receivers", "--region-damage", "--region-volley", "--region-actors", "--region-active", "--region-joint-crossings", "--region-occupancy", "--region-claims", "--region-buildings", "--region-planning", "--region-post", "--region-fused",
+            "--seed", "0x1234", "--workers", "6", "--ticks", "30", "--paced", "--region-flights", "--region-anims", "--region-events", "--region-receivers", "--region-damage", "--region-volley", "--region-actors", "--region-active", "--region-joint-crossings", "--region-joint-claims", "--region-occupancy", "--region-claims", "--region-buildings", "--region-planning", "--region-post", "--region-fused",
         ].into_iter().map(str::to_owned)).unwrap();
         assert_eq!(args.load.computers, 119);
         assert_eq!(args.load.seed, 0x1234);
@@ -280,6 +286,7 @@ mod tests {
         assert!(args.load.region_actors);
         assert!(args.load.region_active);
         assert!(args.load.region_joint_crossings);
+        assert!(args.load.region_joint_claims);
         assert!(args.load.region_occupancy);
         assert!(args.load.region_claims);
         assert!(args.load.region_buildings);

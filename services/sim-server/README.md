@@ -290,3 +290,41 @@ python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib --features region
 In a 120-seat A/B test both runs should enable `--region-actors` and
 `--region-occupancy`; B adds only `--region-joint-crossings`.
 Check committed ticks, hash, timing and joint path counters.
+
+### Joint fresh reservations and actor rows (Round 10a)
+
+`--region-joint-claims` implies `--region-actors` and `--region-claims`,
+and defaults off. The existing ordered claim run and raw-page conflict graph
+are retained. A run of at least 64 eligible fresh claims may lease its
+exclusive actor/core rows alongside the raw page leases. Only an accepted
+raw transaction executes its actor-local edit, in the same component job.
+The original fresh infantry head helper and track-start latch/path helpers
+are shared with serial replay. The actor-side Ares last-plane latch is
+updated without issuing a second raw write.
+
+Eligible tracks have a fresh start with no batched route installation,
+turn-completion verification, slope sample, cell-list crossing or old
+reservation release. Fresh infantry heads without route installation are
+also eligible. Any unsupported member sends the entire run through the
+previous claim path; stale or duplicate actor slots also fall back before
+mutating either store. If the raw dependency graph is one connected
+component, the existing serial fallback applies without executing any actor
+payload. Multi-cell and cross-region reservations are still atomic within
+their original conflict component (not divided among page workers).
+
+The coordinator publishes accepted actor dirty/wake journals and transient
+vehicle claim ownership in original order after the barrier. Rejected
+requests do not mutate actor fields or wake stamps and preserve deferred
+order. This does not move cross-region actors, change occupancy-list
+ownership or eliminate the phase barrier.
+
+`authority_region_joint_claims` reports admitted joint batches, jobs,
+requests and accepted actor rows. This is coverage, not measured speedup.
+
+Focused movement test:
+```sh
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib --features region-authority,tests-sim-movement regional_claim_run_replays_entities_in_order
+```
+
+For the next 120-seat A/B run enable both `--region-actors` and
+`--region-claims` in A and B, adding only `--region-joint-claims` to B.

@@ -1548,7 +1548,8 @@ fn regional_claim_run_replays_entities_in_order() {
                         accepted_head: DriveCoord::cell(x + 1, y, 0),
                         accepted_cell: ((x + 1) as i16, y as i16),
                         claim_plane: ((x + 1, y), MovementLayer::Ground),
-                        handoff_plane: None, corner_cell: None, consumed: 1,
+                        handoff_plane: (group == 0 && id == t1).then_some(((x + 1, 64), MovementLayer::Bridge)),
+                        corner_cell: None, consumed: 1,
                         install_batched_path: false,
                     }),
                     step: Box::new(TrackStep {
@@ -1581,10 +1582,34 @@ fn regional_claim_run_replays_entities_in_order() {
     }
     let mut regional = sim.clone();
     regional.enable_region_claims(true);
+    let mut joint = sim.clone();
+    joint.enable_region_actors(true);
+    joint.enable_region_claims(true);
+    joint.enable_region_joint_claims(true);
+    for world in [&mut sim, &mut regional, &mut joint] {
+        let _ = world.substrate.entities.take_blocker_sources(false);
+        world.substrate.entities.begin_pass();
+    }
     let mut a = 0;
     let mut b = 0;
     let serial = commit(&mut sim, true, &candidates, MovementScratch::pack(&plans), &mut a);
     let parallel = commit(&mut regional, true, &candidates, MovementScratch::pack(&plans), &mut b);
+    let mut c = 0;
+    let fused = commit(&mut joint, true, &candidates, MovementScratch::pack(&plans), &mut c);
+    assert_eq!(fused, serial);
+    assert_eq!(c, a);
+    let joint_stats = joint.substrate.raw_cell_occupation.region_claim_stats();
+    assert_eq!(joint_stats.joint_batches, 1);
+    assert_eq!(joint_stats.joint_requests, 64);
+    assert!(joint_stats.joint_accepted > 0 && joint_stats.joint_accepted < 64);
+    assert!(joint_stats.boundary_requests > 0);
+    assert_eq!(joint.substrate.raw_cell_occupation, sim.substrate.raw_cell_occupation);
+    assert_eq!(crate::util::save_codec::serialize(&joint.substrate.entities).unwrap(),
+        crate::util::save_codec::serialize(&sim.substrate.entities).unwrap());
+    assert_eq!(crate::util::save_codec::serialize(&joint.substrate.occupancy).unwrap(),
+        crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap());
+    assert_eq!(joint.substrate.entities.take_blocker_sources(false),
+        sim.substrate.entities.take_blocker_sources(false));
     assert_eq!(parallel, serial);
     assert_eq!(a, b);
     assert_eq!(regional.substrate.raw_cell_occupation.region_claim_stats().worker_batches, 1);

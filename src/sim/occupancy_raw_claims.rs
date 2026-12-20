@@ -24,6 +24,10 @@ pub struct RegionClaimStats {
     pub accepted: u64,
     pub rejected: u64,
     pub boundary_requests: u64,
+    pub joint_batches: u64,
+    pub joint_jobs: u64,
+    pub joint_requests: u64,
+    pub joint_accepted: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -162,14 +166,31 @@ fn root(parents: &mut [usize], i: usize) -> usize {
     node
 }
 
-#[derive(Default)]
-struct Job {
+struct Job<T> {
     pages: BTreeMap<Region, Page<RawCellOccupation>>,
-    requests: Vec<(usize, RegionClaim)>,
+    requests: Vec<(usize, RegionClaim, Option<T>)>,
     answers: Vec<(usize, bool)>,
+}
+impl<T> Default for Job<T> {
+    fn default() -> Self {
+        Self { pages: BTreeMap::new(), requests: Vec::new(), answers: Vec::new() }
+    }
 }
 
 pub(in crate::sim::occupancy) fn commit(grid: &mut RawCellOccupationGrid, requests: &[RegionClaim]) -> Option<Vec<bool>> {
+    commit_with::<()>(grid, requests, None, |_| {})
+}
+
+/// Optional disjoint actor row accompanying each raw request. Only accepted
+/// requests execute their row edit, inside the same conflict-component job.
+pub(in crate::sim::occupancy) fn commit_with<T: Send>(
+    grid: &mut RawCellOccupationGrid,
+    requests: &[RegionClaim],
+    payloads: Option<Vec<T>>,
+    apply_actor: impl Fn(T) + Sync,
+) -> Option<Vec<bool>> {
+    assert!(payloads.as_ref().is_none_or(|rows| rows.len() == requests.len()));
+    let joint = payloads.is_some();
     let RawCellOccupationGrid {
         cells, writes, entry_dirty, counts_infantry, region_claim_stats: stats, ..
     } = grid;
@@ -216,28 +237,35 @@ pub(in crate::sim::occupancy) fn commit(grid: &mut RawCellOccupationGrid, reques
     stats.batches += 1;
     stats.requests += requests.len() as u64;
     stats.boundary_requests += boundary_requests;
-    let mut by_component = BTreeMap::<usize, Job>::new();
+    let mut by_component = BTreeMap::<usize, Job<T>>::new();
     for (r, index) in &directory {
         by_component.entry(root(&mut parents, *index)).or_default().pages
             .insert(*r, storage.pages.remove(r).unwrap_or_default());
     }
+    let mut payloads = payloads.map(Vec::into_iter);
     for (index, &request) in requests.iter().enumerate() {
         let group = root(&mut parents, directory[&region(request.first())]);
-        by_component.get_mut(&group).expect("claim component").requests.push((index, request));
+        by_component.get_mut(&group).expect("claim component").requests.push((index, request, payloads.as_mut().map(|rows| rows.next().expect("one actor row per request"))));
     }
     let mut jobs: Vec<_> = by_component.into_values().collect();
     stats.jobs += jobs.len() as u64;
     stats.largest_job = stats.largest_job.max(jobs.iter().map(|j| j.requests.len()).max().unwrap_or(0));
+    if joint {
+        stats.joint_batches += 1;
+        stats.joint_jobs += jobs.len() as u64;
+        stats.joint_requests += requests.len() as u64;
+    }
     let reset = *counts_infantry;
-    let work = |job: &mut Job| {
+    let work = |job: &mut Job<T>| {
         let mut claimed = BTreeSet::new();
-        for &(index, request) in &job.requests {
+        for (index, request, payload) in job.requests.drain(..) {
             let accepted = request.admit(|(at, layer)| read_cell(job.pages[&region(at)].get(&at), layer), &claimed);
             if accepted {
                 request.reserve(&mut claimed);
                 request.edits(|edit| {
                     apply(job.pages.get_mut(&region(edit.plane.0)).expect("leased dependency"), edit, reset);
                 });
+                if let Some(row) = payload { apply_actor(row); }
             }
             job.answers.push((index, accepted));
         }
@@ -256,6 +284,7 @@ pub(in crate::sim::occupancy) fn commit(grid: &mut RawCellOccupationGrid, reques
     for (&request, &accepted) in requests.iter().zip(&answers) {
         if !accepted { stats.rejected += 1; continue; }
         stats.accepted += 1;
+        if joint { stats.joint_accepted += 1; }
         request.edits(|edit| {
             let (at, _) = edit.plane;
             *writes = writes.wrapping_add(1);
@@ -382,6 +411,14 @@ mod tests {
         assert_eq!(regional, baseline);
         assert_eq!(regional.writes(), baseline.writes());
         assert_eq!(regional.region_claim_stats().single_component_runs, 1);
+        let mut joint_fallback = regional.clone();
+        assert!(joint_fallback.commit_joint_region_claims(
+            &one_component, vec![(); one_component.len()],
+            |_| panic!("a coupled fallback must not run an actor edit"),
+        ).is_none());
+        assert_eq!(joint_fallback, baseline);
+        assert_eq!(joint_fallback.writes(), baseline.writes());
+        assert_eq!(joint_fallback.region_claim_stats().joint_batches, 0);
         baseline.drain_entry_dirty(|_| {});
         regional.drain_entry_dirty(|_| {});
         let expected = serial(&mut baseline, &requests);
