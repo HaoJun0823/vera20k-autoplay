@@ -693,6 +693,10 @@ pub struct HouseState {
     #[cfg(feature = "region-authority")]
     #[serde(skip)]
     federation_foreign: bool,
+    /// The single human foreign House has its own native sight plane, but no AI.
+    #[cfg(feature = "region-authority")]
+    #[serde(skip)]
+    federation_viewer: bool,
     // Keep the two historical wire fields for player saves. They occupy
     // no live house storage and always write the ordinary computer defaults.
     #[serde(default, rename = "command_driven")]
@@ -1322,6 +1326,18 @@ impl HouseState {
         { self.federation_foreign }
         #[cfg(not(feature = "region-authority"))]
         { false }
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn mark_federation_viewer(&mut self) -> bool {
+        if !self.federation_foreign() { return false; }
+        self.federation_viewer = true;
+        true
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) const fn federation_viewer(&self) -> bool {
+        self.federation_viewer
     }
 
     /// Player control (`+0x1ED`): Create_Houses (`688109..10F`) grants it to
@@ -3620,6 +3636,8 @@ impl HouseState {
             multiplay_passive: false,
             #[cfg(feature = "region-authority")]
             federation_foreign: false,
+            #[cfg(feature = "region-authority")]
+            federation_viewer: false,
             retired_controller: Default::default(),
             retired_policy: Default::default(),
             country_cost_mults: CountryCostMults::default(),

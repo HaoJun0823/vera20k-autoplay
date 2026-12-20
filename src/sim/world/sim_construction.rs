@@ -312,6 +312,8 @@ impl Simulation {
             reflected_warhead: Default::default(),
             #[cfg(feature = "region-authority")]
             federation_impacts: None,
+            #[cfg(feature = "region-authority")]
+            federation_global_rules: false,
             ares_made_up_rules: None,
             scenario_rng: SimRng::new(seed),
             main_rng: SimRng::new(seed),

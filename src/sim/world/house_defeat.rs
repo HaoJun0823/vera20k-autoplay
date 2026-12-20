@@ -366,7 +366,7 @@ impl Simulation {
         };
         let outcome_policy = self.session.rule_policy();
         // HouseClass::Update 0x004F8E86..0x004F8EB7 gates defeat past frame zero.
-        let defeat_gate = defeat_pass
+        let defeat_gate = !self.federation_controls_outcomes() && defeat_pass
             && outcome_policy.uses_elimination_results()
             && (self.session.binary_frame() as i32) > 0;
         // Logic55B68D reloads the live House count after each complete body.
@@ -376,7 +376,8 @@ impl Simulation {
             let owner = self.houses.order()[index];
             // Federation-only foreign Houses retain ordinary Techno combat
             // ownership but must not start independent House AI or economy.
-            if self.houses[&owner].federation_foreign() {
+            if self.houses[&owner].federation_foreign()
+                || (self.federation_controls_outcomes()&&self.houses[&owner].is_defeated()) {
                 index += 1;
                 continue;
             }
@@ -396,9 +397,11 @@ impl Simulation {
                     owner,
                     rules,
                 );
-                self.houses.get(&owner).and_then(|house| {
-                    house.pending_outcome(self.session.binary_frame() as i32, outcome_policy)
-                })
+                if self.federation_controls_outcomes(){None}else{
+                    self.houses.get(&owner).and_then(|house| {
+                        house.pending_outcome(self.session.binary_frame() as i32, outcome_policy)
+                    })
+                }
             };
             // What the Houses' anims and discoveries left for the world lands
             // before an outcome wait can stop the rung, so a save made during
@@ -680,6 +683,77 @@ fn outcome_viewpoints(session: &ScenarioSession, houses: &Houses) -> Vec<Interne
     }
 }
 
+impl Simulation {
+    fn federation_controls_outcomes(&self)->bool{
+        #[cfg(feature = "region-authority")]
+        {self.federation_global_rules}
+        #[cfg(not(feature = "region-authority"))]
+        {false}
+    }
+    /// Playable FFA only. Native script victory/defeat and extension rules
+    /// are not a distributed trigger implementation.
+    #[cfg(feature = "region-authority")]
+    pub fn enable_federation_global_rules(&mut self,rules:&RuleSet)->Result<(),String>{
+        if rules.ares()||rules.phobos()||rules.kratos()||rules.npatch()||rules.npatch_fixes()
+            || self.trigger_runtime.has_any_module_listener(){
+            return Err("global FFA requires supported stock rules".into());
+        }
+        self.federation_global_rules=true;Ok(())
+    }
+    #[cfg(feature = "region-authority")]
+    pub fn federation_house_has_holdings(&self,owner:InternedId,rules:&RuleSet)->Option<bool>{
+        if !self.federation_global_rules{return None;}
+        let house=self.houses.get(&owner)?;
+        Some(house_has_native_holdings(&self.substrate.entities,&self.interner,&self.session,house,owner,rules))
+    }
+    #[cfg(feature = "region-authority")]
+    pub fn federation_eliminate_house(&mut self,owner:InternedId,rules:&RuleSet)->Result<(),String>{
+        if !self.federation_global_rules{return Err("global elimination not enabled".into());}
+        let h=self.houses.get(&owner).ok_or("missing elimination House")?;
+        if h.multiplay_passive(){return Err("cannot eliminate passive House".into());}
+        if h.is_defeated(){return Ok(());}
+        // Stock removal mechanics, but no native local multiplayer result,
+        // whole-map reveal or paranoia affecting only one region.
+        let mut effects=FrameEffects::default();
+        self.house_blowup(owner,HouseBlowupSubset::All,rules,Some(rules.overlay_registry()),&mut effects);
+        self.houses.get_mut(&owner).ok_or("eliminated House disappeared")?.mark_defeated();
+        self.apply_call_follow_ups(rules,&mut effects);
+        Ok(())
+    }
+    #[cfg(feature = "region-authority")]
+    pub fn federation_enable_foreign_wallet(&mut self,owner:InternedId)->Result<(),String>{
+        let h=self.houses.get_mut(&owner).ok_or("missing proxy House")?;
+        if !self.federation_global_rules||!h.federation_foreign()||!h.economy_mut().enable_federation_escrow(){
+            return Err("invalid proxy escrow admission".into());
+        }
+        Ok(())
+    }
+    /// Foreign human sight without changing local House AI/controller policy.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_enable_human_proxy_viewer(&mut self,owner:InternedId)->Result<(),String>{
+        let h=self.houses.get_mut(&owner).ok_or("missing human proxy House")?;
+        if !self.federation_global_rules||!h.mark_federation_viewer(){
+            return Err("invalid human proxy viewer admission".into());
+        }
+        self.fog.ensure_viewer(owner);
+        Ok(())
+    }
+    #[cfg(feature = "region-authority")]
+    pub fn federation_take_foreign_income(&mut self,owner:InternedId)->Result<i32,String>{
+        let h=self.houses.get_mut(&owner).ok_or("missing proxy House")?;
+        if !self.federation_global_rules||!h.federation_foreign(){return Err("invalid foreign income owner".into());}
+        h.economy_mut().take_federation_income()
+    }
+    #[cfg(feature = "region-authority")]
+    pub fn federation_pay_home_income(&mut self,owner:InternedId,amount:i32)->Result<(),String>{
+        let h=self.houses.get_mut(&owner).ok_or("missing home House")?;
+        if !self.federation_global_rules||h.federation_foreign()||h.multiplay_passive()||amount<=0{
+            return Err("invalid home income receipt".into());
+        }
+        h.economy_mut().add_credits(amount);Ok(())
+    }
+}
+
 /// The defeat gate's test (`0x004F8E92..0x004F8F77`): a house neither
 /// defeated nor `MultiplayPassive=` whose counts say it holds nothing.
 fn house_holds_nothing(
@@ -696,6 +770,13 @@ fn house_holds_nothing(
     if house.is_defeated() || house.multiplay_passive() || house.federation_foreign() {
         return false;
     }
+    !house_has_native_holdings(entities,interner,session,house,owner,rules)
+}
+
+fn house_has_native_holdings(
+    entities:&EntityStore,interner:&StringInterner,session:&ScenarioSession,
+    house:&crate::sim::house_state::HouseState,owner:InternedId,rules:&RuleSet,
+)->bool{
     // Pure lazy type lookups: retail consumes exactly three entries;
     // Ares100249B7 consumes the full ordered BaseUnit vector, no allocation.
     let base_units = rules
@@ -707,7 +788,7 @@ fn house_holds_nothing(
         .build_refinery_types
         .get(2)
         .and_then(|name| interner.get(name));
-    !house.tracking().game_alive(
+    house.tracking().game_alive(
         rules.ares_form(),
         session.game_options().short_game,
         base_units,

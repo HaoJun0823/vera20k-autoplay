@@ -10,6 +10,7 @@ use vera20k_core::sim::mission::MissionType;
 const MAX_PURSUITS:usize=128;
 const MAX_PURSUIT_FRAMES:u64=4096;
 const HALO_INTERVAL:u64=16;
+const STRATEGIC_INTERVAL:u64=128;
 const HALO_RADIUS:i32=3;
 const MAX_HALO_MEMBERS:usize=4096;
 const MAX_HALO_ROWS:usize=256;
@@ -26,7 +27,7 @@ pub(super) struct Halo { frame:u64,partial:bool,rows:Vec<Row> }
 #[derive(Clone,Copy,Debug,Default)]
 pub(super) struct Counts {
     pub started:u64,pub ai_started:u64,pub cancelled:u64,pub dispatched:u64,
-    pub latched:u64,pub refused:u64,pub halo_partial:u64,pub rendezvous:u64,pub resumed:u64,
+    pub latched:u64,pub refused:u64,pub halo_partial:u64,pub rendezvous:u64,pub resumed:u64,pub strategic_raids:u64,
 }
 pub(super) struct Combat {
     pursuits:BTreeMap<GlobalId,Pursuit>,
@@ -118,7 +119,8 @@ fn in_contact(a:Row,b:Row)->bool{
 
 impl Book {
     pub(super) fn can_pursue(&self,r:Route,t:Route)->bool{
-        r.player!=t.player && self.players.get(t.player).is_some()
+        !self.ledger.ended()&&!self.ledger.eliminated(r.player)&&!self.ledger.eliminated(t.player)
+            && r.player!=t.player && self.players.get(t.player).is_some()
             && !self.travel.active(r.id)&&!self.combat.travelling(r.id)
             && self.actors.get(&r.id).is_some_and(|a|crate::native_probe::transfer::Tank::parse(&a.type_name).is_some())
             && self.travel.can_reach_region(r,t.native.region)
@@ -146,7 +148,8 @@ impl Book {
                 self.combat.pursuits.insert(id,p);continue;
             }
             let (r,t)=match(r,t){
-                (Ok(r),Ok(t)) if r.player==p.player && t.player==p.target_player && frame<=p.deadline=>(r,t),
+                (Ok(r),Ok(t)) if !self.ledger.ended()&&!self.ledger.eliminated(r.player)&&!self.ledger.eliminated(t.player)
+                    && r.player==p.player && t.player==p.target_player && frame<=p.deadline=>(r,t),
                 (r,_)=>{
                     self.travel.cancel(id);
                     if let Ok(r)=r{if r.player==p.player&&(p.engaged.is_none()||frame<=p.deadline){self.combat.orders[r.native.region].push(Order::Stop(r));}}
@@ -199,7 +202,7 @@ impl Book {
         // Synthetic tests or a non-native Book need not publish any halos.
         if self.profiles.is_empty()&&halos.iter().all(Option::is_none){return Ok(());}
         if halos.iter().any(|h|h.as_ref().is_none_or(|h|h.frame!=frame)){return Err("incomplete combat halo watermark".into());}
-        let mut proposals=Vec::new();
+        let mut proposals=Vec::new();let mut raids=Vec::new();
         for(region,halo)in halos.iter().enumerate(){
             let halo=halo.as_ref().expect("verified halo");
             if halo.partial{continue;}
@@ -222,9 +225,34 @@ impl Book {
                 }
             }
             if let Some((_,r,t))=best{proposals.push((r,t));}
+            else if frame%STRATEGIC_INTERVAL==0{
+                let mut raid:Option<((u32,GlobalId,usize),Route,usize)>=None;
+                for a in halo.rows.iter().filter(|a|a.ai_ready).take(16){
+                    let Ok(Some(r))=self.directory.by_native(NativeKey{region,local_id:a.local_id})else{continue;};
+                    if r.player!=a.player||self.travel.active(r.id)||self.combat.active(r.id)
+                        ||self.players.get(r.player).is_none_or(|p|p.seat.kind!=SeatKind::Computer){continue;}
+                    let mask=self.ledger.raid_regions(r.player,region);
+                    for dest in 0..self.grid.count(){
+                        if mask&(1u32<<dest)==0||!self.travel.can_reach_region(r,dest){continue;}
+                        let src=self.grid.tile(region).expect("valid owner");
+                        let dst=self.grid.tile(dest).expect("valid peer");
+                        let key=(src.u.abs_diff(dst.u)+src.v.abs_diff(dst.v),r.id,dest);
+                        if raid.as_ref().is_none_or(|(old,_,_)|key<*old){raid=Some((key,r,dest));}
+                    }
+                }
+                if let Some((_,r,dest))=raid{raids.push((r,dest));}
+            }
         }
         proposals.sort_by_key(|(r,t)|(r.id,t.id));
-        if frame<self.limit{for(r,t)in proposals{self.start_pursuit(r,t,frame+1,true);}}
+        if frame<self.limit{
+            for(r,t)in proposals{self.start_pursuit(r,t,frame+1,true);}
+            raids.sort_by_key(|(r,dest)|(r.id,*dest));
+            for(r,dest)in raids{
+                if !self.combat.active(r.id)&&self.travel.queue_region(r,dest,frame+1){
+                    self.combat.counts.strategic_raids+=1;
+                }
+            }
+        }
         Ok(())
     }
 }

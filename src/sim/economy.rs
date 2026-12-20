@@ -55,7 +55,15 @@ pub struct Economy {
     /// Retail defines no `Weeder=` building, so the store stays empty there.
     #[serde(default)]
     weed_storage: [i64; 4],
+    /// Federation-only income outbox. A proxy never owns a spendable
+    /// wallet. None is the ordinary native economy (including saves).
+    #[cfg(feature = "region-authority")]
+    #[serde(skip)]
+    federation_escrow: Option<FederationEscrow>,
 }
+#[cfg(feature = "region-authority")]
+#[derive(Debug,Clone,Default,PartialEq,Eq)]
+struct FederationEscrow {income:i64,invalid:bool}
 
 impl Economy {
     /// A wallet holding `credits`: `HouseClass::Set_Credits_And_Color @
@@ -70,6 +78,8 @@ impl Economy {
             score: 0,
             storage: AresTiberiumStorage::new(),
             weed_storage: [0; 4],
+            #[cfg(feature = "region-authority")]
+            federation_escrow: None,
         }
     }
 
@@ -207,6 +217,11 @@ impl Economy {
     /// adds the signed argument to House+30C modulo2^32 and writes only that
     /// balance. No score/spending, timer, RNG, detach or callback side effect.
     pub fn add_credits(&mut self, amount: i32) {
+        #[cfg(feature = "region-authority")]
+        if let Some(outbox)=self.federation_escrow.as_mut(){
+            if amount<0{outbox.invalid=true;}else{outbox.income=outbox.income.saturating_add(i64::from(amount));}
+            return;
+        }
         self.credits = self.credits.wrapping_add(amount);
     }
 
@@ -226,6 +241,13 @@ impl Economy {
     /// (`AresTiberiumStorage::drain_for_spend`): the stored units it sells
     /// join what was taken, and the last unit's excess is the new balance.
     pub(crate) fn spend_money(&mut self, amount: i32) {
+        #[cfg(feature = "region-authority")]
+        if let Some(outbox)=self.federation_escrow.as_mut(){
+            // An unfunded proxy may not repair/produce/spend by mistake.
+            // Reject the experimental frame if a caller tried anyway.
+            if amount!=0{outbox.invalid=true;}
+            return;
+        }
         let taken = if amount <= self.credits {
             self.credits = self.credits.wrapping_sub(amount);
             amount
@@ -271,6 +293,15 @@ impl Economy {
             X87::mul(amount, X87::load_i32(5)),
             X87::load_i32(self.score),
         ));
+        #[cfg(feature = "region-authority")]
+        if self.federation_escrow.is_some(){
+            // Stock positive deposits have an integral prior balance.
+            // The native conversion owns the deposit's arithmetic.
+            let cash=X87::ftol_i32_low_masked(X87::mul(
+                X87::mul(X87::load_i32(value),X87::load_f32(income)),amount));
+            self.add_credits(cash);
+            return;
+        }
         self.credits = X87::ftol_i32_low_masked(X87::add(
             X87::mul(
                 X87::mul(X87::load_i32(value), X87::load_f32(income)),
@@ -278,6 +309,22 @@ impl Economy {
             ),
             X87::load_i32(self.credits),
         ));
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn enable_federation_escrow(&mut self)->bool{
+        if self.federation_escrow.is_some()||self.credits!=0||self.available_money()!=0
+            ||self.spent_credits!=0||self.weed_storage_total()!=0{return false;}
+        self.federation_escrow=Some(FederationEscrow::default());true
+    }
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn take_federation_income(&mut self)->Result<i32,String>{
+        if self.credits!=0||self.available_money()!=0||self.spent_credits!=0||self.weed_storage_total()!=0{
+            return Err("foreign wallet acquired spendable or stored money".into());
+        }
+        let e=self.federation_escrow.as_mut().ok_or("foreign wallet outbox not enabled")?;
+        if e.invalid||e.income>i64::from(i32::MAX){return Err("unsupported foreign debit or outbox overflow".into());}
+        Ok(std::mem::take(&mut e.income) as i32)
     }
 
     /// A captured or authored balance for a test.
@@ -487,5 +534,44 @@ mod tests {
         assert_eq!(wallet.take_weed(100), 18);
         assert_eq!(wallet.weed_storage_total(), 0);
         assert_eq!(wallet.take_weed(1), 0);
+    }
+}
+
+#[cfg(all(test, feature = "region-authority"))]
+mod federation_escrow_tests {
+    use super::Economy;
+
+    #[test]
+    fn foreign_income_is_not_spendable_or_drained_twice() {
+        let mut foreign = Economy::new(0);
+        assert!(foreign.enable_federation_escrow());
+        assert!(!foreign.enable_federation_escrow());
+        foreign.add_credits(40);
+        foreign.add_credits(10);
+        assert_eq!(foreign.available_money(), 0);
+        assert_eq!(foreign.take_federation_income().unwrap(), 50);
+        assert_eq!(foreign.take_federation_income().unwrap(), 0);
+        foreign.spend_money(1);
+        assert!(foreign.take_federation_income().is_err());
+
+        let mut home = Economy::new(100);
+        assert!(!home.enable_federation_escrow());
+        home.add_credits(50);
+        home.spend_money(10);
+        assert_eq!(home.available_money(), 140);
+        assert_eq!(home.spent_credits(), 10);
+    }
+
+    #[test]
+    fn unsupported_proxy_debit_and_overflow_fail_closed() {
+        let mut foreign = Economy::new(0);
+        assert!(foreign.enable_federation_escrow());
+        foreign.add_credits(-1);
+        assert!(foreign.take_federation_income().is_err());
+        let mut foreign = Economy::new(0);
+        assert!(foreign.enable_federation_escrow());
+        foreign.add_credits(i32::MAX);
+        foreign.add_credits(1);
+        assert!(foreign.take_federation_income().is_err());
     }
 }

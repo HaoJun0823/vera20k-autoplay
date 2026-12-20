@@ -71,6 +71,8 @@ impl Simulation {
                 reflected_warhead: self.reflected_warhead.clone(),
                 #[cfg(feature = "region-authority")]
                 federation_impacts: None,
+                #[cfg(feature = "region-authority")]
+                federation_global_rules: false,
                 ares_made_up_rules: self.ares_made_up_rules.clone(),
                 scenario_rng: self.scenario_rng.clone(),
                 main_rng: self.main_rng.clone(),

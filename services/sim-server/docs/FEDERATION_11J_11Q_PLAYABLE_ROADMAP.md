@@ -338,3 +338,14 @@ target re-pursuit, and owner-routed stock tank native kill experience.
 Proceed to 11N development for the 120-seat prototype. The original 11M
 direct-fire/continuous-flight and native parity gate is explicitly still open;
 the narrow scope is a development sequencing decision, not an acceptance pass.
+
+11N source checkpoint:
+[FEDERATION_11N_GLOBAL_PLAYERS.md](FEDERATION_11N_GLOBAL_PLAYERS.md).
+Global home-wallet receipts, native cross-owner holdings/elimination,
+sticky FFA result, bounded regional AI raid fallback and human owner-local
+target visibility proof are connected to the existing frame commit. The
+first playable profile still excludes foreign spending/building, dynamic
+teams, general triggers, complete fog/sensor/seam presentation and full
+native combat parity. Proceed with 11O presentation/transport development;
+11N native compile, coordinated replay and representative gameplay gates
+are not yet passed. Preserve the consolidated 11R test plan.

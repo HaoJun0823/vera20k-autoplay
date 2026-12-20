@@ -318,9 +318,28 @@ fn run() -> Result<(), String> {
         let report=prepared.run()?;
         let audit=client.audit()?;
         let mut file=BufWriter::new(std::fs::File::create(output.join("playable-audit.csv")).map_err(|e|e.to_string())?);
-        writeln!(file,"global_committed,actors,native_admitted,native_refused,crossed,travel_rejected,travel_retried,combat_started,combat_ai_started,combat_cancelled,combat_dispatched,combat_latched,combat_refused,halo_partial,impact_emitted,impact_unsupported,impact_routed,impact_delivered,impact_empty,impact_records,impact_excluded,impact_retired,impact_unattributed,impact_pending,travel_projectile_wait_frames,impact_foreign_centers,credit_queued,credit_applied,credit_skipped,credit_pending,combat_rendezvous,combat_resumed").map_err(|e|e.to_string())?;
-        writeln!(file,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",audit.committed,audit.actors,audit.admitted,audit.refused,audit.crossed,audit.travel_rejected,audit.travel_retried,audit.combat_started,audit.combat_ai_started,audit.combat_cancelled,audit.combat_dispatched,audit.combat_latched,audit.combat_refused,audit.halo_partial,audit.impact_emitted,audit.impact_unsupported,audit.impact_routed,audit.impact_delivered,audit.impact_empty,audit.impact_records,audit.impact_excluded,audit.impact_retired,audit.impact_unattributed,audit.impact_pending,audit.travel_projectile_wait_frames,audit.impact_foreign_centers,audit.credit_queued,audit.credit_applied,audit.credit_skipped,audit.credit_pending,audit.combat_rendezvous,audit.combat_resumed).map_err(|e|e.to_string())?;
+        writeln!(file,"global_committed,actors,native_admitted,native_refused,crossed,travel_rejected,travel_retried,combat_started,combat_ai_started,combat_cancelled,combat_dispatched,combat_latched,combat_refused,halo_partial,impact_emitted,impact_unsupported,impact_routed,impact_delivered,impact_empty,impact_records,impact_excluded,impact_retired,impact_unattributed,impact_pending,travel_projectile_wait_frames,impact_foreign_centers,credit_queued,credit_applied,credit_skipped,credit_pending,combat_rendezvous,combat_resumed,strategic_raids").map_err(|e|e.to_string())?;
+        writeln!(file,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",audit.committed,audit.actors,audit.admitted,audit.refused,audit.crossed,audit.travel_rejected,audit.travel_retried,audit.combat_started,audit.combat_ai_started,audit.combat_cancelled,audit.combat_dispatched,audit.combat_latched,audit.combat_refused,audit.halo_partial,audit.impact_emitted,audit.impact_unsupported,audit.impact_routed,audit.impact_delivered,audit.impact_empty,audit.impact_records,audit.impact_excluded,audit.impact_retired,audit.impact_unattributed,audit.impact_pending,audit.travel_projectile_wait_frames,audit.impact_foreign_centers,audit.credit_queued,audit.credit_applied,audit.credit_skipped,audit.credit_pending,audit.combat_rendezvous,audit.combat_resumed,audit.strategic_raids).map_err(|e|e.to_string())?;
         file.flush().map_err(|e|e.to_string())?;
+        let global=client.player_audit()?;
+        let mut ledger=BufWriter::new(std::fs::File::create(output.join("global-player-audit.csv")).map_err(|e|e.to_string())?);
+        writeln!(ledger,"frame,alive,eliminated,outcome,winner,outcome_frame,income_queued,income_applied,income_pending").map_err(|e|e.to_string())?;
+        let (outcome,winner)=match global.outcome{
+            vera20k_authority::playable::MatchOutcome::Running=>("running",String::new()),
+            vera20k_authority::playable::MatchOutcome::Draw=>("draw",String::new()),
+            vera20k_authority::playable::MatchOutcome::Winner(p)=>("winner",p.to_string()),
+        };
+        writeln!(ledger,"{},{},{},{},{},{},{},{},{}",global.frame,global.alive,global.eliminated,outcome,winner,
+            global.outcome_frame.map(|f|f.to_string()).unwrap_or_default(),global.income_queued,global.income_applied,global.income_pending)
+            .map_err(|e|e.to_string())?;
+        ledger.flush().map_err(|e|e.to_string())?;
+        let mut players=BufWriter::new(std::fs::File::create(output.join("global-players.csv")).map_err(|e|e.to_string())?);
+        writeln!(players,"player,home,frame,cash,available,spent,score,kills,losses,holding_regions,holding_mask,eliminated,pending_income").map_err(|e|e.to_string())?;
+        for p in client.final_player_states()?{
+            writeln!(players,"{},{},{},{},{},{},{},{},{},{},{},{},{}",p.player,p.home,p.frame,p.cash,p.available,p.spent,p.score,p.kills,p.losses,
+                p.holding_regions,p.holding_mask,p.eliminated,p.pending_income).map_err(|e|e.to_string())?;
+        }
+        players.flush().map_err(|e|e.to_string())?;
         report
     } else { federation::run_with_grid(loads, config, mode, grid)? };
     let elapsed = report.elapsed.as_secs_f64() * 1000.0;

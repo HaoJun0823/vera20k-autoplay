@@ -425,7 +425,7 @@ impl<D: Driver> Host<D> {
             if !committed {
                 // Never publish an uncommitted/failed frame as a committed tick.
                 if let Some(owner) = gate.as_ref() {
-                    return Err(owner.fail("local match ended before global limit; global outcome not implemented"));
+                    return Err(owner.fail("native local match ended before common frame limit"));
                 }
                 break StopReason::MatchEnded;
             }

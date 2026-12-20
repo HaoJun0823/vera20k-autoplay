@@ -2751,6 +2751,12 @@ pub(crate) fn read_fog_viewers(
         viewers
     };
     add_module_seats(&mut viewers, houses);
+    #[cfg(feature = "region-authority")]
+    for &id in houses.order() {
+        if houses.get(&id).is_some_and(|h| h.federation_viewer()) && !viewers.contains(&id) {
+            viewers.push(id);
+        }
+    }
     viewers
 }
 

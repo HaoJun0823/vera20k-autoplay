@@ -1035,6 +1035,9 @@ pub struct Simulation {
     #[cfg(feature = "region-authority")]
     #[serde(skip)]
     pub(crate) federation_impacts: Option<crate::sim::combat::world_receiver::federation_impact::Journal>,
+    #[cfg(feature = "region-authority")]
+    #[serde(skip)]
+    pub(crate) federation_global_rules: bool,
     /// Ares CanMakeStuffUp's RulesClass writes (100677B0, hook 0x687C16),
     /// drawn once at scenario start; saved and hashed. See
     /// `sim::ares_make_stuff_up`.

@@ -124,6 +124,12 @@ impl Travel{
         for id in complete{self.journeys.remove(&id);}
         result
     }
+    /// Called after global player commit, before any new handoff fence.
+    pub(super) fn prune_players(&mut self,ledger:&Ledger){
+        let handoffs=&self.handoffs;
+        self.journeys.retain(|id,j|handoffs.contains_key(id)||
+            (!ledger.ended()&&!ledger.eliminated(j.route.player)));
+    }
     pub(super) fn gate_cells(&self,region:usize)->Vec<LocalCell>{
         let mut cells=BTreeSet::new();
         for (&(from,_),pairs) in &self.gates{
