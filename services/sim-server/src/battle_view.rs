@@ -24,6 +24,8 @@ pub const MAX_AIR_MEMBERS: usize = 4_096;
 pub enum Scope {
     Stored,
     Indexed,
+    /// Bounded live-on-map physical slot scan for the local operator.
+    LiveStored,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,6 +46,13 @@ pub struct Query {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObserverInfo {
+    pub category: vera20k_core::map::entities::EntityCategory,
+    pub health: i32,
+    pub strength: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Row {
     pub local_id: u64,
     pub cell: LocalCell,
@@ -52,6 +61,8 @@ pub struct Row {
     pub type_index: u32,
     /// Native seat binding; neutral/system actors have None.
     pub local_slot: Option<usize>,
+    /// Only collected for the explicit operator live scope.
+    pub observer: Option<ObserverInfo>,
 }
 
 #[derive(Debug)]
@@ -321,7 +332,7 @@ mod tests {
 
     fn row(id: usize) -> Row {
         Row { local_id: id as u64, cell: LocalCell { x:32,y:32 },
-            world: WorldCell { u:32,v:31 }, type_index: 0, local_slot: Some(0) }
+            world: WorldCell { u:32,v:31 }, type_index: 0, local_slot: Some(0), observer: None }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
 
 use std::io::{BufRead, BufWriter, Write};
+mod observer_stream;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -18,7 +19,7 @@ const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DI
     [--instances N] [--computers N] [--workers N] [--ticks N]
     [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
     [--control-smoke] [--stored-view-smoke] [--native-transfer-probe] [--native-async-probe] [--native-combat-proxy]
-    [--joint-live-smoke | --joint-local | --joint-performance] [--active-local]
+    [--joint-live-smoke | --joint-local | --joint-performance | --joint-observe] [--active-local]
     [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel]
 One map can be replicated into N fully independent skirmishes, or specify N maps.
 All experimental region switches are off; every region has one passive local seat by default.
@@ -37,6 +38,7 @@ Requires a grid of at least two regions; use --ticks 60 for a short check.
 --joint-live-smoke starts all regular owner hosts and routes one native fixture across a seam and back.
 --joint-local starts the same unbounded owners with a local coordinator console (not a graphical client).
 --joint-performance times actual joint owners, bounded and unpaced, without migration or viewport demand.
+--joint-observe writes bounded paced native entity observations to observer.jsonl for the local tactical viewer.
 --active-local enables an active but unattended home seat for ordinary runs.";
 
 fn run() -> Result<(), String> {
@@ -70,6 +72,7 @@ fn run() -> Result<(), String> {
     let mut joint_smoke = false;
     let mut joint_local = false;
     let mut joint_performance = false;
+    let mut joint_observe = false;
     let mut active_local = false;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
@@ -83,6 +86,7 @@ fn run() -> Result<(), String> {
         if flag == "--joint-live-smoke" {joint_smoke=true;continue;}
         if flag == "--joint-local" {joint_local=true;continue;}
         if flag == "--joint-performance" {joint_performance=true;continue;}
+        if flag == "--joint-observe" {joint_observe=true;continue;}
         if flag == "--active-local" {active_local=true;continue;}
         if flag == "--control-smoke" {
             control_smoke = true;
@@ -162,7 +166,7 @@ fn run() -> Result<(), String> {
     {
         return Err("invalid map count, instances, computers, workers, ticks or seed".into());
     }
-    if (joint_smoke || joint_local || joint_performance) && ((joint_smoke as usize)+(joint_local as usize)+(joint_performance as usize)>1 || native_probe || native_async
+    if (joint_smoke || joint_local || joint_performance || joint_observe) && ((joint_smoke as usize)+(joint_local as usize)+(joint_performance as usize)+(joint_observe as usize)>1 || native_probe || native_async
         || native_combat_proxy || control_smoke || stored_view_smoke || grid.is_none() || n<2
         || mode!=Mode::Parallel || viewport.is_some()) {
         return Err("joint mode requires exclusive parallel grid mode of >=2 regions, no viewport".into());
@@ -190,7 +194,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("configure shared worker pool: {e}"))?;
     let loads = maps.into_iter().enumerate().map(|(region, map)| LoadConfig {
         retail_dir: retail.clone(), map, seed: seed + region as u32, computers, difficulty,
-        passive_local: !(control_smoke || active_local || joint_performance),
+        passive_local: !(control_smoke || active_local || joint_performance || joint_observe),
         region_flights: false, region_anims: false, region_events: false,
         region_receivers: false, region_damage: false, region_volley: false,
         region_actors: false, region_active: false, region_joint_crossings: false,
@@ -201,6 +205,9 @@ fn run() -> Result<(), String> {
         tick_ms: NonZeroU32::new(SIM_TICK_MS).ok_or("invalid native tick")?,
         max_frames: Some(ticks), paced: control_smoke,
     };
+    if joint_observe {
+        return observer_stream::run(loads,grid.ok_or("grid required")?,RunConfig{paced:true,..config},&output);
+    }
     if joint_smoke || joint_local {
         return run_joint_mode(loads,grid.ok_or("grid required")?,&output,joint_local);
     }

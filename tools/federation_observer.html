@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Regional battlefield observer</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101719;color:#e5eee8;--muted:#9cafa6;--line:#374947;--accent:#bde3a3}
+*{box-sizing:border-box}body{margin:0;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+header{padding:12px 18px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);gap:16px}
+h1{font-size:19px;margin:0;font-weight:650}small,.muted{color:var(--muted);font-size:12px}
+#state{font-size:13px;color:var(--accent)}
+.controls{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 16px;border-bottom:1px solid var(--line)}
+button{border:1px solid #536a62;border-radius:4px;padding:6px 10px;color:#dce8df;background:#1c2b29;cursor:pointer}
+button:hover,button:focus-visible{background:#314940}button.active{background:#bde3a3;border-color:#bde3a3;color:#17251c}
+main{display:flex;flex:1;min-height:0}#stage{flex:1;min-width:0;position:relative;overflow:hidden;background:#0c1414}
+canvas{width:100%;height:100%;display:block;cursor:grab;touch-action:none}canvas:active{cursor:grabbing}
+#side{width:250px;border-left:1px solid var(--line);padding:14px;overflow:auto;background:#141e20}
+#side h2{font-size:13px;color:var(--muted);margin:12px 0 8px}
+.panel{background:#1d292b;border:1px solid #344643;border-radius:6px;padding:10px;margin-bottom:8px}
+.stats{font-variant-numeric:tabular-nums;display:flex;justify-content:space-between;gap:10px;align-items:baseline}
+.stats b{font-size:20px}.status-pill{font-size:11px;color:var(--accent)}
+.partial{color:#ffd38a}.stopped{color:#c4b1a5}
+#legend{display:flex;flex-wrap:wrap;gap:7px;font-size:12px;color:var(--muted)}
+#hint{position:absolute;left:12px;bottom:10px;padding:5px 8px;border-radius:4px;background:#13201ddd;color:#c4d7ca;font-size:12px;pointer-events:none}
+footer{padding:6px 16px;color:var(--muted);font-size:11px;border-top:1px solid var(--line)}
+label{font-size:12px;display:flex;align-items:center;gap:4px;color:var(--muted);margin-left:9px}
+@media(max-width:850px){#side{width:180px;padding:8px}header{padding:8px}small{display:none}}
+</style>
+</head>
+<body>
+<header><div><h1>Regional battlefield observer</h1><small>Live native entity observations · separate region clocks · tactical representation, not the native game renderer</small></div><span id="state" role="status">Loading…</span></header>
+<div class="controls">
+<button id="all" class="active">All regions (0)</button>
+<button data-region="0">Region 0 (1)</button><button data-region="1">Region 1 (2)</button><button data-region="2">Region 2 (3)</button><button data-region="3">Region 3 (4)</button>
+<button id="zoomIn">Zoom +</button><button id="zoomOut">Zoom −</button><button id="full">Fullscreen (F)</button>
+<label><input id="terrain" type="checkbox" checked>Initial terrain</label><label><input id="health" type="checkbox" checked>Damage bars</label>
+</div>
+<main><div id="stage"><canvas id="map" tabindex="0" aria-label="Live tactical map. Scroll to zoom and drag to pan."></canvas><div id="hint">Scroll to zoom · drag to pan · click an entity to inspect · no orders</div></div>
+<aside id="side">
+<div class="panel"><div class="muted">Visible live entities (bounded)</div><div class="stats"><b id="total">—</b><span id="seats" class="muted"></span></div></div>
+<div id="regions"></div>
+<h2>Entity symbols</h2><div id="legend">■ Structure &nbsp; ▰ Vehicle<br>● Infantry &nbsp; ▲ Aircraft<br><span style="color:#9fb9a7">Colors identify home seats, not teams.</span></div>
+<h2>Selected entity</h2><div class="panel" id="selection">Click a map marker.</div>
+</aside></main>
+<footer id="footer">Initial ore/tree locations are static map references. Missing markers do not prove death. Observations may be partial or stale.</footer>
+<script>
+'use strict';
+const canvas=document.getElementById('map'), ctx=canvas.getContext('2d');
+const el=id=>document.getElementById(id);
+let world=null,frame=null,status=null,camera={x:0,y:0,zoom:1},selected=null,focus=-1,drag=null,dirty=true,terrainCanvas=null;
+let w=1,h=1,dpr=1;
+const colors = Array.from({length:120},(_,i)=>`hsl(${(i*137.508)%360} 67% ${i%3===0?73:58}%)`);
+function color(id){return id===null?'#dae2d4':colors[id%colors.length];}
+function resize(){const r=canvas.getBoundingClientRect();w=r.width;h=r.height;dpr=Math.min(window.devicePixelRatio||1,2);canvas.width=Math.max(1,Math.round(w*dpr));canvas.height=Math.max(1,Math.round(h*dpr));if(world)fit(focus);dirty=true;}
+new ResizeObserver(resize).observe(canvas);
+function fit(region){if(!world)return;focus=region;let width=world.cols*world.pitch,height=world.rows*world.pitch;let x=width/2,y=height/2;if(region>=0){const t=world.terrain[region];width=height=world.pitch;x=t.u+width/2;y=t.v+height/2;}
+ camera={x,y,zoom:Math.max(.01,Math.min((w-32)/width,(h-32)/height))};
+ document.querySelectorAll('[data-region]').forEach(b=>b.classList.toggle('active',+b.dataset.region===region));el('all').classList.toggle('active',region===-1);dirty=true;}
+function sx(u){return (u-camera.x)*camera.zoom+w/2}function sy(v){return (v-camera.y)*camera.zoom+h/2}
+function wx(x){return (x-w/2)/camera.zoom+camera.x}function wy(y){return (y-h/2)/camera.zoom+camera.y}
+function zoomAt(factor,x=w/2,y=h/2){const u=wx(x),v=wy(y);camera.zoom=Math.max(.05,Math.min(22,camera.zoom*factor));camera.x=u-(x-w/2)/camera.zoom;camera.y=v-(y-h/2)/camera.zoom;dirty=true;}
+function buildTerrain(){const c=document.createElement('canvas');c.width=world.cols*world.pitch;c.height=world.rows*world.pitch;const t=c.getContext('2d');t.fillStyle='#243b32';t.fillRect(0,0,c.width,c.height);
+ for(const r of world.terrain){t.fillStyle='#20332e';t.fillRect(r.u,r.v,world.pitch,world.pitch);t.fillStyle='#3b4c39';t.fillRect(r.u+5,r.v+8,world.pitch-10,world.pitch-18);t.fillStyle='#394e41';for(const [u,v] of r.trees)t.fillRect(u-1,v-1,3,3);t.fillStyle='#876e36';for(const [u,v] of r.ore)t.fillRect(u-1,v-1,3,3);t.strokeStyle='#9d9b70';for(const [u,v] of r.starts){t.beginPath();t.arc(u,v,4,0,Math.PI*2);t.stroke();}}
+ return c;}
+function draw(){if(!dirty){requestAnimationFrame(draw);return;}dirty=false;ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
+ if(!world){ctx.fillStyle='#a0b7ae';ctx.font='15px system-ui';ctx.fillText('Loading verified map layout…',20,30);requestAnimationFrame(draw);return;}
+ const z=camera.zoom, ww=world.cols*world.pitch,hh=world.rows*world.pitch;
+ if(el('terrain').checked && terrainCanvas)ctx.drawImage(terrainCanvas,sx(0),sy(0),ww*z,hh*z);else{ctx.fillStyle='#263a34';ctx.fillRect(sx(0),sy(0),ww*z,hh*z);}
+ for(const t of world.terrain){const x=sx(t.u),y=sy(t.v),p=world.pitch*z;ctx.strokeStyle='#829b8b';ctx.lineWidth=1.5;ctx.strokeRect(x,y,p,p);ctx.fillStyle='#13201dcc';ctx.fillRect(x+4,y+4,26,20);ctx.fillStyle='#d1e3d3';ctx.font='12px system-ui';ctx.fillText('R'+t.region,x+8,y+18);}
+ if(frame)for(const r of frame.regions){for(const row of r.rows){const [id,u,v,player,cat,hp,strength]=row,x=sx(u),y=sy(v);if(x< -15||y< -15||x>w+15||y>h+15)continue;
+ const radius=Math.max(1.3,Math.min(8,z*(cat==='Structure'?2.4:cat==='Unit'?1.5:cat==='Aircraft'?1.8:1)));ctx.fillStyle=color(player);ctx.strokeStyle='#0e1d1b';ctx.lineWidth=.8;
+ if(cat==='Structure'){ctx.fillRect(x-radius,y-radius,2*radius,2*radius);ctx.strokeRect(x-radius,y-radius,2*radius,2*radius);}
+ else if(cat==='Unit'){ctx.fillRect(x-radius*1.25,y-radius*.7,radius*2.5,radius*1.4);ctx.strokeRect(x-radius*1.25,y-radius*.7,radius*2.5,radius*1.4);}
+ else if(cat==='Aircraft'){ctx.beginPath();ctx.moveTo(x,y-radius*1.4);ctx.lineTo(x+radius,y+radius);ctx.lineTo(x-radius,y+radius);ctx.closePath();ctx.fill();ctx.stroke();}
+ else {ctx.beginPath();ctx.arc(x,y,radius*.75,0,Math.PI*2);ctx.fill();}
+ if(el('health').checked && strength>0 && hp<strength && z>=1.5){const bar=Math.max(5,radius*2.5);ctx.fillStyle='#391e22';ctx.fillRect(x-bar/2,y-radius-4,bar,2);ctx.fillStyle='#e0bd65';ctx.fillRect(x-bar/2,y-radius-4,bar*Math.max(0,Math.min(1,hp/strength)),2);}
+ if(selected&&selected.region===r.region&&selected.id===id){ctx.strokeStyle='#fff';ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(x,y,radius+4,0,Math.PI*2);ctx.stroke();}
+ }}
+ requestAnimationFrame(draw);}
+requestAnimationFrame(draw);
+function text(node,tag,content,cls=''){const e=document.createElement(tag);e.textContent=content;if(cls)e.className=cls;node.append(e);return e;}
+function sidebar(){
+ const parent=el('regions');parent.replaceChildren();el('total').textContent=frame?frame.regions.reduce((n,r)=>n+r.rows.length,0).toLocaleString():'—';
+ for(let i=0;i<world.terrain.length;i++){const sample=frame?.regions.find(r=>r.region===i),done=frame?.stopped[i],box=document.createElement('div');box.className='panel';const top=document.createElement('div');top.className='stats';text(top,'strong','Region '+i);text(top,'span',done?'STOPPED':sample?'LIVE':'PENDING',done?'status-pill stopped':'status-pill');box.append(top);
+ if(sample){text(box,'div','Frame '+sample.frame.toLocaleString()+' · tick '+sample.tick,'muted');text(box,'div',sample.rows.length+' entities'+(sample.partial?' · PARTIAL':''),sample.partial?'partial':'');}
+ else text(box,'div','Waiting for sample','muted');parent.append(box);}
+ if(selected){let s=frame?.regions.find(r=>r.region===selected.region),r=s?.rows.find(x=>x[0]===selected.id);el('selection').replaceChildren();if(!r)text(el('selection'),'div','Not observed in latest sample; absence is not death evidence.','muted');else{const [id,u,v,p,cat,hp,max,t]=r;text(el('selection'),'b',cat+' / '+(p===null?'unassigned':'player '+p));text(el('selection'),'div','Region '+s.region+' · native ID '+id,'muted');text(el('selection'),'div','World '+u+', '+v+' · type index '+t,'muted');text(el('selection'),'div','Health '+hp+(max>0?' / '+max:''));}}
+}
+async function poll(){try{const [s,f]=await Promise.all([fetch('/status',{cache:'no-store'}).then(r=>r.json()),fetch('/frame',{cache:'no-store'}).then(r=>r.json())]);status=s;el('state').textContent=s.phase.toUpperCase()+' · '+s.message;if(f && (!frame || f.sequence>frame.sequence)){frame=f;dirty=true;sidebar();}
+ }catch(e){el('state').textContent='VIEWER DISCONNECTED · last sample retained';}finally{setTimeout(poll,125);}}
+fetch('/world').then(r=>r.json()).then(data=>{world=data;terrainCanvas=buildTerrain();el('seats').textContent=world.seats+' seats';fit(-1);sidebar();poll();}).catch(()=>{el('state').textContent='Failed to load world';});
+canvas.addEventListener('wheel',e=>{e.preventDefault();const r=canvas.getBoundingClientRect();zoomAt(Math.exp(-e.deltaY*.001),e.clientX-r.left,e.clientY-r.top);},{passive:false});
+canvas.addEventListener('pointerdown',e=>{canvas.setPointerCapture(e.pointerId);drag={x:e.clientX,y:e.clientY,cx:camera.x,cy:camera.y,moved:false};});
+canvas.addEventListener('pointermove',e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(Math.hypot(dx,dy)>3)drag.moved=true;if(drag.moved){camera.x=drag.cx-dx/camera.zoom;camera.y=drag.cy-dy/camera.zoom;dirty=true;}});
+canvas.addEventListener('pointerup',e=>{if(!drag)return;if(!drag.moved&&frame){const rect=canvas.getBoundingClientRect();const x=e.clientX-rect.left,y=e.clientY-rect.top;let dist=11,best=null;for(const r of frame.regions)for(const row of r.rows){const d=Math.hypot(sx(row[1])-x,sy(row[2])-y);if(d<dist){best={region:r.region,id:row[0]};dist=d;}}selected=best;if(!best)el('selection').textContent='Click a map marker.';sidebar();dirty=true;}drag=null;});
+canvas.addEventListener('pointercancel',()=>{drag=null;});
+el('all').onclick=()=>fit(-1);document.querySelectorAll('[data-region]').forEach(b=>b.onclick=()=>fit(+b.dataset.region));
+el('zoomIn').onclick=()=>zoomAt(1.35);el('zoomOut').onclick=()=>zoomAt(1/1.35);
+el('full').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen?.();else document.documentElement.requestFullscreen?.();};
+for(const id of ['terrain','health'])el(id).onchange=()=>{dirty=true;};
+window.addEventListener('keydown',e=>{if(e.target.matches('input,button'))return;if(e.key==='0')fit(-1);if(/^[1-4]$/.test(e.key))fit(+e.key-1);if(e.key.toLowerCase()==='f')el('full').click();});
+</script>
+</body>
+</html>

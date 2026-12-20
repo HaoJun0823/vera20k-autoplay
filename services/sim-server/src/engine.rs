@@ -213,9 +213,19 @@ impl Engine {
             let cell = LocalCell { x: actor.position.rx(), y: actor.position.ry() };
             let world = grid.project(region, cell)?;
             if !query.rect.contains(world) { return None; }
+            let observer = if query.scope == Scope::LiveStored {
+                if !store.is_live_on_map(local_id) || sim.object_is_pending_delete(local_id) {
+                    return None;
+                }
+                let (_,core)=store.get_with_core(local_id)?;
+                let strength=self.runtime.resources.rules.object(sim.resolve(actor.type_ref()))
+                    .map_or(0, |ty|ty.strength);
+                Some(battle_view::ObserverInfo{category:actor.category(),health:core.health().current(),strength})
+            } else { None };
             Some(battle_view::Row { local_id, cell, world,
                 type_index: actor.type_ref().index(),
                 local_slot: house_ids.iter().position(|&id| id == actor.owner()),
+                observer,
             })
         };
         if query.scope == Scope::Indexed {

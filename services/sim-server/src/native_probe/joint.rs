@@ -354,6 +354,22 @@ impl JointFederation {
         Ok((crate::federation::Report{elapsed,seats,regions,grid:None},audit))
     }
 
+    /// Paced, bounded observation of the same joint owner path. No player
+    /// commands, no migrations, no viewer admission on the simulation thread.
+    pub fn launch_observer(loads:Vec<LoadConfig>,config:RunConfig,grid:Grid)->Result<Self,String>{
+        if !config.paced || !config.max_frames.is_some_and(|n|n.get()<=100_000) {
+            return Err("joint observation requires paced 1..100000 frames".into());
+        }
+        Self::launch_inner(loads,config,grid,1,false)
+    }
+
+    pub fn subscribe_observer(&mut self)->Result<battle_view::Query,String>{
+        self.view.subscribe_scope(self.grid.world(),battle_view::Scope::LiveStored)
+    }
+    pub fn stopped_regions(&self)->Vec<bool>{
+        self.owners.iter().map(|o|o.task.as_ref().is_none_or(|t|t.is_finished())).collect()
+    }
+
     fn launch_inner(loads:Vec<LoadConfig>,config:RunConfig,grid:Grid,match_id:u64,sampled:bool)->Result<Self,String>{
         if loads.len()!=grid.count() || grid.count()<2 || match_id==0 {
             return Err("invalid joint region count or match ID".into());
