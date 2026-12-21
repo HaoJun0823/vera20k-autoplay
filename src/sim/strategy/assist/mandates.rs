@@ -1378,7 +1378,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     // L1 chooses an actual exchange, a bounded mixed acquisition,
     // or a previously committed exact objective. Cash/time and present
     // combat stock are different evidence, not a phase script.
-    let region_field=super::regional_advantage::Field::read(rules,obs,visible);
+    let region_field=brain.regional_frame.get(rules,obs,visible);
     if let Some(reason)=front_changed{
         if let Some(old)=brain.director.l1.front.take(){
             log::info!("auto play: ap047_front_release {}",serde_json::json!({

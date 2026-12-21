@@ -3884,7 +3884,7 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,vis
     observe_local_pressure(brain,rules,obs,out,visible);
     // Subtask refusals/no-progress are fed back to L1 before any repeat.
     let duties:Vec<_>=brain.tasking.book.iter().map(|d|(d.spec,d.phase)).collect();
-    let region_field=super::regional_advantage::Field::read(rules,obs,visible);
+    let region_field=brain.regional_frame.get(rules,obs,visible);
     let firing:BTreeSet<_>=duties.iter().filter_map(|(spec,_)|obs.attack_target(spec.lease.actor))
         .filter(|&target|obs.visible_enemy_contains(target)&&obs.is_hostile(target)).collect();
     // Keep a positive recovery observation alive through a short local hold,
@@ -4342,7 +4342,7 @@ pub(super) fn filter(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                             let Some(u)=brain.census.unit(actor)else{return false;};
                             let safe=if leg.maneuver{
                                 if work.method!=Method::Safety&&work.risk!=Risk::Moderate{return false;}
-                                let field=super::regional_advantage::Field::read(rules,obs,visible);
+                                let field=brain.regional_frame.get(rules,obs,visible);
                                 leg.contact.and_then(|target|visible.iter().copied().find(|e|e.entity_id==target))
                                     .is_some_and(|e|obs.tick().saturating_sub(leg.started)<90
                                         &&maneuver_quote(brain,rules,obs,u,e,cell,visible,&field).is_some())

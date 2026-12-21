@@ -4,7 +4,9 @@ use crate::{rules::{object_type::ObjectCategory,ruleset::RuleSet},
     sim::control::observation::{EnemyEntity,Engage,Observation}};
 use vera20k_skylyn_core::{combat_value::Fire,knowledge::region::{self,Actor,Entry,Policy,Quote}};
 use super::{AssistBrain,advance::cell_distance,census::Unit,orders,safety,tactics};
+use std::{collections::BTreeMap,sync::{Arc,Mutex,OnceLock,atomic::{AtomicU64,Ordering}}};
 type Cell=(u16,u16);
+const PRESSURE_MEMO_LIMIT:usize=2048;
 pub(super) const LIMIT:usize=24;
 pub(super) const POLICY:Policy=Policy{horizon:270,useful_permille:250,loss_permille:450,uptime_permille:650};
 
@@ -17,10 +19,100 @@ fn fire(estimate:crate::rules::combat_capability::FireEstimate)->Fire{
 struct Threat{
     contact:EnemyEntity,margin:i32,broad:i32,control:Option<i32>,occupied:Option<i32>,special:bool,
 }
-pub(super) struct Field{threats:Vec<Threat>,contacts:Vec<EnemyEntity>,incomplete:bool}
+pub(super) struct Field{
+    threats:Vec<Threat>,contacts:Vec<EnemyEntity>,incomplete:bool,
+    // Only the explicitly bound immutable decision frame may memoize.
+    // Ordinary standalone callers still get a fresh field and no memo.
+    memo:Option<PressureMemo>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ViewKey { obs:usize,rules:usize,tick:u64,seat:u32,slice:usize,len:usize }
+impl ViewKey{
+    fn of(rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity])->Self{
+        Self{obs:obs as *const _ as usize,rules:rules as *const _ as usize,
+            tick:obs.tick(),seat:obs.house().index(),slice:visible.as_ptr() as usize,len:visible.len()}
+    }
+    fn same_observation(self,rules:&RuleSet,obs:&Observation<'_>)->bool{
+        self.obs==obs as *const _ as usize&&self.rules==rules as *const _ as usize
+            &&self.tick==obs.tick()&&self.seat==obs.house().index()
+    }
+}
+struct PressureMemo{
+    key:ViewKey, rows:Mutex<BTreeMap<(u64,Cell),Option<Fire>>>,
+    hits:AtomicU64,misses:AtomicU64,
+}
+impl PressureMemo{
+    fn new(key:ViewKey)->Self{Self{key,rows:Mutex::new(BTreeMap::new()),hits:AtomicU64::new(0),misses:AtomicU64::new(0)}}
+    fn get_or_read(&self,key:(u64,Cell),read:impl FnOnce()->Option<Fire>)->Option<Fire>{
+        if let Some(value)=self.rows.lock().unwrap_or_else(|e|e.into_inner()).get(&key).copied(){
+            self.hits.fetch_add(1,Ordering::Relaxed);return value;
+        }
+        self.misses.fetch_add(1,Ordering::Relaxed);
+        let value=read();
+        let mut rows=self.rows.lock().unwrap_or_else(|e|e.into_inner());
+        if rows.len()<PRESSURE_MEMO_LIMIT{rows.insert(key,value);}
+        value
+    }
+}
+
+/// One read-only L0 projection per stable borrowed observation, shared by
+/// L1 review, L2 qualification and L3/safety review. A slice identity mismatch
+/// (including a subset) falls back to an ordinary uncached read. Keys only
+/// compare identity: pointer values are never used for ordering or policy.
+#[derive(Default)]
+pub(super) struct FrameCache{
+    key:Option<ViewKey>,field:OnceLock<Arc<Field>>,
+    builds:AtomicU64,reuses:AtomicU64,standalone:AtomicU64,
+    pressure_hits:u64,pressure_misses:u64,
+}
+impl FrameCache{
+    pub(super) fn begin(&mut self,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity]){
+        self.end();self.key=Some(ViewKey::of(rules,obs,visible));
+    }
+    pub(super) fn get(&self,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity])->Arc<Field>{
+        let key=ViewKey::of(rules,obs,visible);
+        if self.key!=Some(key){
+            self.standalone.fetch_add(1,Ordering::Relaxed);return Arc::new(Field::read(rules,obs,visible));
+        }
+        if let Some(field)=self.field.get(){
+            self.reuses.fetch_add(1,Ordering::Relaxed);return Arc::clone(field);
+        }
+        Arc::clone(self.field.get_or_init(||{
+            self.builds.fetch_add(1,Ordering::Relaxed);
+            let mut field=Field::read(rules,obs,visible);
+            // A tiny/empty threat set is cheaper to scan than to memoize.
+            if field.threats.len()>=2{field.memo=Some(PressureMemo::new(key));}
+            Arc::new(field)
+        }))
+    }
+    pub(super) fn end(&mut self){
+        if let Some(field)=self.field.take(){
+            if let Some(m)=&field.memo{
+                self.pressure_hits=self.pressure_hits.saturating_add(m.hits.load(Ordering::Relaxed));
+                self.pressure_misses=self.pressure_misses.saturating_add(m.misses.load(Ordering::Relaxed));
+            }
+        }
+        self.key=None;
+    }
+    pub(super) fn report(&mut self,obs:&Observation<'_>){
+        if obs.tick()%600!=0{return;}
+        let builds=self.builds.swap(0,Ordering::Relaxed);
+        let reuses=self.reuses.swap(0,Ordering::Relaxed);
+        let standalone=self.standalone.swap(0,Ordering::Relaxed);
+        let hits=std::mem::take(&mut self.pressure_hits);
+        let misses=std::mem::take(&mut self.pressure_misses);
+        log::info!("auto play: ap106_field_cache {}",serde_json::json!({
+            "tick":obs.tick(),"house":obs.house().index(),"field_builds":builds,
+            "field_reuses":reuses,"standalone_reads":standalone,
+            "pressure_hits":hits,"pressure_misses":misses,
+            "pressure_memo_limit":PRESSURE_MEMO_LIMIT
+        }));
+    }
+}
 impl Field{
     pub(super) fn read(rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity])->Self{
-        let mut out=Self{threats:Vec::new(),contacts:visible.iter().take(4096).copied().collect(),incomplete:visible.len()>4096};
+        let incomplete=visible.len()>4096;
+        let mut out=Self{threats:Vec::new(),contacts:if incomplete{Vec::new()}else{visible.to_vec()},incomplete,memo:None};
         let mut seen=std::collections::BTreeSet::new();
         for &e in visible.iter().take(4096){
             if !seen.insert(e.entity_id)||!obs.visible_enemy_contains(e.entity_id)||!obs.is_hostile(e.entity_id){continue;}
@@ -39,6 +131,12 @@ impl Field{
         out
     }
     pub(super) fn pressure(&self,rules:&RuleSet,obs:&Observation<'_>,actor:u64,at:Cell)->Option<Fire>{
+        if let Some(m)=self.memo.as_ref().filter(|m|m.key.same_observation(rules,obs)){
+            return m.get_or_read((actor,at),||self.pressure_uncached(rules,obs,actor,at));
+        }
+        self.pressure_uncached(rules,obs,actor,at)
+    }
+    fn pressure_uncached(&self,rules:&RuleSet,obs:&Observation<'_>,actor:u64,at:Cell)->Option<Fire>{
         if !obs.is_cell_visible(at.0,at.1)||!obs.owns_object(actor){return None;}
         let mut total=Fire{unknown:self.incomplete,..Fire::default()};
         let mut local=0;
@@ -270,5 +368,32 @@ mod ap105_tests{
         assert!(!a.is_empty());
         assert_eq!(a,alternate_posts((0,8),(0,0),4*256,0));
         assert!(a.iter().all(|&(x,y)|x<=4&&y<=4));
+    }
+}
+
+#[cfg(test)]
+mod ap106_tests{
+    use super::*;
+    #[test]
+    fn memo_keeps_unknown_and_known_separate_per_actor_and_cell(){
+        let key=ViewKey{obs:1,rules:1,tick:7,seat:2,slice:1,len:3};
+        let m=PressureMemo::new(key);
+        let fire=Fire{per90:800,..Fire::default()};
+        assert_eq!(m.get_or_read((3,(4,5)),||Some(fire)).map(|f|f.per90),Some(800));
+        assert_eq!(m.get_or_read((3,(4,5)),||panic!("duplicate pressure read")).map(|f|f.per90),Some(800));
+        assert!(m.get_or_read((4,(4,5)),||None).is_none());
+        assert!(m.get_or_read((4,(4,5)),||panic!("unknown must also be memoized")).is_none());
+        assert!(m.get_or_read((3,(4,6)),||Some(Fire{unknown:true,..Fire::default()})).unwrap().unknown);
+        assert_eq!(m.hits.load(Ordering::Relaxed),2);
+        assert_eq!(m.misses.load(Ordering::Relaxed),3);
+        for id in 100..100+PRESSURE_MEMO_LIMIT as u64+10{m.get_or_read((id,(0,0)),||None);}
+        assert_eq!(m.rows.lock().unwrap().len(),PRESSURE_MEMO_LIMIT);
+    }
+    #[test]
+    fn projection_identity_checks_tick_seat_and_exact_slice(){
+        let a=ViewKey{obs:1,rules:1,tick:7,seat:2,slice:10,len:3};
+        assert_ne!(a,ViewKey{tick:8,..a});assert_ne!(a,ViewKey{seat:3,..a});
+        assert_ne!(a,ViewKey{slice:11,..a});assert_ne!(a,ViewKey{len:2,..a});
+        assert_ne!(a,ViewKey{obs:2,..a});assert_ne!(a,ViewKey{rules:2,..a});
     }
 }

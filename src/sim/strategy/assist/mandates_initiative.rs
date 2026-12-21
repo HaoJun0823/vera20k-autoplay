@@ -60,16 +60,31 @@ fn value(rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity)->Value{
     super::super::economic_control::target_value(rules,obs,e)
 }
 
-fn available(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&super::super::census::Unit,target:u64)->bool{
-    !brain.director.l1.income_reserved(u.entity_id)
-        &&super::super::regional_advantage::usable(brain,obs,u)&&u.health_permille>=650
-        &&brain.tracked.tasks.get(u.entity_id).is_none()
-        &&!brain.joint_ops.reserves(u.entity_id)
-        &&brain.tasking.goal(u.entity_id).is_none_or(|g|g==Goal::Attack(target)
-            ||matches!(g,Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Rebuild)
-                &&obs.attack_target(u.entity_id).is_none())
-        &&obs.attack_target(u.entity_id).is_none_or(|id|id==target)
-        &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat))
+/// The same read-only eligibility that used to be recomputed for every
+/// possible enemy contact and every target shortlist row. Target-specific
+/// ownership and active native attack checks still apply on each use.
+#[derive(Clone,Copy)]
+struct Available<'a>{
+    ordinal:usize,unit:&'a super::super::census::Unit,
+    goal:Option<Goal>,native_target:Option<u64>,
+}
+impl Available<'_>{
+    fn for_target(self,target:u64)->bool{
+        self.goal.is_none_or(|g|g==Goal::Attack(target)
+            ||matches!(g,Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Rebuild)&&self.native_target.is_none())
+            &&self.native_target.is_none_or(|id|id==target)
+    }
+}
+fn available_rows<'a>(brain:&'a AssistBrain,rules:&RuleSet,obs:&Observation<'_>)->Vec<Available<'a>>{
+    brain.census.units.iter().enumerate().filter_map(|(ordinal,u)|{
+        if brain.director.l1.income_reserved(u.entity_id)
+            ||!super::super::regional_advantage::usable(brain,obs,u)||u.health_permille<650
+            ||brain.tracked.tasks.get(u.entity_id).is_some()||brain.joint_ops.reserves(u.entity_id)
+            ||!obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat)){
+            return None;
+        }
+        Some(Available{ordinal,unit:u,goal:brain.tasking.goal(u.entity_id),native_target:obs.attack_target(u.entity_id)})
+    }).collect()
 }
 
 fn exact_need(target:u64)->Need{
@@ -84,12 +99,12 @@ fn building_target(rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity)->bool{
             ||t.build_const_eligible()||t.power>0))
 }
 
-fn local_target(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity,field_only:bool)->bool{
+fn local_target(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,e:EnemyEntity,field_only:bool,available:&[Available<'_>])->bool{
     let ground=obs.object_type(rules,e.type_id).is_some_and(|t|
         matches!(t.category,ObjectCategory::Vehicle|ObjectCategory::Infantry)
             &&!flying(t)&&!t.naval&&(t.resource_gatherer||super::super::orders::is_combat_unit(rules,t)));
-    ground&&(field_only||near_home(brain,e.cell)||brain.census.units.iter().take(256).any(|u|
-        available(brain,rules,obs,u,e.entity_id)&&cell_distance(u.cell,e.cell)<=14))
+    ground&&(field_only||near_home(brain,e.cell)||available.iter().take_while(|u|u.ordinal<256).any(|u|
+        u.for_target(e.entity_id)&&cell_distance(u.unit.cell,e.cell)<=14))
 }
 
 pub(super) fn committed(brain:&AssistBrain,obs:&Observation<'_>,target:u64)->bool{
@@ -187,11 +202,12 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
         &&!visible.iter().find(|e|e.entity_id==p.target).is_some_and(|e|
             super::super::orders::active_capture_prize(brain,rules,obs,*e)));
     let f=funding(brain,rules,obs,signals,free);
+    let available=if visible.is_empty(){Vec::new()}else{available_rows(brain,rules,obs)};
     let candidates:Vec<_>=visible.iter().take(4096).copied().filter(|e|!blocked(e.entity_id)
         &&obs.visible_enemy_contains(e.entity_id)&&obs.is_hostile(e.entity_id)
         &&!obs.visible_enemy_invulnerable(e.entity_id)
         &&!super::super::orders::active_capture_prize(brain,rules,obs,*e)
-        &&(building_target(rules,obs,*e)||local_target(brain,rules,obs,*e,signals.field_without_builder)))
+        &&(building_target(rules,obs,*e)||local_target(brain,rules,obs,*e,signals.field_without_builder,&available)))
         .collect();
     let base=home(brain);
     let mobile:Vec<_>=brain.census.units.iter().filter(|u|
@@ -217,8 +233,7 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
     let mut best:Option<Front>=None;
     for &e in &candidates{
         if held.is_some_and(|p|p.target!=e.entity_id){continue;}
-        let mut fighters:Vec<_>=brain.census.units.iter().filter(|u|available(brain,rules,obs,u,e.entity_id))
-            .copied().collect();
+        let mut fighters:Vec<_>=available.iter().filter(|a|a.for_target(e.entity_id)).map(|a|*a.unit).collect();
         fighters.sort_by_key(|u|(cell_distance(u.cell,e.cell),u.entity_id));
         // Nearest bodies are not necessarily usable guns. Check a bounded
         // extra tail only until the original 16 qualified actors are found.

@@ -119,7 +119,7 @@ pub(super) fn guard_actor(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     if !opponents.iter().any(|e|obs.can_hurt(rules,u.entity_id,e.entity_id)){return false;}
     if guard_post(rules,obs,u,at,opponents,visible,None).is_some(){return true;}
     if cell_distance(u.cell,at)>GUARD_RADIUS||!obs.is_cell_visible(u.cell.0,u.cell.1){return false;}
-    let field=super::regional_advantage::Field::read(rules,obs,visible);
+    let field=brain.regional_frame.get(rules,obs,visible);
     opponents.iter().take(4).any(|e|obs.engage(rules,u.entity_id,e.entity_id)
         ==crate::sim::control::observation::Engage::Ready
         &&{
@@ -149,7 +149,7 @@ pub(super) fn protection_joint(brain:&AssistBrain,rules:&RuleSet,obs:&Observatio
     subjects.sort_by_key(|&(id,at,capital,receipts,critical)|(
         !critical,std::cmp::Reverse(capital.saturating_add(receipts)),at,id));
     let mut offers=Vec::new();let mut rows=Vec::new();
-    let field=super::regional_advantage::Field::read(rules,obs,visible);
+    let field=brain.regional_frame.get(rules,obs,visible);
     // Bound actual spatial queries, not the number of goals an arbitrary
     // site is entitled to own. Every offer is evaluated with current rules.
     for (id,at,capital,future_receipts,critical) in subjects.into_iter().take(MAX_SITES){

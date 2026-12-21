@@ -400,8 +400,8 @@ pub(super) mod unstuck;
 pub(super) mod walls;
 
 // One candidate identity for all current native diagnostic receipts.
-const SKYLYN_REVISION: &str = "AP-105";
-const SKYLYN_PARENT: &str = "AP-104";
+const SKYLYN_REVISION: &str = "AP-106";
+const SKYLYN_PARENT: &str = "AP-105";
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -504,6 +504,7 @@ pub struct AssistBrain {
     pub(super) fortifications:fortifications::Director,
     pub(super) investment:investment::Survey,
     performance:perf::Meter,
+    regional_frame:regional_advantage::FrameCache,
     /// V38: a bounded cross-squad team takes one strategic prize, without
     /// claiming the whole main fist or circumventing native Capture.
     pub(super) joint_ops: joint_ops::Director,
@@ -960,6 +961,7 @@ impl AssistBrain {
             fortifications:fortifications::Director::default(),
             investment:investment::Survey::default(),
             performance:perf::Meter::default(),
+            regional_frame:regional_advantage::FrameCache::default(),
             joint_ops: joint_ops::Director::default(),
             fallback_receipts:fallback::ReceiptLedger::default(),
             recycle_after: 0,
@@ -1455,6 +1457,7 @@ impl Brain for AssistBrain {
         // short-lived tactical Perception list used as live attack data.
         let sightings: Vec<_> = obs.visible_enemy_entities()
             .filter(|enemy| obs.intelligence_contact(rules, enemy.entity_id)).collect();
+        self.regional_frame.begin(rules,obs,&sightings);
         self.belief.observe(rules,obs,&sightings);
         self.perception
             .observe_for(obs.house(), obs.tick(), sightings.iter().copied(), |cell| {
@@ -2235,6 +2238,10 @@ impl Brain for AssistBrain {
             }));
         }
 
+        // Drop all geometric/pressure evidence before the borrowed
+        // observation ends or a native/outbox receipt can change state.
+        self.regional_frame.end();
+        self.regional_frame.report(obs);
         // L2 receipt accounting happens in callbacks, below.
         if let Some(nanos)=performance.finish(){
             self.performance.record(obs,nanos,self.census.units.len(),self.census.enemies.len(),
