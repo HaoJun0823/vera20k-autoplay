@@ -2958,7 +2958,9 @@ impl GameEntity {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// The regional transport must reject any stored native effect state,
+    /// not merely a nonempty effect list.
+    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
     pub fn phobos_attach_effects_is_stored(&self) -> bool {
         self.seldom.phobos_attach_effects.is_stored()
     }

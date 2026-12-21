@@ -165,7 +165,7 @@ fn serve(mut socket:TcpStream,token:&str,client:&Client,stop:&AtomicBool,started
             admissions.push(w::Admission{request:order.request,sequence:accepted.map(|a|a.sequence),frame:accepted.map(|a|a.frame)});
         }
         last_request=expected;
-        let receipts=client.take_receipts()?.into_iter().map(|r|w::Receipt{
+        let receipts: Vec<w::Receipt> = client.take_receipts()?.into_iter().map(|r|w::Receipt{
             sequence:r.admission.sequence,frame:r.admission.frame,admitted:r.admitted}).collect();
         if let Some(j)=journal.as_mut(){
             for a in &admissions{j.append(w::JournalEvent::Admission(a.clone()));}

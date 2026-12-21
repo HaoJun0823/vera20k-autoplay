@@ -639,7 +639,8 @@ impl AnimObject {
     }
 
     /// The bullet whose expiry ends this anim (`AnimClass+0x17C`).
-    #[cfg(any(test, feature = "test-support"))]
+    /// The regional presentation filters these attached effects out.
+    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
     pub fn attached_bullet(&self) -> Option<u64> {
         self.attached_bullet
     }

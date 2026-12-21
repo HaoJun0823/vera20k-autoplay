@@ -19,7 +19,13 @@ pub(super) struct Journey { route:Route,target:Destination,gate:Option<GatePair>
 #[derive(Clone,Copy,Debug)]
 struct Handoff { tx:Transaction,player:usize,pair:GatePair,frozen:Option<Option<Payload>>,admitted:Option<Option<u64>>,retired:bool }
 #[derive(Clone,Copy,Debug)]
-pub(super) struct Approach { id:GlobalId,route:Route,cell:LocalCell,issue:bool,final_leg:bool }
+pub(super) struct Approach {
+    pub(super) id:GlobalId,
+    pub(super) route:Route,
+    pub(super) cell:LocalCell,
+    pub(super) issue:bool,
+    pub(super) final_leg:bool,
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum Status { Waiting,ProjectilePending,Arrived,Rejected,Finished }
 #[derive(Default)]
