@@ -10,6 +10,7 @@
 //! causal phases/command batches must be added before shared-world gameplay.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64,Ordering};
 use std::time::{Duration, Instant};
 
 struct State {
@@ -18,12 +19,14 @@ struct State {
     phase: u8,
     phase_arrived: u32,
     failure: Option<String>,
+    stop_at: Option<u64>,
 }
 
 struct Shared {
     mask: u32,
     limit: u64,
     state: Mutex<State>,
+    stop_target:AtomicU64,
     changed: Condvar,
 }
 
@@ -38,7 +41,8 @@ impl Controller {
         let shared = Arc::new(Shared {
             mask: u32::MAX >> (32 - owners),
             limit,
-            state: Mutex::new(State { committed: 0, arrived: 0, phase: 0, phase_arrived: 0, failure: None }),
+            stop_target:AtomicU64::new(0),
+            state: Mutex::new(State { committed: 0, arrived: 0, phase: 0, phase_arrived: 0, failure: None, stop_at: None }),
             changed: Condvar::new(),
         });
         let tickets = (0..owners).map(|region| Owner {
@@ -58,6 +62,18 @@ impl Controller {
 
     pub(crate) fn abort(&self, reason: String) -> String {
         self.0.abort(reason)
+    }
+
+    /// Choose one common future frame while holding the same fence lock as
+    /// commit. Owners may already be computing C+1; never interrupt it.
+    pub(crate) fn request_stop(&self) -> u64 {
+        let mut state = self.0.lock();
+        let target = state.committed.saturating_add(1).min(self.0.limit);
+        let target=*state.stop_at.get_or_insert(target);
+        self.0.stop_target.store(target,Ordering::Release);target
+    }
+    pub(crate) fn stop_target(&self) -> Option<u64> {
+        self.0.lock().stop_at
     }
 }
 
@@ -95,13 +111,17 @@ impl Owner {
         self.shared.abort(format!("region {}: {}", self.region, reason.as_ref()))
     }
 
+    pub(crate) fn stopped_at_boundary(&self) -> bool {
+        let target=self.shared.stop_target.load(Ordering::Acquire);
+        target!=0&&self.committed>=target
+    }
     pub(crate) fn check_next(&self, frame: u64) -> Result<(), String> {
         let state = self.shared.lock();
         if let Some(error) = &state.failure {
             return Err(error.clone());
         }
         if self.finished || self.committed != state.committed
-            || self.committed.checked_add(1) != Some(frame) || frame > self.shared.limit
+            || self.committed.checked_add(1) != Some(frame) || frame > self.shared.limit || state.stop_at.is_some_and(|target| frame > target)
         {
             drop(state);
             return Err(self.fail(format!("invalid frame permit {frame}")));
@@ -187,9 +207,11 @@ impl Owner {
     }
 
     pub(crate) fn finish(&mut self) -> Result<(), String> {
-        if self.committed != self.shared.limit {
-            return Err(self.fail("owner exited before common limit"));
-        }
+        let state=self.shared.lock();
+        let clean=state.failure.is_none() && self.committed==state.committed
+            && (self.committed==self.shared.limit || state.stop_at==Some(self.committed));
+        drop(state);
+        if !clean { return Err(self.fail("owner exited before common limit")); }
         self.finished = true;
         Ok(())
     }
@@ -208,6 +230,27 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
+
+    #[test]
+    fn stop_finishes_inflight_frame_for_every_owner() {
+        let (control, owners)=Controller::new(2,10).unwrap();
+        let (tx,rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let mut owners=owners.into_iter();
+        let mut a=owners.next().unwrap();
+        let mut b=owners.next().unwrap();
+        let t=thread::spawn(move ||{
+            a.check_next(1).unwrap();
+            tx.send(()).unwrap();resume_rx.recv().unwrap();
+            a.arrive(1).unwrap();assert!(a.stopped_at_boundary());a.finish().unwrap();
+        });
+        rx.recv().unwrap();
+        assert_eq!(control.request_stop(),1);
+        assert_eq!(control.request_stop(),1);
+        b.check_next(1).unwrap();resume_tx.send(()).unwrap();
+        b.arrive(1).unwrap();assert!(b.stopped_at_boundary());b.finish().unwrap();
+        t.join().unwrap();assert_eq!(control.committed(),1);
+    }
 
     #[test]
     fn conditional_pre_step_phases_do_not_publish_ticks() {

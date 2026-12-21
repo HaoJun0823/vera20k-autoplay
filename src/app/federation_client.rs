@@ -88,6 +88,28 @@ fn import(state: &mut AppState, viewer: &mut Viewer, path: &PathBuf) -> Result<(
     Ok(())
 }
 
+pub(super) fn managed_exit_requested()->bool{play::enabled()&&play::managed_exit_requested()}
+pub(super) fn render_clock(state:&AppState)->Option<std::time::Instant>{
+    (play::enabled()&&*state.frontend.chrome.screen()==GameScreen::InGame).then(std::time::Instant::now)
+}
+pub(super) fn record_render(start:Option<std::time::Instant>){
+    use std::time::{Duration,Instant};
+    struct Timing{began:Instant,count:u64,sum:Duration,max:Duration}
+    thread_local!{static TIMING:std::cell::RefCell<Option<Timing>>=const{std::cell::RefCell::new(None)};}
+    let Some(start)=start else{return;};
+    let now=Instant::now();let elapsed=now.saturating_duration_since(start);
+    TIMING.with(|slot|{
+        let mut slot=slot.borrow_mut();
+        let t=slot.get_or_insert(Timing{began:start,count:0,sum:Duration::ZERO,max:Duration::ZERO});
+        t.count+=1;t.sum+=elapsed;t.max=t.max.max(elapsed);
+        let interval=now.saturating_duration_since(t.began);
+        if interval>=Duration::from_secs(1){
+            log::info!("federation_render presented={} interval_ms={:.3} mean_cpu_pass_ms={:.3} max_cpu_pass_ms={:.3}",
+                t.count,interval.as_secs_f64()*1000.0,t.sum.as_secs_f64()*1000.0/t.count as f64,t.max.as_secs_f64()*1000.0);
+            *slot=None;
+        }
+    });
+}
 /// True means this entire ordinary runtime service must be bypassed. Even
 /// missing, stale, incompatible, or corrupt data may never fall back to ticks.
 pub(super) fn service(state: &mut AppState) -> bool {

@@ -365,3 +365,13 @@ projection, visible overlays and bounded detached SHP samples are now
 implemented in source. Move on to 11P integration; Rust compilation,
 live seam/command smoke and actual cosmetic/performance acceptance remain
 unverified. See the closeout for explicit limitations and launcher contract.
+
+11P source closeout: [FEDERATION_11P_LOCAL_LAUNCH.md](FEDERATION_11P_LOCAL_LAUNCH.md).
+Opt-in two-process launcher, exact map validation, shared eight-logical-CPU
+mask, authenticated startup, strict common-frame shutdown, command journal,
+wire/native GUI smoke drivers and diagnostic sampling are connected in source.
+The Python subprocess/loopback regressions are not native-binary validation;
+Rust compile, real smoke, parity and CPU performance remain acceptance gates.
+Proceed to 11Q source-side correction/critical-path and consolidated 11R
+package work; ordinary mode, strict commit semantics and native regional
+Simulation ownership remain the reference. No user manual test at 11P.

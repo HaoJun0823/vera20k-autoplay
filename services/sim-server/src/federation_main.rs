@@ -58,6 +58,10 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
+    let managed=std::env::var_os("VERA20K_FEDERATION_PLAY_MANAGED").is_some();
+    if managed && std::env::var_os("VERA20K_FEDERATION_PLAY_ADDR").is_none(){
+        return Err("managed local launch requires playable address".into());
+    }
     let mut maps = Vec::new();
     let mut retail = std::env::var_os("RA2_DIR").map(PathBuf::from);
     let mut output = None;
@@ -191,6 +195,10 @@ fn run() -> Result<(), String> {
     if stored_view_smoke && !control_smoke { return Err("--stored-view-smoke requires --control-smoke".into()); }
     if control_smoke && (grid.is_none() || n < 2 || mode != Mode::Parallel || viewport.is_some()) {
         return Err("--control-smoke requires a grid of >=2 regions, parallel mode and no viewport".into());
+    }
+    if managed && (joint_smoke||joint_local||joint_performance||joint_observe||native_probe||native_async||control_smoke
+        ||mode!=Mode::Playable||std::env::var_os("VERA20K_FEDERATION_PLAY_WORLD_MAP").is_none()){
+        return Err("managed local launch requires exclusive playable mode and original world map".into());
     }
     if std::env::var_os("VERA20K_FEDERATION_PLAY_ADDR").is_some() && mode!=Mode::Playable {
         return Err("playable socket requires --mode playable".into());
@@ -347,9 +355,49 @@ fn run() -> Result<(), String> {
             }
             let address=address.parse().map_err(|_|"invalid playable loopback address")?;
             let token=std::env::var("VERA20K_FEDERATION_PLAY_TOKEN").map_err(|_|"missing playable token")?;
-            Some(vera20k_authority::playable_socket::Service::start(address,token,client.clone())?)
+            let service=if managed{
+                vera20k_authority::playable_socket::Service::start_managed(address,token,client.clone(),&output.join("commands.bin"))?
+            }else{vera20k_authority::playable_socket::Service::start(address,token,client.clone())?};
+            if managed{
+                let stop=prepared.stop_handle();
+                let parent=stop.clone();
+                // Parent EOF also stops the local instance when its launcher
+                // terminates abnormally. No network stop capability.
+                std::thread::Builder::new().name("federation-parent-control".into()).spawn(move||{
+                    for line in std::io::stdin().lock().lines(){
+                        match line{Ok(line) if line.trim()!="stop"=>continue,_=>break,}
+                    }
+                    parent.request_stop();
+                }).map_err(|e|e.to_string())?;
+                let manifest=client.presentation_manifest()?;
+                let [map,rules]=manifest.bootstrap_content().ok_or("missing bootstrap content")?;
+                let focus=manifest.home_focus.ok_or("missing home focus")?;
+                let ready=output.join("local-ready.txt");
+                let temp=output.join("local-ready.tmp");
+                let mut file=std::fs::File::create(&temp).map_err(|e|e.to_string())?;
+                writeln!(file,"version={}\naddress={}\nsession={}\nmap_hash={}\nrules_hash={}\ncols={}\nrows={}\ntile_size={}\nfocus_u={}\nfocus_v={}",
+                    manifest.version,service.address(),manifest.session,map,rules,manifest.cols,manifest.rows,manifest.tile_size,focus.u,focus.v)
+                    .map_err(|e|e.to_string())?;
+                file.sync_all().map_err(|e|e.to_string())?;drop(file);
+                std::fs::rename(temp,ready).map_err(|e|e.to_string())?;
+                let timeout=std::env::var("VERA20K_FEDERATION_PLAY_START_TIMEOUT").ok()
+                    .map(|v|v.parse::<u64>().map_err(|_|"invalid startup timeout")).transpose()?.unwrap_or(180);
+                if !(5..=600).contains(&timeout){return Err("startup timeout must be 5..600 seconds".into());}
+                service.wait_for_start(std::time::Duration::from_secs(timeout),||stop.requested())?;
+                println!("local_play_started session={match_id}");
+            }
+            Some(service)
         }else{None};
         let report=prepared.run()?;
+        if managed{
+            // This marker distinguishes normal server completion from a
+            // transport failure while final CSV files are still being written.
+            let temp=output.join("local-ended.tmp");
+            std::fs::write(&temp,format!("session={}\nframe={}\n",match_id,client.committed()?)).map_err(|e|e.to_string())?;
+            std::fs::rename(temp,output.join("local-ended.txt")).map_err(|e|e.to_string())?;
+        }
+        // Close the local socket before writing end-of-run diagnostics.
+        drop(_socket);
         let audit=client.audit()?;
         let mut file=BufWriter::new(std::fs::File::create(output.join("playable-audit.csv")).map_err(|e|e.to_string())?);
         writeln!(file,"global_committed,actors,native_admitted,native_refused,crossed,travel_rejected,travel_retried,combat_started,combat_ai_started,combat_cancelled,combat_dispatched,combat_latched,combat_refused,halo_partial,impact_emitted,impact_unsupported,impact_routed,impact_delivered,impact_empty,impact_records,impact_excluded,impact_retired,impact_unattributed,impact_pending,travel_projectile_wait_frames,impact_foreign_centers,credit_queued,credit_applied,credit_skipped,credit_pending,combat_rendezvous,combat_resumed,strategic_raids").map_err(|e|e.to_string())?;
@@ -382,6 +430,11 @@ fn run() -> Result<(), String> {
         r.report.reason == StopReason::Limit
             && r.report.final_projection.committed_frames == ticks.get()
             && r.samples.len() as u64 == ticks.get()
+    });
+    let clean_local_stop=managed&&!report.regions.is_empty()&&report.regions.iter().all(|r|{
+        r.report.reason==StopReason::Requested
+            && r.report.final_projection.committed_frames==report.regions[0].report.final_projection.committed_frames
+            && r.samples.len() as u64==r.report.final_projection.committed_frames
     });
     let write = || -> std::io::Result<()> {
         let mut directory = BufWriter::new(std::fs::File::create(output.join("seats.csv"))?);
@@ -460,12 +513,12 @@ fn run() -> Result<(), String> {
         writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local")?;
         writeln!(manifest, "{mode:?},{n},{workers},{},{},{ticks},{elapsed:.3},{total},{all_completed},{},{}",
             report.seats.len(), report.seats.iter().filter(|s|s.kind==SeatKind::Computer).count(),
-            if joint_performance {"joint_idle"} else if mode == Mode::Strict {"strict_independent"} else if mode == Mode::Playable {"strict_roster_identity"} else {"ordinary"}, !(active_local || joint_performance || mode == Mode::Playable))?;
+            if joint_performance {"joint_idle"} else if mode == Mode::Strict {"strict_independent"} else if managed {"managed_local_play"} else if mode == Mode::Playable {"strict_roster_identity"} else {"ordinary"}, !(active_local || joint_performance || mode == Mode::Playable))?;
         manifest.flush()
     };
     write().map_err(|e| format!("write benchmark output: {e}"))?;
     println!("federation_finished elapsed_ms={elapsed:.3} region_frames={total} all_completed={all_completed}");
-    if !all_completed {
+    if !all_completed && !clean_local_stop {
         return Err("at least one region ended before the requested frame limit; inspect CSV".into());
     }
     Ok(())

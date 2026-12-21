@@ -157,6 +157,15 @@ pub struct Order { pub request:u64,pub command:Command }
 pub struct Admission { pub request:u64,pub sequence:Option<u64>,pub frame:Option<u64> }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt { pub sequence:u64,pub frame:u64,pub admitted:bool }
+/// Managed-launch command journal only (no token or hidden simulation data).
+/// Records are individually length-framed; not a deterministic save/replay.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum JournalEvent {
+    Order{baseline:Option<Stamp>,order:Order},
+    Admission(Admission),
+    Receipt(Receipt),
+    Truncated,
+}
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     Hello{version:u32,token:String,bootstrap_content:[u64;2]},

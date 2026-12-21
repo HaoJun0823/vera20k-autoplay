@@ -94,7 +94,7 @@ pub(crate) struct Book {
     committed:u64, limit:u64, sequence:u64,
     pending:BTreeMap<u64,Vec<Pending>>,
     staged:Vec<Option<Staged>>, receipts:Vec<Receipt>, admitted:u64,refused:u64,
-    attached:Option<Arc<()>>, ever_attached:bool, failed:bool,
+    attached:Option<Arc<()>>, ever_attached:bool, failed:bool, closing:bool,
     travel:Travel, combat:Combat, relay:Relay, ledger:Ledger, planned_frame:u64,
     view:Option<view::ViewBook>, content:Option<wire::Manifest>,view_allowed:bool,
     profiles:BTreeMap<usize,HomeProfile>,
@@ -123,6 +123,7 @@ impl Client {
     pub fn submit(&self, client_sequence:u64, intent:Intent)->Result<Admission> {
         let mut b=lock(&self.shared)?;
         self.verify(&b)?;
+        if b.closing{return Err("session is stopping".into());}
         // The next frame may already be executing. Always select C+2 while
         // holding the same lock used by commit; scheduling cannot alter it.
         let frame=b.committed.checked_add(2).filter(|f|*f<=b.limit)
@@ -150,6 +151,10 @@ impl Client {
         candidate.world_content=Some([map_hash,candidate.content.first().ok_or("missing region")?[1]]);
         candidate.bootstrap_content().ok_or("incompatible regional rules")?;
         *m=candidate;Ok(())
+    }
+    pub fn presentation_manifest(&self)->Result<wire::Manifest>{
+        let b=lock(&self.shared)?;self.verify(&b)?;
+        b.content.clone().filter(|m|m.bootstrap_content().is_some()).ok_or("invalid presentation manifest".into())
     }
     pub(crate) fn enable_view(&self,home:[u64;2])->Result<wire::Manifest>{
         let mut b=lock(&self.shared)?;self.verify(&b)?;
@@ -221,7 +226,7 @@ impl Book {
         let ledger=Ledger::new(&players,grid.count());
         let mut book=Self{grid,players,directory:Directory::new(bindings,match_id,MAX_ACTORS).map_err(|e|format!("{e:?}"))?,
             actors:BTreeMap::new(),by_region:vec![BTreeSet::new();grid.count()],committed:0,limit,sequence:0,
-            pending:BTreeMap::new(),staged:(0..grid.count()).map(|_|None).collect(),receipts:Vec::new(),admitted:0,refused:0,attached:None,ever_attached:false,failed:false,travel,combat:Combat::new(grid.count()),relay:Relay::new(grid.count()),ledger,planned_frame:0,view:None,content:None,view_allowed:false,profiles:BTreeMap::new(),proxy_receipts:vec![],ai_journeys:BTreeMap::new(),
+            pending:BTreeMap::new(),staged:(0..grid.count()).map(|_|None).collect(),receipts:Vec::new(),admitted:0,refused:0,attached:None,ever_attached:false,failed:false,closing:false,travel,combat:Combat::new(grid.count()),relay:Relay::new(grid.count()),ledger,planned_frame:0,view:None,content:None,view_allowed:false,profiles:BTreeMap::new(),proxy_receipts:vec![],ai_journeys:BTreeMap::new(),
             sight_queries:vec![vec![];grid.count()],sight_expected:vec![vec![];grid.count()],
             sight_ready:vec![],sight_latest:BTreeMap::new(),
             orders:vec![vec![];grid.count()],refusals:vec![vec![];grid.count()],approaches:vec![vec![];grid.count()]};
@@ -692,7 +697,19 @@ pub struct Prepared {
     grid:Grid,
     limit:u64,
 }
+/// Launcher-only capability: no socket command can stop the game. A parent
+/// stdin stop/EOF picks a common committed boundary, never an owner tick.
+#[derive(Clone)]
+pub struct StopHandle{control:crate::frame_gate::Controller,shared:Shared}
+impl StopHandle{
+    pub fn request_stop(&self)->u64{
+        if let Ok(mut b)=lock(&self.shared){b.closing=true;}
+        self.control.request_stop()
+    }
+    pub fn requested(&self)->bool{self.control.stop_target().is_some()}
+}
 impl Prepared {
+    pub fn stop_handle(&self)->StopHandle{StopHandle{control:self.control.clone(),shared:self.shared.clone()}}
     pub fn run(mut self)->Result<crate::federation::Report>{
         let start=std::time::Instant::now();
         let result=crate::federation::execute(std::mem::take(&mut self.tasks),crate::federation::Mode::Playable);
@@ -704,10 +721,16 @@ impl Prepared {
             }
         };
         let committed=lock(&self.shared)?.committed;
-        if committed!=self.limit||self.control.committed()!=self.limit{
+        let expected=self.control.stop_target().unwrap_or(self.limit);
+        if committed!=expected||self.control.committed()!=expected
+            ||regions.iter().any(|r|r.report.final_projection.committed_frames!=expected){
+
             if let Ok(mut b)=lock(&self.shared){b.failed=true;}
             return Err(self.control.abort("playable final watermark mismatch".into()));
         }
+        // Final standings describe this committed prefix. Orders queued for
+        // a later frame must not be interpreted as executed.
+        {let mut b=lock(&self.shared)?;b.closing=true;b.limit=committed;}
         Ok(crate::federation::Report{elapsed:start.elapsed(),seats:self.seats.clone(),regions,grid:Some(self.grid)})
     }
 }
@@ -824,6 +847,20 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
     };
     if shared.set(book.clone()).is_err(){control.abort("duplicate book".into());cancel(tasks);return Err("duplicate book".into());}
     Ok((Prepared{tasks,control,shared:book,seats,grid,limit},client))
+}
+
+#[cfg(test)]
+pub(crate) fn socket_fixture()->Client{
+    let grid=Grid::new(2,1,32).unwrap();
+    let players=roster(&[1,2]).into_iter().map(|seat|Player{
+        seat,native_house:format!("House{}",seat.local_slot)}).collect();
+    let book=Book::new(grid,players,91,10,vec![Delta{full:true,changes:vec![]},Delta{full:true,changes:vec![]}]).unwrap();
+    {
+        let mut b=lock(&book).unwrap();b.view_allowed=true;
+        b.content=Some(wire::Manifest{version:wire::VERSION,session:91,cols:2,rows:1,tile_size:32,
+            content:vec![[1,2],[3,2]],world_content:None,home_focus:None});
+    }
+    Book::attach(&book).unwrap()
 }
 
 #[cfg(test)]

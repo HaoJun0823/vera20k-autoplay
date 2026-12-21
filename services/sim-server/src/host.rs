@@ -406,6 +406,9 @@ impl<D: Driver> Host<D> {
                 break StopReason::Limit;
             }
 
+            if gate.as_ref().is_some_and(|owner|owner.stopped_at_boundary()){
+                break StopReason::Requested;
+            }
             let start = Instant::now();
             let next_frame = self.projection.committed_frames + 1;
             if let Some(owner) = gate.as_mut() {

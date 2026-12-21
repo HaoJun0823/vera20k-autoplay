@@ -13,15 +13,16 @@ use crate::sim::world::FederationDrawActor;
 #[derive(Default)]
 struct Shared {
     manifest:Option<w::Manifest>,request:Option<w::Rect>,
-    latest:Option<Arc<w::Replica>>,error:Option<String>,
+    latest:Option<Arc<w::Replica>>,error:Option<String>,smoke_receipt:Option<u64>,saw_delta:bool,
 }
 struct Live {
     shared:Arc<Mutex<Shared>>,commands:mpsc::SyncSender<w::Command>,
-    shown:Option<w::Stamp>,replica:Option<Arc<w::Replica>>,
-    drawn:BTreeMap<w::Id,(u64,w::Actor)>,next_id:u64,selected:BTreeSet<w::Id>,motion:BTreeMap<w::Id,Motion>,shift:bool,drag:Option<w::Cell>,placement:Option<String>,next_motion:Option<Instant>,focused:bool,effects:BTreeMap<(u32,u64),u64>,fog:Vec<(u16,u16,bool)>,
+    shown:Option<w::Stamp>,bootstrap_tick:u64,ready_reported:bool,smoke_requested:bool,replica:Option<Arc<w::Replica>>,
+    drawn:BTreeMap<w::Id,(u64,w::Actor)>,next_id:u64,selected:BTreeSet<w::Id>,motion:BTreeMap<w::Id,Motion>,shift:bool,drag:Option<w::Cell>,placement:Option<String>,next_motion:Option<Instant>,next_apply_log:Option<Instant>,focused:bool,effects:BTreeMap<(u32,u64),u64>,fog:Vec<(u16,u16,bool)>,
 }
 thread_local!{static LIVE:std::cell::RefCell<Option<Live>>=const{std::cell::RefCell::new(None)};
-    static FAILED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+    static FAILED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static SMOKE_DONE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 pub(super) fn enabled()->bool{
     static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     *ENABLED.get_or_init(||std::env::var_os("VERA20K_FEDERATION_PLAY_ADDR").is_some())
@@ -36,8 +37,13 @@ fn worker(addr:SocketAddr,token:String,home:[u64;2],shared:&Mutex<Shared>,comman
     let w::Response::Hello(manifest)=w::read_packet(&mut socket)?else{return Err("server rejected client content/protocol".into());};
     let(wide,tall)=manifest.dimensions().ok_or("invalid world manifest")?;
     if manifest.bootstrap_content()!=Some(home){return Err("bootstrap content differs".into());}
+    if let Ok(expected)=std::env::var("VERA20K_FEDERATION_PLAY_SESSION"){
+        if expected.parse::<u64>().ok()!=Some(manifest.session){return Err("local session identity differs".into());}
+    }
     shared.lock().map_err(|_|"client mailbox poisoned")?.manifest=Some(manifest.clone());
     let mut replica=w::Replica::default();let mut sequence=0u64;
+    let smoke=std::env::var_os("VERA20K_FEDERATION_PLAY_GUI_SMOKE_FRAME").is_some();
+    let mut smoke_sequence=None;let mut next_trace=Instant::now();
     loop{
         let rect=shared.lock().map_err(|_|"client mailbox poisoned")?.request;
         let Some(rect)=rect else{std::thread::sleep(Duration::from_millis(25));continue;};
@@ -52,17 +58,36 @@ fn worker(addr:SocketAddr,token:String,home:[u64;2],shared:&Mutex<Shared>,comman
             }
         }
         let expected:Vec<_>=batch.iter().map(|o|o.request).collect();
+        let poll_started=Instant::now();
         w::write_packet(&mut socket,&w::Request::Poll{rect,baseline:replica.stamp,commands:batch})?;
         let w::Response::Poll{committed,patch,admissions,receipts}=w::read_packet(&mut socket)?else{return Err("unexpected server response".into());};
         if !admissions.iter().map(|a|a.request).eq(expected)||receipts.iter().any(|r|r.frame>committed){
             return Err("command receipt mismatch".into());
         }
-        for a in admissions{log::info!("federation order request={} sequence={:?} frame={:?}",a.request,a.sequence,a.frame);}
-        for r in receipts{log::info!("federation order receipt sequence={} frame={} admitted={}",r.sequence,r.frame,r.admitted);}
+        for a in admissions{
+            if smoke&&a.request==1{smoke_sequence=Some(a.sequence.ok_or("GUI smoke order refused")?);}
+            log::info!("federation order request={} sequence={:?} frame={:?}",a.request,a.sequence,a.frame);
+        }
+        for r in receipts{
+            if smoke&&smoke_sequence==Some(r.sequence){
+                if !r.admitted{return Err("GUI smoke native order refused".into());}
+                shared.lock().map_err(|_|"client mailbox poisoned")?.smoke_receipt=Some(r.frame);
+            }
+            log::info!("federation order receipt sequence={} frame={} admitted={}",r.sequence,r.frame,r.admitted);
+        }
         if let Some(patch)=patch{
             if patch.stamp.frame>committed||patch.rect!=rect{return Err("uncommitted or wrong-interest view".into());}
+            let delta=patch.baseline.is_some();
             replica.apply(&manifest,patch)?;
-            shared.lock().map_err(|_|"client mailbox poisoned")?.latest=Some(Arc::new(replica.clone()));
+            let mut s=shared.lock().map_err(|_|"client mailbox poisoned")?;
+            s.latest=Some(Arc::new(replica.clone()));s.saw_delta|=delta;
+        }
+        if Instant::now()>=next_trace{
+            let frame=replica.stamp.map_or(0,|s|s.frame);
+            log::info!("federation_stream committed={} replica={} age_frames={} generation={} actors={} partial={} poll_ms={:.3}",
+                committed,frame,committed.saturating_sub(frame),replica.stamp.map_or(0,|s|s.generation),
+                replica.actors.len(),replica.partial,poll_started.elapsed().as_secs_f64()*1000.0);
+            next_trace=Instant::now()+Duration::from_secs(1);
         }
         std::thread::sleep(Duration::from_millis(80));
     }
@@ -78,6 +103,10 @@ fn start(state:&mut AppState)->Result<Live,String>{
     let hash=state.match_state.map_meta.hash().ok_or("missing bootstrap map hash")?;
     let rt=state.match_state.sim_runtime.write_sim(SimWrite::Lifecycle).ok_or("missing bootstrap runtime")?;
     let home=[hash,rt.resources.rules.simulation_config_hash()];
+    let bootstrap_tick=rt.simulation.session().tick();
+    if std::env::var_os("VERA20K_FEDERATION_PLAY_CLIENT_READY").is_some()&&bootstrap_tick!=0{
+        return Err("managed client bootstrap was already ticking".into());
+    }
     rt.simulation.federation_reset_draw_world();
     // Render the server-authorized home fog mask, not the bootstrap sight.
     state.match_state.control.set_sandbox_full_visibility(false);
@@ -87,7 +116,7 @@ fn start(state:&mut AppState)->Result<Live,String>{
         let result=worker(addr,token,home,&mailbox,rx);
         if let Ok(mut state)=mailbox.lock(){state.error=Some(result.err().unwrap_or_else(||"connection closed".into()));state.latest=None;}
     }).map_err(|e|e.to_string())?;
-    Ok(Live{shared,commands:tx,shown:None,replica:None,drawn:BTreeMap::new(),next_id:1u64<<40,selected:BTreeSet::new(),motion:BTreeMap::new(),shift:false,drag:None,placement:None,next_motion:None,focused:false,effects:BTreeMap::new(),fog:Vec::new()})
+    Ok(Live{shared,commands:tx,shown:None,bootstrap_tick,ready_reported:false,smoke_requested:false,replica:None,drawn:BTreeMap::new(),next_id:1u64<<40,selected:BTreeSet::new(),motion:BTreeMap::new(),shift:false,drag:None,placement:None,next_motion:None,next_apply_log:None,focused:false,effects:BTreeMap::new(),fog:Vec::new()})
 }
 /// Match existing native camera coordinates to a bounded global interest.
 fn interest(state:&AppState,m:&w::Manifest)->Option<w::Rect>{
@@ -103,6 +132,7 @@ fn interest(state:&AppState,m:&w::Manifest)->Option<w::Rect>{
 }
 fn apply(state:&mut AppState,live:&mut Live,replica:Arc<w::Replica>)->Result<(),String>{
     if live.shown==replica.stamp{return Ok(());}
+    let apply_started=Instant::now();
     let manifest=live.shared.lock().map_err(|_|"client mailbox poisoned")?.manifest.clone().ok_or("missing manifest")?;
     let fog:Vec<_>=replica.fog.iter().filter_map(|f|{
         let(x,y)=manifest.display_cell(f.cell)?;
@@ -110,6 +140,7 @@ fn apply(state:&mut AppState,live:&mut Live,replica:Arc<w::Replica>)->Result<(),
     }).collect();
     let rt=state.match_state.sim_runtime.write_sim(SimWrite::Presentation).ok_or("missing display runtime")?;
     let sim=&mut rt.simulation;let rules=&rt.resources.rules;
+    if sim.session().tick()!=live.bootstrap_tick{return Err("local simulation unexpectedly advanced".into());}
     let home=sim.session().current_house().ok_or("missing display House")?;
     sim.federation_update_draw_fog(home,&live.fog,&fog);
     live.fog=fog;
@@ -170,8 +201,63 @@ fn apply(state:&mut AppState,live:&mut Live,replica:Arc<w::Replica>)->Result<(),
             if replica.partial{" | PARTIAL"}else{""},if live.placement.is_some(){" | PLACE BUILDING"}else{""}));
     }
     refresh_sidebar(state);
+    if !live.ready_reported&&replica.actors.iter().any(|(id,a)|a.player==Some(0)&&live.drawn.contains_key(id)){
+        if let Some(path)=std::env::var_os("VERA20K_FEDERATION_PLAY_CLIENT_READY"){
+            let stamp=replica.stamp.ok_or("missing first committed picture")?;
+            let path=std::path::PathBuf::from(path);
+            let temporary=path.with_extension("tmp");
+            std::fs::write(&temporary,format!("version={}\nsession={}\nframe={}\nlocal_tick={}\nactors={}\n",
+                w::VERSION,manifest.session,stamp.frame,live.bootstrap_tick,live.drawn.len())).map_err(|e|e.to_string())?;
+            std::fs::rename(temporary,path).map_err(|e|e.to_string())?;
+        }
+        live.ready_reported=true;
+    }
+    if std::env::var_os("VERA20K_FEDERATION_PLAY_GUI_SMOKE_FRAME").is_some()&&!live.smoke_requested{
+        if let Some(a)=replica.actors.values().find(|a|a.player==Some(0)&&live.drawn.contains_key(&a.id)){
+            live.commands.try_send(w::Command::Stop{actor:a.id,epoch:a.epoch}).map_err(|_|"GUI smoke command queue unavailable")?;
+            live.smoke_requested=true;
+        }
+    }
+    if live.next_apply_log.is_none_or(|next|Instant::now()>=next){
+        let frame=replica.stamp.map_or(0,|s|s.frame);
+        log::info!("federation_present frame={} local_tick={} actors={} frame_gap={} apply_ms={:.3}",
+            frame,live.bootstrap_tick,live.drawn.len(),frame.saturating_sub(live.shown.map_or(0,|s|s.frame)),
+            apply_started.elapsed().as_secs_f64()*1000.0);
+        live.next_apply_log=Some(Instant::now()+Duration::from_secs(1));
+    }
     live.shown=replica.stamp;live.replica=Some(replica);
+    if let Ok(value)=std::env::var("VERA20K_FEDERATION_PLAY_GUI_SMOKE_FRAME"){
+        let proof=live.shared.lock().map_err(|_|"client mailbox poisoned")?;
+        let receipt=proof.smoke_receipt.filter(|f|proof.saw_delta&&live.shown.is_some_and(|stamp|*f<=stamp.frame));
+        drop(proof);
+        if let Some(receipt)=receipt.filter(|_|live.ready_reported&&value.parse::<u64>().ok().is_some_and(|end|live.shown.is_some_and(|stamp|stamp.frame>=end))){
+            if let Some(path)=std::env::var_os("VERA20K_FEDERATION_PLAY_CLIENT_READY"){
+                let path=std::path::PathBuf::from(path).with_file_name("client-smoke.txt");
+                let temporary=path.with_extension("tmp");
+                let stamp=live.shown.ok_or("missing smoke stamp")?;
+                std::fs::write(&temporary,format!("version={}\nsession={}\nframe={}\nlocal_tick={}\nactors={}\nreceipt_frame={}\ndelta=1\n",
+                    w::VERSION,manifest.session,stamp.frame,live.bootstrap_tick,live.drawn.len(),receipt)).map_err(|e|e.to_string())?;
+                std::fs::rename(temporary,path).map_err(|e|e.to_string())?;
+            }
+            SMOKE_DONE.with(|flag|flag.set(true));
+        }
+    }
     state.platform.window.request_redraw();Ok(())
+}
+fn report_failure(message:&str){
+    if let Some(path)=std::env::var_os("VERA20K_FEDERATION_PLAY_CLIENT_ERROR"){
+        let path=std::path::PathBuf::from(path);
+        // Record once, without a token or repeated IO on the render loop.
+        use std::io::Write;
+        if let Ok(mut file)=std::fs::OpenOptions::new().write(true).create_new(true).open(path){
+            let _=writeln!(file,"{}",message.chars().take(512).collect::<String>());
+        }
+    }
+}
+pub(super) fn managed_exit_requested()->bool{
+    static MANAGED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *MANAGED.get_or_init(||std::env::var_os("VERA20K_FEDERATION_PLAY_CLIENT_READY").is_some())
+        &&(FAILED.with(|f|f.get())||SMOKE_DONE.with(|f|f.get()))
 }
 pub(super) fn service(state:&mut AppState){
     if FAILED.with(|failed|failed.get()){return;}
@@ -182,21 +268,26 @@ pub(super) fn service(state:&mut AppState){
             match start(state){Ok(live)=>*slot=Some(live),Err(e)=>{
                 title(state,"PLAYABLE CONNECTION REJECTED");
                 FAILED.with(|failed|failed.set(true));
-                log::warn!("federation playable bootstrap: {e}");return;
+                report_failure(&e);log::warn!("federation playable bootstrap: {e}");return;
             }}
         }
         let Some(live)=slot.as_mut()else{return;};
         let (manifest,latest,error)=match live.shared.try_lock(){
             Ok(s)=>(s.manifest.clone(),s.latest.clone(),s.error.clone()),Err(_)=>return,
         };
-        if error.is_some(){
+        if state.match_state.sim_runtime.home_runtime().is_some_and(|rt|rt.simulation.session().tick()!=live.bootstrap_tick){
+            report_failure("local simulation unexpectedly advanced");
+            title(state,"PLAYABLE LOCAL TICK REJECTED");FAILED.with(|failed|failed.set(true));return;
+        }
+        if let Some(ref error)=error{
+            report_failure(error);
             if !live.drawn.is_empty()||!live.effects.is_empty()||live.replica.is_some(){
                 if let Some(rt)=state.match_state.sim_runtime.write_sim(SimWrite::Presentation){rt.simulation.federation_reset_draw_world();}
                 live.drawn.clear();live.effects.clear();live.motion.clear();live.selected.clear();live.fog.clear();live.replica=None;live.placement=None;
                 crate::app::presentation::sidebar_render::set_federation_sidebar(Vec::new(),Vec::new(),Vec::new(),0,[0,0]);
                 refresh_sidebar(state);state.platform.window.request_redraw();
             }
-            title(state,"PLAYABLE DISCONNECTED - NO LOCAL TICKS");return;
+            title(state,"PLAYABLE DISCONNECTED - NO LOCAL TICKS");FAILED.with(|failed|failed.set(true));return;
         }
         if let Some(m)=manifest{
             if !live.focused{
@@ -210,7 +301,7 @@ pub(super) fn service(state:&mut AppState){
             if let Some(rect)=interest(state,&m){if let Ok(mut s)=live.shared.try_lock(){s.request=Some(rect);}}
         }
         if let Some(picture)=latest{
-            if let Err(e)=apply(state,live,picture){log::warn!("federation picture rejected: {e}");}
+            if let Err(e)=apply(state,live,picture){report_failure(&e);log::warn!("federation picture rejected: {e}");FAILED.with(|failed|failed.set(true));return;}
         }
         let now=Instant::now();
         if !live.motion.is_empty()&&live.next_motion.is_none_or(|next|now>=next){
@@ -297,6 +388,9 @@ impl Motion{
 pub(super) fn tactical(state:&mut AppState,event:&winit::event::WindowEvent)->bool{
     use winit::event::{WindowEvent,MouseButton};
     use winit::keyboard::{PhysicalKey,KeyCode};
+    if std::env::var_os("VERA20K_FEDERATION_PLAY_GUI_SMOKE_FRAME").is_some(){
+        return matches!(event,WindowEvent::MouseInput{..}|WindowEvent::CursorMoved{..}|WindowEvent::MouseWheel{..}|WindowEvent::ModifiersChanged(_));
+    }
     if let WindowEvent::CursorMoved{position,..}=event{
         state.match_state.input.set_cursor_from_window_in_screen(&state.platform,&state.renderer,
             state.frontend.chrome.screen(),position.x as f32,position.y as f32);return true;

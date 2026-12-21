@@ -311,7 +311,9 @@ impl App {
     ) -> RuntimeServiceResult {
         #[cfg(all(feature = "federation-client", not(target_arch = "wasm32")))]
         if crate::app::federation_client::service(state) {
-            return RuntimeServiceResult::default();
+            let quit_requested=crate::app::federation_client::managed_exit_requested();
+            if quit_requested{run.exit();}
+            return RuntimeServiceResult{quit_requested,..Default::default()};
         }
         if state.persistence.pending_load.is_some() {
             return RuntimeServiceResult::default();
@@ -1994,6 +1996,8 @@ impl App {
         mut hidden_run: Option<&mut crate::app::hidden_run::HiddenRun>,
         pass: FramePass,
     ) -> Result<FrameRenderOutcome> {
+        #[cfg(all(feature = "federation-client", not(target_arch = "wasm32")))]
+        let federation_render_clock=crate::app::federation_client::render_clock(state);
         // A lost device draws nothing more; the frame loop closes the game
         // (`App::close_after_graphics_loss`), or in the browser builds the
         // graphics again (`App::recover_graphics`).
@@ -4646,6 +4650,8 @@ impl App {
             &submission,
         );
 
+        #[cfg(all(feature = "federation-client", not(target_arch = "wasm32")))]
+        crate::app::federation_client::record_render(federation_render_clock);
         Ok(FrameRenderOutcome::Presented)
     }
 }
