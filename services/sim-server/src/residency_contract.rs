@@ -83,5 +83,15 @@ mod tests {
         let before = sim.state_hash();
         assert!(sim.federation_residency_roundtrip(&[ids[0],ids[0]]).is_err());
         assert_eq!(sim.state_hash(), before);
+        let foot_ids:Vec<_>=ids.iter().copied().filter(|&id|sim.entities().get(id)
+            .is_some_and(|actor|actor.category().is_foot())).collect();
+        assert_eq!(foot_ids.len(),4);
+        let relocated=sim.federation_foot_relocation_roundtrip(&foot_ids).unwrap();
+        assert_eq!(relocated.staged,foot_ids.len());
+        assert_eq!(relocated.rolled_back,foot_ids.len());
+        assert_eq!(sim.state_hash(),before);
+        assert!(sim.federation_foot_relocation_roundtrip(&ids).is_err());
+        assert_eq!(sim.state_hash(),before);
+
     }
 }

@@ -47,3 +47,6 @@ pub mod handoff_probe;
 
 pub mod native_map_partition;
 pub mod native_map_probe;
+
+pub mod native_foot_partition;
+pub mod native_foot_probe;

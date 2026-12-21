@@ -43,6 +43,10 @@ active unless --passive-local (headless benchmark-style).
 --stock-handoff-probe DIR uses one stock bootstrap and an empty receiver (requires --ticks 1, executes zero frames).
 --stock-map-probe DIR audits native map shards against one stock oracle (1..900 ticks).
 --map-probe-cols N --map-probe-rows N --map-probe-halo N --map-probe-interval N configure the map correctness probe.
+--stock-foot-probe DIR verifies actual native Foot crossings and map/route publication every committed frame (1..900 ticks).
+--foot-probe-orders CSV (frame,id,x,y) or --foot-probe-auto-orders N (default 4).
+--foot-probe-min-crossings N --foot-probe-min-command-crossings N (default 1 each); missing coverage fails the probe.
+Foot probe shares map-probe cols/rows/halo; sampling interval is always one frame.
 Stock oracle defaults to Original Hard AI, requires a new directory and cannot use --csv.
 ";
 
@@ -55,6 +59,8 @@ struct Args {
     stock_namespace_probe: Option<PathBuf>,
     stock_handoff_probe: Option<PathBuf>,
     stock_map_probe: Option<PathBuf>,
+    stock_foot_probe: Option<PathBuf>,
+    foot_probe: vera20k_authority::native_foot_probe::FootProbeConfig,
     map_probe: vera20k_authority::native_map_probe::MapProbeConfig,
     oracle_interval: u64,
     stock_mode: i32,
@@ -78,6 +84,11 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut stock_namespace_probe = None;
     let mut stock_handoff_probe = None;
     let mut stock_map_probe = None;
+    let mut stock_foot_probe = None;
+    let mut foot_probe_orders = None;
+    let mut foot_probe_auto_orders:Option<usize> = None;
+    let mut foot_probe_min_crossings:Option<usize> = None;
+    let mut foot_probe_min_command_crossings:Option<usize> = None;
     let mut map_probe_cols:Option<u16> = None;
     let mut map_probe_rows:Option<u16> = None;
     let mut map_probe_halo:Option<u16> = None;
@@ -111,6 +122,11 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--stock-namespace-probe" => stock_namespace_probe = Some(PathBuf::from(value()?)),
             "--stock-handoff-probe" => stock_handoff_probe = Some(PathBuf::from(value()?)),
             "--stock-map-probe" => stock_map_probe = Some(PathBuf::from(value()?)),
+            "--stock-foot-probe" => stock_foot_probe = Some(PathBuf::from(value()?)),
+            "--foot-probe-orders" => foot_probe_orders = Some(PathBuf::from(value()?)),
+            "--foot-probe-auto-orders" => foot_probe_auto_orders = Some(value()?.parse().map_err(|_|"invalid Foot auto orders")?),
+            "--foot-probe-min-crossings" => foot_probe_min_crossings = Some(value()?.parse().map_err(|_|"invalid Foot crossing minimum")?),
+            "--foot-probe-min-command-crossings" => foot_probe_min_command_crossings = Some(value()?.parse().map_err(|_|"invalid Foot command crossing minimum")?),
             "--map-probe-cols" => map_probe_cols = Some(value()?.parse().map_err(|_|"invalid map-probe cols")?),
             "--map-probe-rows" => map_probe_rows = Some(value()?.parse().map_err(|_|"invalid map-probe rows")?),
             "--map-probe-halo" => map_probe_halo = Some(value()?.parse().map_err(|_|"invalid map-probe halo")?),
@@ -167,7 +183,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     if !(1..=128).contains(&workers) {
         return Err("--workers must be 1..=128".into());
     }
-    if (stock_session.is_some() || stock_namespace_probe.is_some() || stock_handoff_probe.is_some() || stock_map_probe.is_some()) && !difficulty_explicit { difficulty = Difficulty::Hard; }
+    if (stock_session.is_some() || stock_namespace_probe.is_some() || stock_handoff_probe.is_some() || stock_map_probe.is_some() || stock_foot_probe.is_some()) && !difficulty_explicit { difficulty = Difficulty::Hard; }
     if stock_namespace_probe.is_some() && (stock_session.is_some() || csv.is_some() || paced
         || stock_probe_stop || stock_roundtrip_at.is_some() || oracle_interval.is_some() || ticks.get()>900)
     {
@@ -183,9 +199,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         cols:map_probe_cols.unwrap_or(2),rows:map_probe_rows.unwrap_or(2),
         halo:map_probe_halo.unwrap_or(2),interval:map_probe_interval.unwrap_or(ticks.get()),
     };
-    if stock_map_probe.is_none() && (map_probe_cols.is_some() || map_probe_rows.is_some()
+    if stock_map_probe.is_none() && stock_foot_probe.is_none() && (map_probe_cols.is_some() || map_probe_rows.is_some()
         || map_probe_halo.is_some() || map_probe_interval.is_some())
-    { return Err("map-probe options require --stock-map-probe".into()); }
+    { return Err("map-probe options require --stock-map-probe or --stock-foot-probe".into()); }
     if stock_map_probe.is_some() && (stock_session.is_some() || stock_namespace_probe.is_some()
         || stock_handoff_probe.is_some() || csv.is_some() || paced || stock_probe_stop
         || stock_roundtrip_at.is_some() || oracle_interval.is_some() || ticks.get()>900
@@ -193,8 +209,28 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         || u32::from(map_probe.cols)*u32::from(map_probe.rows)>1024
         || map_probe.halo>32 || map_probe.interval==0)
     { return Err("map probe requires separate bounded correctness run, valid layout and halo".into()); }
+    if stock_foot_probe.is_none() && (foot_probe_orders.is_some() || foot_probe_auto_orders.is_some()
+        || foot_probe_min_crossings.is_some() || foot_probe_min_command_crossings.is_some()) {
+        return Err("Foot probe options require --stock-foot-probe".into());
+    }
+    if stock_foot_probe.is_some() && (stock_session.is_some() || stock_namespace_probe.is_some()
+        || stock_handoff_probe.is_some() || stock_map_probe.is_some() || csv.is_some() || paced
+        || stock_probe_stop || stock_roundtrip_at.is_some() || oracle_interval.is_some()
+        || map_probe_interval.is_some_and(|n|n!=1) || ticks.get()>900 || map_probe.cols==0 || map_probe.rows==0
+        || u32::from(map_probe.cols)*u32::from(map_probe.rows)>1024 || map_probe.halo>32
+        || foot_probe_auto_orders.is_some_and(|n|n>128)
+        || (foot_probe_orders.is_some()&&foot_probe_auto_orders.is_some_and(|n|n!=0))) {
+        return Err("Foot probe requires separate bounded per-frame correctness run and one order source".into());
+    }
+    let foot_probe=vera20k_authority::native_foot_probe::FootProbeConfig{
+        cols:map_probe.cols,rows:map_probe.rows,halo:map_probe.halo,
+        auto_orders:foot_probe_auto_orders.unwrap_or(if foot_probe_orders.is_some(){0}else{4}),
+        orders:foot_probe_orders,
+        min_crossings:foot_probe_min_crossings.unwrap_or(1),
+        min_command_crossings:foot_probe_min_command_crossings.unwrap_or(1),
+    };
     if (stock_probe_stop || stock_roundtrip_at.is_some() || oracle_interval.is_some()
-        || (stock_mode.is_some() && stock_namespace_probe.is_none() && stock_handoff_probe.is_none() && stock_map_probe.is_none())) && stock_session.is_none() {
+        || (stock_mode.is_some() && stock_namespace_probe.is_none() && stock_handoff_probe.is_none() && stock_map_probe.is_none() && stock_foot_probe.is_none())) && stock_session.is_none() {
         return Err("stock oracle flags require --stock-session".into());
     }
     if stock_session.is_some() && (csv.is_some() || oracle_interval == Some(0)) {
@@ -208,7 +244,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,
-        csv, stock_session, stock_namespace_probe, stock_handoff_probe, stock_map_probe, map_probe, oracle_interval: oracle_interval.unwrap_or(15), stock_mode: stock_mode.unwrap_or(1), stock_probe_stop, stock_roundtrip_at,
+        csv, stock_session, stock_namespace_probe, stock_handoff_probe, stock_map_probe, stock_foot_probe, foot_probe, map_probe, oracle_interval: oracle_interval.unwrap_or(15), stock_mode: stock_mode.unwrap_or(1), stock_probe_stop, stock_roundtrip_at,
     })
 }
 
@@ -230,6 +266,11 @@ fn run(args: Args) -> Result<(), String> {
         .num_threads(args.workers)
         .build_global()
         .map_err(|e| format!("configure worker pool: {e}"))?;
+    if let Some(dir) = &args.stock_foot_probe {
+        return vera20k_authority::native_foot_probe::run(&args.load, dir, args.stock_mode,
+            args.run.max_frames.ok_or("Foot probe requires finite frame count")?.get(),
+            args.run.tick_ms.get(), args.foot_probe.clone());
+    }
     if let Some(dir) = &args.stock_map_probe {
         return vera20k_authority::native_map_probe::run(&args.load,dir,args.stock_mode,
             args.run.max_frames.ok_or("map probe needs finite frame count")?.get(),args.run.tick_ms.get(),args.map_probe);
@@ -443,6 +484,22 @@ mod tests {
             ["--csv","x.csv"],["--stock-session","oracle"],["--stock-handoff-probe","handoff"]]{
             assert!(parse(base.into_iter().chain(extra).map(str::to_owned)).is_err());
         }
+    }
+
+    #[test]
+    fn native_foot_probe_requires_every_frame_and_coverage_options() {
+        let base=["--ra2-dir","retail","--map","small.map","--stock-foot-probe","foot-proof","--ticks","60"];
+        let args=parse(base.into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(args.stock_foot_probe.as_deref(),Some(Path::new("foot-proof")));
+        assert_eq!((args.foot_probe.auto_orders,args.foot_probe.min_crossings,args.foot_probe.min_command_crossings),(4,1,1));
+        assert!(matches!(args.load.difficulty,Difficulty::Hard));
+        for extra in [["--ticks","901"],["--map-probe-interval","2"],["--foot-probe-auto-orders","129"],
+            ["--stock-map-probe","map-proof"],["--stock-handoff-probe","handoff"],["--csv","x.csv"]] {
+            assert!(parse(base.into_iter().chain(extra).map(str::to_owned)).is_err());
+        }
+        let explicit=parse(base.into_iter().chain(["--foot-probe-orders","orders.csv"]).map(str::to_owned)).unwrap();
+        assert_eq!(explicit.foot_probe.auto_orders,0);
+        assert!(parse(base.into_iter().chain(["--foot-probe-orders","orders.csv","--foot-probe-auto-orders","4"]).map(str::to_owned)).is_err());
     }
 
     #[test]

@@ -66,6 +66,24 @@ impl NativeRowLease<'_> {
         self.quarantine.as_ref().and_then(|s| s.get_with_hot(id))
             .ok_or("quarantine native row missing")
     }
+    /// Exercise the storage-only transfer on actual native columns. The source
+    /// Simulation's row is still exclusively leased; neither isolated store
+    /// can execute a gameplay turn. On every returned error Drop restores it.
+    pub fn stage_relocated_foot(&mut self) -> Result<(&GameEntity, HotRow), &'static str> {
+        if self.quarantine.is_some() { return Err("native row already staged"); }
+        let actor = self.source.take().ok_or("native row unavailable")?;
+        let id = actor.stable_id();
+        let mut origin = EntityStore::new();
+        origin.cols.put(id, actor, self.hot);
+        self.quarantine = Some(origin);
+        let mut destination = EntityStore::new();
+        self.quarantine.as_mut().expect("origin retained")
+            .relocate_foot_storage(&mut destination, &[id])?;
+        self.quarantine = Some(destination);
+        self.quarantine.as_ref().and_then(|store| store.get_with_hot(id))
+            .ok_or("relocated native foot missing")
+    }
+
     pub fn rollback(&mut self) -> Result<(), &'static str> {
         if self.source.is_some() { return Err("native row already restored"); }
         self.source = Some(self.take_quarantine()?);
@@ -137,6 +155,39 @@ impl EntityStore {
         if cell.as_ref()?.stable_id() != id { return None; }
         let actor = cell.take()?;
         Some(NativeRowLease { cell, hot, source: Some(actor), quarantine: None })
+    }
+
+    /// Move complete native Foot rows (including all HotRow columns) between
+    /// **isolated** stores after whole-batch preflight. No constructor, Limbo,
+    /// UnInit or gameplay event. Storage-local index/dirty bookkeeping applies;
+    /// this must never be used on live Simulation stores until world membership
+    /// and references are committed by the coordinator.
+    #[cfg(feature = "region-authority")]
+    fn relocate_foot_storage(&mut self, destination: &mut EntityStore, ids: &[u64])
+        -> Result<(), &'static str>
+    {
+        if ids.is_empty() || ids.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("Foot relocation requires sorted unique IDs");
+        }
+        let rows = ids.iter().map(|&id| {
+            if destination.get(id).is_some() { return Err("destination already owns Foot"); }
+            let (actor, hot) = self.get_with_hot(id).ok_or("source Foot absent")?;
+            if !actor.category().is_foot() { return Err("non-Foot storage row"); }
+            Ok((id, hot))
+        }).collect::<Result<Vec<_>, _>>()?;
+        // All validation completed. Preserve the actual cold value and raw
+        // hot row; do not call insert_with_hot's note_names on the actor.
+        destination.cols.reserve(rows.len());
+        for (id, hot) in rows {
+            let actor = self.remove(id).expect("preflighted source row");
+            let stored = destination.len();
+            destination.touched.note(id, stored);
+            destination.looks.note(id, stored);
+            destination.note_federation_lifecycle(id);
+            let (index, _) = destination.cols.put(id, actor, hot);
+            destination.blocker_changes.mark(index);
+        }
+        Ok(())
     }
 
     /// Insert or replace a constructed actor. The pointer-expiry index reads
@@ -233,6 +284,40 @@ impl<'de> serde::Deserialize<'de> for EntityStore {
 #[cfg(all(test, feature = "region-authority"))]
 mod residency_tests {
     use super::*;
+
+    #[test]
+    fn isolated_foot_storage_moves_rows_atomically_without_reconstruction() {
+        use crate::map::entities::EntityCategory;
+        let mut source = EntityStore::new();
+        let mut destination = EntityStore::new();
+        for (id, category) in [(7,EntityCategory::Unit),(9,EntityCategory::Infantry),(11,EntityCategory::Aircraft)] {
+            source.insert_with_hot(GameEntity::test_default_of_category(id,"TEST","Local",10,10,category),
+                HotRow::constructed_with_facing(9,313,id as u8));
+        }
+        destination.insert_with_hot(GameEntity::test_default(9,"OTHER","Local",1,1),HotRow::default());
+        let hot = source.get_with_hot(7).unwrap().1;
+        let cold = format!("{:?}",source.get(7).unwrap());
+        assert!(source.relocate_foot_storage(&mut destination,&[7,9]).is_err());
+        assert!(source.get(7).is_some() && destination.get(7).is_none());
+        source.relocate_foot_storage(&mut destination,&[7,11]).unwrap();
+        assert!(source.get(7).is_none() && source.get(11).is_none());
+        assert_eq!(destination.get_with_hot(7).unwrap().1,hot);
+        assert_eq!(format!("{:?}",destination.get(7).unwrap()),cold);
+        assert_eq!(destination.get(11).unwrap().category(),EntityCategory::Aircraft);
+        assert_eq!(destination.len(),3);
+    }
+
+    #[test]
+    fn nonfoot_relocation_rejected_and_lease_restored() {
+        use crate::map::entities::EntityCategory;
+        let mut store=EntityStore::new();
+        store.insert_with_hot(GameEntity::test_default_of_category(7,"TEST","Local",1,1,EntityCategory::Structure),HotRow::default());
+        {
+            let mut lease=store.residency_row(7).unwrap();
+            assert!(lease.stage_relocated_foot().is_err());
+        }
+        assert_eq!(store.get(7).unwrap().category(),EntityCategory::Structure);
+    }
 
     #[test]
     fn staged_native_row_is_restored_by_drop() {

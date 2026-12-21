@@ -89,10 +89,10 @@ impl<'a> Lease<'a> {
             spawn: spawns.remove(&id), slave: slaves.remove(&id) };
         Self { id, row, miners, bombs, spawns, slaves, source: Some(payload), quarantine: None }
     }
-    fn stage(&mut self) -> Result<(&GameEntity, HotRow, &Payload), &'static str> {
+    fn stage(&mut self, relocate_foot: bool) -> Result<(&GameEntity, HotRow, &Payload), &'static str> {
         if self.quarantine.is_some() { return Err("quarantine already holds actor"); }
         self.quarantine = Some(self.source.take().ok_or("source payload unavailable")?);
-        let (actor, hot) = self.row.stage()?;
+        let (actor, hot) = if relocate_foot { self.row.stage_relocated_foot()? } else { self.row.stage()? };
         Ok((actor, hot, self.quarantine.as_ref().ok_or("quarantine missing staged payload")?))
     }
     fn rollback(&mut self) -> Result<(), &'static str> {
@@ -163,6 +163,17 @@ impl Simulation {
     /// world membership. It is generic over every existing entity category,
     /// including limbo and loaded manager-bearing actors.
     pub fn federation_residency_roundtrip(&mut self, ids: &[u64]) -> Result<ResidencyReport, String> {
+        self.residency_roundtrip(ids, false)
+    }
+
+    /// Actual move-only isolated native store relocation at a committed *live*
+    /// frontier, then restoration of the oracle. No receiver turn or global
+    /// membership publication. Not restricted to bootstrap or any type name.
+    pub fn federation_foot_relocation_roundtrip(&mut self, ids: &[u64]) -> Result<ResidencyReport, String> {
+        self.residency_roundtrip(ids, true)
+    }
+
+    fn residency_roundtrip(&mut self, ids: &[u64], relocate_foot: bool) -> Result<ResidencyReport, String> {
         if self.frame_continuation.is_some() || self.object_placement_scope_active() {
             return Err("residency audit requires a zero-turn boundary".into());
         }
@@ -170,6 +181,9 @@ impl Simulation {
             return Err("residency audit requires nonempty unique ascending native IDs".into());
         }
         // Preflight every requested row before touching anything.
+        if relocate_foot && ids.iter().any(|&id| self.substrate.entities.get(id)
+            .is_none_or(|actor| !actor.category().is_foot()))
+        { return Err("native relocation requires Foot rows".into()); }
         let rows: Vec<_> = ids.iter().map(|&id| self.residency_row_evidence(id))
             .collect::<Result<_, _>>()?;
         let tick = self.session().tick();
@@ -183,7 +197,9 @@ impl Simulation {
         let mut rolled_back = 0;
         for evidence in &rows {
             let id = evidence.id;
-            let hot = self.substrate.entities.get_with_hot(id).ok_or("native hot row missing")?.1;
+            let (actor, hot) = self.substrate.entities.get_with_hot(id).ok_or("native hot row missing")?;
+            let cold_before = relocate_foot.then(|| format!("{actor:?}"));
+            let membership_before = if relocate_foot { Some(self.source_membership(id,evidence)?) } else { None };
             let row = self.substrate.entities.residency_row(id)
                 .ok_or_else(|| format!("native source row {id} disappeared"))?;
             {
@@ -191,8 +207,9 @@ impl Simulation {
                     self.substrate.miners.residency_records(), self.bombs.residency_records(),
                     self.substrate.spawn_managers.residency_records(),
                     self.substrate.slave_managers.residency_records());
-                let (actor, staged_hot, held) = lease.stage()?;
+                let (actor, staged_hot, held) = lease.stage(relocate_foot)?;
                 if actor.stable_id() != id || staged_hot != hot
+                    || cold_before.as_ref().is_some_and(|value|value!=&format!("{actor:?}"))
                     || held.miner.is_some() != evidence.miner
                     || held.bomb.is_some() != evidence.bomb
                     || held.spawn.is_some() != evidence.spawn
@@ -208,8 +225,12 @@ impl Simulation {
                 lease.rollback()?;
                 rolled_back += 1;
             }
+            let membership_after = if relocate_foot { Some(self.source_membership(id,evidence)?) } else { None };
             if self.substrate.entities.get_with_hot(id).is_none_or(|(_, restored)| restored != hot)
                 || self.residency_row_evidence(id)? != *evidence
+                || membership_before!=membership_after
+                || cold_before.as_ref().is_some_and(|value|self.substrate.entities.get(id)
+                    .is_none_or(|actor|value!=&format!("{actor:?}")))
             {
                 return Err(format!("native same-owner restore mismatch: {id}"));
             }
