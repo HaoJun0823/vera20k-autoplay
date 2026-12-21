@@ -143,31 +143,32 @@ pub(super) fn control_anchors(brain:&AssistBrain,rules:&RuleSet,obs:&Observation
 pub(super) struct QuietCover{
     pub mineral:MineralCover,
     pub protected_assets:usize,
+    pub traffic:usize,
 }
 impl QuietCover{
     pub(super) fn score(self)->u64{
         self.mineral.control_value(0).saturating_add((self.protected_assets.min(4) as u64)*160)
+            .saturating_add((self.traffic.min(4) as u64)*80)
     }
 }
 /// Before contact, a resource/asset-cover outpost can be a real objective.
 /// No enemy position is inferred, and the occupied weapon's range must
 /// actually cover a currently witnessed friendly or passive asset.
-pub(super) fn quiet_cover(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
-    at:Cell,ty:&ObjectType,visible:&[EnemyEntity])->Option<QuietCover>{
-    if !obs.is_cell_visible(at.0,at.1)||visible.len()>512
+pub(super) fn quiet_cover_at(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    at:Cell,range:i32,visible:&[EnemyEntity],traffic:usize)->Option<QuietCover>{
+    if !obs.is_cell_visible(at.0,at.1)||visible.len()>512||range<=0
         ||visible.iter().any(|e|cell_distance(e.cell,at)<=18){return None;}
-    let range=orders::occupier_range(rules,ty);
-    if range<=0{return None;}
-    let mineral=live_cover(brain,rules,obs,at,ty);
+    let range=range.min(24);
+    let mineral=mineral_cover_at(brain,rules,obs,at,range as u16);
     let assets=obs.visible_map_structures().filter(|e|e.cell!=at
-        &&obs.is_cell_visible(e.cell.0,e.cell.1)&&cell_distance(e.cell,at)<=range
+        &&obs.is_cell_visible(e.cell.0,e.cell.1)&&super::squared_distance(e.cell,at)<=range*range
         &&obs.object_type(rules,e.type_id).is_some_and(|t|
             if obs.owns_object(e.entity_id){
                 t.resource_destination||t.construction_yard||t.factory_type().is_some()
                     ||t.produce_cash_amount>0||orders::strategic_public_asset(t)
             }else{obs.visible_passive_structure(e.entity_id)&&orders::strategic_public_asset(t)}))
         .take(4).count();
-    (mineral.meaningful()||assets>0).then_some(QuietCover{mineral,protected_assets:assets})
+    (mineral.meaningful()||assets>0||traffic>=2).then_some(QuietCover{mineral,protected_assets:assets,traffic})
 }
 
 pub(super) fn opening_review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>){

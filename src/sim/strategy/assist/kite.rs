@@ -237,6 +237,7 @@ pub(super) fn run(
     }
 
     for unit in &brain.census.units {
+        if brain.crush_response.holding(obs.tick(),unit.entity_id){continue;}
         if super::advance::charge_member(brain, obs.tick(), unit.entity_id) {
             continue;
         }

@@ -142,6 +142,35 @@ pub fn development_gain(free:u64,step:u64,unit:u64,ordinary:u64,base:u64,unlocke
 
 /// The capacity sample identifies an exact legal plant; the host counts
 /// existing qualifying buildings independently, including captured stock.
+/// AP099 optional capacity only. First producers and reconstruction are
+/// deliberately outside this policy. The conservative ceiling is not a rule.
+pub fn optional_factory(owned:u32,elapsed:u64,busy:u64,progress:u32,
+    income:Option<i32>,burn:i32,extra:i64,free:i32,plant:i32,unit:i32,defense:i32)->bool{
+    if owned!=1||elapsed<600||busy.saturating_mul(100)<elapsed.saturating_mul(85)
+        ||progress<4||plant<=0||unit<=0||extra<=0{return false;}
+    let Some(income)=income.filter(|&n|n>0)else{return false;};
+    let running=i64::from(burn.max(0)).saturating_add(extra);
+    if i64::from(income)<running{return false;}
+    i64::from(free)>=i64::from(plant)+i64::from(unit)*2+i64::from(defense.max(0))
+}
+#[cfg(test)]
+mod ap099_tests{
+    use super::*;
+    #[test]fn only_fresh_sustained_profitable_capacity(){
+        let allowed=|n,elapsed,income,free|optional_factory(n,elapsed,570,8,income,600,300,free,2000,700,500);
+        assert!(allowed(1,600,Some(1000),3900));
+        assert!(!allowed(2,600,Some(1000),10000));
+        assert!(!allowed(1,300,Some(1000),10000));
+        assert!(!allowed(1,600,None,10000));
+        assert!(!allowed(1,600,Some(899),10000));
+        assert!(!allowed(1,600,Some(1000),3899));
+    }
+    #[test]fn no_idle_or_stalled_capacity(){
+        assert!(!optional_factory(1,600,500,8,Some(1000),600,300,5000,2000,700,500));
+        assert!(!optional_factory(1,600,600,0,Some(1000),600,300,5000,2000,700,500));
+    }
+}
+
 pub fn capacity_threshold(have:u32,workload:bool,legal:bool)->Option<u32>{
     (have>0&&workload&&legal).then(||have.saturating_add(1))
 }

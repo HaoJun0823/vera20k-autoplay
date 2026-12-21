@@ -4,6 +4,11 @@ use std::{cmp::Reverse,collections::BTreeSet};
 use crate::{ActorId,Tick};
 use super::formation::{distance,Pod};
 
+/// Re-entry must not contradict the local exchange risk gate. The known
+/// regional damage bound remains meaningful even with unmodeled effects.
+pub fn reentry_clear(hp:u64,pressure:Option<crate::combat_value::Fire>)->bool{
+    hp>0&&pressure.is_some_and(|p|p.damage(90).saturating_mul(1000)/hp<450)
+}
 pub const WOUNDED:u16=550;
 pub const RECOVERED:u16=700;
 const STABLE:Tick=60;
@@ -65,6 +70,14 @@ pub fn supported(actor:ActorId,peers:&BTreeSet<ActorId>,near:impl Fn(ActorId)->b
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn reentry_rejects_the_same_regional_pressure_that_caused_withdrawal(){
+        use crate::combat_value::Fire;
+        assert!(!reentry_clear(100_000,Some(Fire{volley:10_000,per90:35_000,unknown:false})));
+        assert!(!reentry_clear(100_000,Some(Fire{volley:10_000,per90:40_000,unknown:true})));
+        assert!(!reentry_clear(100_000,None));
+        assert!(!reentry_clear(0,Some(Fire::default())));
+        assert!(reentry_clear(100_000,Some(Fire{volley:5_000,per90:10_000,unknown:false})));
+    }
     #[test]fn wounded_needs_real_recovery_and_stable_safety(){
         let mut r=Rotation::new(0,Cause::Wounded);
         assert_eq!(r.observe(15,540,false,false),RotationStep::Withdraw);

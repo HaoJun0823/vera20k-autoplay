@@ -46,9 +46,38 @@ pub fn specialist_method(visible:bool,compatible:bool,safe_here:bool,ready:bool,
     Method::Review
 }
 
+/// Delayed ground-impact weapons have no reliable mobile hit forecast.
+/// This conservative first slice authorizes only real fixed structures.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+pub enum TargetValue { Ordinary, Utility, Economy, Production, KeyDefense, Strategic }
+pub fn target_value(fixed:bool,strategic:bool,defense:bool,production:bool,economy:bool,utility:bool)
+    ->Option<TargetValue>{
+    if !fixed{return None;}
+    Some(if strategic{TargetValue::Strategic}else if defense{TargetValue::KeyDefense}
+        else if production{TargetValue::Production}else if economy{TargetValue::Economy}
+        else if utility{TargetValue::Utility}else{TargetValue::Ordinary})
+}
+
+/// Rank an actual feasible objective; do not invent damage or impact odds.
+/// Incumbents are retained before comparing fresh candidates, and ready
+/// bodies outrank speculative staging among equal value opportunities.
+pub fn target_rank(continuing:bool,value:TargetValue,ready:usize,stock:usize,distance:i32,id:u64)
+    ->(bool,TargetValue,usize,usize,std::cmp::Reverse<i32>,std::cmp::Reverse<u64>){
+    (continuing,value,ready,stock,std::cmp::Reverse(distance),std::cmp::Reverse(id))
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn delayed_impact_prefers_fixed_valuable_targets(){
+        assert_eq!(target_value(false,true,true,true,true,true),None);
+        let plant=target_value(true,false,false,true,false,false).unwrap();
+        let misc=target_value(true,false,false,false,false,false).unwrap();
+        assert!(target_rank(false,plant,1,1,12,2)>target_rank(false,misc,2,2,1,1));
+        assert!(target_rank(true,misc,0,1,8,1)>target_rank(false,plant,2,2,1,2));
+        assert!(target_rank(false,plant,1,1,12,2)>target_rank(false,plant,0,1,1,1));
+    }
+
     #[test] fn minimum_and_outer_margin(){
         let a=Annulus::from_range(5*256,18*256,256).unwrap();
         assert!(!a.contains((55,50),(50,50)));

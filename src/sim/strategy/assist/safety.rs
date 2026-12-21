@@ -457,6 +457,12 @@ impl CaptureRisk {
                 tactics::actor_control_reach(rules,obs,enemy.entity_id).unwrap_or(0)
             };
             if control>0 {risk.hard.push(Envelope{at:enemy.cell,reach:control+1});}
+            // A weaponless crusher is still a lethal entry-route hazard.
+            // Native crushability, not an infantry name, decides the pair.
+            if !fixed&&obs.visible_enemy_contains(enemy.entity_id)&&obs.is_hostile(enemy.entity_id)
+                &&obs.crushes(rules,enemy.entity_id,actor){
+                risk.mobile.push(Envelope{at:enemy.cell,reach:2});
+            }
             let reach=tactics::effective_reach_against(rules,obs,enemy.entity_id,actor);
             if reach<=0 {continue;}
             let (w,h)=ty.foundation.dimensions();

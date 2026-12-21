@@ -2940,6 +2940,14 @@ impl<'a> Observation<'a> {
             .map(|core|core.rearm_timer().start_frame())
     }
 
+    /// Own remaining native weapon delay; no enemy cooldown or timer mutation.
+    pub(crate) fn own_rearm_remaining(&self,actor:u64)->Option<i32>{
+        let frame=self.sim.session().binary_frame() as i32;
+        self.sim.entities().get(actor).filter(|e|e.owner()==self.house)
+            .and_then(|_|self.sim.entities().core_of(actor))
+            .map(|core|core.rearm_timer().remaining(frame).max(0))
+    }
+
     /// Native ammunition of an actually owned actor. A decrement is a
     /// payload-use receipt, not proof of a hit or kill.
     pub(crate) fn own_ammo(&self,entity_id:u64)->Option<i32>{
@@ -4093,6 +4101,27 @@ impl<'a> Observation<'a> {
         }
         !e.cloak().is_some_and(|c|c.is_fully_cloaked())
             || self.sim.fog().has_sensor_for_house(self.house,x,y)
+    }
+
+    /// Actor-local witness of an already acquired native counter-spy contact.
+    /// No enumeration of disguised objects and no target ID leaves this seam.
+    /// This only protects a short existing native engagement from soft
+    /// reassignment; it never grants an Attack or house-wide contact.
+    pub(crate) fn own_detector_engagement(&self,rules:&RuleSet,actor:u64)->Option<(u16,u16)> {
+        if !self.owns_object(actor)||self.owned_by_hand(actor){return None;}
+        let detector=self.entity_type(rules,actor)?;
+        if !detector.detect_disguise||detector.category!=crate::rules::object_type::ObjectCategory::Infantry{
+            return None;
+        }
+        let target=self.attack_target(actor)?;
+        if !self.super_actor_observable(rules,target)||!self.is_hostile(target){return None;}
+        let at=self.observed_object_cell(target)?;
+        let from=self.observed_object_cell(actor)?;
+        if from.0.abs_diff(at.0).max(from.1.abs_diff(at.1))>6{return None;}
+        let ty=self.entity_type(rules,target)?;
+        if !ty.agent||!ty.infiltrate||self.visible_enemy_invulnerable(target)
+            ||!self.can_engage(rules,actor,target)||!self.can_hurt(rules,actor,target){return None;}
+        Some(at)
     }
 
     /// Conservative contact for the shared AI knowledge/field. A disguised
@@ -5295,6 +5324,38 @@ mod vision_tests {
         assert_eq!(cached.neutral_structures().collect::<Vec<_>>(), obs.neutral_structures().collect::<Vec<_>>());
         assert!(cached.visible_enemy_contains(near));
         assert!(!cached.visible_enemy_contains(far));
+    }
+
+    #[test]
+    fn ap094_detector_witness_is_actor_local_and_requires_current_vision() {
+        let Some((mut sim,rules))=arena() else{return;};
+        let owner=sim.intern("Russians");
+        let dog=sim.spawn_object("DOG","Russians",14,14,0,&rules).expect("detector");
+        let model=sim.spawn_object("E2","Russians",13,14,0,&rules).expect("uniform");
+        let spy=sim.spawn_object("SPY","Americans",15,14,0,&rules).expect("spy");
+        let uniform=sim.entities().get(model).unwrap().type_ref();
+        sim.entity_mut_for_test(spy).unwrap().disguise_mut_for_test()
+            .acquire(0,Some(uniform),Some(owner));
+        sim.fog.reveal_cells_for_owner(owner,[(14,14),(15,14)]);
+        {
+            let obs=Observation::new(&sim,owner);
+            assert!(!obs.visible_enemy_contains(spy));
+            assert_eq!(obs.own_detector_engagement(&rules,dog),None);
+        }
+        // Inject only the native target witness, without driving the scan.
+        for actor in [dog,model] {
+            sim.entities_mut_for_test().attack_target_mut_for_test(actor).unwrap()
+                .set_for_test(Some(crate::sim::combat::TargetKind::Entity(spy)));
+        }
+        {
+            let obs=Observation::new(&sim,owner);
+            assert!(!obs.visible_enemy_contains(spy));
+            assert_eq!(obs.own_detector_engagement(&rules,model),None);
+            assert_eq!(obs.own_detector_engagement(&rules,dog),Some((15,14)));
+        }
+        sim.fog=crate::sim::vision::FogState::new(64,64);
+        let obs=Observation::new(&sim,owner);
+        assert_eq!(obs.own_detector_engagement(&rules,dog),None);
     }
 
     /// The playfield is not the fog grid, and a decision that sends a unit

@@ -238,8 +238,40 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
         if held.is_none()&&score.is_some()&&eligible.len()>2{
             let subset:Vec<_>=rows.iter().copied().filter(|a|eligible.contains(&a.id))
                 .take((eligible.len()/2).max(2)).collect();
+            // Compare one complementary subset, still subject to the same
+            // native exchange/travel evaluation. Never change held fronts.
+            let mut profiles=BTreeMap::new();
+            for u in fighters.iter().filter(|u|eligible.contains(&u.entity_id)){
+                let mut m=super::Mix::default();
+                super::add_live_profile(&mut m,rules,obs,u);
+                profiles.insert(u.entity_id,m);
+            }
+            let combine=|a:super::Mix,b:super::Mix|super::Mix{
+                soft:a.soft.saturating_add(b.soft),hard:a.hard.saturating_add(b.hard),..a
+            };
+            let plain=subset.iter().fold(super::Mix::default(),|m,a|
+                combine(m,profiles.get(&a.id).copied().unwrap_or_default())).balance();
+            let mut mixed=Vec::<region::Actor>::new();
+            let mut covered=super::Mix::default();
+            while mixed.len()<subset.len(){
+                let next=rows.iter().filter(|a|eligible.contains(&a.id)&&!mixed.iter().any(|b|a.id==b.id))
+                    .max_by_key(|a|(combine(covered,profiles.get(&a.id).copied().unwrap_or_default()).balance(),Reverse(a.id)));
+                let Some(a)=next else{break;};
+                covered=combine(covered,profiles.get(&a.id).copied().unwrap_or_default());
+                mixed.push(*a);
+            }
             let (alt,ids,r,s)=evaluate(&subset);
             if s.is_some()&&s>=score{q=alt;eligible=ids;ready=r;score=s;}
+            if mixed.len()==subset.len()&&covered.balance()>plain{
+                let (alt,ids,r,s)=evaluate(&mixed);
+                let accepted=s.is_some()&&s>=score;
+                if accepted{q=alt;eligible=ids;ready=r;score=s;}
+                log::info!("auto play: ap098_cohort_mix {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"target":e.entity_id,"members":mixed.len(),
+                    "ordinary_balance":plain,"mixed_balance":covered.balance(),
+                    "accepted_quote":accepted,"candidate_score":s,"retained_score":score
+                }));
+            }
         }
         physical_rows.insert(e.entity_id,rows);
         stock_options.push(serde_json::json!({"target":e.entity_id,"verdict":format!("{:?}",q.verdict),
@@ -337,7 +369,7 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
 /// No viable exact front: allow a deliberate response reserve if there is
 /// an exposed income commitment and enough real measured cash/funding.
 pub(super) fn readiness(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals,
-    visible:&[EnemyEntity],catalog:&[Catalog<'_>],free:i32,existing:u32,front_threats:u32)->Option<u32>{
+    visible:&[EnemyEntity],catalog:&[Catalog<'_>],free:i32,existing:u32,front_threats:u32,mix:super::Mix)->Option<u32>{
     let f=funding(brain,rules,obs,signals,free);
     let sites=count(obs.own_entities().filter(|e|e.health>0&&obs.observed_object_cell(e.entity_id).is_some()
         &&obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category==ObjectCategory::Building
@@ -347,21 +379,15 @@ pub(super) fn readiness(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,s
             matches!(ty.category,ObjectCategory::Infantry|ObjectCategory::Vehicle)&&!ty.naval&&!flying(ty)
             &&super::super::orders::is_combat_unit(rules,ty))
         &&brain.census.home_cells.iter().any(|&at|cell_distance(at,e.cell)<=36)).take(6).count());
-    let mut prices:Vec<_>=catalog.iter().filter(|r|r.price>0&&fits(rules,r.ty,r.traits,C::LineCombat)
+    let mut prices:Vec<_>=catalog.iter().filter(|r|r.price>0&&super::ordinary_profile(r.ty)&&fits(rules,r.ty,r.traits,C::LineCombat)
         &&obs.can_build(rules,r.ty,true)==CanBuild::Yes&&obs.current_producer(rules,r.ty).is_some())
         .map(|r|r.price).collect();
     prices.sort_unstable();
     let price=*prices.get(prices.len()/2)?;
-    let (foot,mobile)=brain.census.units.iter().filter(|u|u.controllable()&&u.health_permille>=550)
-        .filter_map(|u|{
-            let t=obs.object_type(rules,u.type_id)?;
-            if !fits(rules,t,u.traits,C::LineCombat){return None;}
-            let (soft,hard,_)=super::response_profile(rules,t);
-            Some((u32::from(t.category==ObjectCategory::Infantry),u32::from(super::mobile_response(rules,t,soft,hard))))
-        }).fold((0u32,0u32),|(f,m),(a,b)|(f.saturating_add(a),m.saturating_add(b)));
+    let (foot,mobile)=(mix.foot,mix.mobile);
     let mobility_gap=foot>=3&&mobile.saturating_mul(2)<foot&&catalog.iter().any(|r|{
         let (soft,hard,_)=super::response_profile(rules,r.ty);
-        r.price.saturating_mul(3)<=f.free&&super::mobile_response(rules,r.ty,soft,hard)
+        super::ordinary_profile(r.ty)&&r.price.saturating_mul(3)<=f.free&&super::mobile_response(rules,r.ty,soft,hard)
             &&fits(rules,r.ty,r.traits,C::LineCombat)&&obs.can_build(rules,r.ty,true)==CanBuild::Yes
             &&obs.current_producer(rules,r.ty).is_some()
     });

@@ -45,6 +45,55 @@ pub fn field_response_value(base:u64,foot:u32,mobile:u32,qualifies:bool)->u64{
     }else{base}
 }
 
+/// AP098: bounded, health-weighted conventional response coverage.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Mix {
+    pub soft:u64, pub hard:u64, pub count:u32, pub foot:u32, pub mobile:u32,
+}
+impl Mix {
+    pub fn add(&mut self,soft:u64,hard:u64,health:u16,foot:bool,mobile:bool){
+        if health<550||(soft==0&&hard==0){return;}
+        let weight=u64::from(health.min(1000));
+        self.soft=self.soft.saturating_add(soft.min(400)*weight/1000);
+        self.hard=self.hard.saturating_add(hard.min(400)*weight/1000);
+        self.count=self.count.saturating_add(1);
+        self.foot=self.foot.saturating_add(u32::from(foot));
+        self.mobile=self.mobile.saturating_add(u32::from(mobile));
+    }
+    /// Relative coverage against witnessed pressure, never a purchase mandate.
+    pub fn bonus(self,soft:u64,hard:u64,infantry:u32,armor:u32)->u64{
+        let sw=1+u64::from(infantry.min(3));
+        let hw=1+u64::from(armor.min(3));
+        let s=self.soft/sw; let h=self.hard/hw;
+        let initial_s=if self.count==0{(sw-1)*100}else{0};
+        let initial_h=if self.count==0{(hw-1)*100}else{0};
+        let missing_s=h.saturating_sub(s).min(400).saturating_add(initial_s);
+        let missing_h=s.saturating_sub(h).min(400).saturating_add(initial_h);
+        ((soft.min(400).min(missing_s)+hard.min(400).min(missing_h))*3/2).min(600)
+    }
+    pub fn balance(self)->u64{self.soft.min(self.hard)}
+}
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+    #[test]fn health_and_single_count(){
+        let mut m=Mix::default();
+        m.add(900,200,750,true,false);m.add(500,500,549,false,true);
+        assert_eq!((m.soft,m.hard,m.count,m.foot,m.mobile),(300,150,1,1,0));
+    }
+    #[test]fn missing_role_and_pressure(){
+        let mut m=Mix::default();m.add(400,0,1000,true,false);
+        assert!(m.bonus(0,300,0,0)>m.bonus(300,0,0,0));
+        assert!(Mix::default().bonus(0,300,0,3)>Mix::default().bonus(300,0,0,3));
+        assert!(m.bonus(u64::MAX,u64::MAX,u32::MAX,u32::MAX)<=600);
+    }
+    #[test]fn complement(){
+        let mut m=Mix::default();m.add(300,10,1000,true,false);
+        let mut same=m;same.add(300,10,1000,true,false);
+        m.add(10,300,1000,false,true);assert!(m.balance()>same.balance());
+    }
+}
+
 /// Pick representative ranked product indices without letting a single
 /// production line monopolize a bounded portfolio input. Rows are already
 /// ranked by caller's task-specific utility. Busy lines remain informational

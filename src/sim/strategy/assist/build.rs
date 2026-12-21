@@ -590,6 +590,22 @@ pub(super) fn preflight_site(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observat
     true
 }
 
+/// Exact local defense preflight: native placement plus a safe plot inside
+/// the actual role-specific weapon range. No purchase or reservation here.
+pub(super) fn branch_plot(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType,
+    id:InternedId,anchor:(u16,u16),air:bool,visible:&[crate::sim::control::observation::EnemyEntity])->Option<(u16,u16)>{
+    let radius=super::branch_defense::range(rules,ty,air);
+    if radius<=0||visible.len()>512||!available_structure(brain,rules,obs,ty,id)
+        ||plan::consumer_breaks_reserve(rules,obs,&brain.census,ty.power){return None;}
+    let cell=Placement::new(obs,rules).reserving(wall_ring(rules,obs)).preferring(anchor)
+        .cell_for_where(id,0,|cell|super::advance::cell_distance(anchor,cell)<=radius
+            &&obs.is_cell_revealed(cell.0,cell.1))?;
+    if !super::site_risk::prospective_ground_leg(rules,obs,ty,visible,cell,cell){return None;}
+    use crate::sim::control::knowledge_query::{Query,QueryBudget};
+    Query::new(obs,rules,QueryBudget::new(1)).sites(id,&[cell],0).value
+        .is_some_and(|page|page.sites.first().is_some_and(|s|s.admits==Some(true))).then_some(cell)
+}
+
 /// One frame's base spending: take what is finished out of the yard and start
 /// the next structure. The production lines are
 /// Historical comparative fixture only. AP032 procurement owns live spending.
@@ -1300,6 +1316,7 @@ fn place_finished(
         waiting.contains(id) || obs.in_production(rules, *id)
     });
     brain.asset_defense_builds.retain(|id,_|waiting.contains(id)||obs.in_production(rules,*id));
+    brain.branch_defense_roles.retain(|id,_|waiting.contains(id)||obs.in_production(rules,*id));
     let reserved = wall_ring(rules, obs);
     for type_id in waiting {
         if !out.intents.is_empty() {
@@ -1335,13 +1352,22 @@ fn place_finished(
             // asset itself, is reviewed by PlotSurvey below.
             if fortification{return true;}
             let visible:Vec<_>=obs.visible_enemy_entities().collect();
+            let plot=if brain.branch_defense_roles.contains_key(&type_id){
+                brain.outpost_builds.get(&type_id).copied().unwrap_or(at)
+            }else{at};
             obs.object_type(rules,type_id).is_some_and(|ty|
-                super::site_risk::prospective_ground_leg(rules,obs,ty,&visible,at,at))
+                super::site_risk::prospective_ground_leg(rules,obs,ty,&visible,plot,plot))
         });
         if brain.asset_defense_builds.contains_key(&type_id)
             && (asset_anchor.is_none() || !asset_safe || job.attempt>=4) {
             // A captured asset lost during construction must not freeze a
             // paid defence strip; fall back to ordinary safe placement.
+            if let Some(air)=brain.branch_defense_roles.remove(&type_id){
+                log::info!("auto play: ap099_branch_fallback {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"asset":brain.asset_defense_builds.get(&type_id),
+                    "air":air,"type":type_id.index(),"attempt":job.attempt
+                }));
+            }
             brain.asset_defense_builds.remove(&type_id);
             brain.outpost_builds.remove(&type_id);
             asset_anchor=None;
@@ -1357,9 +1383,11 @@ fn place_finished(
         let service=obs.object_type(rules,type_id).filter(|ty|service_structure(ty))
             .map(|ty|super::site_risk::YardSurvey::read(rules,obs,ty,None));
         let safe_yards=service.as_ref().map_or_else(Vec::new,|risk|safe_service_yards(brain,risk));
+        let asset_radius=brain.branch_defense_roles.get(&type_id).and_then(|&air|
+            obs.object_type(rules,type_id).map(|ty|super::branch_defense::range(rules,ty,air))).unwrap_or(8);
         let allowed = |cell, census: &Census| space.as_ref().is_none_or(|space| space.ground_at(cell).buildable())
             && (core.is_some() || service.is_some()
-                || asset_anchor.is_none_or(|at|super::advance::cell_distance(at,cell)<=8))
+                || asset_anchor.is_none_or(|at|super::advance::cell_distance(at,cell)<=asset_radius))
             && core.as_ref().is_none_or(|risk|core_plot(census.base_cell,cell)
                 && risk.settled_site(census,None,cell,4))
             && service.as_ref().is_none_or(|risk|service_plot(census,cell,&safe_yards)

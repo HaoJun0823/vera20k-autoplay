@@ -159,6 +159,20 @@ fn port_fire(rules:&RuleSet,obs:&Observation<'_>,person:&ObjectType,elite:bool,
         per90:(f.output90_milli as f64*f64::from(damage)/f64::from(rof)) as u64,unknown:false}
 }
 
+/// Conservative per-port contact evidence using the real building's
+/// occupied reach and occupant weapon; no aggregate simultaneous volley.
+pub(super) fn occupied_contacts(rules:&RuleSet,obs:&Observation<'_>,site:u64,at:(u16,u16),
+    person:&ObjectType,elite:bool,visible:&[EnemyEntity])->usize{
+    let Some(building)=obs.entity_type(rules,site)else{return 0;};
+    let reach=crate::sim::combat::combat_weapon::occupied_reach_cells(building,rules).clamp(0,24);
+    visible.iter().filter(|e|obs.is_hostile(e.entity_id)&&obs.visible_enemy_contains(e.entity_id)
+        &&!obs.visible_enemy_invulnerable(e.entity_id)&&obs.naval_contact_visible(e.entity_id)
+        &&super::squared_distance(e.cell,at)<=reach*reach
+        &&obs.object_type(rules,e.type_id).is_some_and(|victim|
+            port_fire(rules,obs,person,elite,building,victim,airborne(obs,victim,e.entity_id),
+                cell_distance(at,e.cell)).per90>0)).count()
+}
+
 pub(super) fn billet(rules:&RuleSet,obs:&Observation<'_>,id:u64,at:(u16,u16),
     person:&ObjectType,elite:bool,approach:u64,visible:&[EnemyEntity])->Verdict {
     let Some(building)=obs.entity_type(rules,id)else{return Verdict::Unknown;};

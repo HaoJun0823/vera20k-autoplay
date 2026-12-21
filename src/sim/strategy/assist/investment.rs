@@ -36,9 +36,13 @@ struct Sample {
 }
 
 #[derive(Debug,Default)]
-struct LineWork { samples:VecDeque<Sample> }
+struct LineWork { samples:VecDeque<Sample>, footprint:Option<u32> }
 
 impl LineWork {
+    fn observe_footprint(&mut self,n:u32,s:Sample){
+        if self.footprint!=Some(n){self.samples.clear();self.footprint=Some(n);}
+        self.observe(s);
+    }
     fn observe(&mut self,s:Sample) {
         if self.samples.back().is_some_and(|last|s.at.saturating_sub(last.at)>SAMPLE*2) {
             self.samples.clear();
@@ -134,20 +138,48 @@ fn funded_capacity(free:i32,price:i32,unit:i32,extra:i64,burn:i32,income:Option<
 }
 
 fn productive_factory(work:&LineWork,rules:&RuleSet,obs:&Observation<'_>,
-    budget:&Budget,burn:i32,plant:Option<(&ObjectType,InternedId)>)->bool {
+    budget:&Budget,burn:i32,plant:Option<(&ObjectType,InternedId)>,owned:u32,defense:i32)->bool {
     if !work.saturated(){return false;}
     let Some((plant,id))=plant.filter(|(ty,id)|legal(rules,obs,ty,*id)) else{return false;};
     let Some(unit)=work.representative().and_then(|id|obs.object_type(rules,id))else{return false;};
     let (before,after)=obs.extra_factory_duration(rules,unit);
     let unit_price=obs.cost_of(rules,unit);
+    let (elapsed,busy,progress)=work.workload();
     running_cost(before,after,unit_price).is_some_and(|extra|
-        funded_capacity(budget.free,obs.cost_of(rules,plant),unit_price,extra,burn,budget.income))
+        vera20k_skylyn_core::knowledge::economic_advantage::optional_factory(owned,elapsed,busy,progress,
+            budget.income,burn,extra,budget.free,obs.cost_of(rules,plant),unit_price,defense))
 }
 
 fn count_live(census:&Census,rules:&RuleSet,obs:&Observation<'_>,
     pred:impl Fn(&ObjectType)->bool)->usize {
     census.units.iter().filter(|u|u.slot==Slot::Building&&u.orderable
         && u.health_permille>0&&obs.object_type(rules,u.type_id).is_some_and(&pred)).count()
+}
+
+/// Revalidate an optional factory at native purchase time. A stale L1
+/// quote never creates a third plant or spends the operating cushion.
+pub(super) fn capacity_current(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    need:vera20k_skylyn_core::decision::Need,id:InternedId,budget:&Budget)->bool{
+    use vera20k_skylyn_core::decision::{Goal,Capability as C};
+    let (work,quote,capability)=match need.goal{
+        Goal::Foundation(C::InfantryFactory) if need.threshold>1=>
+            (&brain.investment.infantry,brain.census.investment.barracks_quote,C::InfantryFactory),
+        Goal::Foundation(C::VehicleFactory) if need.threshold>1=>
+            (&brain.investment.vehicle,brain.census.investment.weapons_quote,C::VehicleFactory),
+        _=>return true,
+    };
+    if quote!=Some(id)||brain.investment.last.is_none_or(|at|obs.tick().saturating_sub(at)>SAMPLE*2)
+        ||budget.income.is_none_or(|n|n<=0)||need.threshold!=2{return false;}
+    let count=obs.own_entities().filter(|e|e.health>0&&obs.observed_object_cell(e.entity_id).is_some()
+        &&obs.object_type(rules,e.type_id).is_some_and(|ty|
+            super::mandates::fits(rules,ty,super::census::Traits::of(rules,ty),capability))).count();
+    if count!=1{return false;}
+    let Some(unit)=work.representative().and_then(|key|obs.object_type(rules,key))else{return false;};
+    let Some(plant)=obs.object_type(rules,id)else{return false;};
+    let defense=build::class_types(rules,obs,ObjectCategory::Building)
+        .filter(|(ty,key)|ty.is_base_defense&&legal(rules,obs,ty,*key)&&super::branch_defense::range(rules,ty,false)>0)
+        .map(|(ty,_)|obs.cost_of(rules,ty)).min().unwrap_or(0);
+    budget.free>=obs.cost_of(rules,plant).saturating_add(obs.cost_of(rules,unit).saturating_mul(2)).saturating_add(defense)
 }
 
 fn miner_queue(census:&Census,rules:&RuleSet,obs:&Observation<'_>)->usize {
@@ -188,8 +220,6 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let mut s=std::mem::take(&mut brain.investment);
     if s.last.is_some_and(|at|now.saturating_sub(at)>SAMPLE*2){s=Survey::default();}
     s.last=Some(now);
-    s.infantry.observe(line_sample(obs,rules,ProductionCategory::Infantry));
-    s.vehicle.observe(line_sample(obs,rules,ProductionCategory::Vehicle));
     s.spent.push_back((now,obs.spent_credits()));
     while s.spent.front().is_some_and(|(at,_)|now.saturating_sub(*at)>WINDOW){s.spent.pop_front();}
     let burn=s.spent.front().zip(s.spent.back()).map_or(0,|(&(at,old),&(_,new))|
@@ -212,6 +242,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         weapons_observed:footprints(C::VehicleFactory),refineries:bays.max(1),barracks:infantry.max(1),
         weapons:vehicles.max(1),repair:repairs.max(1),aircraft:airports.max(1),
         ..Demand::default()};
+    s.infantry.observe_footprint(d.barracks_observed,line_sample(obs,rules,ProductionCategory::Infantry));
+    s.vehicle.observe_footprint(d.weapons_observed,line_sample(obs,rules,ProductionCategory::Vehicle));
     super::composition::refresh_matchup(&mut s.matchup,brain,rules,obs,budget.income);
     (d.infantry_floor,d.infantry_ceiling)=s.matchup.mix.unwrap_or((40,55));
     let queued=miner_queue(census,rules,obs);
@@ -244,14 +276,20 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             .filter(|(ty,id)|super::mandates::fits(rules,ty,super::census::Traits::of(rules,ty),capability)
                 &&legal(rules,obs,ty,*id)&&obs.power_balance().saturating_add(ty.power)>=0)
             .min_by_key(|(ty,id)|(obs.cost_of(rules,ty),*id));
+        // Preserve one affordable native defensive structure when possible;
+        // the portfolio still owns whether that defense is purchased.
+        let defense=build::class_types(rules,obs,ObjectCategory::Building)
+            .filter(|(ty,id)|ty.is_base_defense&&!ty.wall&&legal(rules,obs,ty,*id)
+                &&super::branch_defense::range(rules,ty,false)>0)
+            .map(|(ty,_)|obs.cost_of(rules,ty)).min().unwrap_or(0);
         if let Some(plant)=plant_for(C::InfantryFactory){
-            if productive_factory(&s.infantry,rules,obs,&funds,burn,Some(plant)){
+            if productive_factory(&s.infantry,rules,obs,&funds,burn,Some(plant),d.barracks_observed,defense){
                 d.barracks=infantry.saturating_add(1);
                 d.barracks_quote=Some(plant.1);
             }
         }
         if let Some(plant)=plant_for(C::VehicleFactory){
-            if productive_factory(&s.vehicle,rules,obs,&funds,burn,Some(plant)){
+            if productive_factory(&s.vehicle,rules,obs,&funds,burn,Some(plant),d.weapons_observed,defense){
                 d.weapons=vehicles.saturating_add(1);
                 d.weapons_quote=Some(plant.1);
             }
@@ -313,6 +351,14 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         log::info!("auto play: stable_u12_capacity tick={now} infantry={:?} vehicle={:?} bay_wait={queued} wounded={damaged} pads={pads} planes={planes} burn={burn} demand={d:?}",
             s.infantry.workload(),s.vehicle.workload());
     }
+    if now%600<SAMPLE{
+        log::info!("auto play: ap099_capacity {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"infantry_owned":d.barracks_observed,
+            "vehicle_owned":d.weapons_observed,"infantry_work":s.infantry.workload(),
+            "vehicle_work":s.vehicle.workload(),"infantry_offer":d.barracks_quote.is_some(),
+            "vehicle_offer":d.weapons_quote.is_some(),"income":budget.income
+        }));
+    }
     brain.census.investment=d;
     brain.investment=s;
 }
@@ -320,6 +366,17 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
 #[cfg(all(test,tests_sim_p_s))]
 mod tests {
     use super::*;
+    #[test]
+    fn factory_footprint_change_discards_old_saturation(){
+        let mut work=LineWork::default();
+        for at in (0..=600).step_by(30){
+            work.observe_footprint(1,Sample{at,active:true,product:None,entity:Some(1),progress:(at/30) as u16});
+        }
+        assert!(work.saturated());
+        work.observe_footprint(2,Sample{at:630,active:true,product:None,entity:Some(1),progress:21});
+        assert_eq!(work.workload(),(0,0,0));
+        assert!(!work.saturated());
+    }
     #[test]
     fn cash_without_work_is_not_factory_demand() {
         let mut line=LineWork::default();

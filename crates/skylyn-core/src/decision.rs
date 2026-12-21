@@ -470,6 +470,13 @@ pub fn protect_income_need(site:ActorId,n:u32)->Need{
         Purpose::Defense,n.min(3),0,116,None,true)
 }
 
+/// Existing specialized stock can support an ordinary front in parallel.
+/// This exact objective never opens a purchase tranche.
+pub fn stock_breach_need(target:ActorId,n:u32)->Option<Need>{
+    (n>0).then(||need(Goal::Breach(target),Capability::Siege,Area::Target(target),
+        Purpose::ImmediateTask,n.min(3),0,95,Some(2700),true))
+}
+
 /// Recall flexible standing stock, not a second strategic decision. The
 /// native host independently proves actor compatibility and interruptibility.
 /// An active exact assault, raid, capture or garrison cannot be stolen.
@@ -825,3 +832,18 @@ pub fn remaining_ceiling<K>(r:&Record<K>,usage:&BTreeMap<DecisionRef,(u32,u64)>)
 
 #[cfg(test)]
 mod tests;
+
+
+#[cfg(test)]
+mod specialist_stock_tests {
+    use super::*;
+    #[test]
+    fn specialist_stock_never_creates_purchase_budget(){
+        assert!(stock_breach_need(8,0).is_none());
+        let n=stock_breach_need(8,6).unwrap();
+        assert_eq!(n.goal,Goal::Breach(8));
+        assert_eq!(n.threshold,3);
+        assert_eq!(n.max_new,0);
+        assert!(n.requires_forces);
+    }
+}

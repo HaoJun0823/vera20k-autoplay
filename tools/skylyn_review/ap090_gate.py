@@ -82,11 +82,11 @@ def run_gate(root: Path) -> dict:
                                                                "sim::strategy::assist::"], rust_tests=True)
     end = source_digest(root)
     results["source_stable"] = {"status": "PASS" if start == end else "FAIL"}
-    return {"version": "AP-091", "scope": "engineering checks, not game acceptance",
+    return {"version": "AP-099", "scope": "engineering checks, not game acceptance",
             "source_sha256_before": start, "source_sha256_after": end,
             "engineering": verdict(results), "stages": results,
             "native_match_acceptance": {"status": "NOT_RUN",
-                                        "detail": "requires same-build native smoke and AP022/AP077/AP091 comparative logs"}}
+                                        "detail": "requires same-build native smoke and AP022/AP098/AP099 comparative logs"}}
 
 
 def main() -> int:

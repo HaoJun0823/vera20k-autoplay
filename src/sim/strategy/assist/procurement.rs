@@ -547,6 +547,15 @@ fn rank_stock(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[E
         available.sort_by_key(|&id|(!brain.director.l1.front_preferred(target,id),
             at.zip(obs.observed_object_cell(id)).map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),id));
     }
+    if let Goal::Garrison(target)=row.goal(){
+        let at=obs.observed_object_cell(target);
+        available.sort_by_cached_key(|&id|{
+            let Some(u)=brain.census.unit(id)else{return (true,i32::MAX,Reverse(0u16),id);};
+            (super::safety::native_capture_target(obs,u)!=Some(target),
+                at.map_or(i32::MAX,|p|super::advance::cell_distance(u.cell,p)),
+                Reverse(u.health_permille),id)
+        });
+    }
     if let Goal::Breach(target)=row.goal(){
         available.sort_by_cached_key(|&id|{
             let Some(u)=brain.census.unit(id)else{return (true,i32::MAX,Reverse(0u16),id);};
@@ -969,11 +978,24 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
                 }
                 route_blocked=true;continue;
             }
+            let mut branch=None;
             if ty.category==ObjectCategory::Building{
+                if !super::investment::capacity_current(brain,rules,obs,row.record.need,sub.product.type_id,budget){
+                    native_blocked=true;continue;
+                }
                 if !build::available_structure(brain,rules,obs,ty,sub.product.type_id){placement=true;continue;}
-                let mut focus=None;
-                if !build::preflight_site(brain,rules,obs,ty,sub.product.type_id,&mut focus){
-                    placement=true;continue;
+                if let Some((site,air))=super::branch_defense::target(row.record.need){
+                    let Some(at)=super::branch_defense::subject(brain,rules,obs,site)else{placement=true;continue;};
+                    if budget.free<price.saturating_add(1200)||super::branch_defense::has_cover(rules,obs,at,air){
+                        placement=true;continue;
+                    }
+                    let Some(plot)=build::branch_plot(brain,rules,obs,ty,sub.product.type_id,at,air,visible)else{placement=true;continue;};
+                    branch=Some((site,air,plot));
+                }else{
+                    let mut focus=None;
+                    if !build::preflight_site(brain,rules,obs,ty,sub.product.type_id,&mut focus){
+                        placement=true;continue;
+                    }
                 }
             }
             let quote=Quote{product:sub.product,line,producer,cost:price};
@@ -981,6 +1003,15 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
                 &row.usable,row.key(),quote,obs.production_enabled(),row.external,budget);
             match result{
                 Ok(id)=>{
+                    if let Some((site,air,plot))=branch{
+                        brain.asset_defense_builds.insert(sub.product.type_id,site);
+                        brain.branch_defense_roles.insert(sub.product.type_id,air);
+                        brain.outpost_builds.insert(sub.product.type_id,plot);
+                        log::info!("auto play: ap099_branch_queue {}",serde_json::json!({
+                            "tick":now,"house":obs.house().index(),"asset":site,"air":air,
+                            "plot":plot,"type":sub.product.type_id.index(),"price":price,"purchase":id.0
+                        }));
+                    }
                     out.intent(Intent::QueueProduction{type_id:sub.product.type_id});
                     log::info!("auto play: ap032_queue_proposed tick={now} goal={:?} decision={}:{} purchase={} product={} line={line:?} producer={producer} price={price} free={} actual={} pending={} external={}",
                         row.goal(),row.demand.decision.id.0,row.demand.decision.revision,id.0,ty.id,budget.free,

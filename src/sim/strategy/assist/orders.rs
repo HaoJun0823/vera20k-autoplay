@@ -2064,11 +2064,18 @@ pub(super) fn review_garrison_release(brain:&mut AssistBrain,rules:&RuleSet,obs:
     brain.garrison_release_after.retain(|_,until|now<*until);
     if !obs.forces_enabled()||now%60!=0{return;}
     let visible:Vec<_>=obs.visible_enemy_entities().collect();
-    let assets:Vec<_>=obs.own_entities().filter(|e|obs.object_type(rules,e.type_id).is_some_and(|ty|
-        strategic_public_asset(ty)||ty.resource_destination||ty.construction_yard)).map(|e|e.cell).collect();
-    let ore=ore_garrison_buckets(&brain.ore_known);
+    if visible.len()>512{return;}
+    brain.garrison_recent_contact.retain(|id,at|known.contains_key(id)&&now.saturating_sub(*at)<450);
+    let mobile_shortage=brain.census.available_ground_fighters(rules,obs)<4
+        ||brain.director.under_attack_now();
+
     for (&id,site) in &known {
         let Some(members)=occupants.get(&id)else{continue;};
+        let contacts=members.iter().filter_map(|&m|obs.entity_type(rules,m).map(|ty|(m,ty)))
+            .map(|(m,ty)|super::combat_value::occupied_contacts(rules,obs,id,site.cell,
+                ty,obs.own_elite(m),&visible)).max().unwrap_or(0);
+        if contacts>0{brain.garrison_recent_contact.insert(id,now);}
+
         if !site.orderable||members.is_empty()||members.len()!=obs.passengers(id)
             ||brain.garrison_release_after.contains_key(&id)||ordered_this_frame(out,id)
             ||brain.tracked.held(now,id)||obs.owned_by_hand(id)
@@ -2079,12 +2086,13 @@ pub(super) fn review_garrison_release(brain:&mut AssistBrain,rules:&RuleSet,obs:
             ||exposed_billet(site.cell,rules,obs,&visible){continue;}
         let Some(ty)=obs.object_type(rules,site.type_id)else{continue;};
         let worn=i64::from(site.health)*100<i64::from(ty.strength.max(1))*40;
-        let useful=within(assets.iter().copied(),site.cell,10)
-            ||members.iter().filter_map(|&m|obs.entity_type(rules,m)).any(|person|
-                super::map_value::live_cover(brain,rules,obs,site.cell,person).meaningful())
-            ||ore_garrison_score(&ore,site.cell)>=ORE_GARRISON_MIN_CELLS
-            ||brain.census.base_cell.is_some_and(|home|cell_distance(home,site.cell)<=HOME_REACH_CELLS);
-        if !worn&&useful{continue;}
+        let useful=members.iter().filter_map(|&m|obs.entity_type(rules,m)).any(|person|
+            super::field_service::quiet_for(brain,rules,obs,id,site.cell,person,&visible).is_some());
+        let age=members.iter().filter_map(|m|brain.garrison_managed.get(m))
+            .map(|(_,at,_)|now.saturating_sub(*at)).min().unwrap_or(0);
+        let recent=brain.garrison_recent_contact.get(&id).is_some_and(|at|now.saturating_sub(*at)<450);
+        let quiet=!visible.iter().any(|e|cell_distance(e.cell,site.cell)<=20);
+        if !vera20k_skylyn_core::integration::garrison_release_due(worn,useful,recent,age,quiet,mobile_shortage){continue;}
         // Require a visibly quiet exit neighborhood. Native chooses the
         // actual perimeter cells; no unload through a guessed footprint.
         let posts=ferry_posts(obs,site.cell,&[2,3,4]);
@@ -2095,6 +2103,11 @@ pub(super) fn review_garrison_release(brain:&mut AssistBrain,rules:&RuleSet,obs:
             None,Some(site.cell),Goal::Unload) {
             brain.garrison_release_after.insert(id,now.saturating_add(900));
             log::info!("auto play: ap027_garrison_release tick={now} building={id} occupants={} worn={worn}",members.len());
+            log::info!("auto play: ap097_garrison_release {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"site":id,"occupants":members.len(),
+                "worn":worn,"valuable":useful,"mobile_shortage":mobile_shortage,"age":age,
+                "recent_contact":recent,"event":"unload_proposed"
+            }));
             break;
         }
     }

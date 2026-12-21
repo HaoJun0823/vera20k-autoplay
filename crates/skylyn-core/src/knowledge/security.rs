@@ -46,9 +46,31 @@ pub fn watch_rank(c:WatchCandidate,neighbors:&[(u16,u16)])->Option<(u8,std::cmp:
         x.abs_diff(c.cell.0).max(y.abs_diff(c.cell.1))<4){return None;}
     Some((c.assigned,std::cmp::Reverse(c.value),c.distance,c.asset,c.cell))
 }
+/// An ordinary survey stock may contribute at most half its actual
+/// detectors, capped at two. A sole scout keeps its original survey duty.
+pub fn detector_quota(survey_detectors:usize)->usize {
+    (survey_detectors/2).min(2)
+}
+
+/// Protective value for an actually owned infiltratable asset; no guess
+/// about an enemy's chosen target or presence is needed.
+pub fn infiltration_value(critical:bool,spyable:bool)->Option<u8>{
+    spyable.then_some(if critical{3}else{1})
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn detector_quota_keeps_survey_capacity_and_caps_guard_stock(){
+        assert_eq!(detector_quota(0),0);
+        assert_eq!(detector_quota(1),0);
+        assert_eq!(detector_quota(2),1);
+        assert_eq!(detector_quota(3),1);
+        assert_eq!(detector_quota(10),2);
+        assert_eq!(infiltration_value(true,false),None);
+        assert!(infiltration_value(true,true)>infiltration_value(false,true));
+    }
+
     #[test]fn quiet_watch_spreads_before_reinforcing_and_avoids_crowds(){
         let a=WatchCandidate{asset:1,cell:(10,10),value:3,distance:6,assigned:1};
         let b=WatchCandidate{asset:2,cell:(20,20),value:2,distance:9,assigned:0};

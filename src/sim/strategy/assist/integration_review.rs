@@ -20,6 +20,8 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
         let handoff=brain.census.factory_handoffs.contains_key(&id);
         let rotating=brain.tasking.rotating(id);
         let field_post=brain.tasking.field_post(id);
+        let watch=brain.tasking.watch_asset(id).filter(|(asset,_)|obs.owns_object(*asset));
+        let at_watch=watch.is_some_and(|(_,at)|super::advance::cell_distance(u.cell,at)<=1);
         let manual=obs.owned_by_hand(id)||u.hand;
         let phase=if u.traits.harvester{obs.own_miner_phase(id)}else{None};
         let idle=obs.forces_enabled()&&u.controllable()&&!manual&&!service&&!handoff&&!rotating
@@ -35,7 +37,8 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
             "phase":duty.map(|(_,_,p)|format!("{p:?}")),
             "manual":manual,"controllable":u.controllable(),"service":service,"handoff":handoff,
             "rotating":rotating,"idle_sample":idle,"field_post":field_post,
-            "idle_context":idle.then(||if orders.contains_key(&id){"OrderProposed"}else if field_post.is_some_and(|at|super::advance::cell_distance(u.cell,at)<=1){"AtFieldPost"}
+            "watch_asset":watch.map(|(asset,_)|asset),"at_watch_post":at_watch,
+            "idle_context":idle.then(||if orders.contains_key(&id){"OrderProposed"}else if at_watch{"AtWatchPost"}else if field_post.is_some_and(|at|super::advance::cell_distance(u.cell,at)<=1){"AtFieldPost"}
                 else if duty.is_some_and(|(_,_,p)|p==vera20k_skylyn_core::assignment::Phase::AwaitReview){"AwaitReview"}
                 else if duty.is_some(){"DutyWithoutObservedMotion"}else if lease.is_some(){"LeaseWithoutDuty"}else{"NoDutyObserved"}),
             "field_distance":field_post.map(|at|super::advance::cell_distance(u.cell,at)),"native_mission":format!("{:?}",u.mission),
@@ -85,7 +88,7 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
     }
     let income_count=income.len();income.truncate(128);
     log::info!("auto play: ap068_snapshot {}",serde_json::json!({
-        "tick":now,"house":obs.house().index(),"version":"AP-091","forces":obs.forces_enabled(),
+        "tick":now,"house":obs.house().index(),"version":"AP-099","forces":obs.forces_enabled(),
         "production":obs.production_enabled(),"credits":obs.credits(),"unit_count":unit_count,
         "actors":actors,"lines":lines,"producer_count":producer_count,"producers":producers,"ready":ready,"income_count":income_count,"income":income,
         "final_intent_count":out.intents.len(),"final_order_count":out.orders.len()}));

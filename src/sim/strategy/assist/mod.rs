@@ -321,6 +321,7 @@ pub(super) mod asset_ops;
 mod asset_recovery;
 mod fortifications;
 mod investment;
+mod branch_defense;
 mod perf;
 pub(super) mod advanced;
 pub(super) mod army;
@@ -376,6 +377,9 @@ mod tasking;
 mod ferry_work;
 mod field_service;
 mod asset_intel;
+mod belief;
+mod crush_response;
+mod counterintel;
 mod action_tools;
 mod regional_advantage;
 mod regional_knowledge;
@@ -474,6 +478,8 @@ pub struct AssistBrain {
     procurement:procurement::State,
     tasking:tasking::State,
     asset_intel:asset_intel::State,
+    belief:belief::State,
+    crush_response:crush_response::State,
     work_scope:Option<(bool,bool,bool)>,
     /// The army's teams: what each unit is for, and what it is held to. The
     /// layer between "push there" and "walk here" — rebuilt from the ledger on
@@ -765,9 +771,11 @@ pub struct AssistBrain {
     // actor -> (building, admission/observed installation tick, installed).
     // Only our admitted automatic entry can authorize later quiet release.
     pub(super) garrison_managed: BTreeMap<u64,(u64,u64,bool)>,
+    pub(super) garrison_recent_contact:BTreeMap<u64,u64>,
     pub(super) next_garrison_purchase_scan:u64,
     pub(super) combat_feedback:composition::CombatFeedback,
     pub(super) asset_defense_builds:BTreeMap<InternedId,u64>,
+    pub(super) branch_defense_roles:BTreeMap<InternedId,bool>,
     pub(super) next_asset_defense_scan:u64,
     /// A combat carrier takes at most one reserve soldier each short window.
     pub(super) combat_board_after: u64,
@@ -934,6 +942,8 @@ impl AssistBrain {
             procurement:procurement::State::default(),
             tasking:tasking::State::default(),
             asset_intel:asset_intel::State::default(),
+            belief:belief::State::default(),
+            crush_response:crush_response::State::default(),
             work_scope:None,
             squads: squads::Squads::new(),
             director: strategy::Director::default(),
@@ -1040,9 +1050,11 @@ impl AssistBrain {
             next_spy_purchase: 0,
             garrison_release_after: BTreeMap::new(),
             garrison_managed: BTreeMap::new(),
+            garrison_recent_contact:BTreeMap::new(),
             next_garrison_purchase_scan:0,
             combat_feedback:composition::CombatFeedback::default(),
             asset_defense_builds:BTreeMap::new(),
+            branch_defense_roles:BTreeMap::new(),
             next_asset_defense_scan:0,
             combat_board_after: 0,
             siege_toggle_after: BTreeMap::new(),
@@ -1283,6 +1295,7 @@ impl AssistBrain {
         self.tracked.tasks.clear_duty_context(actor);
         self.recon.retire_duty(actor,&mut self.tracked,self.last_tick);
         self.garrison_managed.retain(|id,(building,_,_)|*id!=actor&&*building!=actor);
+        self.garrison_recent_contact.remove(&actor);
         self.continuity.release(actor);
         self.operations.release_actor(actor);
         self.expansion_deploy_attempt.remove(&actor);
@@ -1421,6 +1434,7 @@ impl Brain for AssistBrain {
         // short-lived tactical Perception list used as live attack data.
         let sightings: Vec<_> = obs.visible_enemy_entities()
             .filter(|enemy| obs.intelligence_contact(rules, enemy.entity_id)).collect();
+        self.belief.observe(rules,obs,&sightings);
         self.perception
             .observe_for(obs.house(), obs.tick(), sightings.iter().copied(), |cell| {
                 obs.is_cell_visible(cell.0, cell.1)
@@ -1885,6 +1899,7 @@ impl Brain for AssistBrain {
             advanced::secure_captured_assets(self,rules,obs,out,asset_review);
             advanced::repair_ifvs(self, rules, obs, out);
             dodge::run(self, rules, obs, out);
+            crush_response::run(self,rules,obs,out);
             kite::run(self, rules, obs, out);
             recon::Director::raid(self,rules,obs,out);
             orders::crates(self, rules, obs, out);
@@ -2070,6 +2085,8 @@ impl Brain for AssistBrain {
                 }
             }
         }
+        if obs.forces_enabled(){counterintel::review(self,rules,obs,&sightings,out);}
+        if obs.forces_enabled(){crush_response::review(self,obs,out);}
         tasking::filter(self,rules,obs,&sightings,out);
         self.recon.reconcile_proposals(obs.tick(),out);
         self.joint_ops.reconcile_proposals(obs.tick(),out);
@@ -2128,7 +2145,7 @@ impl Brain for AssistBrain {
             // Report actual runtime configuration, not v2.0 certification.
             log::info!("auto play: ap072_host_profile {}",serde_json::json!({
                 "tick":obs.tick(),"house":obs.house().index(),"adapter":"Vera20kNative",
-                "baseline":"AP-091","interaction":"in_process_borrowed",
+                "baseline":"AP-099","interaction":"in_process_borrowed",
                 "rule_source_hash":rules.source_ini_hash(),"census_honest":self.honest,
                 "production":obs.production_enabled(),"forces":obs.forces_enabled(),
                 "abilities":obs.abilities_enabled(),"decision_profile":obs.decision_profile_enabled(),

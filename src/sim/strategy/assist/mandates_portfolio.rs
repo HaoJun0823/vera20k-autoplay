@@ -96,6 +96,9 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
             conditional=true;
             (Intent::EnableProduction,1400u64.saturating_add(product.suitability.saturating_mul(3)).min(4000))
         },
+        goal if super::super::branch_defense::goal_target(goal).is_some()=>{
+            (Intent::Protect,product.suitability.min(1800))
+        },
         Goal::Defense|Goal::AirDefense=>(Intent::Protect,if facts.emergency{2500}else{950}),
         Goal::Survey|Goal::SurveyAsset(_)=>{
             if matches!(root,Goal::Survey)&&facts.existing_scouts>=facts.mobile_control.max(u32::from(facts.survey_needed))
@@ -244,7 +247,8 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
             let quantity=if incremental_readiness||matches!(p.need.goal,Goal::Survey|Goal::SurveyAsset(_))||facts.emergency&&matches!(p.need.goal,Goal::Defense|Goal::AirDefense){1}
                 else{u64::from(p.need.threshold.saturating_sub(p.stock_hint).max(1))};
             // Pure support rows cannot become stand-alone speculation.
-            if !matches!(p.need.goal,Goal::Infrastructure{..}|Goal::Technology{..})&&!in_flight_roots.contains(&p.need.goal){
+            if (!matches!(p.need.goal,Goal::Infrastructure{..}|Goal::Technology{..})
+                ||super::super::branch_defense::target(p.need).is_some())&&!in_flight_roots.contains(&p.need.goal){
                 if let Some(mut x)=project(rules,obs,facts,assets,catalog,first,product.price,
                     p.need.goal,*product,
                     product.price.saturating_mul(quantity),ticks.saturating_mul(quantity)){

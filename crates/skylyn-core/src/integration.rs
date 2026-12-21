@@ -43,6 +43,33 @@ pub fn garrison_control_additions(installed:usize,room:usize,staged:usize,mobile
     if contacts==0&&!mineral&&protected_assets>0{n.min(1usize.saturating_sub(installed))}else{n}
 }
 
+/// AP097: quiet cover opens one seat at a time. An exposed commitment
+/// remains a cohort, while surplus seats cannot consume the mobile reserve.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum GarrisonEntry { QuietSingle, Cohort }
+pub fn garrison_entry(installed:usize,room:usize,staged:usize,mobile:usize,
+    contacts:usize,mineral:bool,assets:usize,traffic:usize,local_screen:usize)
+    ->Option<(usize,GarrisonEntry)>{
+    let reserve=mobile.div_ceil(4).max(2);
+    let free=staged.min(room).min(mobile.saturating_sub(reserve));
+    if free==0{return None;}
+    if contacts==0{
+        let desired=if mineral{3}else if assets>0||traffic>=2{1}else{0};
+        return (installed<desired).then_some((1,GarrisonEntry::QuietSingle));
+    }
+    let budget=mobile.saturating_sub(reserve.saturating_sub(2));
+    let mut n=garrison_additions(installed,room,staged,budget,contacts);
+    if local_screen==0{n=n.min(MIN_GARRISON.saturating_sub(installed));}
+    (n>0&&installed.saturating_add(n)>=MIN_GARRISON).then_some((n,GarrisonEntry::Cohort))
+}
+
+/// A quiet reserve recall is not an order or permission to exit into fire.
+pub fn garrison_release_due(worn:bool,valuable:bool,recent_contact:bool,
+    installed_age:u64,quiet:bool,mobile_shortage:bool)->bool{
+    quiet&&installed_age>=900&&!recent_contact&&(worn||(!valuable&&mobile_shortage)
+        ||(!valuable&&installed_age>=1800))
+}
+
 /// For optional transport, no generic combat departure based on raw cargo
 /// count. A mission must already have an exact authority and a useful
 /// observed manifest. Rescue/return is not a new offensive departure.
@@ -98,5 +125,31 @@ mod ap081_tests{
         assert_eq!(garrison_control_additions(0,6,4,2,0,false,1),0);
         assert_eq!(garrison_control_additions(0,6,4,6,0,true,1),3);
         assert_eq!(garrison_control_additions(0,6,1,6,1,false,1),0);
+    }
+}
+
+#[cfg(test)]
+mod ap097_tests{
+    use super::*;
+    #[test]fn single_quiet_is_distinct_from_exposed_cohort(){
+        assert_eq!(garrison_entry(0,6,1,4,0,false,1,0,0),Some((1,GarrisonEntry::QuietSingle)));
+        assert_eq!(garrison_entry(1,5,4,8,0,true,0,0,0),Some((1,GarrisonEntry::QuietSingle)));
+        assert_eq!(garrison_entry(0,6,2,6,1,false,1,0,0),None);
+        assert_eq!(garrison_entry(0,6,4,8,2,false,0,0,0),Some((3,GarrisonEntry::Cohort)));
+        assert_eq!(garrison_entry(0,6,4,8,2,false,0,0,2),Some((4,GarrisonEntry::Cohort)));
+    }
+    #[test]fn traffic_must_be_witnessed_and_reserve_preserved(){
+        assert_eq!(garrison_entry(0,6,4,8,0,false,0,1,0),None);
+        assert_eq!(garrison_entry(0,6,4,8,0,false,0,2,0),Some((1,GarrisonEntry::QuietSingle)));
+        assert_eq!(garrison_entry(0,6,1,2,0,true,1,2,0),None);
+        assert_eq!(garrison_entry(1,6,4,8,0,false,0,2,0),None);
+    }
+    #[test]fn release_hysteresis_and_usefulness(){
+        assert!(!garrison_release_due(false,false,false,899,true,true));
+        assert!(garrison_release_due(false,false,false,900,true,true));
+        assert!(!garrison_release_due(false,true,false,3000,true,true));
+        assert!(!garrison_release_due(true,false,true,3000,true,true));
+        assert!(!garrison_release_due(true,false,false,3000,false,true));
+        assert!(garrison_release_due(false,false,false,1800,true,false));
     }
 }

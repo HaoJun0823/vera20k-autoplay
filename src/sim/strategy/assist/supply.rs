@@ -173,6 +173,8 @@ pub(super) fn stock_qualified_with_owner(brain:&AssistBrain,rules:&RuleSet,obs:&
     if !obs.owns_object(u.entity_id)||obs.observed_object_cell(u.entity_id).is_none()
         ||obs.health(u.entity_id).is_none_or(|hp|hp<=0){return false;}
     let Some(ty)=obs.object_type(rules,u.type_id)else{return false;};
+    if super::siege_work::missile_type(rules,ty)&&!matches!(need.goal,
+        Goal::Breach(_)|Goal::Muster|Goal::MobileStandby|Goal::Reserve){return false;}
     if brain.director.l1.income_reserved(u.entity_id)&&!matches!(need.goal,Goal::ProtectIncome(_)|Goal::Defense|Goal::AirDefense){
         return false;
     }
@@ -183,6 +185,10 @@ pub(super) fn stock_qualified_with_owner(brain:&AssistBrain,rules:&RuleSet,obs:&
         &&!(brain.tasking.matches(u.entity_id,need.goal)&&matches!(need.goal,
             Goal::Survey|Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Rebuild)){return false;}
 
+    if let Some((site,air))=super::branch_defense::target(need){
+        return super::branch_defense::subject(brain,rules,obs,site).is_some_and(|at|
+            super::branch_defense::covers(rules,obs,u.entity_id,at,air));
+    }
     if let Area::Support{step,..}|Area::Infrastructure{step,..}=need.key.area{
         return u.slot==Slot::Building&&provider_step(Provider{category:ty.category,type_id:u.type_id})==step;
     }
@@ -314,6 +320,8 @@ pub(super) fn stock_qualified_with_owner(brain:&AssistBrain,rules:&RuleSet,obs:&
         // episode; do not purchase a replacement for a brief blocked route.
         return super::siege_work::compatible(rules,obs,u,target)&&(assigned
             ||super::siege_work::ready(rules,obs,u,target,visible)
+            ||(super::siege_work::waiting_at_post(rules,obs,u,target)
+                &&super::siege_work::safe_here(rules,obs,u,visible))
             ||super::siege_work::post(rules,obs,u,target,visible,None).is_some());
     }
     // Stock-only staging can happen on a currently safe field/island
@@ -353,6 +361,10 @@ pub(super) fn stock_qualified_with_owner(brain:&AssistBrain,rules:&RuleSet,obs:&
 pub(super) fn product_matches(rules:&RuleSet,obs:&Observation<'_>,need:Need,p:Provider,
     candidates:&[vera20k_skylyn_core::decision::Product<Provider>])->bool{
     let Some(ty)=exact_type(rules,obs,p)else{return false;};
+    if let Some((_,air))=super::branch_defense::target(need){
+        return ty.category==ObjectCategory::Building&&super::branch_defense::range(rules,ty,air)>0
+            &&candidates.iter().any(|c|c.key==p);
+    }
     if let Area::Support{step,..}|Area::Infrastructure{step,..}=need.key.area{return provider_step(p)==step;}
     if matches!(need.key.capability,C::Raider)||matches!(need.goal,Goal::Attack(_)|Goal::Breach(_)|Goal::Contest(_)|Goal::Defense|Goal::AirDefense|Goal::SupportFront(_)){
         // L1 queried these candidates against its local target context.
@@ -368,6 +380,10 @@ pub(super) fn producer_appropriate(brain:&AssistBrain,rules:&RuleSet,obs:&Observ
     need:Need,ty:&ObjectType,producer:u64,visible:&[EnemyEntity])->bool{
     if !obs.owns_object(producer)||obs.owned_by_hand(producer)
         ||obs.observed_object_cell(producer).is_none(){return false;}
+    if let Some((site,air))=super::branch_defense::target(need){
+        return super::branch_defense::subject(brain,rules,obs,site).is_some_and(|at|
+            super::branch_defense::range(rules,ty,air)>0&&!super::branch_defense::has_cover(rules,obs,at,air));
+    }
     if ty.category==ObjectCategory::Building{return true;}
     if let Goal::SupportFront(front)=need.goal{
         let Some(plan)=brain.director.l1.support_plan(front,obs.tick())else{return false;};
