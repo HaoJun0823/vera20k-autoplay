@@ -53,3 +53,6 @@ pub use vera20k_util::util;
 /// scripts, for every match the client starts or loads (`SimHost::new`,
 /// `StagedPlayerSave::load`).
 pub use vera20k_headless::headless_scenario::{attach_snapshot_drivers, sim_drivers};
+
+#[cfg(feature = "region-authority")]
+pub mod federation_wire;

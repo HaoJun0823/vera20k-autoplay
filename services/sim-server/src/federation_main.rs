@@ -41,7 +41,8 @@ Requires a grid of at least two regions; use --ticks 60 for a short check.
 --native-view (with --joint-observe) exports region 0 native view checkpoints.
 --joint-observe writes bounded paced native entity observations to observer.jsonl for the local tactical viewer.
 --mode strict requires every independent owner to commit the same frame; no shared-world interactions.
---mode playable is the 11K finite identity/roster experiment, not a playable game.
+--mode playable runs the finite regional game; VERA20K_FEDERATION_PLAY_ADDR and
+VERA20K_FEDERATION_PLAY_TOKEN opt into the paced local 11O view and order socket.
 --active-local enables an active but unattended home seat for ordinary runs.";
 
 fn run() -> Result<(), String> {
@@ -191,6 +192,9 @@ fn run() -> Result<(), String> {
     if control_smoke && (grid.is_none() || n < 2 || mode != Mode::Parallel || viewport.is_some()) {
         return Err("--control-smoke requires a grid of >=2 regions, parallel mode and no viewport".into());
     }
+    if std::env::var_os("VERA20K_FEDERATION_PLAY_ADDR").is_some() && mode!=Mode::Playable {
+        return Err("playable socket requires --mode playable".into());
+    }
     if mode==Mode::Playable && (grid.is_none() || computers>29 || n.checked_mul(computers+1).is_none_or(|count|count>120)) {
         return Err("11K playable identity mode requires grid, <=29 home AI and <=120 competitive seats".into());
     }
@@ -314,7 +318,20 @@ fn run() -> Result<(), String> {
         file.flush().map_err(|e|e.to_string())?;
         report
     } else if mode==Mode::Playable {
-        let (prepared,client)=vera20k_authority::playable::prepare(loads,config,grid.ok_or("grid required")?,1)?;
+        // Explicit local GUI mode is paced; the existing performance path
+        // remains unpaced and never captures client views.
+        let address=std::env::var("VERA20K_FEDERATION_PLAY_ADDR").ok();
+        let interactive=address.is_some();
+        let match_id=if interactive{
+            (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e|e.to_string())?.as_nanos() as u64).max(1)
+        }else{1};
+        let (prepared,client)=vera20k_authority::playable::prepare(loads,RunConfig{paced:interactive,..config},grid.ok_or("grid required")?,match_id)?;
+        let _socket=if let Some(address)=address{
+            let address=address.parse().map_err(|_|"invalid playable loopback address")?;
+            let token=std::env::var("VERA20K_FEDERATION_PLAY_TOKEN").map_err(|_|"missing playable token")?;
+            Some(vera20k_authority::playable_socket::Service::start(address,token,client.clone())?)
+        }else{None};
         let report=prepared.run()?;
         let audit=client.audit()?;
         let mut file=BufWriter::new(std::fs::File::create(output.join("playable-audit.csv")).map_err(|e|e.to_string())?);

@@ -1128,6 +1128,45 @@ impl FogState {
             .get_or_insert_with(viewer, || OwnerVisibility::new(width, height));
     }
 
+    /// External presentation only: discard the bootstrap viewer's knowledge.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_reset_picture_fog(&mut self,viewer:InternedId){
+        let generation=self.view_generation;
+        *self=Self::new(self.width,self.height);
+        self.ensure_viewer(viewer);
+        self.view_generation=generation;
+        self.bump_view_generation();self.refresh_radar(viewer);
+    }
+    /// Update the bounded server-authorized interest, never a gameplay sight
+    /// source. Old view cells outside the current interest are shrouded.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_update_picture_fog(&mut self,viewer:InternedId,old:&[(u16,u16,bool)],new:&[(u16,u16,bool)]){
+        if old==new{return;}
+        let next:std::collections::BTreeMap<_,_>=new.iter().map(|&(x,y,visible)|((x,y),visible)).collect();
+        let prior:std::collections::BTreeMap<_,_>=old.iter().map(|&(x,y,visible)|((x,y),visible)).collect();
+        let Some(vis)=self.by_owner.get_mut(&viewer)else{return;};
+        for &(x,y,_) in old{
+            if next.contains_key(&(x,y)){continue;}
+            if let Some(i)=vis.index(x,y){
+                vis.shroud_knowledge[i]=ShroudKnowledge::default();
+                vis.set_ground_bits(i,0);vis.cells[i]=0;
+            }
+        }
+        for &(x,y,visible) in new{
+            if prior.get(&(x,y))==Some(&visible){continue;}
+            if let Some(i)=vis.index(x,y){
+                vis.shroud_knowledge[i]=ShroudKnowledge::default();
+                vis.shroud_knowledge[i].open_mapped();
+                vis.set_ground_bits(i,GROUND_VISIBLE|GROUND_OPEN);
+                if visible{vis.set_transient_visible(i);}
+                vis.cells[i]=FLAG_REVEALED|if visible{FLAG_VISIBLE}else{0};
+            }
+        }
+        // This plane is never passed to a gameplay sight refresh.
+        vis.tracked.complete=false;vis.tracked.transient.clear();
+        self.bump_view_generation();self.refresh_radar(viewer);
+    }
+
     /// Native CellClass::FoggedObjects vectors, keyed by viewer and cell.
     pub fn fogged_object_cells(&self) -> &BTreeMap<(InternedId, u16, u16), Vec<FoggedObjectId>> {
         &self.fogged_object_cells

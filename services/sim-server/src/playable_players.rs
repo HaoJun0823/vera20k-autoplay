@@ -191,7 +191,7 @@ pub(super) fn human_can_target(engine:&Engine,viewer:InternedId,id:u64)->bool{
     if !sim.entities().is_live_on_map(id)||sim.object_is_pending_delete(id){return false;}
     let Some(actor)=sim.entities().get(id)else{return false;};
     if actor.owner()==viewer{return true;}
-    if actor.cloak().is_some_and(|c|c.is_fully_cloaked())
+    if sim.fog().is_object_fogged(viewer,id) || actor.cloak().is_some_and(|c|c.is_fully_cloaked())
         ||actor.disguise_state().is_some_and(|d|d.is_disguised()){return false;}
     sim.fog().shows_objects_to(viewer,actor.position.rx(),actor.position.ry(),
         sim.effective_fog_of_war(Some(viewer)),sim.resolved_terrain())

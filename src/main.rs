@@ -71,7 +71,10 @@ fn run() -> Result<i32> {
     if args.len()==1 && args[0]=="--federation-view-capability" {
         return Ok(if cfg!(all(feature="federation-client",not(target_arch="wasm32"))) {0} else {2});
     }
-    if std::env::var_os("VERA20K_FEDERATION_VIEW_FILE").is_some() {
+    let federation_play=std::env::var_os("VERA20K_FEDERATION_PLAY_ADDR").is_some();
+    let federation_view=std::env::var_os("VERA20K_FEDERATION_VIEW_FILE").is_some();
+    anyhow::ensure!(!(federation_play&&federation_view),"choose one federation client mode");
+    if federation_play || federation_view {
         anyhow::ensure!(cfg!(all(feature="federation-client",not(target_arch="wasm32"))),
             "native federation view requires --features federation-client");
         anyhow::ensure!(args.len()==1 && args[0]=="-SPAWN",

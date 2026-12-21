@@ -386,10 +386,10 @@ impl<D: Driver> Host<D> {
     ) -> Result<RunReport, String> {
         if hooks.is_some() && gate.is_none() {return Err("coordinated hooks require strict gate".into());}
         if let Some(owner) = gate.as_ref() {
-            if config.paced || observer.is_some() || boundary.is_some()
+            if (config.paced && hooks.is_none()) || observer.is_some() || boundary.is_some()
                 || self.driver.tick() != 0 || self.projection.committed_frames != 0
             {
-                return Err(owner.fail("strict diagnostic requires fresh unpaced owner without live ingress/views"));
+                return Err(owner.fail("strict diagnostic requires fresh owner without independent ingress/views"));
             }
         }
         let step = Duration::from_millis(u64::from(config.tick_ms.get()));

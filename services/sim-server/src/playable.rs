@@ -23,6 +23,9 @@ use impact::Relay;
 #[path="playable_players.rs"] mod global;
 pub use global::{MatchOutcome,PlayerState,PlayerAudit};
 use global::Ledger;
+#[path="playable_view.rs"] mod view;
+pub(crate) use view::{Picture,native_id};
+use vera20k_core::federation_wire as wire;
 use crate::native_probe::{proxy::{HomeProfile,NativeProxy},Candidate};
 
 const MAX_ACTORS: usize = 262_144;
@@ -92,6 +95,7 @@ pub(crate) struct Book {
     staged:Vec<Option<Staged>>, receipts:Vec<Receipt>, admitted:u64,refused:u64,
     attached:Option<Arc<()>>, ever_attached:bool, failed:bool,
     travel:Travel, combat:Combat, relay:Relay, ledger:Ledger, planned_frame:u64,
+    view:Option<view::ViewBook>, content:Option<wire::Manifest>,view_allowed:bool,
     profiles:BTreeMap<usize,HomeProfile>,
     proxy_receipts:Vec<crate::identity::ProxyBinding>,
     ai_journeys:BTreeMap<GlobalId,(Route,WorldCell)>,
@@ -132,6 +136,21 @@ impl Client {
         let admission=Admission{sequence,frame};
         b.pending.entry(frame).or_default().push(Pending{admission,intent});
         Ok(admission)
+    }
+    pub(crate) fn enable_view(&self,home:[u64;2])->Result<wire::Manifest>{
+        let mut b=lock(&self.shared)?;self.verify(&b)?;
+        let m=b.content.clone().ok_or("missing playable content manifest")?;
+        if !b.view_allowed||m.content.first()!=Some(&home)||b.view.is_some(){return Err("view content or attachment mismatch".into());}
+        b.view=Some(view::ViewBook::new(m.clone(),b.grid.count()));Ok(m)
+    }
+    pub(crate) fn view_picture(&self,rect:wire::Rect)->Result<(u64,Option<Arc<Picture>>)>{
+        let mut b=lock(&self.shared)?;self.verify(&b)?;
+        let frame=b.committed;
+        let picture=b.view.as_mut().ok_or("view not attached")?.request(rect)?;
+        Ok((frame,picture))
+    }
+    pub(crate) fn disable_view(&self){
+        if let Ok(mut b)=lock(&self.shared){b.view=None;}
     }
     pub fn committed(&self)->Result<u64> { let b=lock(&self.shared)?;self.verify(&b)?;Ok(b.committed) }
     pub fn player_state(&self)->Result<PlayerState>{
@@ -188,7 +207,7 @@ impl Book {
         let ledger=Ledger::new(&players,grid.count());
         let mut book=Self{grid,players,directory:Directory::new(bindings,match_id,MAX_ACTORS).map_err(|e|format!("{e:?}"))?,
             actors:BTreeMap::new(),by_region:vec![BTreeSet::new();grid.count()],committed:0,limit,sequence:0,
-            pending:BTreeMap::new(),staged:(0..grid.count()).map(|_|None).collect(),receipts:Vec::new(),admitted:0,refused:0,attached:None,ever_attached:false,failed:false,travel,combat:Combat::new(grid.count()),relay:Relay::new(grid.count()),ledger,planned_frame:0,profiles:BTreeMap::new(),proxy_receipts:vec![],ai_journeys:BTreeMap::new(),
+            pending:BTreeMap::new(),staged:(0..grid.count()).map(|_|None).collect(),receipts:Vec::new(),admitted:0,refused:0,attached:None,ever_attached:false,failed:false,travel,combat:Combat::new(grid.count()),relay:Relay::new(grid.count()),ledger,planned_frame:0,view:None,content:None,view_allowed:false,profiles:BTreeMap::new(),proxy_receipts:vec![],ai_journeys:BTreeMap::new(),
             sight_queries:vec![vec![];grid.count()],sight_expected:vec![vec![];grid.count()],
             sight_ready:vec![],sight_latest:BTreeMap::new(),
             orders:vec![vec![];grid.count()],refusals:vec![vec![];grid.count()],approaches:vec![vec![];grid.count()]};
@@ -290,6 +309,7 @@ impl Book {
         // Partition the complete batch once, independent of which owner
         // reaches this boundary first. Future client submissions target C+2.
         if b.planned_frame!=frame{
+            if let Some(view)=b.view.as_mut(){view.plan(frame);}
             let mut verified=std::mem::take(&mut b.sight_ready);
             verified.sort_by_key(|(q,_)|q.admission.sequence);
             for(q,visible)in verified{
@@ -414,6 +434,7 @@ impl Book {
             let book=&mut *b;
             if let Err(e)=book.ledger.commit(&book.directory,frame){book.failed=true;return Err(e);}
             book.travel.prune_players(&book.ledger);
+            if let Some(view)=book.view.as_mut(){view.commit(&book.directory,&book.ledger,frame);}
         }
         let proposals=std::mem::take(&mut b.ai_journeys);
         if frame<b.limit{
@@ -437,11 +458,11 @@ impl Book {
 /// Owner-local adapter: native IDs and interned type IDs never leave this boundary.
 pub(crate) struct Lane { pub region:usize,pub houses:Vec<(InternedId,usize)>,pub shared:Shared, receipts:Vec<Receipt>, approaches:Vec<(Approach,bool)>,
     grid:Grid,gate_cells:Vec<LocalCell>,attack_checks:Vec<(Route,Route,bool)>,impact_receipts:Vec<impact::Receipt>,credit_receipts:Vec<impact::CreditReceipt>,
-    income_receipts:Vec<global::Payment>,alliance_stamp:Option<(u64,usize)> }
+    income_receipts:Vec<global::Payment>,alliance_stamp:Option<(u64,usize)>,view_allowed:bool }
 impl Lane {
     pub(crate) fn new(region:usize,houses:Vec<(InternedId,usize)>,shared:Shared)->Result<Self>{
-        let (grid,gate_cells)={let b=lock(&shared)?;(b.grid,b.travel.gate_cells(region))};
-        Ok(Self{region,houses,shared,receipts:vec![],approaches:vec![],grid,gate_cells,attack_checks:vec![],impact_receipts:vec![],credit_receipts:vec![],income_receipts:vec![],alliance_stamp:None})
+        let (grid,gate_cells,view_allowed)={let b=lock(&shared)?;(b.grid,b.travel.gate_cells(region),b.view_allowed)};
+        Ok(Self{region,houses,shared,receipts:vec![],approaches:vec![],grid,gate_cells,attack_checks:vec![],impact_receipts:vec![],credit_receipts:vec![],income_receipts:vec![],alliance_stamp:None,view_allowed})
     }
     fn house(&self,player:usize)->Option<InternedId>{self.houses.iter().find(|(_,p)|*p==player).map(|(id,_)|*id)}
     fn ensure_proxy(&mut self,engine:&mut Engine,player:usize,profile:HomeProfile)->Result<InternedId>{
@@ -553,6 +574,8 @@ impl Lane {
             global::validate_ffa(engine,&self.houses)?;
             self.alliance_stamp=Some(stamp);
         }
+        let query=if self.view_allowed{let b=lock(&self.shared)?;b.view.as_ref().and_then(|v|v.query(frame))}else{None};
+        let picture=query.map(|q|view::sample(engine,self.grid,self.region,&self.houses,q));
         let player_rows=global::capture(engine,&self.houses)?;
         let source_batch=impact::source_batch(engine.runtime_mut().simulation.take_federation_impacts()
             .ok_or("native impact journal not enabled")?,&self.houses);
@@ -562,6 +585,7 @@ impl Lane {
             }
             b.sight_expected[self.region].clear();b.sight_ready.extend(sight);
             b.ledger.stage(self.region,frame,player_rows,std::mem::take(&mut self.income_receipts))?;
+            if let (Some(view),Some(picture))=(b.view.as_mut(),picture){view.stage(picture);}
             b.relay.stage_credits(self.region,std::mem::take(&mut self.credit_receipts))?;
             b.relay.stage(self.region,frame,source_batch,std::mem::take(&mut self.impact_receipts))?;
             for(id,status)in results{b.travel.record(id,status)?;}
@@ -683,7 +707,7 @@ impl Drop for Prepared {
 pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,match_id:u64)->Result<(Prepared,Client)> {
     use crate::federation::{prepare_with_ready,cancel,validate_grid,RegionReport};
     let limit=config.max_frames.ok_or("11K requires finite frames")?.get();
-    if limit>1_000_000 || config.paced || loads.len()!=grid.count()
+    if limit>1_000_000 || loads.len()!=grid.count()
         || loads.iter().any(|l|l.computers==0 || l.computers>119 || l.passive_local) {
         return Err("invalid playable owner configuration".into());
     }
@@ -694,13 +718,14 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
     let(control,tickets)=crate::frame_gate::Controller::new(loads.len(),limit)?;
     let shared=Arc::new(std::sync::OnceLock::<Shared>::new());
     let mut tasks=Vec::new();let mut players=Vec::new();let mut initial=Vec::new();
-    let mut profile:Option<HomeProfile>=None;let mut profiles=BTreeMap::new();let mut proxies=Vec::new();let mut gate_boots=Vec::new();let mut player_boots=Vec::new();
+    let mut profile:Option<HomeProfile>=None;let mut profiles=BTreeMap::new();let mut proxies=Vec::new();let mut gate_boots=Vec::new();let mut player_boots=Vec::new();let mut contents=Vec::new();
     for (region,(load,ticket)) in loads.into_iter().zip(tickets).enumerate(){
         let assigned:Vec<_>=seats.iter().filter(|s|s.region==region).copied().collect();
         let common=shared.clone();
         let home_profile=profile.clone();
         let loaded=prepare_with_ready(region,move||{
-            let (mut runtime,_)=crate::engine::load_region(&load,region!=0,true)?;
+            let (mut runtime,map_hash)=crate::engine::load_region(&load,region!=0,true)?;
+            let content=[map_hash,runtime.resources.rules.simulation_config_hash()];
             validate_grid(&runtime,Some(grid),region)?;
             let (boot,ids)=crate::live::inspect_boot(&runtime,region,load.computers)?;
             let mut bindings=Vec::new();let mut resolved=Vec::new();let mut local_profiles=Vec::new();
@@ -744,11 +769,11 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
                 let start=std::time::Instant::now();
                 let(report,samples,cells)=host.run_playable_sampled(config,ticket,true,Some(lane))?;
                 Ok(RegionReport{region,elapsed:start.elapsed(),report,samples,cells})
-            },(resolved,initial,profile,proxy,gates,local_profiles,player_boot)))
+            },(resolved,initial,profile,proxy,gates,local_profiles,player_boot,content)))
         });
         match loaded{
-            Ok((task,(resolved,delta,source,proxy,gates,local_profiles,player_boot)))=>{
-                tasks.push(task);players.extend(resolved);initial.push(delta);gate_boots.push(gates);profiles.extend(local_profiles);player_boots.push(player_boot);
+            Ok((task,(resolved,delta,source,proxy,gates,local_profiles,player_boot,content)))=>{
+                tasks.push(task);players.extend(resolved);initial.push(delta);gate_boots.push(gates);profiles.extend(local_profiles);player_boots.push(player_boot);contents.push(content);
                 if source.is_some(){profile=source;}if let Some(proxy)=proxy{proxies.push(proxy);}
             }
             Err(error)=>{control.abort(error.clone());cancel(tasks);return Err(error);}
@@ -760,6 +785,9 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
     {
         let mut b=lock(&book)?;
         b.profiles=profiles;
+        b.view_allowed=config.paced;
+        b.content=Some(wire::Manifest{version:wire::VERSION,session:match_id,cols:grid.world().width/grid.pitch(),
+            rows:grid.world().height/grid.pitch(),tile_size:grid.size(),content:contents});
         let book=&mut *b;
         if let Err(error)=book.ledger.initialize(&book.directory,player_boots){
             control.abort(error.clone());cancel(tasks);return Err(error);

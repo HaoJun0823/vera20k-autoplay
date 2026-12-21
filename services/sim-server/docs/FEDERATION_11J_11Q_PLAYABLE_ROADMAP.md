@@ -349,3 +349,12 @@ teams, general triggers, complete fog/sensor/seam presentation and full
 native combat parity. Proceed with 11O presentation/transport development;
 11N native compile, coordinated replay and representative gameplay gates
 are not yet passed. Preserve the consolidated 11R test plan.
+
+11O initial source checkpoint:
+[FEDERATION_11O_LIVE_CLIENT.md](FEDERATION_11O_LIVE_CLIENT.md).
+Versioned loopback capability, bounded committed player interest, delta
+replica, native home-tile picture and simple tactical input are connected.
+The original 11O gate remains partial: native global terrain/camera,
+animated effects and full native command/sidebar/visibility integration
+are the next 11O work before 11P launch integration. Rust compile/runtime
+remain unverified; preserve 11R consolidated performance and gameplay gate.

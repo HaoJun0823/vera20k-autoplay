@@ -584,6 +584,8 @@ pub(crate) enum HouseAiActivationOrderTestEvent {
 }
 
 mod presentation;
+#[cfg(feature = "region-authority")]
+pub use presentation::FederationDrawActor;
 pub mod sim_combat_commit;
 pub mod sim_construction;
 mod sim_events;

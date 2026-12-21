@@ -31,3 +31,5 @@ pub mod identity;
 pub mod native_view;
 
 pub mod playable;
+
+pub mod playable_socket;

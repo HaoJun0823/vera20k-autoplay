@@ -16,7 +16,8 @@ static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 fn path() -> Option<&'static PathBuf> {
     PATH.get_or_init(|| std::env::var_os("VERA20K_FEDERATION_VIEW_FILE").map(PathBuf::from)).as_ref()
 }
-pub(super) fn enabled() -> bool { path().is_some() }
+#[path="federation_play_client.rs"] mod play;
+pub(super) fn enabled() -> bool { path().is_some() || play::enabled() }
 
 #[derive(Default)]
 struct Viewer {
@@ -90,8 +91,9 @@ fn import(state: &mut AppState, viewer: &mut Viewer, path: &PathBuf) -> Result<(
 /// True means this entire ordinary runtime service must be bypassed. Even
 /// missing, stale, incompatible, or corrupt data may never fall back to ticks.
 pub(super) fn service(state: &mut AppState) -> bool {
-    let Some(path)=path() else {return false;};
     if *state.frontend.chrome.screen()!=GameScreen::InGame {return false;}
+    if play::enabled(){play::service(state);return true;}
+    let Some(path)=path() else {return false;};
     VIEWER.with(|cell| {
         let mut viewer=cell.borrow_mut();
         if !viewer.announced {
@@ -117,6 +119,7 @@ pub(super) fn input(state: &mut AppState, event: &winit::event::WindowEvent,
     use winit::event::{WindowEvent,MouseScrollDelta};
     use winit::keyboard::{PhysicalKey,KeyCode};
     if !enabled() || *state.frontend.chrome.screen()!=GameScreen::InGame {return false;}
+    if play::enabled()&&play::tactical(state,event){return true;}
     let (mut dx,mut dy,mut zoom)=(0.0f32,0.0f32,1.0f32);
     match event {
         WindowEvent::CloseRequested=>{event_loop.exit();return true;},

@@ -189,3 +189,73 @@ impl Simulation {
         picture
     }
 }
+
+/// Minimal draw-only actor projection. This is not a gameplay spawn, and
+/// never installs a LogicVector entry, production/AI, damage, or occupancy.
+#[cfg(feature = "region-authority")]
+pub struct FederationDrawActor<'a> {
+    pub id:u64,pub type_name:&'a str,pub owner:InternedId,
+    pub xy:[i32;2],pub height:i32,pub level:u8,pub facing:u8,
+    pub health:i32,pub selected:bool,
+}
+
+#[cfg(feature = "region-authority")]
+impl Simulation {
+    /// Called once by the isolated graphical bootstrap, before displaying
+    /// any authoritative pictures. Keep static terrain and its display
+    /// registrations, discard all local actors and their dynamic effects.
+    pub fn federation_reset_draw_world(&mut self) {
+        let terrain:Vec<_>=self.substrate.display.members_in_order()
+            .filter(|(_,id)|self.terrain_objects.objects().contains_key(id)).collect();
+        self.substrate=ObjectSubstrate::new();
+        for (layer,id) in terrain{Self::submit_object_display(&mut self.substrate,id,layer);}
+        self.production=Default::default();
+        if let Some(viewer)=self.session.current_house(){
+            self.fog.federation_reset_picture_fog(viewer);
+        }
+    }
+    pub fn federation_remove_draw_actor(&mut self,id:u64) {
+        self.substrate.display.remove(id);
+        self.substrate.entities.remove(id);
+    }
+    pub fn federation_update_draw_fog(&mut self,viewer:InternedId,old:&[(u16,u16,bool)],new:&[(u16,u16,bool)]){
+        self.fog.federation_update_picture_fog(viewer,old,new);
+    }
+    pub fn federation_set_draw_cash(&mut self,owner:InternedId,cash:i32) {
+        if let Some(h)=self.houses.get_mut(&owner){
+            let change=cash.wrapping_sub(h.economy().credits());
+            h.economy_mut().add_credits(change);
+        }
+    }
+    pub fn federation_select_draw_actor(&mut self,id:u64,selected:bool) {
+        self.substrate.entities.set_selected_without_waking(id,selected);
+    }
+    /// Native renderer uses the ordinary type/asset lookup and depth order.
+    /// Only the picture's actor components are installed; no native AI or
+    /// ObjectClass lifecycle callback is invoked.
+    pub fn federation_upsert_draw_actor(&mut self,a:FederationDrawActor<'_>,rules:&crate::rules::ruleset::RuleSet)->bool {
+        use crate::sim::game_entity::{GameEntity,ActorInit};
+        use super::world_spawn::SpawnIdentity;
+        use crate::sim::entity_store::HotStatus;
+        use vera20k_sim_world::sim::world::{lifecycle_state::ObjectLifecycle,playfield_membership_state::PlayfieldMembership};
+        let Some(ty)=rules.object(a.type_name)else{return false;};
+        let Some(handle)=rules.type_handle(a.type_name)else{return false;};
+        if a.id==0||self.terrain_objects.objects().contains_key(&a.id)||a.health<=0{return false;}
+        let x=a.xy[0].div_euclid(256);let y=a.xy[1].div_euclid(256);
+        let (Ok(x),Ok(y))=(u16::try_from(x),u16::try_from(y))else{return false;};
+        let type_ref=self.interner.intern(a.type_name);
+        let (mut entity,mut hot)=GameEntity::construct(ActorInit{
+            identity:SpawnIdentity::issue(a.id,0,0),cell:(x,y),z:a.level,facing:a.facing,
+            owner:a.owner,type_ref,category:ty.category.into(),health:crate::sim::combat::Health::new(a.health),
+            veterancy:0,vision_range:0,is_voxel:rules.object_has_loaded_voxel(handle),frame:self.session.binary_frame(),
+        });
+        entity.position.put_location(crate::sim::components::DriveCoord{x:a.xy[0],y:a.xy[1],z:a.height});
+        let mut life=ObjectLifecycle::default();life.leave_limbo();life.admit_mark_down();
+        let mut member=PlayfieldMembership::default();member.enter();
+        *hot.status_mut()=HotStatus::from_parts(life,Default::default(),member,Default::default(),Default::default(),false);
+        hot.inherit_selection(a.selected);
+        self.substrate.entities.insert_with_hot(entity,hot);
+        Self::submit_entity_display(&self.interner,&mut self.substrate,&self.map.resolved_terrain,a.id,rules,None);
+        true
+    }
+}
