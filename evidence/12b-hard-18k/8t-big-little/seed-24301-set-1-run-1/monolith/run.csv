@@ -1,0 +1,2 @@
+mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local,diplomacy,native_schedule,activity_frames,pressure_window,fixture_window
+Parallel,1,7,120,119,18000,63834.557,9924,false,ordinary,false,fixed_ffa,parallel_native,false,none,none
