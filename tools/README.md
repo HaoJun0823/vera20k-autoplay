@@ -1054,3 +1054,20 @@ Require no danger retreat for pure access errors, no repeated Stop
 before the request cooldown, bounded L3 review for unresolved access,
 and preservation of true danger withdrawals. The logged events are
 diagnostics, not evidence of a completed capture or a match win.
+
+
+### AP102 bounded open-stock quota continuity
+
+Use the same AP102 manifest for AP101 and AP102 native probes. A temporary
+lower Defense/Muster quota may retain the exact previous stock authority
+for at most one 120-tick L1 review window when the current raw need is
+covered by actual usable allocated stock and there is no active purchase
+allowance. No new purchase candidates are produced by this hold. Increases,
+scope changes, absent goals, uncovered raw needs and explicit reviews are
+not deferred. A genuine revision always requires a new exact lease/contract.
+`ap102_quota_hold` records hold observations rather than completed effects;
+`ap102_veto_transfer` records a still-live negative local timing constraint
+on a Book-confirmed compatible mission. Compare threshold directions and
+goals of `ap072_duty_replace`, actual purchases and native effects, not just
+total replacements. The AP099 GUI run is evidence about that run, not a
+numerical prediction of AP102 improvements.

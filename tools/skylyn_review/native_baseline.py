@@ -80,6 +80,8 @@ def event_summary(text):
     dispositions = Counter()
     engineers = set()
     same = 0
+    same_by_goal = Counter()
+    same_thresholds = Counter()
     for line in text.splitlines():
         m = re.search(r"auto play: (\w+) (.*)", line)
         if not m:
@@ -88,7 +90,8 @@ def event_summary(text):
         if kind == "rc12_r11_capture_queued" and re.search(r"\brole=engineer\b", payload):
             counts["capture_queued_engineer"] += 1
         elif kind in ("ap020_capture_end", "ap052_capture_backoff", "ap026_asset_owned",
-                      "ap072_duty_replace", "ap092_watch_transfer", "ap101_capture_access_wait"):
+                      "ap072_duty_replace", "ap092_watch_transfer", "ap101_capture_access_wait",
+                      "ap102_quota_hold", "ap102_veto_transfer"):
             counts[kind] += 1
         if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot"):
             continue
@@ -105,7 +108,15 @@ def event_summary(text):
             dispositions[str(obj.get("disposition", "Unknown"))] += 1
         elif kind == "ap072_duty_replace":
             a, b = obj.get("previous_decision"), obj.get("next_decision")
-            same += bool(a and b and a[0] == b[0] and obj.get("previous_goal") == obj.get("next_goal"))
+            compatible = bool(a and b and a[0] == b[0] and obj.get("previous_goal") == obj.get("next_goal"))
+            same += compatible
+            if compatible:
+                same_by_goal[str(obj.get("previous_goal"))] += 1
+                old, new = obj.get("previous_threshold"), obj.get("next_threshold")
+                if type(old) is int and type(new) is int:
+                    same_thresholds["increased" if new>old else "decreased" if new<old else "unchanged"] += 1
+                else:
+                    same_thresholds["unobserved"] += 1
         else:
             counts["snapshots"] += 1
             for actor in obj.get("actors", []):
@@ -114,9 +125,11 @@ def event_summary(text):
     # Older versions do not emit many of these event families. Absence is not
     # evidence of zero events; preserve null, not an invented improvement.
     keys = ("capture_queued_engineer", "ap020_capture_end", "ap052_capture_backoff",
-            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait")
+            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer")
     result = {key: counts.get(key) for key in keys}
     result.update(same_goal_decision_replacements=same if counts["ap072_duty_replace"] else None,
+                  same_goal_replacements_by_goal=dict(same_by_goal) if counts["ap072_duty_replace"] else None,
+                  same_goal_threshold_changes=dict(same_thresholds) if counts["ap072_duty_replace"] else None,
                   observed_engineer_ids=sorted(engineers) if counts["snapshots"] else None,
                   veto_native_checks=dict(veto) if counts["ap072_capture_veto"] else None,
                   capture_veto_dispositions=dict(dispositions) if counts["ap072_capture_veto"] else None,

@@ -300,6 +300,19 @@ fn spec_for(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>)->Vec<Spec>{
     }).collect()
 }
 
+// No positive permission/receipt is transferred. Exact old task, actor,
+// fresh observed target and unexpired constraint are all required.
+fn rebind_local_veto(rows:&mut BTreeMap<(u64,u64),(TaskId,u64)>,
+    actor:u64,old:TaskId,new:TaskId,now:u64,observed:impl Fn(u64)->bool)->usize{
+    let mut count=0;
+    for (&(a,target),(task,until)) in rows.range_mut((actor,0)..=(actor,u64::MAX)){
+        if a==actor&&*task==old&&now<*until&&observed(target){
+            *task=new;count+=1;
+        }
+    }
+    count
+}
+
 /// Called after L2 allocation, before individual passes. Stale native task
 /// context is removed without reviving an obsolete decision or resetting a
 /// paid/held unit. A matching native specialist subtask can be adopted.
@@ -506,6 +519,20 @@ pub(super) fn sync(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>){
         // AP092: a watch is physical work, not authority from an obsolete lease.
         // Only the Book-confirmed open mission may inherit it; asset_watch
         // rechecks the current plot, route, safety and new lease on execution.
+        // The Book alone confirms a compatible open mission under a fresh
+        // lease/contract. Preserve unexpired negative local timing evidence;
+        // a new binding cannot erase a live veto or extend its duration.
+        if state.book.get(actor).is_some_and(|d|d.mission==mission&&
+            vera20k_skylyn_core::assignment::stock_mission_continues(d.spec.goal)){
+            let count=rebind_local_veto(&mut state.local_veto,actor,old,task,now,
+                |target|obs.visible_enemy_contains(target));
+            if count>0{
+                log::info!("auto play: ap102_veto_transfer {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"actor":actor,
+                    "mission":mission.0,"previous_task":old.0,"task":task.0,"count":count
+                }));
+            }
+        }
         if state.book.get(actor).is_some_and(|d|d.mission==mission&&
             matches!(d.spec.goal,Strategic::Defense|Strategic::MobileStandby|Strategic::Muster)){
             if let Some(mut p)=watch.filter(|p|p.task==old&&obs.owns_object(p.asset)
@@ -4465,6 +4492,21 @@ mod ap101_tests{
     use super::*;
     use vera20k_skylyn_core::{assignment::Disposition,contracts::{DecisionId,DecisionRef},
         demand::StockLease};
+
+    #[test]
+    fn ap102_negative_local_timing_only_rebinds_exact_observed_unexpired_rows(){
+        let old=TaskId(10);let next=TaskId(11);
+        let mut rows=BTreeMap::from([
+            ((7,100),(old,150)),((7,101),(old,99)),((7,102),(old,150)),
+            ((7,103),(TaskId(9),150)),((8,100),(old,150)),
+        ]);
+        assert_eq!(rebind_local_veto(&mut rows,7,old,next,100,|target|target!=102),1);
+        assert_eq!(rows[&(7,100)],(next,150));
+        assert_eq!(rows[&(7,101)],(old,99));
+        assert_eq!(rows[&(7,102)],(old,150));
+        assert_eq!(rows[&(7,103)],(TaskId(9),150));
+        assert_eq!(rows[&(8,100)],(old,150));
+    }
 
     #[test]
     fn access_wait_preserves_exact_duty_and_bounds_review_retry(){

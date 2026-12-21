@@ -59,6 +59,24 @@ class NativeBaselineTests(unittest.TestCase):
         self.assertEqual(events["ap101_capture_access_wait"],1)
         self.assertIsNone(nb.event_summary("")["ap101_capture_access_wait"])
 
+    def test_ap102_quota_and_veto_diagnostics_distinguish_real_revision(self):
+        self.assertTrue(nb.assess(log("AP-102","AP-102"),CASE,V["AP-102"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-101","AP-101"),CASE,V["AP-102"],0)["eligible"])
+        rows=[]
+        for before,after in [(10,8),(8,10),(10,10)]:
+            rows.append("auto play: ap072_duty_replace "+json.dumps({
+                "previous_decision":[39,1,0],"next_decision":[39,2,0],
+                "previous_goal":"Defense","next_goal":"Defense",
+                "previous_threshold":before,"next_threshold":after}))
+        rows.append('auto play: ap102_quota_hold {"raw":8,"held":10,"new_purchase":false}')
+        rows.append('auto play: ap102_veto_transfer {"count":1}')
+        summary=nb.event_summary("\n".join(rows))
+        self.assertEqual(summary["same_goal_replacements_by_goal"],{"Defense":3})
+        self.assertEqual(summary["same_goal_threshold_changes"],{"increased":1,"decreased":1,"unchanged":1})
+        self.assertEqual(summary["ap102_quota_hold"],1)
+        self.assertEqual(summary["ap102_veto_transfer"],1)
+        self.assertIsNone(nb.event_summary("")["same_goal_threshold_changes"])
+
     def test_nonterminal_and_failures_preserved(self):
         correct=log("AP-100","AP-100")
         self.assertEqual(nb.assess(correct,CASE,V["AP-100"],0)["status"],"probe_limit")
@@ -134,8 +152,8 @@ class NativeBaselineTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         module=(root/"src/sim/strategy/assist/mod.rs").read_text()
         integration=(root/"src/sim/strategy/assist/integration_review.rs").read_text()
-        self.assertIn('const SKYLYN_REVISION: &str = "AP-101";',module)
+        self.assertIn('const SKYLYN_REVISION: &str = "AP-102";',module)
         self.assertIn('"baseline":SKYLYN_REVISION',module)
         self.assertIn('"version":super::SKYLYN_REVISION',integration)
-        self.assertEqual(ap090_gate.current_revision(root),"AP-101")
+        self.assertEqual(ap090_gate.current_revision(root),"AP-102")
         self.assertNotIn("candidate=AP-073 parent=AP-072",module)

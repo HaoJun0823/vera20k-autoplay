@@ -490,6 +490,12 @@ fn enqueue_review(state:&mut State,brain:&mut AssistBrain,now:u64,row:&Row,progr
 }
 
 fn request(state:&mut State,brain:&mut AssistBrain,now:u64,row:&Row,progress:demand::Progress,reason:ReviewReason){
+    // A held excess quota is a stock-continuity commitment, not a new
+    // production gap. Only the current exact L1 witness can suppress this
+    // review, and actual usable stock (not pending/held/free) must cover raw.
+    if matches!(reason,ReviewReason::Blocked|ReviewReason::AllowanceExhausted)
+        &&brain.director.l1.stock_downshift_floor(now,row.goal(),row.demand)
+            .is_some_and(|raw|progress.usable>=raw){return;}
     if row.record.need.max_new==0||progress.actual_gap()<=progress.pending.saturating_add(row.external)
         ||progress.unallocated!=0{return;}
     enqueue_review(state,brain,now,row,progress,reason);

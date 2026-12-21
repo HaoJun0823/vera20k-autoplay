@@ -21,6 +21,31 @@ mod initiative_adapter;
 mod support_adapter;
 
 const REVIEW_TICKS:u64=120;
+// One ordinary L1 review window; growth/stock loss/authority changes
+// always take the raw requirement immediately.
+const QUOTA_DOWNSHIFT_TICKS:u64=REVIEW_TICKS;
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+struct QuotaDownshift{decision:DecisionRef,started:u64,raw:u32}
+fn bounded_stock_downshift(now:u64,prior:Option<QuotaDownshift>,decision:DecisionRef,
+    published:u32,raw:u32,eligible:bool)->Option<(QuotaDownshift,bool)>{
+    if !eligible||raw==0||raw>=published{return None;}
+    let mut hold=prior.filter(|r|r.decision==decision&&now>=r.started)
+        .unwrap_or(QuotaDownshift{decision,started:now,raw});
+    hold.raw=raw;
+    Some((hold,now.saturating_sub(hold.started)<QUOTA_DOWNSHIFT_TICKS))
+}
+// Coverage is an exact recent allocation observation, never an inferred
+// count from pending acquisitions or spare/unallocated actors.
+fn stock_downshift_eligible<K>(now:u64,scope:Scope,previous_scope:Scope,
+    old:&decision::Record<K>,demand:DemandRef,raw:Need,hint:u32,
+    report:Option<decision::SupplyReport>,review_pending:bool)->bool{
+    let mut shape=old.need;shape.threshold=raw.threshold;
+    scope.forces&&scope==previous_scope&&matches!(raw.goal,Goal::Defense|Goal::Muster)
+        &&old.decision==Some(demand.decision)&&old.deadline.is_none()&&old.allowance.is_none()
+        &&shape==raw&&!review_pending&&hint>=raw.threshold
+        &&report.is_some_and(|r|r.current(now,demand,old.need)&&r.progress.usable>=raw.threshold)
+}
+
 const MAX_VISIBLE_ASSETS:usize=32;
 const MAX_PRODUCTS:usize=12;
 const MAX_RISK_CONTACTS:usize=512;
@@ -28,6 +53,7 @@ const MAX_RISK_CONTACTS:usize=512;
 #[derive(Debug,Default)]
 pub(super) struct State {
     council:Council<Provider>,
+    quota_downshift:BTreeMap<Goal,QuotaDownshift>,
     last:Option<u64>,
     signal:Option<(Scope,Objective,bool,bool,usize,usize,usize,usize)>,
     seen_public:BTreeSet<u64>,
@@ -101,6 +127,14 @@ impl State {
     /// The published plan may change concrete members without changing
     /// the portable requirement revision. L2 must observe both identities.
     pub(super) fn review_epoch(&self)->Option<u64>{self.last}
+    /// Read-only L1 evidence that the excess above raw is a bounded stock
+    /// hold, not an acquisition gap. L2 must still report actual progress.
+    pub(super) fn stock_downshift_floor(&self,now:u64,goal:Goal,demand:DemandRef)->Option<u32>{
+        let hold=self.quota_downshift.get(&goal)?;
+        (self.council.scope().forces&&self.council.demand(now,goal)==Some(demand)
+            &&hold.decision==demand.decision&&now>=hold.started
+            &&now-hold.started<QUOTA_DOWNSHIFT_TICKS).then_some(hold.raw)
+    }
     /// Purchase selection is separate from the standing duty. Older live
     /// tranches may finish but cannot begin another speculative purchase.
     pub(super) fn purchase_selected(&self,goal:Goal,product:Provider)->bool{
@@ -1178,7 +1212,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let emergency=signals.core_at_risk;
     let recovery=!signals.field_without_builder&&(brain.director.recovering_income()||objective==Objective::RecoverYard
         ||brain.director.rebuilding_force());
-    if brain.director.l1.council.scope()!=scope {brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.home_contact_signal.clear();brain.director.l1.capture_risk_signal.clear();brain.director.l1.field_stock_signal.clear();brain.director.l1.owned_income_sites=None;
+    if brain.director.l1.council.scope()!=scope {brain.director.l1.quota_downshift.clear();brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.home_contact_signal.clear();brain.director.l1.capture_risk_signal.clear();brain.director.l1.field_stock_signal.clear();brain.director.l1.owned_income_sites=None;
         brain.director.l1.front=None;brain.director.l1.exhausted_front=None;
         brain.director.l1.support.clear();brain.director.l1.income_guards.clear();brain.director.l1.pressure_plans.clear();brain.director.l1.support_purchase_window=None;}
     let lines=[ProductionCategory::Building,ProductionCategory::Defense,ProductionCategory::Infantry,
@@ -1279,7 +1313,13 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let region_due=brain.director.l1.regional_focus.is_some_and(|(id,until)|now>=until
         ||obs.initial_map_intel().is_some_and(|m|m.buildings.iter().any(|b|b.site.entity_id==id
             &&obs.is_cell_visible(b.site.cell.0,b.site.cell.1))));
-    if !region_due&&!front_expired&&front_changed.is_none()&&!new_asset&&!income_threat_changed&&!pressure_changed&&!home_contact_changed&&!asset_satisfied&&!line_released&&!field_stock_gained&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
+    // A review triggered mid-window must not slide the quota expiry
+    // past its original bound. Wake exactly at the first due observation.
+    let quota_due=brain.director.l1.quota_downshift.values().any(|r|{
+        let until=r.started.saturating_add(QUOTA_DOWNSHIFT_TICKS);
+        now>=until&&brain.director.l1.last.is_none_or(|last|last<until)
+    });
+    if !quota_due&&!region_due&&!front_expired&&front_changed.is_none()&&!new_asset&&!income_threat_changed&&!pressure_changed&&!home_contact_changed&&!asset_satisfied&&!line_released&&!field_stock_gained&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
         .is_some_and(|at|now>=at&&now-at<REVIEW_TICKS){return;}
     brain.director.l1.last=Some(now);brain.director.l1.signal=Some(stamp);brain.director.l1.task_review_dirty=false;
     let complete:Vec<_>=brain.director.l1.council.records().filter_map(|r|{
@@ -1868,11 +1908,54 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 p.stock_hint=report.covered();
             }
         }
+        // Hold only a live stock-only open quota on a brief decrease that
+        // is already covered by actual allocated usable stock. This cannot
+        // authorize a purchase, preserve a removed goal, delay escalation,
+        // or replace a changed key/priority/window/authorization.
+        // Do not use covered(): pending/free/recovery are not usable stock.
+        let raw=p.need.threshold;
+        let goal=p.need.goal;
+        let old=brain.director.l1.council.records().find(|r|r.need.goal==goal);
+        let candidate=old.and_then(|r|{
+            let d=brain.director.l1.council.demand(now,goal)?;
+            let eligible=stock_downshift_eligible(now,scope,brain.director.l1.council.scope(),
+                r,d,p.need,p.stock_hint,brain.procurement.supply_report(goal),
+                brain.director.l1.reviews.contains_key(&goal));
+            let prior=brain.director.l1.quota_downshift.get(&goal).copied();
+            bounded_stock_downshift(now,prior,d.decision,r.need.threshold,raw,eligible)
+                .map(|(hold,active)|(hold,active,r.need.threshold,prior))
+        });
+        if let Some((hold,_,_,_))=candidate{
+            // Retain the exhausted window until the actual decision changes
+            // or the input ceases to be a decrease. Failed publication must
+            // not silently start a second window for the same revision.
+            brain.director.l1.quota_downshift.insert(goal,hold);
+        }else{
+            brain.director.l1.quota_downshift.remove(&goal);
+        }
+        let held_downshift=candidate.is_some_and(|(_,active,_,_)|active);
+        if let Some((hold,true,threshold,prior))=candidate{
+            p.need.threshold=threshold;
+            // Preserve the existing mandate, but give the portfolio no
+            // product candidates for the excess held solely for continuity.
+            p.products.clear();
+            if prior.is_none_or(|old|old.decision!=hold.decision||old.started!=hold.started)||now%REVIEW_TICKS==0{
+                log::info!("auto play: ap102_quota_hold {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"goal":format!("{goal:?}"),
+                    "decision":[hold.decision.id.0,hold.decision.revision],
+                    "raw":raw,"held":threshold,"started":hold.started,
+                    "until":hold.started.saturating_add(QUOTA_DOWNSHIFT_TICKS),
+                    "new_purchase":false
+                }));
+            }
+        }
         if scope.production {
-            if p.need.max_new>0&&p.products.is_empty(){
+            if !held_downshift&&p.need.max_new>0&&p.products.is_empty(){
                 bootstrap_trace(obs,p.need,None,"Catalog","NoProductQuote");
             }
-            if let Some(tech)=support(rules,obs,&p,funds){support_steps.push(tech);}
+            if !held_downshift{
+                if let Some(tech)=support(rules,obs,&p,funds){support_steps.push(tech);}
+            }
         }
         proposals.push(p);
     }
@@ -1970,6 +2053,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         }
     }
     proposals.retain(|p|p.need.threshold>0&&!brain.director.l1.goal_paused(now,p.need.goal));
+    brain.director.l1.quota_downshift.retain(|goal,_|scope.forces
+        &&proposals.iter().any(|p|p.need.goal==*goal));
     brain.director.l1.support.retain(|_,p|p.required>0);
     let usage=brain.procurement.authorization_usage();
     let chosen_products:BTreeMap<Goal,Provider>=brain.director.l1.selected_purchases.iter().copied().collect();
@@ -1988,6 +2073,11 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }
     let reports=brain.procurement.supply_reports();
     let mut changes=brain.director.l1.council.reconcile_portfolio(now,scope,&proposals,funds,&complete,&usage,&chosen_products,reports);
+    // Discard state of any superseded decision, including a failed hold on
+    // an explicit revision. Never leave a timer on a different mandate.
+    let council=&brain.director.l1.council;
+    brain.director.l1.quota_downshift.retain(|goal,hold|
+        council.demand(now,*goal).is_some_and(|d|d.decision==hold.decision));
     let mut requests=std::mem::take(&mut brain.director.l1.reviews);
     let mut priorities:Vec<_>=proposals.iter().collect();
     priorities.sort_by_key(|p|(Reverse(p.need.priority),p.need.goal));
@@ -2114,6 +2204,59 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
 mod tests {
     use super::*;
     use crate::sim::arena_fixture::{clear_ground_ini,rival_arena};
+    #[test]
+    fn ap102_stock_quota_downshift_is_bounded_and_never_delays_growth(){
+        use vera20k_skylyn_core::contracts::DecisionId;
+        let d=DecisionRef{id:DecisionId(9),revision:2};
+        let (first,active)=bounded_stock_downshift(100,None,d,10,8,true).unwrap();
+        assert!(active);
+        // Further reductions or bouncing below the published count do not
+        // renew the window. At 120 ticks L1 must use the raw count.
+        for (now,raw) in [(101,6),(160,8),(219,4)]{
+            assert_eq!(bounded_stock_downshift(now,Some(first),d,10,raw,true),Some((QuotaDownshift{raw,..first},true)));
+        }
+        assert_eq!(bounded_stock_downshift(220,Some(first),d,10,8,true),Some((first,false)));
+        assert_eq!(bounded_stock_downshift(250,Some(first),d,10,8,true),Some((first,false)));
+        for raw in [0,10,12]{
+            assert!(bounded_stock_downshift(101,Some(first),d,10,raw,true).is_none());
+        }
+        // Insufficient fresh usable coverage, live purchase grant, or scope
+        // change sets eligible=false in the caller; no stale quota survives.
+        assert!(bounded_stock_downshift(101,Some(first),d,10,8,false).is_none());
+        let revised=DecisionRef{revision:3,..d};
+        let (new,active)=bounded_stock_downshift(101,Some(first),revised,10,8,true).unwrap();
+        assert_eq!(new.started,101);assert!(active);
+    }
+
+    #[test]
+    fn ap102_only_usable_exact_current_stock_can_hold_a_quota(){
+        use vera20k_skylyn_core::{decision::NeedKey,demand::Purpose,demand::Progress};
+        let scope=Scope{production:true,forces:true,abilities:false};
+        let need=Need{goal:Goal::Defense,key:NeedKey{capability:C::Screen,area:Area::Home},
+            purpose:Purpose::Defense,threshold:10,max_new:3,priority:119,window:None,requires_forces:true};
+        let mut council=Council::<u32>::default();
+        let p=Proposal{need,stock_hint:8,products:Vec::new()};
+        council.reconcile(0,scope,&[p],0);
+        let old=council.records().next().unwrap();
+        let demand=council.demand(0,need.goal).unwrap();
+        let raw=Need{threshold:8,..need};
+        let report=decision::SupplyReport{demand,key:need.key,observed_at:10,
+            progress:Progress{threshold:10,usable:8,unallocated:0,pending:0},external:0};
+        assert!(stock_downshift_eligible(20,scope,scope,old,demand,raw,8,Some(report),false));
+        let pending=decision::SupplyReport{progress:Progress{usable:7,pending:3,
+            unallocated:1,..report.progress},external:1,..report};
+        assert!(!stock_downshift_eligible(20,scope,scope,old,demand,raw,8,Some(pending),false));
+        assert!(!stock_downshift_eligible(131,scope,scope,old,demand,raw,8,Some(report),false));
+        assert!(!stock_downshift_eligible(20,scope,scope,old,demand,raw,7,Some(report),false));
+        assert!(!stock_downshift_eligible(20,scope,scope,old,demand,raw,8,None,false));
+        assert!(!stock_downshift_eligible(20,scope,scope,old,demand,raw,8,Some(report),true));
+        let changed=Scope{production:false,..scope};
+        assert!(!stock_downshift_eligible(20,changed,scope,old,demand,raw,8,Some(report),false));
+        let mut funded=(*old).clone();
+        funded.allowance=Some(vera20k_skylyn_core::demand::PurchaseAllowance{quantity:1,total_cost:100});
+        assert!(!stock_downshift_eligible(20,scope,scope,&funded,demand,raw,8,Some(report),false));
+    }
+
     #[test]
     fn ap031_native_director_publishes_and_scope_change_retires_without_waiting() {
         let rules=RuleSet::from_ini(&clear_ground_ini(
