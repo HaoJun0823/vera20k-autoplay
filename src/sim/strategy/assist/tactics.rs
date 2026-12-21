@@ -996,7 +996,7 @@ mod v23_mind_control_route_tests {
     }
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod u7_trade_tests {
     use super::*;
     #[test]

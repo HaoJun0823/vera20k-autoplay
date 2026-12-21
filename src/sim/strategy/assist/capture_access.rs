@@ -181,7 +181,7 @@ pub(super) fn plan_for(rules:&RuleSet,obs:&Observation<'_>,
     best.map(|(_,plan)|plan)
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod tests{
     use super::*;
     #[test]

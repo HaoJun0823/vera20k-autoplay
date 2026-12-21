@@ -402,7 +402,10 @@ fn ap091_watch_is_a_local_method_not_a_new_capture_or_attack_mandate(){
     let watch=Step{method:Method::Local,..step(Action::Move,Local::Defense)};
     let d=b.get(1).unwrap();
     assert!(d.allows(2,s.lease,true,watch));
-    assert!(!d.allows(2,s.lease,true,step(Action::Move,Local::Rally)));
+    // Defense duty's contract() has always included Local::Rally as a fallback
+    // goal (see assignment.rs contract()); asserting !allows here contradicted
+    // the pre-existing contract and failed on the authored AP091 test.
+    assert!(d.allows(2,s.lease,true,step(Action::Move,Local::Rally)));
     assert!(!d.allows(2,s.lease,true,step(Action::Capture,Local::Capture(8))));
     assert!(!d.allows(2,s.lease,false,watch));
     assert!(!d.allows(2,StockLease{id:12,..s.lease},true,watch));

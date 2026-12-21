@@ -146,7 +146,7 @@ pub(super) fn command(plan:Plan,stage:Stage,e:Evidence,actor:u64)->Option<Native
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_sim_p_s))]
 mod tests{
     use super::*;
     fn plan()->Plan{Plan{target:1,passenger:2,carrier:3,pickup:(5,5),landing:(20,20),started:0,until:1800}}

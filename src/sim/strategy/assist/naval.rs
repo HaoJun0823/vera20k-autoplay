@@ -694,7 +694,7 @@ pub(super) fn search_cell(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     })
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
     #[test]
@@ -738,7 +738,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod rc12_tests {
     use super::*;
     #[test]

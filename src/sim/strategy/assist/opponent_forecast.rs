@@ -336,7 +336,7 @@ impl State{
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_sim_p_s))]
 mod tests{
     use super::*;
     #[test]

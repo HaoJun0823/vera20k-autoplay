@@ -1325,6 +1325,7 @@ mod tests {
 
     use crate::sim::control::observation::EnemyEntity;
     use crate::sim::intern::InternedId;
+    use crate::sim::vision_fixtures::FogStateFixtures;
 
     /// What a unit is told to shoot is what its own weapon reaches, and the
     /// margin is the cell it is about to step into — not the whole map, and

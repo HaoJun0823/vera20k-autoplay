@@ -363,7 +363,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     brain.investment=s;
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
     #[test]

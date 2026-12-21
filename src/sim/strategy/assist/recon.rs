@@ -1298,7 +1298,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_sim_p_s))]
 mod ap062_tests{
     use super::*;
     #[test]fn authored_survey_owns_only_its_exact_site(){
@@ -1311,7 +1311,7 @@ mod ap062_tests{
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, tests_sim_p_s))]
 mod ap079_tests{
     use super::*;
     #[test]

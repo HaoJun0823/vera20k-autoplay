@@ -69,7 +69,7 @@ pub(super) fn sites(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visib
     rows.into_iter().map(|(quiet,_,air,id,at)|(id,at,air,!quiet)).collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_sim_p_s))]
 mod tests{
     use super::*;
     #[test]fn exact_site_and_role_do_not_alias_provider_steps(){

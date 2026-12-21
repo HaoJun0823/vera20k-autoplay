@@ -1515,7 +1515,7 @@ fn u1_tactical_step_without_primary_is_observable() {
     assert!(tracker.paused_override(9).is_none());
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod u23_proposal_regression {
     use super::*;
     #[test]
@@ -1537,7 +1537,7 @@ mod u23_proposal_regression {
     }
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod u24_receipt_regression {
     use super::*;
     #[test]
@@ -1708,7 +1708,7 @@ mod u24_receipt_regression {
     }
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod u25_progress {
     use super::*;
     #[test]

@@ -431,7 +431,10 @@ fn production_only_site_clearing_never_scatter_orders_units() {
     let owner = sim.interner.intern("Americans");
     let obs = Observation::new(&sim, owner).with_work_scope(true, false, false);
     let mut out = Outbox::default();
-    scatter_blockers(&obs, &mut out, &[77, 78]);
+    // scatter_blockers now takes the brain and rules up front; an empty brain
+    // has no census/site_jobs, so no unit can be authorized to move.
+    let brain = AssistBrain::new(0xC1EA);
+    scatter_blockers(&brain, &rules, &obs, &mut out, &[77, 78]);
     assert!(out.orders.is_empty(), "site clearing cannot bypass Forces OFF");
     assert!(out.intents.is_empty(), "clearing must not synthesize a house click");
 }

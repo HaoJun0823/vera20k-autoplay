@@ -1362,7 +1362,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod u25_receipts {
     use super::*;
 

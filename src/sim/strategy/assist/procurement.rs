@@ -1248,7 +1248,7 @@ pub(super) fn filter_output(brain:&mut AssistBrain,obs:&Observation<'_>,out:&mut
     state.trace(now);
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
     use crate::sim::{arena_fixture::{clear_ground_ini,rival_arena},

@@ -286,7 +286,7 @@ pub(super) fn pack(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,ou
     log::info!("auto play: stable_u11_pack_requested tick={now} yard={yard} origin={origin:?} home={:?}",home.cell);
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
     #[test]

@@ -2135,7 +2135,7 @@ pub(in crate::sim::strategy::assist) fn run(
     focus.is_some() || issued>0
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
 
@@ -2444,7 +2444,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod u7_front_tests {
     use super::*;
     #[test]
@@ -2466,7 +2466,7 @@ mod u7_front_tests {
     }
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod p33_front_retry_tests{
     use super::*;
 

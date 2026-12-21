@@ -668,7 +668,7 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
     if obs.tick()%15==0 {native_harvesters(brain,rules,obs,out);}
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod field_feedback_tests {
     use super::*;
 

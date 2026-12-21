@@ -5745,7 +5745,7 @@ pub(super) fn naval_operations(brain:&mut AssistBrain,rules:&RuleSet,
     brain.maritime.cursor=(brain.maritime.cursor%total+visited)%total;
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod transport_tests {
     use super::*;
     #[test]

@@ -1627,7 +1627,7 @@ pub(super) fn filter_native_transit(brain:&mut AssistBrain,obs:&Observation<'_>,
     for id in removed{brain.tracked.cancel_for_safety(id);}
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
     #[test]

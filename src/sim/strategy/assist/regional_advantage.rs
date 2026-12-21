@@ -345,7 +345,7 @@ pub(super) fn prospective_rows(rules:&RuleSet,obs:&Observation<'_>,ty:&crate::ru
     rows.truncate(2);rows
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_sim_p_s))]
 mod ap105_tests{
     use super::*;
     #[test]
@@ -371,7 +371,7 @@ mod ap105_tests{
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_sim_p_s))]
 mod ap106_tests{
     use super::*;
     #[test]

@@ -328,7 +328,7 @@ pub(super) fn route_queues(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observatio
     }
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod tests{
     use super::*;
 

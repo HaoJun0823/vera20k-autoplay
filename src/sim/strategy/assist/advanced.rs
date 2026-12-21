@@ -2158,7 +2158,7 @@ fn v82_mine_contact_survives_worker_absence_without_owning_the_entire_map() {
     assert_eq!(nearby_known_mineral(&known,&[],(43,40),4),None);
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod u8_controller_tests {
     use super::*;
     #[test]
@@ -2218,7 +2218,7 @@ mod u27_defence_regressions{
     }
 }
 
-#[cfg(all(test,tests_sim_p_s))]
+#[cfg(all(test, tests_sim_p_s))]
 mod p34_counter_route_tests{
     use super::*;
     use crate::sim::mission::MissionType;
