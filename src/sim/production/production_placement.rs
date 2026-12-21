@@ -1252,7 +1252,7 @@ fn evaluate_resolved_building_placement(
 }
 
 impl Simulation {
-    pub(crate) fn player_build_area_admits(
+    pub fn player_build_area_admits(
         &self,
         rules: &RuleSet,
         owner: InternedId,

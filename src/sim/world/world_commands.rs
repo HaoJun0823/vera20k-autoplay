@@ -421,9 +421,10 @@ impl Simulation {
         frame_effects: &mut FrameEffects<'_>,
     ) -> Result<(), CommandRefusal> {
         let command_owner = command_owner.into();
+        let module_order = sender == CommandSender::ModuleOrder;
         let (sender, house_order) = match sender {
             CommandSender::Player(source) => (source, false),
-            CommandSender::HouseOrder => (None, true),
+            CommandSender::HouseOrder | CommandSender::ModuleOrder => (None, true),
         };
         // A semantic envelope cannot promote an embedded record into an
         // authenticated source. DoList supplies this byte from its raw entry.
@@ -591,12 +592,13 @@ impl Simulation {
             Command::Stop { entity_id }
             | Command::Scatter { entity_id }
             | Command::DeployMcv { entity_id }
+            | Command::UndeployBuilding { entity_id }
             | Command::ToggleRepair { entity_id }
-            // EventClass::Execute @ 0x004C6CB0, SELL arm 0x004C6F20:
-            // PlanningDetach precedes the target's alive/owner refusal.
-            | Command::SellBuilding { entity_id } => Some(*entity_id),
-            // The VERA-only bunker-eject record is Event9 DEPLOY on the
-            // bunker's occupant: 0x004C76CA detaches that Unit's planning.
+            | Command::SellBuilding { entity_id }
+            | Command::SetBuildingOnLine { entity_id, .. }
+            | Command::ArchiveObject { entity_id, .. } => Some(*entity_id),
+            // The bunker-eject record is a deploy order on the bunker's
+            // occupant, so detach that unit from planning mode.
             Command::EjectBunker { bunker_id } => self
                 .substrate
                 .entities
@@ -665,7 +667,7 @@ impl Simulation {
                 )
                 .result(),
             Command::PlanningRecord { record } => {
-                CommandRefusal::Other.unless(apply_planning_record(
+                let edit = apply_planning_record(
                     &self.substrate.occupancy,
                     &mut self.substrate.entities,
                     &self.substrate.miners,
@@ -682,7 +684,12 @@ impl Simulation {
                     command_owner,
                     record,
                     rules,
-                ))
+                )
+                .ok_or(CommandRefusal::Other)?;
+                if !house_order {
+                    self.apply_planning_selection(edit, record.house_id(), rules, frame_effects);
+                }
+                Ok(())
             }
             Command::SynchronizedRecord { record } => {
                 if let Some((owner, command, preferred_building)) = superweapon_command_from_record(
@@ -800,6 +807,10 @@ impl Simulation {
                     );
                     self.apply_call_follow_ups(context.rules(), context.effects());
                 }
+                Ok(())
+            }
+            Command::SelectGesture { mutation, planning } => {
+                self.apply_selection_gesture(mutation, *planning, rules, frame_effects);
                 Ok(())
             }
             Command::Scatter { entity_id } => {
@@ -1210,7 +1221,9 @@ impl Simulation {
                     &self.interner,
                     &self.session,
                     &self.houses,
+                    &self.ext_modules,
                     granted_source,
+                    module_order,
                     *entity_id,
                     rules,
                 );
@@ -1627,7 +1640,9 @@ impl Simulation {
                     &self.interner,
                     &self.session,
                     &self.houses,
+                    &self.ext_modules,
                     granted_source,
+                    module_order,
                     *entity_id,
                     rules,
                 ) {
@@ -2184,36 +2199,9 @@ impl Simulation {
                         if !is_transport {
                             return Err(CommandRefusal::Other);
                         }
-                        if category == Some(crate::map::entities::EntityCategory::Aircraft) {
-                            if !order_actor_admits(&self.substrate.entities, *transport_id) {
-                                return Err(CommandRefusal::Other);
-                            }
-                            // Aircraft readiness has no live transition-latch
-                            // producer, so a queued mission would never
-                            // promote; commit through Assign.
-                            //
-                            // RESIDUAL: native's self-click sends an aircraft
-                            // the same MEGAMISSION (AircraftClass slot +0x144
-                            // case 4, `0x00417BD0`), whose NULL target and
-                            // destination setters this arm does not run.
-                            // Dormant: no retail `[AircraftTypes]` entry has
-                            // `Passengers=`.
-                            let now = self.session.binary_frame();
-                            let _ = self.substrate.mission_assign_exact(
-                                *transport_id,
-                                crate::sim::mission::MissionId::from_known(MissionType::Unload),
-                                now,
-                            );
-                            return Ok(());
-                        }
-                        // The self-click's `ClickedMission(Unload, NULL, NULL)`
-                        // (FootClass slot +0x144 case 4, `0x004D74E0`): the
-                        // event's NULL target and destination stop a moving
-                        // transport where it is, to unload there.
-                        //
-                        // Unit transport D uses deploy::issue_order instead:
-                        // Event9 (`0x004C76D7..0x004C7818`) retains its own
-                        // admission guards and archive/suspended state.
+                        // Both ground transports and aircraft route self-click
+                        // unload through the shared megamission path with null
+                        // target and destination, matching lockstep playback.
                         self.apply_megamission_command(
                             *transport_id,
                             MissionType::Unload,
@@ -2252,10 +2240,11 @@ impl Simulation {
                 {
                     return Err(CommandRefusal::Other);
                 }
-                // Validate attacker has C4=yes flag.
+                // Validate attacker has C4=yes or rank-granted C4 ability.
                 let c4_ok = self.substrate.entities.get(*attacker_id).and_then(|e| {
                     let obj = self.object_type(e.type_ref(), rules)?;
-                    obj.c4.then_some(())
+                    crate::sim::combat::veterancy::holds_c4(e.veterancy.rank_kind(), obj)
+                        .then_some(())
                 });
                 if c4_ok.is_none() {
                     return Err(CommandRefusal::Other);
@@ -3209,6 +3198,9 @@ mod battle_opening_tests;
 
 #[cfg(all(test, tests_sim_world_t_z))]
 mod tests;
+
+#[cfg(all(test, tests_sim_world_t_z))]
+mod yard_redeploy_tests;
 /// Phobos's Stop exception (`EventClass_RespondToEvent_Stop`, hook
 /// `0x4C75DA`): an aircraft on Sleep, Guard or Enter whose dock (`+0x6CC`)
 /// is its first radio contact. Phobos's Airstrike and IsALoaner tests are
