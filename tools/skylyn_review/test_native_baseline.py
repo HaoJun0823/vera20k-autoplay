@@ -152,8 +152,34 @@ class NativeBaselineTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         module=(root/"src/sim/strategy/assist/mod.rs").read_text()
         integration=(root/"src/sim/strategy/assist/integration_review.rs").read_text()
-        self.assertIn('const SKYLYN_REVISION: &str = "AP-102";',module)
+        self.assertIn('const SKYLYN_REVISION: &str = "AP-103";',module)
         self.assertIn('"baseline":SKYLYN_REVISION',module)
         self.assertIn('"version":super::SKYLYN_REVISION',integration)
-        self.assertEqual(ap090_gate.current_revision(root),"AP-102")
+        self.assertEqual(ap090_gate.current_revision(root),"AP-103")
         self.assertNotIn("candidate=AP-073 parent=AP-072",module)
+
+    def test_ap103_forecast_identity_and_receipts(self):
+        self.assertTrue(nb.assess(log("AP-103","AP-103"),CASE,V["AP-103"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-102","AP-102"),CASE,V["AP-103"],0)["eligible"])
+        rows='auto play: ap103_opponent_forecast {"observed_air_quota":3,"conditional_only":true}\n'
+        rows+='auto play: ap103_forecast_plan {"forecast_air":3,"actual_air":0,"emergency":false}\n'
+        summary=nb.event_summary(rows)
+        self.assertEqual(summary["ap103_opponent_forecast"],1)
+        self.assertEqual(summary["ap103_forecast_plan"],1)
+        self.assertIsNone(nb.event_summary("")["ap103_forecast_plan"])
+
+    def test_ap103_lead_is_seat_level_and_does_not_invent_attack_or_purchase(self):
+        rows = [
+            {"tick":100,"house":3,"visible_air_target":9,"observed_air_quota":3},
+            {"tick":105,"house":3,"forecast_air":3,"observed_air":3,"actual_air":0,
+             "defensive":[{"goal":"AirDefense","selected":1}]},
+            {"tick":200,"house":4,"forecast_air":3,"observed_air":3,"actual_air":0,"defensive":[]},
+            {"tick":220,"house":3,"forecast_air":3,"observed_air":3,"actual_air":1,"defensive":[]},
+        ]
+        log_rows=["auto play: "+("ap103_opponent_forecast" if i==0 else "ap103_forecast_plan")+" "+json.dumps(r)
+                  for i,r in enumerate(rows)]
+        timing=nb.event_summary("\n".join(log_rows))["ap103_air_timing_by_seat"]
+        self.assertEqual(timing["3"]["seat_preparation_lead_ticks"],115)
+        self.assertEqual(timing["3"]["seat_selection_lead_ticks"],115)
+        self.assertIsNone(timing["4"]["seat_selection_lead_ticks"])
+        self.assertIsNone(timing["4"]["seat_preparation_lead_ticks"])

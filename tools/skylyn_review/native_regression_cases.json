@@ -41,6 +41,7 @@
     "AP-099": {"source_heads": ["0617e28b987b25d789f198bf64296aa958cfecba", "f4e656ec6669bc6d3679f596dce16f386626fe25"], "native_stamp": "AP-073", "host_baseline": "AP-099"},
     "AP-100": {"source_heads": [], "native_stamp": "AP-100", "host_baseline": "AP-100"},
     "AP-101": {"source_heads": [], "native_stamp": "AP-101", "host_baseline": "AP-101"},
-    "AP-102": {"source_heads": [], "native_stamp": "AP-102", "host_baseline": "AP-102"}
+    "AP-102": {"source_heads": [], "native_stamp": "AP-102", "host_baseline": "AP-102"},
+    "AP-103": {"source_heads": [], "native_stamp": "AP-103", "host_baseline": "AP-103"}
   }
 }

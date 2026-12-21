@@ -99,6 +99,10 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
         goal if super::super::branch_defense::goal_target(goal).is_some()=>{
             (Intent::Protect,product.suitability.min(1800))
         },
+        // Preventative investment remains discretionary for the real
+        // income replacement contingency. Actual core defense is Protect.
+        Goal::Defense|Goal::AirDefense if facts.forecast_only(root)=>
+            (Intent::Force,if root==Goal::AirDefense&&facts.forecast_air>=2{1700}else{850}),
         Goal::Defense|Goal::AirDefense=>(Intent::Protect,if facts.emergency{2500}else{950}),
         Goal::Survey|Goal::SurveyAsset(_)=>{
             if matches!(root,Goal::Survey)&&facts.existing_scouts>=facts.mobile_control.max(u32::from(facts.survey_needed))
@@ -244,7 +248,12 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
             let n=line_quotes.entry(line).or_default();
             if multi_line&&*n>=2{continue;}
             *n+=1;
-            let quantity=if incremental_readiness||matches!(p.need.goal,Goal::Survey|Goal::SurveyAsset(_))||facts.emergency&&matches!(p.need.goal,Goal::Defense|Goal::AirDefense){1}
+            // Early warning buys one currently affordable responder at a
+            // time. Do not delay the first counter until the whole forecast
+            // quota is financeable, or create a speculative tail obligation.
+            let forecast_only=facts.forecast_only(p.need.goal);
+            let extra_air=p.need.goal==Goal::AirDefense&&facts.forecast_air>facts.air_threats;
+            let quantity=if forecast_only||extra_air||incremental_readiness||matches!(p.need.goal,Goal::Survey|Goal::SurveyAsset(_))||facts.emergency&&matches!(p.need.goal,Goal::Defense|Goal::AirDefense){1}
                 else{u64::from(p.need.threshold.saturating_sub(p.stock_hint).max(1))};
             // Pure support rows cannot become stand-alone speculation.
             if (!matches!(p.need.goal,Goal::Infrastructure{..}|Goal::Technology{..})
@@ -261,6 +270,7 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                         // and build-time costs in the portfolio denominator.
                         product.suitability.max(1).min(4000)
                     }else{x.utility.saturating_add(product.suitability.min(240))};
+                    if forecast_only{x.conditional=true;}
                     let root=p.need.goal;
                     let remaining=product.price.saturating_mul(quantity.saturating_sub(1));
                     let mut tail=x.total_cost.saturating_sub(x.first_cost).saturating_sub(remaining);
@@ -309,12 +319,15 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
             }
             for &(g,k,parent,root,cost,time) in chains{
                 if first!=(g,k)||in_flight_roots.contains(&parent)||matches!(parent,Goal::Attack(_)){continue;}
-                let remainder=if facts.emergency&&matches!(parent,Goal::Defense|Goal::AirDefense){0}else{
+                let forecast_parent=facts.forecast_only(parent);
+                let extra_air=parent==Goal::AirDefense&&facts.forecast_air>facts.air_threats;
+                let remainder=if forecast_parent||extra_air||facts.emergency&&matches!(parent,Goal::Defense|Goal::AirDefense){0}else{
                     proposals.iter().find(|p|p.need.goal==parent).map_or(0,|p|
                         u64::from(p.need.threshold.saturating_sub(p.stock_hint).saturating_sub(1))) };
                 if let Some(mut x)=project(rules,obs,facts,assets,catalog,first,product.price,parent,root,
                     cost.saturating_add(root.price.saturating_mul(remainder)),
                     time.saturating_add(root.base_ticks.unwrap_or(0).saturating_mul(remainder))){
+                    if forecast_parent{x.conditional=true;}
                     x.utility=x.utility.saturating_add(root.suitability.min(240));
                     let extra=root.price.saturating_mul(remainder);
                     let tail=x.total_cost.saturating_sub(x.first_cost).saturating_sub(extra);
@@ -385,7 +398,10 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
         let live=brain.director.l1.council.demand(now,goal).is_some_and(|d|
             brain.procurement.has_commitment(d,p.need.key,obs));
         if let Some(r)=previous.filter(|_|live){
-            p.need.priority=r.need.priority;
+            // A real alarm vs a forecast is a meaningful authority change,
+            // not ordinary quote churn. Never preserve emergency recall
+            // priority on a mere forecast (or hide a real escalation).
+            if p.need.forecast_readiness()==r.need.forecast_readiness(){p.need.priority=r.need.priority;}
             // Preserve informational identity for a genuinely held product
             // whose current quote disappeared (e.g. a long native build).
             // It is not an additional selectable Ready substitute.

@@ -36,7 +36,14 @@ pub struct Need {
     pub max_new:u32,pub priority:u16,pub window:Option<Tick>,
     pub requires_forces:bool,
 }
+const FORECAST_GROUND_PRIORITY:u16=113;
+const FORECAST_AIR_PRIORITY:u16=115;
 impl Need {
+    /// Readiness must not recall an active income/support/survey duty as
+    /// though an inferred attacker were a confirmed home emergency.
+    pub fn forecast_readiness(self)->bool{
+        matches!((self.goal,self.priority),(Goal::Defense,FORECAST_GROUND_PRIORITY)|(Goal::AirDefense,FORECAST_AIR_PRIORITY))
+    }
     fn permitted(self,s:Scope)->bool {
         (s.production||s.forces)&&(!self.requires_forces||s.forces)
     }
@@ -125,6 +132,8 @@ pub struct Facts {
     pub observed_opponents:u32,
     pub infantry_factory:bool,pub vehicle_factory:bool,
     pub home_raiders:u32,pub air_threats:u32,pub economy_stable:bool,
+    /// AP103 bounded readiness, separate from actual home contact/emergency.
+    pub forecast_air:u32,pub forecast_ground:u32,
     pub survey_needed:bool,pub expand:bool,pub rebuild_force:bool,
     pub existing_engineers:u32,pub existing_scouts:u32,pub mobile_control:u32,pub bridge_target:Option<ActorId>,
     pub existing_line:u32,pub existing_support:u32,pub garrison:Option<(ActorId,u32)>,
@@ -143,6 +152,15 @@ pub struct Facts {
     pub protect_income:Option<(ActorId,u32)>,pub raid_stock_only:bool,
     pub ferry_target:Option<ActorId>,
     pub regional_survey:Option<ActorId>,
+}
+impl Facts{
+    pub fn forecast_only(&self,goal:Goal)->bool{
+        !self.emergency&&match goal{
+            Goal::AirDefense=>self.forecast_air>0&&self.air_threats==0,
+            Goal::Defense=>self.forecast_ground>0&&self.home_raiders==0,
+            _=>false,
+        }
+    }
 }
 fn need(goal:Goal,capability:Capability,area:Area,purpose:Purpose,threshold:u32,
         max_new:u32,priority:u16,window:Option<Tick>,requires_forces:bool)->Need {
@@ -200,16 +218,22 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
         // production disabled; no purchase allowance can be issued.
         goals.push(foundation(C::Harvester,1,114));
     }
-    if (f.scope.forces||f.scope.production)&&(f.emergency||f.home_raiders>0) {
+    if f.scope.forces||f.scope.production {
         let area=if f.scope.forces{Area::Home}else{Area::Delivery};
+        let actual=f.emergency||f.home_raiders>0;
         let ground=f.home_raiders.saturating_sub(f.air_threats);
-        if ground>0||f.air_threats==0 {
+        if actual&&(ground>0||f.air_threats==0) {
             let n=if ground<=2{4}else if ground<=5{6}else{(ground.saturating_add(3)/2*2).clamp(8,16)};
             goals.push(need(Goal::Defense,C::Screen,area,Purpose::Defense,n,n.min(3),119,None,f.scope.forces));
+        }else if !actual&&f.forecast_ground>0&&f.economy_stable&&!f.recovery&&!f.field_only{
+            // A small preparedness duty; no fictitious emergency or raid.
+            goals.push(need(Goal::Defense,C::Screen,area,Purpose::Defense,f.forecast_ground.min(2),1,FORECAST_GROUND_PRIORITY,None,f.scope.forces));
         }
-        if f.air_threats>0 {
-            let aa=f.air_threats.clamp(1,4);
-            goals.push(need(Goal::AirDefense,C::AntiAir,area,Purpose::Defense,aa,aa.min(2),117,None,f.scope.forces));
+        let aa=f.air_threats.max(f.forecast_air).min(4);
+        if aa>0{
+            let actual_air=f.air_threats>0;
+            goals.push(need(Goal::AirDefense,C::AntiAir,area,Purpose::Defense,aa,
+                if actual_air{aa.min(2)}else{u32::from(!f.emergency)},if actual_air{117}else{FORECAST_AIR_PRIORITY},None,f.scope.forces));
         }
     }
     // Protection uses verified existing stock, never an automatic new army.
@@ -482,6 +506,7 @@ pub fn stock_breach_need(target:ActorId,n:u32)->Option<Need>{
 /// An active exact assault, raid, capture or garrison cannot be stolen.
 pub fn recall_allowed(from:Need,to:Need)->bool{
     if from.priority>=to.priority||from.goal==to.goal{return false;}
+    if to.forecast_readiness(){return matches!(from.goal,Goal::MobileStandby|Goal::Reserve|Goal::Muster);}
     match from.goal{
         Goal::EngineerStandby=>matches!(to.goal,Goal::Capture(_)|Goal::BridgeRepair(_)|Goal::FerryPassenger(_)),
         Goal::Survey=>matches!(to.goal,Goal::Intercept(_)|Goal::SurveyAsset(_)|Goal::SupportFront(_)|Goal::Defense),

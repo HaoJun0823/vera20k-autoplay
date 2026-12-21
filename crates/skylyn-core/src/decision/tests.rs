@@ -789,3 +789,45 @@ fn ap082_preparing_front_and_independent_field_gap_have_separate_authorities(){
     assert!(!choose(Facts{readiness_size:None,..f},&[]).iter()
         .any(|r|r.goal==Goal::Muster&&r.max_new>0));
 }
+
+#[test]
+fn first_observed_heavy_air_requests_preparation_without_home_alarm(){
+    let f=Facts{forecast_air:3,..base()};
+    let rows=choose(f,&[]);
+    let aa=rows.iter().find(|n|n.goal==Goal::AirDefense).unwrap();
+    assert_eq!((aa.threshold,aa.max_new,aa.priority),(3,1,115));
+    assert!(!rows.iter().any(|n|n.goal==Goal::Defense));
+    let alarm=choose(Facts{emergency:true,home_raiders:1,..f},&[]);
+    assert_eq!(alarm.iter().find(|n|n.goal==Goal::AirDefense).unwrap().max_new,0);
+    assert!(alarm.iter().any(|n|n.goal==Goal::Defense));
+}
+#[test]
+fn forecast_and_actual_air_do_not_double_count(){
+    let f=Facts{forecast_air:3,air_threats:1,home_raiders:1,..base()};
+    let rows=choose(f,&[]);
+    let aa=rows.iter().find(|n|n.goal==Goal::AirDefense).unwrap();
+    assert_eq!((aa.threshold,aa.max_new,aa.priority),(3,2,117));
+    assert!(!rows.iter().any(|n|n.goal==Goal::Defense));
+    let f=Facts{home_raiders:4,air_threats:4,..f};
+    assert_eq!(choose(f,&[]).iter().find(|n|n.goal==Goal::AirDefense).unwrap().threshold,4);
+}
+#[test]
+fn prediction_respects_scope_and_ground_recovery(){
+    let f=Facts{forecast_air:3,forecast_ground:2,..base()};
+    let ground=choose(f,&[]).into_iter().find(|n|n.goal==Goal::Defense).unwrap();
+    assert_eq!((ground.threshold,ground.max_new,ground.priority),(2,1,113));
+    let f=Facts{recovery:true,..f};
+    assert!(!choose(f,&[]).iter().any(|n|n.goal==Goal::Defense));
+    let f=Facts{scope:Scope::default(),..f};
+    assert!(!choose(f,&[]).iter().any(|n|matches!(n.goal,Goal::Defense|Goal::AirDefense)));
+}
+
+#[test]
+fn forecast_readiness_can_recall_reserve_but_not_active_support_or_survey(){
+    let aa=choose(Facts{forecast_air:3,..base()},&[]).into_iter().find(|n|n.goal==Goal::AirDefense).unwrap();
+    let mut donor=reserve();assert!(recall_allowed(donor,aa));
+    donor.goal=Goal::SupportFront(1);assert!(!recall_allowed(donor,aa));
+    donor.goal=Goal::Survey;assert!(!recall_allowed(donor,aa));
+    let aa=choose(Facts{home_raiders:1,air_threats:1,..base()},&[]).into_iter().find(|n|n.goal==Goal::AirDefense).unwrap();
+    donor.goal=Goal::SupportFront(1);assert!(recall_allowed(donor,aa));
+}

@@ -82,6 +82,7 @@ def event_summary(text):
     same = 0
     same_by_goal = Counter()
     same_thresholds = Counter()
+    air_timing = {}
     for line in text.splitlines():
         m = re.search(r"auto play: (\w+) (.*)", line)
         if not m:
@@ -91,9 +92,9 @@ def event_summary(text):
             counts["capture_queued_engineer"] += 1
         elif kind in ("ap020_capture_end", "ap052_capture_backoff", "ap026_asset_owned",
                       "ap072_duty_replace", "ap092_watch_transfer", "ap101_capture_access_wait",
-                      "ap102_quota_hold", "ap102_veto_transfer"):
+                      "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan"):
             counts[kind] += 1
-        if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot"):
+        if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot", "ap103_opponent_forecast", "ap103_forecast_plan"):
             continue
         try:
             obj = json.loads(payload)
@@ -102,7 +103,25 @@ def event_summary(text):
         except ValueError:
             counts["malformed_json"] += 1
             continue
-        if kind == "ap072_capture_veto":
+        if kind in ("ap103_opponent_forecast", "ap103_forecast_plan"):
+            seat, tick = obj.get("house"), obj.get("tick")
+            if type(seat) is not int or type(tick) is not int or tick < 0:
+                continue
+            row = air_timing.setdefault(str(seat), {})
+            def first(key):
+                row[key] = min(row.get(key, tick), tick)
+            if kind == "ap103_opponent_forecast":
+                if type(obj.get("visible_air_target")) is int and obj.get("observed_air_quota", 0):
+                    first("first_visible_armed_air_tick")
+            else:
+                if type(obj.get("actual_air")) is int and obj["actual_air"] > 0:
+                    first("first_home_air_tick")
+                if obj.get("actual_air") == 0 and obj.get("observed_air", 0) and obj.get("forecast_air", 0):
+                    first("first_observed_air_preparation_tick")
+                    if any(isinstance(p, dict) and p.get("goal") == "AirDefense" and p.get("selected", 0)
+                           for p in obj.get("defensive", [])):
+                        first("first_early_aa_portfolio_selection_tick")
+        elif kind == "ap072_capture_veto":
             counts[kind] += 1
             veto[str(obj.get("native_check", "Unknown"))] += 1
             dispositions[str(obj.get("disposition", "Unknown"))] += 1
@@ -125,16 +144,25 @@ def event_summary(text):
     # Older versions do not emit many of these event families. Absence is not
     # evidence of zero events; preserve null, not an invented improvement.
     keys = ("capture_queued_engineer", "ap020_capture_end", "ap052_capture_backoff",
-            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer")
+            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan")
     result = {key: counts.get(key) for key in keys}
-    result.update(same_goal_decision_replacements=same if counts["ap072_duty_replace"] else None,
+    timing_keys = ("first_visible_armed_air_tick", "first_home_air_tick",
+                   "first_observed_air_preparation_tick", "first_early_aa_portfolio_selection_tick")
+    for row in air_timing.values():
+        for k in timing_keys:
+            row.setdefault(k, None)
+        home, prep, select = (row[k] for k in timing_keys[1:])
+        row["seat_preparation_lead_ticks"] = home-prep if home is not None and prep is not None and home >= prep else None
+        row["seat_selection_lead_ticks"] = home-select if home is not None and select is not None and home >= select else None
+    result.update(ap103_air_timing_by_seat=air_timing or None,
+                  same_goal_decision_replacements=same if counts["ap072_duty_replace"] else None,
                   same_goal_replacements_by_goal=dict(same_by_goal) if counts["ap072_duty_replace"] else None,
                   same_goal_threshold_changes=dict(same_thresholds) if counts["ap072_duty_replace"] else None,
                   observed_engineer_ids=sorted(engineers) if counts["snapshots"] else None,
                   veto_native_checks=dict(veto) if counts["ap072_capture_veto"] else None,
                   capture_veto_dispositions=dict(dispositions) if counts["ap072_capture_veto"] else None,
                   malformed_json=counts["malformed_json"],
-                  note="diagnostic event counts, not proven effects; absent event families are null")
+                  note="diagnostic events, not proven effects; absent families are null; AP103 timing is seat-level, not matched aircraft or native purchase receipt")
     return result
 
 

@@ -175,11 +175,12 @@ pub(super) fn stock_qualified_with_owner(brain:&AssistBrain,rules:&RuleSet,obs:&
     let Some(ty)=obs.object_type(rules,u.type_id)else{return false;};
     if super::siege_work::missile_type(rules,ty)&&!matches!(need.goal,
         Goal::Breach(_)|Goal::Muster|Goal::MobileStandby|Goal::Reserve){return false;}
-    if brain.director.l1.income_reserved(u.entity_id)&&!matches!(need.goal,Goal::ProtectIncome(_)|Goal::Defense|Goal::AirDefense){
+    let actual_defense=matches!(need.goal,Goal::Defense|Goal::AirDefense)&&!need.forecast_readiness();
+    if brain.director.l1.income_reserved(u.entity_id)&&!actual_defense&&!matches!(need.goal,Goal::ProtectIncome(_)){
         return false;
     }
     if brain.director.l1.pressure_reserved_elsewhere(need.goal,u.entity_id)
-        &&!matches!(need.goal,Goal::Defense|Goal::AirDefense)
+        &&!actual_defense
         // Keep the still-live flexible donor qualified until the recipient
         // is actually validated; L2 releases before reserving the same ID.
         &&!(brain.tasking.matches(u.entity_id,need.goal)&&matches!(need.goal,

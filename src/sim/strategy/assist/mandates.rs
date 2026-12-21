@@ -53,6 +53,7 @@ const MAX_RISK_CONTACTS:usize=512;
 #[derive(Debug,Default)]
 pub(super) struct State {
     council:Council<Provider>,
+    opponent_forecast:super::opponent_forecast::State,
     quota_downshift:BTreeMap<Goal,QuotaDownshift>,
     last:Option<u64>,
     signal:Option<(Scope,Objective,bool,bool,usize,usize,usize,usize)>,
@@ -1197,6 +1198,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let now=obs.tick();
     let scope=scope(obs);
     let objective=brain.director.objective();
+    let anchor=home(brain);
+    let (forecast,forecast_changed)=brain.director.l1.opponent_forecast.sample(rules,obs,visible,anchor,scope.forces||scope.production);
     // Capture-capable intruders threaten asset ownership even without a
     // conventional weapon. Rank them as home security demands, not only
     // discretionary interception opportunities.
@@ -1319,7 +1322,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let until=r.started.saturating_add(QUOTA_DOWNSHIFT_TICKS);
         now>=until&&brain.director.l1.last.is_none_or(|last|last<until)
     });
-    if !quota_due&&!region_due&&!front_expired&&front_changed.is_none()&&!new_asset&&!income_threat_changed&&!pressure_changed&&!home_contact_changed&&!asset_satisfied&&!line_released&&!field_stock_gained&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
+    if !forecast_changed&&!quota_due&&!region_due&&!front_expired&&front_changed.is_none()&&!new_asset&&!income_threat_changed&&!pressure_changed&&!home_contact_changed&&!asset_satisfied&&!line_released&&!field_stock_gained&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
         .is_some_and(|at|now>=at&&now-at<REVIEW_TICKS){return;}
     brain.director.l1.last=Some(now);brain.director.l1.signal=Some(stamp);brain.director.l1.task_review_dirty=false;
     let complete:Vec<_>=brain.director.l1.council.records().filter_map(|r|{
@@ -1364,6 +1367,12 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             }
         }
     }
+    // Only a current target can qualify an exact native fire quote. A
+    // remembered aircraft supports generic readiness, not a hidden target.
+    if air.is_none(){
+        air=forecast.air_target.filter(|&id|visible.iter().any(|e|e.entity_id==id)
+            &&obs.visible_enemy_house(id).is_some()).map(|id|(i32::MAX,id));
+    }
     // L1 chooses an actual exchange, a bounded mixed acquisition,
     // or a previously committed exact objective. Cash/time and present
     // combat stock are different evidence, not a phase script.
@@ -1389,6 +1398,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     }
     let economy_stable=signals.yards>0&&(signals.alternate_income||(signals.refineries>0&&signals.harvesters>0))
         &&!brain.director.recovering_income()&&!emergency;
+    let (forecast_air,forecast_ground)=forecast.quotas(economy_stable&&!recovery);
     let breach_commitment=brain.director.l1.council.records().any(|r|
         matches!(r.need.goal,Goal::Breach(_))&&brain.director.l1.council.demand(now,r.need.goal)
             .is_some_and(|d|brain.procurement.has_commitment(d,r.need.key,obs)));
@@ -1602,7 +1612,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         refinery_pressure:super::advantage::refinery_pressure(brain,now),
         observed_opponents:count(visible.iter().filter_map(|e|obs.visible_enemy_house(e.entity_id)).collect::<BTreeSet<_>>().len()),
         infantry_factory:factory(FactoryType::InfantryType),vehicle_factory:factory(FactoryType::UnitType),
-        home_raiders:count(harmful),air_threats:air_count,economy_stable,
+        home_raiders:count(harmful),air_threats:air_count,forecast_air,forecast_ground,economy_stable,
         survey_needed:scope.forces&&harmful==0&&(visible.is_empty()||brain.asset_ops.recon_request(obs).is_some()),
         expand:objective==Objective::ExpandOre,rebuild_force:brain.director.rebuilding_force(),
         offensive_target:offensive.filter(|&id|!blocked(Goal::Attack(id))),
@@ -1886,6 +1896,13 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 products(brain,rules,obs,need,facts.opening,free,&catalog,primary.map(|t|t.1),air.map(|t|t.1),&gaps,mix,pressure)}
                 else{Vec::new()}}
         };
+        // If an observed aircraft is still on the producer's footprint,
+        // current geometry may not yet quote air fire. Generic proven AA
+        // role is allowed for readiness, never as an exact engagement.
+        if p.need.goal==Goal::AirDefense&&facts.forecast_only(p.need.goal)&&scope.production
+            &&p.need.max_new>0&&air.is_some()&&!p.products.iter().any(|r|r.readiness==Readiness::Ready){
+            p.products=products(brain,rules,obs,p.need,facts.opening,free,&catalog,None,None,&gaps,mix,pressure);
+        }
         if p.need.goal==Goal::Muster{
             p.stock_hint=facts.existing_line;
             if let Some((front_line,remainder))=parallel{
@@ -1953,7 +1970,11 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             if !held_downshift&&p.need.max_new>0&&p.products.is_empty(){
                 bootstrap_trace(obs,p.need,None,"Catalog","NoProductQuote");
             }
-            if !held_downshift{
+            // A building-only or ground-motion prior cannot launch a new
+            // speculative technology chain. Direct observed air capability
+            // can quote the existing prerequisite path when actually needed.
+            if !held_downshift&&(!facts.forecast_only(p.need.goal)
+                ||p.need.goal==Goal::AirDefense&&forecast.air>0){
                 if let Some(tech)=support(rules,obs,&p,funds){support_steps.push(tech);}
             }
         }
@@ -2031,6 +2052,20 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         }
     }
     apply_portfolio(brain,rules,obs,&facts,&assets,signals,&catalog,funds,&chains,&mut proposals);
+    if forecast_air>0||forecast_ground>0||air_count>0{
+        let defensive=proposals.iter().filter(|p|matches!(p.need.goal,Goal::Defense|Goal::AirDefense))
+            .map(|p|serde_json::json!({"goal":format!("{:?}",p.need.goal),"threshold":p.need.threshold,
+                "stock_hint":p.stock_hint,"max_new":p.need.max_new,
+                "ready_products":p.products.iter().filter(|r|r.readiness==Readiness::Ready).count(),
+                "selected":brain.director.l1.selected_purchases.iter().filter(|(goal,_)|*goal==p.need.goal).count()}))
+            .collect::<Vec<_>>();
+        log::info!("auto play: ap103_forecast_plan {}",serde_json::json!({"tick":now,"house":obs.house().index(),
+            "actual_home_raiders":harmful,"actual_air":air_count,"emergency":emergency,
+            "forecast_air":forecast_air,"forecast_ground":forecast_ground,"observed_air":forecast.air,
+            "visible_air_target":forecast.air_target,"free":free,"portfolio_funds":funds,"lines":lines,
+            "own_miners":signals.harvesters,"own_refineries":signals.refineries,"own_measured_income":signals.income_per_minute,
+            "defensive":defensive}));
+    }
     // Mark a selected support authorization even before a native receipt.
     // No second purchase tranche in this exact primary window; a rejected
     // ticket is a research result, not permission to spam another.
@@ -2303,7 +2338,7 @@ mod tests {
                 .expect("first refinery need");
             let catalog=catalog(&rules,&obs);
             let p=Proposal{need,stock_hint:0,
-                products:products(&AssistBrain::new(0xA51),&rules,&obs,need,true,10000,&catalog,None,None,&[])};
+                products:products(&AssistBrain::new(0xA51),&rules,&obs,need,true,10000,&catalog,None,None,&[],Mix::default(),(0,0))};
             let chain=support(&rules,&obs,&p,10000).expect("funded conditional refinery route");
             assert_eq!(chain.parent,need.goal);
             assert!(chain.cost<=10000&&chain.ticks>0);

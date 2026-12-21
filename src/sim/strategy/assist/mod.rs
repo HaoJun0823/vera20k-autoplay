@@ -392,6 +392,7 @@ pub(super) mod tactics;
 pub(super) mod tasks;
 mod task_receipt;
 mod capability_receipt;
+mod opponent_forecast;
 pub(super) mod terrain;
 pub(super) mod threats;
 pub(super) mod tracked;
@@ -399,8 +400,8 @@ pub(super) mod unstuck;
 pub(super) mod walls;
 
 // One candidate identity for all current native diagnostic receipts.
-const SKYLYN_REVISION: &str = "AP-102";
-const SKYLYN_PARENT: &str = "AP-101";
+const SKYLYN_REVISION: &str = "AP-103";
+const SKYLYN_PARENT: &str = "AP-102";
 
 use std::collections::{BTreeMap, BTreeSet};
 
