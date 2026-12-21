@@ -67,12 +67,8 @@ impl Combat {
     }
 }
 
-/// Native cell-list reads near actual traversable gates. Never scan all
-/// live entities. A bounded incomplete halo is not authoritative for AI.
-pub(super) fn observe(engine:&Engine,grid:Grid,region:usize,houses:&[(InternedId,usize)],
-    gates:&[LocalCell],frame:u64)->Option<Halo>{
-    if frame%HALO_INTERVAL!=0{return None;}
-    let sim=&engine.runtime().simulation;
+/// Immutable, ordered scan geometry computed once at boot, not every capture.
+pub(super) fn halo_cells(grid:Grid,region:usize,gates:&[LocalCell])->Vec<(u16,u16)>{
     let mut cells=BTreeSet::new();
     for gate in gates{
         for dx in -HALO_RADIUS..=HALO_RADIUS{for dy in -HALO_RADIUS..=HALO_RADIUS{
@@ -81,9 +77,16 @@ pub(super) fn observe(engine:&Engine,grid:Grid,region:usize,houses:&[(InternedId
             }
         }}
     }
+    cells.into_iter().filter(|&(x,y)|grid.project(region,LocalCell{x,y}).is_some()).collect()
+}
+/// Native cell-list reads near actual traversable gates. Never scan all
+/// live entities. A bounded incomplete halo is not authoritative for AI.
+pub(super) fn observe(engine:&Engine,grid:Grid,region:usize,houses:&[(InternedId,usize)],
+    cells:&[(u16,u16)],frame:u64)->Option<Halo>{
+    if frame%HALO_INTERVAL!=0{return None;}
+    let sim=&engine.runtime().simulation;
     let mut seen=BTreeSet::new();let mut rows=Vec::new();let mut members=0;let mut partial=false;
-    'cells: for(x,y)in cells{
-        if grid.project(region,LocalCell{x,y}).is_none(){continue;}
+    'cells: for &(x,y) in cells{
         for member in sim.occupancy().get(x,y).into_iter().flat_map(|c|c.iter()){
             if members==MAX_HALO_MEMBERS{partial=true;break 'cells;}
             members+=1;

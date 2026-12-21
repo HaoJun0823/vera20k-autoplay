@@ -20,6 +20,8 @@ struct State {
     phase_arrived: u32,
     failure: Option<String>,
     stop_at: Option<u64>,
+    last_commit:Option<Instant>,
+    commit_interval:Duration,
 }
 
 struct Shared {
@@ -42,7 +44,7 @@ impl Controller {
             mask: u32::MAX >> (32 - owners),
             limit,
             stop_target:AtomicU64::new(0),
-            state: Mutex::new(State { committed: 0, arrived: 0, phase: 0, phase_arrived: 0, failure: None, stop_at: None }),
+            state: Mutex::new(State { committed: 0, arrived: 0, phase: 0, phase_arrived: 0, failure: None, stop_at: None,last_commit:None,commit_interval:Duration::ZERO }),
             changed: Condvar::new(),
         });
         let tickets = (0..owners).map(|region| Owner {
@@ -51,6 +53,7 @@ impl Controller {
             committed: 0,
             phase: 0,
             phase_wait: Duration::ZERO,
+            commit_interval:Duration::ZERO,
             finished: false,
         }).collect();
         Ok((Self(shared), tickets))
@@ -103,6 +106,7 @@ pub(crate) struct Owner {
     committed: u64,
     phase: u8,
     phase_wait: Duration,
+    commit_interval:Duration,
     finished: bool,
 }
 
@@ -110,6 +114,9 @@ impl Owner {
     pub(crate) fn fail(&self, reason: impl AsRef<str>) -> String {
         self.shared.abort(format!("region {}: {}", self.region, reason.as_ref()))
     }
+
+    pub(crate) fn phase_wait(&self)->Duration{self.phase_wait}
+    pub(crate) fn commit_interval(&self)->Duration{self.commit_interval}
 
     pub(crate) fn stopped_at_boundary(&self) -> bool {
         let target=self.shared.stop_target.load(Ordering::Acquire);
@@ -188,6 +195,9 @@ impl Owner {
                 drop(state);
                 return Err(self.fail(error));
             }
+            let now=Instant::now();
+            let previous=state.last_commit.replace(now);
+            state.commit_interval=previous.map_or(Duration::ZERO,|previous|now.saturating_duration_since(previous));
             state.committed = frame;
             state.arrived = 0;
             state.phase = 0;
@@ -201,6 +211,7 @@ impl Owner {
             }
             state = self.shared.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        self.commit_interval=state.commit_interval;
         self.committed = frame;
         self.phase = 0;
         Ok(started.elapsed()+std::mem::take(&mut self.phase_wait))
@@ -267,6 +278,23 @@ mod tests {
         }).collect();
         for task in tasks{task.join().unwrap();}
         assert_eq!(control.committed(),2);
+    }
+
+    #[test]
+    fn every_owner_observes_the_same_wall_commit_interval(){
+        let (_,owners)=Controller::new(4,3).unwrap();
+        let tasks:Vec<_>=owners.into_iter().map(|mut owner|thread::spawn(move||{
+            let mut intervals=Vec::new();
+            for frame in 1..=3{
+                owner.check_next(frame).unwrap();
+                owner.arrive(frame).unwrap();
+                intervals.push(owner.commit_interval());
+            }
+            owner.finish().unwrap();intervals
+        })).collect();
+        let intervals:Vec<_>=tasks.into_iter().map(|t|t.join().unwrap()).collect();
+        assert_eq!(intervals[0][0],Duration::ZERO);
+        assert!(intervals.iter().all(|v|v==&intervals[0]));
     }
 
     #[test]

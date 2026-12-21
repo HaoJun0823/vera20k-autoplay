@@ -38,15 +38,15 @@ impl Payment {
 struct Stage {frame:u64,rows:Vec<Row>,received:Vec<Payment>}
 pub(super) struct Ledger {
     enabled:bool,homes:Vec<usize>,states:Vec<PlayerState>,
-    staged:Vec<Option<Stage>>,pending:Vec<Vec<Payment>>,expected:Vec<Vec<Payment>>,
+    scratch:Vec<PlayerState>,staged:Vec<Option<Stage>>,pending:Vec<Vec<Payment>>,expected:Vec<Vec<Payment>>,
     outcome:MatchOutcome,outcome_frame:Option<u64>,
     income_queued:u64,income_applied:u64,frame:u64,
 }
 impl Ledger {
     pub(super) fn new(players:&[Player],regions:usize)->Self{
         let homes:Vec<_>=players.iter().map(|p|p.seat.region).collect();
-        let states=homes.iter().enumerate().map(|(player,&home)|PlayerState{player,home,..Default::default()}).collect();
-        Self{enabled:false,homes,states,staged:(0..regions).map(|_|None).collect(),
+        let states:Vec<PlayerState>=homes.iter().enumerate().map(|(player,&home)|PlayerState{player,home,..Default::default()}).collect();
+        Self{enabled:false,homes,scratch:vec![PlayerState::default();states.len()],states,staged:(0..regions).map(|_|None).collect(),
             pending:vec![vec![];regions],expected:vec![vec![];regions],
             outcome:MatchOutcome::Running,outcome_frame:None,income_queued:0,income_applied:0,frame:0}
     }
@@ -105,14 +105,17 @@ impl Ledger {
         if (frame!=0&&frame!=self.frame+1)||self.staged.iter().any(|s|s.as_ref().is_none_or(|v|v.frame!=frame)){
             return Err("incomplete global player watermark".into());
         }
-        let mut next:Vec<PlayerState>=self.homes.iter().enumerate().map(|(player,&home)|
-            PlayerState{player,home,frame,eliminated:self.states[player].eliminated,..Default::default()}).collect();
+        // Reinitialize scratch, never mutate the previously committed state in place.
+        let next=&mut self.scratch;
+        for (player,&home) in self.homes.iter().enumerate(){
+            next[player]=PlayerState{player,home,frame,eliminated:self.states[player].eliminated,..Default::default()};
+        }
         for region in 0..self.staged.len(){
             let stage=self.staged[region].take().expect("verified global player stage");
             // Bind every row against the exact global directory, including
             // proxies registered in this frame; no absent house interpreted
             // as eliminated. Bounded by 32 owners x120 seats, not actors.
-            let expected=(0..self.homes.len()).filter(|&p|directory.has_house(region,p));
+            let expected=directory.region_players(region);
             if !stage.rows.iter().map(|r|r.player).eq(expected){return Err("incomplete global house roster".into());}
             self.expected[region].clear();
             for payment in stage.received{
@@ -139,9 +142,9 @@ impl Ledger {
         }
         for region in 0..self.pending.len(){
             self.pending[region].sort_by_key(|p|(p.player,p.origin));
-            self.expected[region]=self.pending[region].clone();
+            self.expected[region].clone_from(&self.pending[region]);
         }
-        for v in &mut next{
+        for v in next.iter_mut(){
             if v.eliminated&&v.holding_regions!=0{return Err("eliminated player regained native qualifying holdings".into());}
             // Frame zero is initialization; never eliminate during boot.
             if frame>0&&self.outcome==MatchOutcome::Running&&v.holding_regions==0{v.eliminated=true;}
@@ -155,7 +158,7 @@ impl Ledger {
             };
             if self.outcome!=MatchOutcome::Running{self.outcome_frame=Some(frame);}
         }
-        self.states=next;self.frame=frame;
+        std::mem::swap(&mut self.states,&mut self.scratch);self.frame=frame;
         let a=self.audit();
         if a.income_applied.checked_add(a.income_pending)!=Some(a.income_queued){
             return Err("global income conservation failed".into());

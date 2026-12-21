@@ -79,8 +79,13 @@ fn worker(addr:SocketAddr,token:String,home:[u64;2],shared:&Mutex<Shared>,comman
             if patch.stamp.frame>committed||patch.rect!=rect{return Err("uncommitted or wrong-interest view".into());}
             let delta=patch.baseline.is_some();
             replica.apply(&manifest,patch)?;
-            let mut s=shared.lock().map_err(|_|"client mailbox poisoned")?;
-            s.latest=Some(Arc::new(replica.clone()));s.saw_delta|=delta;
+            // Clone outside the mailbox lock; GUI readers never wait on a large copy.
+            let picture=Arc::new(replica.clone());
+            let previous={
+                let mut s=shared.lock().map_err(|_|"client mailbox poisoned")?;
+                s.saw_delta|=delta;s.latest.replace(picture)
+            };
+            drop(previous);
         }
         if Instant::now()>=next_trace{
             let frame=replica.stamp.map_or(0,|s|s.frame);

@@ -131,6 +131,10 @@ impl Directory {
     pub(crate) fn has_house(&self,region:usize,player:usize)->bool{
         self.bindings.house(region,player).is_some()
     }
+    /// Ordered authoritative roster; avoid probing every global seat for every region.
+    pub(crate) fn region_players(&self,region:usize)->impl Iterator<Item=usize>+'_ {
+        self.bindings.houses.range((region,0)..=(region,usize::MAX)).map(|(&(_,player),_)|player)
+    }
     pub(crate) fn add_proxy(&mut self,p:ProxyBinding)->Result<(),Error>{self.bindings.add_proxy(p)}
     pub fn register(&mut self,player:usize,native:NativeKey)->Result<Route,Error> {
         if self.bindings.house(native.region,player).is_none() {return Err(Error::MissingBinding);}

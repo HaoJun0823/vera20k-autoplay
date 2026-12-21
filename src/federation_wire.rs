@@ -208,12 +208,16 @@ impl Replica {
             ||p.baseline.is_some()&&(p.baseline!=self.stamp||self.rect!=Some(p.rect)
                 ||p.baseline.is_some_and(|s|s.generation!=p.stamp.generation))
             ||p.baseline.is_none()&&!p.remove.is_empty(){return Err("view baseline mismatch".into());}
-        let mut next=if p.baseline.is_some(){self.actors.clone()}else{BTreeMap::new()};
+        // Validate the entire packet before mutating the replica. A delta no
+        // longer needs a deep clone of all unchanged actors and type strings.
+        let is_delta=p.baseline.is_some();
+        let mut next_len=if is_delta{self.actors.len()}else{0};
         let mut touched=std::collections::BTreeSet::new();
-        for id in p.remove{
-            if !touched.insert(id)||next.remove(&id).is_none(){return Err("unknown or duplicate view removal".into());}
+        for &id in &p.remove{
+            if !touched.insert(id)||!self.actors.contains_key(&id){return Err("unknown or duplicate view removal".into());}
+            next_len-=1;
         }
-        for a in p.upsert{
+        for a in &p.upsert{
             let x=a.native_xy[0].div_euclid(256);let y=a.native_xy[1].div_euclid(256);
             if a.id.session!=manifest.session||a.id.serial==0||a.id.origin>=manifest.cols*manifest.rows
                 ||a.player.is_some_and(|p|p>=120)||a.type_name.is_empty()||a.type_name.len()>MAX_NAME
@@ -222,30 +226,41 @@ impl Replica {
                 ||self.actors.get(&a.id).is_some_and(|old|old.epoch>a.epoch
                     ||((old.region!=a.region||old.player!=a.player)&&old.epoch==a.epoch))
                 ||!touched.insert(a.id){return Err("invalid view actor".into());}
-            next.insert(a.id,a);
+            if !is_delta||!self.actors.contains_key(&a.id){next_len+=1;}
         }
-        if next.len()>MAX_ROWS{return Err("replica cap".into());}
-        let mut cells=std::collections::BTreeSet::new();
-        if p.fog.iter().any(|f|!p.rect.contains(f.cell)||manifest.unproject(f.cell).is_none()||!cells.insert((f.cell.u,f.cell.v))){
-            return Err("invalid fog mask".into());
+        if next_len>MAX_ROWS{return Err("replica cap".into());}
+        // Interest dimensions have already been validated and cap at 4096
+        // cells. Two fixed masks replace per-visible-cell tree allocations.
+        let rect=p.rect;
+        let index=|c:Cell|rect.contains(c).then(||((c.v-rect.v)*rect.width+(c.u-rect.u)) as usize);
+        let mut cells=[0u8;MAX_CELLS as usize];
+        for f in &p.fog{
+            let i=index(f.cell).ok_or("invalid fog mask")?;
+            if manifest.unproject(f.cell).is_none()||cells[i]!=0{return Err("invalid fog mask".into());}
+            cells[i]=if f.visible{2}else{1};
         }
-        let visible:std::collections::BTreeSet<_>=p.fog.iter().filter(|f|f.visible).map(|f|(f.cell.u,f.cell.v)).collect();
-        let mut changed=std::collections::BTreeSet::new();
-        if p.overlays.len()>MAX_CELLS as usize||!p.production.valid()||p.overlays.iter().any(|o|
-            !visible.contains(&(o.cell.u,o.cell.v))||!changed.insert((o.cell.u,o.cell.v))){
-            return Err("invalid visible overlay or production".into());
-        }
+        let mut changed=[false;MAX_CELLS as usize];
+        let visible=|c|index(c).is_some_and(|i|cells[i]==2);
+        if p.overlays.len()>MAX_CELLS as usize||!p.production.valid()||p.overlays.iter().any(|o|{
+            let Some(i)=index(o.cell)else{return true;};
+            if cells[i]!=2||changed[i]{return true;}
+            changed[i]=true;false
+        }){return Err("invalid visible overlay or production".into());}
         let mut effects=std::collections::BTreeSet::new();
         if p.effects.len()>MAX_EFFECTS||p.effects.iter().any(|e|{
             let x=u16::try_from(e.native_xy[0].div_euclid(256)).ok();
             let y=u16::try_from(e.native_xy[1].div_euclid(256)).ok();
             e.serial==0||e.name.is_empty()||e.name.len()>MAX_NAME||!(0..=4096).contains(&e.stage)
                 ||x.zip(y).and_then(|(x,y)|manifest.project(e.region,x,y))!=Some(e.cell)
-                ||!visible.contains(&(e.cell.u,e.cell.v))||!effects.insert((e.region,e.serial))
+                ||!visible(e.cell)||!effects.insert((e.region,e.serial))
         }){return Err("invalid visible effect".into());}
+        // All validation succeeded, including late fog/effect checks.
+        if !is_delta{self.actors.clear();}
+        for id in p.remove{self.actors.remove(&id);}
+        for a in p.upsert{self.actors.insert(a.id,a);}
         self.effects=p.effects;
         self.production=p.production;self.overlays=p.overlays;
-        self.fog=p.fog;self.actors=next;self.rect=Some(p.rect);self.stamp=Some(p.stamp);
+        self.fog=p.fog;self.rect=Some(p.rect);self.stamp=Some(p.stamp);
         self.partial=p.partial;self.player=Some(p.player);Ok(())
     }
 }
@@ -308,6 +323,22 @@ mod tests{
         let mut duplicate=picture(2,6,1);duplicate.upsert.push(duplicate.upsert[0].clone());
         assert!(r.apply(&m,duplicate).is_err());
         assert_eq!(r.actors[&actor(0,0).id].region,0);
+    }
+    #[test]
+    fn delta_removals_are_atomic_even_after_late_validation(){
+        let m=manifest();let mut r=Replica::default();
+        let mut initial=picture(1,3,0);
+        let mut other=initial.upsert[0].clone();other.id.serial+=1;
+        initial.upsert.push(other.clone());r.apply(&m,initial).unwrap();
+        let first=r.stamp;
+        let mut bad=picture(1,6,0);bad.baseline=first;bad.remove.push(other.id);
+        bad.upsert[0].health=123;bad.fog.push(bad.fog[0]);
+        assert!(r.apply(&m,bad).is_err());
+        assert_eq!(r.stamp,first);assert_eq!(r.actors.len(),2);
+        assert_eq!(r.actors[&actor(0,0).id].health,400);
+        let mut ok=picture(1,6,0);ok.baseline=first;ok.remove.push(other.id);
+        r.apply(&m,ok).unwrap();assert_eq!(r.actors.len(),1);
+        assert!(!r.actors.contains_key(&other.id));
     }
     #[test]
     fn hidden_effect_or_overlay_and_oversized_production_are_atomic_refusals(){

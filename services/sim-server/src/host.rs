@@ -68,6 +68,14 @@ pub struct FrameSample {
     pub host_work: Duration,
     /// Strict-mode fence wall time; zero in all ordinary modes.
     pub sync_wait: Duration,
+    /// Strict owner diagnostics: begin includes pre-step phase waits.
+    pub pre_work: Duration,
+    pub phase_wait: Duration,
+    pub post_work: Duration,
+    /// Only the last owner executes the commit callback.
+    pub commit_work: Duration,
+    /// Actual interval between global commits (zero for first/ordinary frame).
+    pub commit_interval: Duration,
     pub objects: usize,
 }
 
@@ -420,6 +428,8 @@ impl<D: Driver> Host<D> {
                 if let Some(pump)=boundary.as_mut() {pump(&mut self.driver,self.projection)?;}
                 self.drain_ingress();
             }
+            let strict_sample=gate.is_some()&&samples.is_some();
+            let pre_work=if strict_sample{start.elapsed()}else{Duration::ZERO};
             let sim_start = samples.is_some().then(Instant::now);
             let committed = self.driver.step(config.tick_ms.get()).map_err(|error| {
                 if let Some(owner) = gate.as_ref() { owner.fail(&error) } else { error }
@@ -432,14 +442,29 @@ impl<D: Driver> Host<D> {
                 }
                 break StopReason::MatchEnded;
             }
+            let mut post_work=Duration::ZERO;
+            let mut commit_work=Duration::ZERO;
+            let mut phase_wait=Duration::ZERO;
             let sync_wait = if let Some(owner) = gate.as_mut() {
+                let post_start=strict_sample.then(Instant::now);
                 if self.driver.tick() != next_frame {
                     return Err(owner.fail(format!("native tick {} != expected {next_frame}", self.driver.tick())));
                 }
                 if let Some(hooks)=hooks.as_mut(){
                     hooks.stage(&mut self.driver,next_frame).map_err(|e|owner.fail(e))?;
-                    owner.arrive_with(next_frame,|frame|hooks.commit(frame))?
-                } else {owner.arrive(next_frame)?}
+                    post_work=post_start.map_or(Duration::ZERO,|t|t.elapsed());
+                    phase_wait=owner.phase_wait();
+                    owner.arrive_with(next_frame,|frame|{
+                        let started=strict_sample.then(Instant::now);
+                        let result=hooks.commit(frame);
+                        commit_work=started.map_or(Duration::ZERO,|t|t.elapsed());
+                        result
+                    })?
+                } else {
+                    post_work=post_start.map_or(Duration::ZERO,|t|t.elapsed());
+                    phase_wait=owner.phase_wait();
+                    owner.arrive(next_frame)?
+                }
             } else {
                 Duration::ZERO
             };
@@ -457,7 +482,8 @@ impl<D: Driver> Host<D> {
                     world_tick: self.projection.tick,
                     sim_work,
                     host_work: work,
-                    sync_wait,
+                    sync_wait,pre_work,phase_wait,post_work,commit_work,
+                    commit_interval:gate.as_ref().map_or(Duration::ZERO,|owner|owner.commit_interval()),
                     objects: self.projection.objects,
                 });
             }

@@ -375,3 +375,13 @@ Rust compile, real smoke, parity and CPU performance remain acceptance gates.
 Proceed to 11Q source-side correction/critical-path and consolidated 11R
 package work; ordinary mode, strict commit semantics and native regional
 Simulation ownership remain the reference. No user manual test at 11P.
+
+11Q source checkpoint: [FEDERATION_11Q_PERFORMANCE.md](FEDERATION_11Q_PERFORMANCE.md).
+Cached static crossing routes and halo geometry, reusable ledger scratch,
+reduced staging/replica work, exact strict commit-interval timing and the
+two-case 11R benchmark driver are integrated. 102 federation and 3 authority
+Python regressions passed. Native compilation, smoke and performance are
+unverified; the strict reference and existing shared-pool scheduling remain
+intact. Dynamic balancing and frame lead are deferred pending real critical
+path evidence. Next action: 11R consolidated native headless comparison
+and review, then optional native play. Do not claim >=2x before evidence.

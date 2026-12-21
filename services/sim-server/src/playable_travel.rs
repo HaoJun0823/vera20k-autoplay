@@ -24,7 +24,7 @@ pub(super) struct Approach { id:GlobalId,route:Route,cell:LocalCell,issue:bool,f
 pub(super) enum Status { Waiting,ProjectilePending,Arrived,Rejected,Finished }
 #[derive(Default)]
 pub(super) struct Travel {
-    gates:Gates, journeys:BTreeMap<GlobalId,Journey>, handoffs:BTreeMap<GlobalId,Handoff>,
+    gates:Gates, hops:BTreeMap<(usize,usize),usize>, journeys:BTreeMap<GlobalId,Journey>, handoffs:BTreeMap<GlobalId,Handoff>,
     statuses:BTreeMap<GlobalId,Status>, pub(super) crossed:u64,pub(super) rejected:u64, pub(super) retried:u64, pub(super) projectile_wait_frames:u64,
 }
 fn cell_key(c:Candidate)->(usize,u16,u16){(c.region,c.local.x,c.local.y)}
@@ -65,14 +65,25 @@ fn next_hop(gates:&Gates,from:usize,to:usize)->Option<usize>{
     None
 }
 impl Travel{
-    pub(super) fn new(gates:Gates)->Self{Self{gates,..Self::default()}}
+    pub(super) fn new(gates:Gates)->Self{
+        // Boot terrain graph is immutable. Runtime occupancy still validated at each crossing.
+        let regions:BTreeSet<_>=gates.keys().flat_map(|&(a,b)|[a,b]).collect();
+        let mut hops=BTreeMap::new();
+        for &from in &regions{for &to in &regions{
+            if let Some(hop)=next_hop(&gates,from,to){hops.insert((from,to),hop);}
+        }}
+        Self{gates,hops,..Self::default()}
+    }
+    fn hop(&self,from:usize,to:usize)->Option<usize>{
+        if from==to{Some(to)}else{self.hops.get(&(from,to)).copied()}
+    }
     pub(super) fn active(&self,id:GlobalId)->bool{self.journeys.contains_key(&id)}
     pub(super) fn in_transit(&self,id:GlobalId)->bool{self.handoffs.contains_key(&id)}
     pub(super) fn can_route(&self,route:Route,target:WorldCell,grid:Grid)->bool{
-        grid.unproject(target).is_some_and(|(dest,_)|next_hop(&self.gates,route.native.region,dest).is_some())
+        grid.unproject(target).is_some_and(|(dest,_)|self.hop(route.native.region,dest).is_some())
     }
     pub(super) fn can_reach_region(&self,route:Route,dest:usize)->bool{
-        next_hop(&self.gates,route.native.region,dest).is_some()
+        self.hop(route.native.region,dest).is_some()
     }
     pub(super) fn queue_region(&mut self,route:Route,dest:usize,frame:u64)->bool{
         if route.native.region==dest || !self.can_reach_region(route,dest){return false;}
@@ -110,7 +121,7 @@ impl Travel{
                 continue;
             }
             if j.gate.is_none(){
-                let Some(hop)=next_hop(&self.gates,j.route.native.region,dest) else{expired.push(id);continue;};
+                let Some(hop)=self.hops.get(&(j.route.native.region,dest)).copied() else{expired.push(id);continue;};
                 if let Some(g)=self.gates.get(&(j.route.native.region,hop)).and_then(|v|v.iter().find(|g|
                     !j.blocked.contains(g)&&!reserved.contains(&cell_key(g.source))&&!reserved.contains(&cell_key(g.destination)))).copied(){
                     reserved.insert(cell_key(g.source));reserved.insert(cell_key(g.destination));j.gate=Some(g);
@@ -294,6 +305,10 @@ mod tests{
         }
         assert_eq!(next_hop(&gates,0,3),Some(1));
         assert_eq!(next_hop(&gates,3,0),None);
+        let cached=Travel::new(gates.clone());
+        for from in 0..5{for to in 0..5{
+            assert_eq!(cached.hop(from,to),next_hop(&gates,from,to));
+        }}
     }
     #[test]
     fn parallel_gate_reservation_and_transfer_keep_original_global_ids(){

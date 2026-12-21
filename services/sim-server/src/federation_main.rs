@@ -459,9 +459,11 @@ fn run() -> Result<(), String> {
             csv.flush()?;
             if matches!(mode, Mode::Strict | Mode::Playable) {
                 let mut sync = BufWriter::new(std::fs::File::create(output.join(format!("strict-sync-{}.csv", r.region)))?);
-                writeln!(sync, "tick,wait_ms")?;
+                writeln!(sync, "tick,wait_ms,pre_ms,phase_ms,post_ms,commit_ms,interval_ms")?;
                 for s in &r.samples {
-                    writeln!(sync, "{},{:.3}", s.frame, s.sync_wait.as_secs_f64()*1000.0)?;
+                    writeln!(sync, "{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}", s.frame, s.sync_wait.as_secs_f64()*1000.0,
+                        s.pre_work.as_secs_f64()*1000.0,s.phase_wait.as_secs_f64()*1000.0,
+                        s.post_work.as_secs_f64()*1000.0,s.commit_work.as_secs_f64()*1000.0,s.commit_interval.as_secs_f64()*1000.0)?;
                 }
                 sync.flush()?;
             }

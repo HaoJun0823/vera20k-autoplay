@@ -418,10 +418,13 @@ impl Book {
     fn take_approaches(shared:&Shared,region:usize)->Result<Vec<Approach>>{
         Ok(std::mem::take(&mut lock(shared)?.approaches[region]))
     }
+    #[cfg(test)]
     pub(crate) fn stage(shared:&Shared,region:usize,frame:u64,delta:Delta,receipts:Vec<Receipt>)->Result<()> {
-        let mut b=lock(shared)?;
-        if b.failed || b.committed+1!=frame || b.staged[region].is_some() {return Err("duplicate or stale frame delta".into());}
-        b.staged[region]=Some(Staged{frame,delta,receipts});Ok(())
+        lock(shared)?.stage_locked(region,frame,delta,receipts)
+    }
+    fn stage_locked(&mut self,region:usize,frame:u64,delta:Delta,receipts:Vec<Receipt>)->Result<()>{
+        if self.failed || self.committed+1!=frame || self.staged[region].is_some() {return Err("duplicate or stale frame delta".into());}
+        self.staged[region]=Some(Staged{frame,delta,receipts});Ok(())
     }
     pub(crate) fn commit(shared:&Shared,frame:u64)->Result<()> {
         let mut b=lock(shared)?;
@@ -480,12 +483,12 @@ impl Book {
 
 /// Owner-local adapter: native IDs and interned type IDs never leave this boundary.
 pub(crate) struct Lane { pub region:usize,pub houses:Vec<(InternedId,usize)>,pub shared:Shared, receipts:Vec<Receipt>, approaches:Vec<(Approach,bool)>,
-    grid:Grid,gate_cells:Vec<LocalCell>,attack_checks:Vec<(Route,Route,bool)>,impact_receipts:Vec<impact::Receipt>,credit_receipts:Vec<impact::CreditReceipt>,
+    grid:Grid,halo_cells:Vec<(u16,u16)>,attack_checks:Vec<(Route,Route,bool)>,impact_receipts:Vec<impact::Receipt>,credit_receipts:Vec<impact::CreditReceipt>,
     income_receipts:Vec<global::Payment>,alliance_stamp:Option<(u64,usize)>,view_allowed:bool }
 impl Lane {
     pub(crate) fn new(region:usize,houses:Vec<(InternedId,usize)>,shared:Shared)->Result<Self>{
         let (grid,gate_cells,view_allowed)={let b=lock(&shared)?;(b.grid,b.travel.gate_cells(region),b.view_allowed)};
-        Ok(Self{region,houses,shared,receipts:vec![],approaches:vec![],grid,gate_cells,attack_checks:vec![],impact_receipts:vec![],credit_receipts:vec![],income_receipts:vec![],alliance_stamp:None,view_allowed})
+        Ok(Self{region,houses,shared,receipts:vec![],approaches:vec![],grid,halo_cells:combat::halo_cells(grid,region,&gate_cells),attack_checks:vec![],impact_receipts:vec![],credit_receipts:vec![],income_receipts:vec![],alliance_stamp:None,view_allowed})
     }
     fn house(&self,player:usize)->Option<InternedId>{self.houses.iter().find(|(_,p)|*p==player).map(|(id,_)|*id)}
     fn ensure_proxy(&mut self,engine:&mut Engine,player:usize,profile:HomeProfile)->Result<InternedId>{
@@ -584,8 +587,13 @@ impl Lane {
                 ==Some(vera20k_core::sim::combat::TargetKind::Entity(t.native.local_id));
             (r,t,accepted,latched)
         }).collect();
-        let halo=combat::observe(engine,self.grid,self.region,&self.houses,&self.gate_cells,frame);
-        let checks_to_prove=std::mem::take(&mut lock(&self.shared)?.sight_queries[self.region]);
+        let halo=combat::observe(engine,self.grid,self.region,&self.houses,&self.halo_cells,frame);
+        // One lock for read-only frame query and owner-local sight batch.
+        let (checks_to_prove,query)={
+            let mut b=lock(&self.shared)?;
+            let query=if self.view_allowed{b.view.as_ref().and_then(|v|v.query(frame))}else{None};
+            (std::mem::take(&mut b.sight_queries[self.region]),query)
+        };
         let sight:Vec<_>=checks_to_prove.into_iter().map(|q|{
             let visible=self.house(0).zip(self.house(q.target.player)).is_some_and(|(viewer,owner)|
                 engine.runtime().simulation.entities().owner_of(q.target.native.local_id)==Some(owner)
@@ -597,11 +605,11 @@ impl Lane {
             global::validate_ffa(engine,&self.houses)?;
             self.alliance_stamp=Some(stamp);
         }
-        let query=if self.view_allowed{let b=lock(&self.shared)?;b.view.as_ref().and_then(|v|v.query(frame))}else{None};
         let picture=query.map(|q|view::sample(engine,self.grid,self.region,&self.houses,q));
         let player_rows=global::capture(engine,&self.houses)?;
         let source_batch=impact::source_batch(engine.runtime_mut().simulation.take_federation_impacts()
             .ok_or("native impact journal not enabled")?,&self.houses);
+        let delta=capture(engine,&self.houses)?;
         {let mut b=lock(&self.shared)?;
             if !sight.iter().map(|(q,_)|*q).eq(b.sight_expected[self.region].iter().copied()){
                 return Err("missing or duplicate target sight receipt".into());
@@ -614,9 +622,9 @@ impl Lane {
             for(id,status)in results{b.travel.record(id,status)?;}
             for(r,t,accepted,latched)in checks{b.combat.note(r,t,accepted,latched);}
             if let Some(halo)=halo{b.combat.publish(self.region,halo)?;}
+            b.stage_locked(self.region,frame,delta,std::mem::take(&mut self.receipts))?;
         }
-        let delta=capture(engine,&self.houses)?;
-        Book::stage(&self.shared,self.region,frame,delta,std::mem::take(&mut self.receipts))
+        Ok(())
     }
 }
 pub(crate) fn capture(engine:&mut Engine,houses:&[(InternedId,usize)])->Result<Delta>{

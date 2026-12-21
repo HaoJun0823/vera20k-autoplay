@@ -51,16 +51,17 @@ impl ViewBook{
     }
     pub(super) fn commit(&mut self,dir:&Directory,ledger:&Ledger,frame:u64){
         let Some(q)=self.active.take()else{return;};
-        let stages:Vec<_>=self.stages.iter_mut().map(Option::take).collect();
         if q.frame!=frame||self.request!=Some((q.generation,q.rect))
-            ||stages.iter().any(|s|s.as_ref().is_none_or(|s|s.query!=q)){return;}
-        let Some(p)=ledger.state(0)else{return;};
+            ||self.stages.iter().any(|s|s.as_ref().is_none_or(|s|s.query!=q)){
+            self.stages.iter_mut().for_each(|s|*s=None);return;
+        }
+        let Some(p)=ledger.state(0)else{self.stages.iter_mut().for_each(|s|*s=None);return;};
         let mut picture=Picture{stamp:wire::Stamp{generation:q.generation,frame},rect:q.rect,
             partial:false,actors:BTreeMap::new(),fog:Vec::new(),overlays:Vec::new(),production:Default::default(),effects:Vec::new(),player:wire::Player{frame,cash:p.cash,available:p.available,
                 eliminated:p.eliminated,outcome:match ledger.audit().outcome{
                     MatchOutcome::Running=>wire::Outcome::Running,MatchOutcome::Draw=>wire::Outcome::Draw,
                     MatchOutcome::Winner(p)=>wire::Outcome::Winner(p as u32)}}};
-        for s in stages.into_iter().flatten(){
+        for s in self.stages.iter_mut().filter_map(Option::take){
             picture.partial|=s.partial;picture.fog.extend(s.fog);picture.overlays.extend(s.overlays);
             if let Some(p)=s.production{picture.production=p;}
             let remaining=wire::MAX_EFFECTS.saturating_sub(picture.effects.len());
@@ -142,7 +143,10 @@ pub(super) fn sample(engine:&Engine,grid:Grid,region:usize,houses:&[(InternedId,
     }
     // Detached native SHP effects only. No projectile or attached-object
     // references cross the wire. Bound both the scan and the output.
-    let visible:std::collections::BTreeSet<_>=result.fog.iter().filter(|f|f.visible).map(|f|(f.cell.u,f.cell.v)).collect();
+    // Fog is emitted in (v,u) order; only detached effects need membership.
+    // Avoid building a second tree of visible cells on the owner thread.
+    let visible=|u,v|result.fog.binary_search_by_key(&(v,u),|f|(f.cell.v,f.cell.u))
+        .ok().is_some_and(|i|result.fog[i].visible);
     for (i,(&id,a)) in sim.anims().enumerate(){
         if i>=4096||result.effects.len()>=wire::MAX_EFFECTS{result.partial=true;break;}
         if a.hidden_for(Some(viewer))||a.completed()||a.is_building_anim()||a.owner_entity().is_some()
@@ -151,7 +155,7 @@ pub(super) fn sample(engine:&Engine,grid:Grid,region:usize,houses:&[(InternedId,
         let Some(pos)=sim.anim_absolute_coord(id)else{continue;};
         let (Ok(x),Ok(y))=(u16::try_from(pos.x.div_euclid(256)),u16::try_from(pos.y.div_euclid(256)))else{continue;};
         let Some(c)=grid.project(region,LocalCell{x,y})else{continue;};
-        if !visible.contains(&(c.u,c.v)){continue;}
+        if !visible(c.u,c.v){continue;}
         let name=sim.resolve(a.type_id());let stage=a.runtime().current_frame;
         if name.is_empty()||name.len()>wire::MAX_NAME||!(0..=4096).contains(&stage){continue;}
         result.effects.push(wire::Effect{region:region as u32,serial:id,name:name.to_owned(),cell:wire::Cell{u:c.u,v:c.v},
