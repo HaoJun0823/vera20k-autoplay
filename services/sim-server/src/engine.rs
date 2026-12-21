@@ -494,30 +494,60 @@ mod fixed_ffa_tests {
 
     #[test]
     fn fixed_ffa_uses_native_gate_without_changing_ai_target_policy() {
-        let mut rules = RuleSet::from_ini(&IniFile::from_str("[General]\nAlliesAllowed=yes\n")).unwrap();
-        assert!(rules.general.allies_allowed);
-        let nearest = rules.general.ai_nearest_enemy;
-        let stock = RulePolicy::stock_multiplayer();
-        assert!(configure_fixed_ffa(&mut rules, stock.with_paranoid_ignores_allies_allowed(true)).is_err());
-        assert!(rules.general.allies_allowed);
-        configure_fixed_ffa(&mut rules, stock).unwrap();
-        assert!(!rules.general.allies_allowed);
-        assert_eq!(rules.general.ai_nearest_enemy, nearest);
+        // AlliesAllowed is parsed from MultiplayerDialogSettings, not
+        // General; AINearestEnemy is a separate General rule.
+        for nearest in [false, true] {
+            let ini = format!(
+                "[MultiplayerDialogSettings]\nAlliesAllowed=yes\n[General]\nAINearestEnemy={}\n",
+                if nearest { "yes" } else { "no" },
+            );
+            let mut rules = RuleSet::from_ini(&IniFile::from_str(&ini)).unwrap();
+            assert!(rules.general.allies_allowed);
+            assert_eq!(rules.general.ai_nearest_enemy, nearest);
+            let stock = RulePolicy::stock_multiplayer();
+            assert!(configure_fixed_ffa(&mut rules, stock.with_paranoid_ignores_allies_allowed(true)).is_err());
+            assert!(rules.general.allies_allowed);
+            assert_eq!(rules.general.ai_nearest_enemy, nearest);
+            configure_fixed_ffa(&mut rules, stock).unwrap();
+            assert!(!rules.general.allies_allowed);
+            assert_eq!(rules.general.ai_nearest_enemy, nearest);
+        }
     }
 
     #[test]
     fn alliance_guard_rejects_one_way_competitive_edges_not_neutral_or_self() {
+        use vera20k_core::map::houses::normalize_house_name;
+
         let mut interner = StringInterner::new();
         let a = interner.intern("a");
         let b = interner.intern("b");
         let neutral = interner.intern("neutral");
+        // The native Simulation normalizes both keys before set_ally_bit.
+        // Use the same writer contract here; unnormalized lower-case rows
+        // are not visible to the name lookup or the lazily indexed matrix.
+        let key = |id| normalize_house_name(interner.resolve(id));
         let mut graph = HouseAlliances::default();
-        graph.set_ally_bit("a".into(), "a".into(), true);
-        graph.set_ally_bit("a".into(), "neutral".into(), true);
-        assert!(validate_competitive_alliances(&graph, &interner, 26, [a,b].into_iter()).is_ok());
+        graph.set_ally_bit(key(a), key(a), true);
+        graph.set_ally_bit(key(a), key(neutral), true);
+        assert!(graph.by_name(&interner, a, neutral));
         assert!(graph.is_allied(&interner, a, neutral));
-        graph.set_ally_bit("b".into(), "a".into(), true);
+        assert!(graph.is_allied(&interner, a, a));
+        assert!(!graph.is_allied(&interner, a, b));
+        assert!(!graph.is_allied(&interner, b, a));
+        assert!(validate_competitive_alliances(&graph, &interner, 26, [a,b].into_iter()).is_ok());
+
+        // Add an actual one-way competitive alliance after the matrix is
+        // populated. The guard must reject it, not overlook either direction.
+        graph.set_ally_bit(key(b), key(a), true);
+        assert!(graph.by_name(&interner, b, a));
+        assert!(graph.is_allied(&interner, b, a));
+        assert!(!graph.is_allied(&interner, a, b));
         let error = validate_competitive_alliances(&graph, &interner, 26, [a,b].into_iter()).unwrap_err();
         assert!(error.contains("tick 26, b -> a"));
+
+        graph.set_ally_bit(key(b), key(a), false);
+        assert!(!graph.is_allied(&interner, b, a));
+        assert!(graph.is_allied(&interner, a, neutral));
+        assert!(validate_competitive_alliances(&graph, &interner, 27, [a,b].into_iter()).is_ok());
     }
 }
