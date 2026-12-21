@@ -176,4 +176,38 @@ python -m tools.cargo_run --resolve extract-ini --profile debug
 
 ## 5. 120 局 dev 基准（与 AP022 同口径）
 
-（待 120 局完成后补充结果。）
+命令（dev manifest `e012c601…`，120 seed，hard / 10000 credits / 200000 ticks /
+512 per-frame / 3600 秒墙钟，jobs 10，`--ai-profile original`，`--require-candidate AP-106`）：
+
+```sh
+python -m tools.autoplay_benchmark run --suite dev --require-candidate AP-106 \
+  --ai-profile original --binary <autoplay-match.exe> --source-dir . \
+  --ra2-dir "I:/SteamLibrary/steamapps/common/Command & Conquer Red Alert II" \
+  --run-dir target/autoplay-results/ap106 --label AP106 --jobs 10
+```
+
+第一次运行（`target/autoplay-results/ap106`）结果：
+
+- **0 胜 / 119 负 / 1 超时**，120/120 全部完成，benchmark exit=0，耗时约 1 小时 32 分。
+- 这是**严重回归**：AP022 历史同口径为 96/120 胜，AP106 README 的验收门槛是
+  ≥61 胜；AP106 远低于门槛。
+- 验收器 `ap106_acceptance.py` 返回
+  `INVALID_RUN_EVIDENCE: wrong or missing tracked_diff_sha256 in run.json`。
+  原因是验收器要求 `tracked_diff_sha256 = sha256(b"")`（干净工作树），
+  而该次运行时工作树含本次 24 个未提交修复文件。
+- 按项目契约不篡改 receipts，因此先提交全部修复（commit `81bda4f28a`，
+  源码树已干净、二进制 SHA-256 不变），再在
+  `target/autoplay-results/ap106-valid` 重跑 120 局以获得有效证据。
+
+第二次运行（`target/autoplay-results/ap106-valid`）：
+
+- 结果同样为 **0 胜 / 119 负 / 1 超时**，120/120 完成，benchmark exit=0，耗时约 1 小时 32 分。
+- 验收器仍报 `INVALID_RUN_EVIDENCE`（`tracked_diff_sha256 = bf6e60e4…`）。
+  根因：本次运行期间编辑了本文档，导致 `git diff --binary HEAD` 非空——
+  验收器要求整个运行期间工作树保持干净。这属于证据采集流程问题，不是对局结果问题。
+- 因此提交本文档后，在 `target/autoplay-results/ap106-final` 做第三次运行，
+  运行期间不改动任何受跟踪文件。
+
+**结论**：两次独立实测均为 0/120 胜，与 AP022 的 96/120 形成全局性翻转。
+AP100–AP106 补丁链未能恢复 AP022 强度，当前版本不具备实战可用性；
+需回到上游合并点重新定位退化来源（AP099 基线本身、上游 164 commit 或策略链）。
