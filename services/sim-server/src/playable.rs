@@ -18,6 +18,7 @@ use crate::host::Driver;
 use travel::{Travel,Approach,Status,Refusal};
 #[path="playable_fixture.rs"] mod fixture;
 pub use fixture::{Spec as FixtureSpec,Attempt as FixtureAttempt};
+pub use travel::Crossing;
 #[path="playable_combat.rs"] mod combat;
 use combat::Combat;
 #[path="playable_impact.rs"] mod impact;
@@ -263,6 +264,11 @@ impl Client {
     pub fn seam_metrics(&self)->Result<Vec<(usize,usize,usize,usize,u64,u64,usize)>>{
         let b=lock(&self.shared)?;self.verify(&b)?;
         Ok(b.travel.seam_rows(b.grid))
+    }
+    pub fn take_crossings(&self)->Result<Vec<Crossing>>{
+        let mut b=lock(&self.shared)?;self.verify(&b)?;
+        if b.grid.padding()==0||b.committed!=b.limit{return Err("crossing audit requires completed padded run".into());}
+        b.travel.take_crossings()
     }
     pub fn take_activity(&self)->Result<Vec<Activity>>{
         let mut b=lock(&self.shared)?;self.verify(&b)?;
@@ -605,13 +611,47 @@ impl Book {
 }
 
 /// Owner-local adapter: native IDs and interned type IDs never leave this boundary.
+/// Check single ownership before publishing a padded frame. Geometry cannot
+/// express the odd left cut exactly, so audit both live native anchors and
+/// the extra native-playable column (including multi-cell footprints).
+fn audit_padded_owner(runtime:&vera20k_core::sim::runtime::SimRuntime,grid:Grid,region:usize,guard:&[LocalCell],perimeter:&[LocalCell])->Result<()>{
+    if grid.padding()==0{return Ok(());}
+    let sim=&runtime.simulation;
+    let terrain=sim.resolved_terrain().ok_or("padded owner missing terrain")?;
+    let path=sim.path_grid().ok_or("padded owner missing path grid")?;
+    for c in guard{
+        if path.cell(c.x,c.y).is_none_or(|p|p.ground_walkable||p.bridge_walkable){
+            return Err(format!("padded owner {region}: guard became pathable at {},{}",c.x,c.y));
+        }
+        let Some(t)=terrain.cell(c.x,c.y)else{return Err("padded owner lost guard cell".into());};
+        if !t.outside_playfield||!t.ground_walk_blocked
+            ||t.zone_type!=vera20k_core::map::resolved_terrain::zone_class::OUTSIDE{
+            return Err(format!("padded owner {region}: native guard changed at {},{}",c.x,c.y));
+        }
+    }
+    for c in perimeter{
+        let ((ground,_),(deck,_))=sim.raw_cell_occupation().occupants_both_at_xy(c.x,c.y);
+        if ground!=0||deck!=0||sim.occupancy().get(c.x,c.y).is_some_and(|o|!o.is_empty()){
+            return Err(format!("padded owner {region}: nonowned perimeter occupied at {},{}",c.x,c.y));
+        }
+    }
+    for (id,actor) in sim.entities().iter_sorted(){
+        if grid.project(region,LocalCell{x:actor.position.rx(),y:actor.position.ry()}).is_none()
+            && sim.entities().is_live_on_map(id){
+            return Err(format!("padded owner {region}: live nonowned actor {id} ({}) at {},{}",
+                sim.resolve(actor.type_ref()),actor.position.rx(),actor.position.ry()));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct Lane { pub region:usize,pub houses:Vec<(InternedId,usize)>,pub shared:Shared, receipts:Vec<Receipt>, approaches:Vec<(Approach,Option<Refusal>)>,
     grid:Grid,halo_cells:Vec<(u16,u16)>,attack_checks:Vec<(Route,Route,bool)>,impact_receipts:Vec<impact::Receipt>,credit_receipts:Vec<impact::CreditReceipt>,
-    income_receipts:Vec<global::Payment>,alliance_stamp:Option<(u64,usize)>,view_allowed:bool,pressure:Option<Pressure>,fixture_spec:Option<FixtureSpec> }
+    income_receipts:Vec<global::Payment>,alliance_stamp:Option<(u64,usize)>,view_allowed:bool,pressure:Option<Pressure>,fixture_spec:Option<FixtureSpec>,owner_guard:Vec<LocalCell>,owner_perimeter:Vec<LocalCell> }
 impl Lane {
     pub(crate) fn new(region:usize,houses:Vec<(InternedId,usize)>,shared:Shared)->Result<Self>{
         let (grid,gate_cells,view_allowed,pressure,fixture_spec)={let b=lock(&shared)?;(b.grid,b.travel.gate_cells(b.grid,region),b.view_allowed,b.pressure,b.fixture.as_ref().map(|f|f.spec))};
-        Ok(Self{region,houses,shared,receipts:vec![],approaches:vec![],grid,halo_cells:combat::halo_cells(grid,region,&gate_cells),attack_checks:vec![],impact_receipts:vec![],credit_receipts:vec![],income_receipts:vec![],alliance_stamp:None,view_allowed,pressure,fixture_spec})
+        Ok(Self{region,houses,shared,receipts:vec![],approaches:vec![],grid,halo_cells:combat::halo_cells(grid,region,&gate_cells),attack_checks:vec![],impact_receipts:vec![],credit_receipts:vec![],income_receipts:vec![],alliance_stamp:None,view_allowed,pressure,fixture_spec,owner_guard:grid.overlap_column(region),owner_perimeter:grid.owner_perimeter()})
     }
     fn house(&self,player:usize)->Option<InternedId>{self.houses.iter().find(|(_,p)|*p==player).map(|(id,_)|*id)}
     fn ensure_proxy(&mut self,engine:&mut Engine,player:usize,profile:HomeProfile)->Result<InternedId>{
@@ -694,6 +734,8 @@ impl Lane {
         self.receipts=receipts;Ok(())
     }
     pub(crate) fn stage(&mut self,engine:&mut Engine,frame:u64)->Result<()> {
+        audit_padded_owner(engine.runtime(),self.grid,self.region,&self.owner_guard,&self.owner_perimeter)
+            .map_err(|error|format!("frame {frame}: {error}"))?;
         travel::prove_retirement(&self.shared,self.region,engine)?;
         let results:Vec<_>=std::mem::take(&mut self.approaches).into_iter().map(|(a,refused)|{
             let owner=self.house(a.route.player);
@@ -957,6 +999,9 @@ pub fn prepare_benchmark(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,gr
         if !activity||pressure.is_some(){return Err("fixture requires activity and excludes live pressure".into());}
         spec.validate(grid,limit)?;
     }
+    if grid.padding()!=0&&(config.paced||!activity){
+        return Err("padded owners require unpaced activity benchmark".into());
+    }
     if (activity || serial_native) && (config.paced || limit>100_000) {
         return Err("benchmark controls require unpaced <=100000 frames".into());
     }
@@ -975,6 +1020,12 @@ pub fn prepare_benchmark(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,gr
             let content=[map_hash,runtime.resources.rules.simulation_config_hash()];
             crate::engine::enable_fixed_ffa(&mut runtime)?;
             validate_grid(&runtime,Some(grid),region)?;
+            if grid.padding()!=0{
+                let guard=grid.overlap_column(region);
+                let cells:Vec<_>=guard.iter().map(|c|(c.x,c.y)).collect();
+                runtime.simulation.federation_seal_overlap(&cells,&runtime.resources.rules)?;
+                audit_padded_owner(&runtime,grid,region,&guard,&grid.owner_perimeter())?;
+            }
             let (boot,ids)=crate::live::inspect_boot(&runtime,region,load.computers)?;
             let mut bindings=Vec::new();let mut resolved=Vec::new();let mut local_profiles=Vec::new();
             for seat in assigned{

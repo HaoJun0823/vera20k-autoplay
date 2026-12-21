@@ -1786,6 +1786,24 @@ impl ResolvedTerrainGrid {
         self.cells.get_mut(idx)
     }
 
+    /// Headless federation prototype: reserve a stock LocalSize overlap cell
+    /// for its other logical owner. No mutation in ordinary games.
+    /// If any native recalculation later changes the guard, the federation
+    /// owner audit must stop the run, rather than silently widening ownership.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_seal_overlap(&mut self,rx:u16,ry:u16)->Result<(),String>{
+        let cell=self.cell_mut(rx,ry).ok_or("missing native overlap cell")?;
+        if cell.outside_playfield||cell.level!=0||cell.slope_type!=0||cell.has_bridge_deck
+            ||cell.terrain_object_blocks||cell.overlay_blocks||cell.land_type!=LandType::Clear.as_index(){
+            return Err(format!("non-clear or already outside overlap cell {rx},{ry}"));
+        }
+        cell.outside_playfield=true;
+        cell.zone_type=zone_class::OUTSIDE;
+        cell.ground_walk_blocked=true;
+        cell.base_ground_walk_blocked=true;
+        Ok(())
+    }
+
     fn finish_cell_recalc(&mut self) {
         if self.cells.end_shadow() {
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);

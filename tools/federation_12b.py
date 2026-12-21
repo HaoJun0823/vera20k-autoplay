@@ -144,7 +144,7 @@ def signature(native, derived):
     # Exact sampled parity across pools. Hashes are native final hashes,
     # not a claim of continuous full state equivalence.
     fields = ("final_hashes","final_objects","playable_audit","ledger","final_players",
-              "world_objects_by_frame","activity_trace","travel_metrics","seam_atlas")
+              "world_objects_by_frame","activity_trace","travel_metrics","seam_atlas","crossing_audit")
     encoded = json.dumps({k:native.get(k) for k in fields},sort_keys=True,separators=(",",":")).encode("utf-8")
     return (hashlib.sha256(encoded).hexdigest(), derived["object_trace_sha256"])
 
@@ -274,7 +274,7 @@ def main():
     try:
         for key in ("exe","ra2_dir","source_map","layout","out"):
             setattr(a,key,getattr(a,key).resolve())
-        info = validate(a.source_map,a.layout)
+        info = validate(a.source_map,a.layout,allow_padded=True)
         commands = plans(a,info)
         if (not a.exe.is_file() or not a.ra2_dir.is_dir() or not a.out.parent.is_dir()
                 or a.out.exists() or Path(str(a.out)+".zip").exists()):

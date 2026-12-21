@@ -17,7 +17,7 @@ use vera20k_core::headless_scenario::SIM_TICK_MS;
 
 const USAGE: &str = "vera20k-federation --map PATH [--map PATH ...] --ra2-dir DIR --out NEW_DIR
     [--instances N] [--computers N] [--workers N] [--ticks N]
-    [--grid COLSxROWS --tile-size N] [--viewport U,V,W,H]
+    [--grid COLSxROWS --tile-size N [--tile-padding 8]] [--viewport U,V,W,H]
     [--control-smoke] [--stored-view-smoke] [--native-transfer-probe] [--native-async-probe] [--native-combat-proxy]
     [--joint-live-smoke | --joint-local | --joint-performance | --joint-observe] [--active-local]
     [--seed N] [--difficulty mixed|easy|normal|hard|vera] [--mode serial|parallel|strict|playable]
@@ -101,6 +101,7 @@ fn run() -> Result<(), String> {
     let mut fixture:Option<vera20k_authority::playable::FixtureSpec> = None;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
+    let mut tile_padding=0u32;
     let mut viewport: Option<Viewport> = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -165,6 +166,7 @@ fn run() -> Result<(), String> {
                 let (cols, rows) = value.split_once('x').ok_or("grid must be COLSxROWS")?;
                 shape = Some((cols.parse().map_err(|_| "invalid columns")?, rows.parse().map_err(|_| "invalid rows")?));
             }
+            "--tile-padding" => tile_padding=value.parse().map_err(|_|"invalid tile-padding")?,
             "--tile-size" => tile_size = Some(value.parse().map_err(|_| "invalid tile-size")?),
             "--viewport" => {
                 let v: Vec<u32> = value.split(',').map(str::parse).collect::<Result<_, _>>()
@@ -185,10 +187,14 @@ fn run() -> Result<(), String> {
         }
     }
     let grid = match (shape, tile_size) {
-        (Some((cols, rows)), Some(size)) => Some(Grid::new(cols, rows, size)?),
+        (Some((cols, rows)), Some(size)) => Some(if tile_padding==0{Grid::new(cols, rows, size)?}else{Grid::padded(cols,rows,size,tile_padding)?}),
         (None, None) => None,
         _ => return Err("--grid and --tile-size must be supplied together".into()),
     };
+    if tile_padding!=0&&(grid.is_none()||mode!=Mode::Playable||!activity||managed||native_view||viewport.is_some()
+        ||std::env::var_os("VERA20K_FEDERATION_PLAY_ADDR").is_some()){
+        return Err("padding requires exclusive unpaced headless playable activity benchmark".into());
+    }
     if viewport.is_some() && grid.is_none() {
         return Err("--viewport requires a grid".into());
     }
@@ -471,6 +477,17 @@ fn run() -> Result<(), String> {
             writeln!(seams,"{from},{to},{pairs},{sampled},{min},{max},{adjacent}").map_err(|e|e.to_string())?;
         }
         seams.flush().map_err(|e|e.to_string())?;
+        if tile_padding!=0{
+            let mut crossing=BufWriter::new(std::fs::File::create(output.join("crossing-audit.csv")).map_err(|e|e.to_string())?);
+            writeln!(crossing,"frame,global_origin,global_serial,source,destination,source_id,destination_id,source_x,source_y,destination_x,destination_y,source_u,source_v,destination_u,destination_v").map_err(|e|e.to_string())?;
+            for c in client.take_crossings()?{
+                writeln!(crossing,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    c.frame,c.id.origin,c.id.serial,c.source.region,c.destination.region,c.source_id,c.destination_id,
+                    c.source.local.x,c.source.local.y,c.destination.local.x,c.destination.local.y,
+                    c.source.world.u,c.source.world.v,c.destination.world.u,c.destination.world.v).map_err(|e|e.to_string())?;
+            }
+            crossing.flush().map_err(|e|e.to_string())?;
+        }
         let audit=client.audit()?;
         let mut file=BufWriter::new(std::fs::File::create(output.join("playable-audit.csv")).map_err(|e|e.to_string())?);
         writeln!(file,"global_committed,actors,native_admitted,native_refused,crossed,travel_rejected,travel_retried,combat_started,combat_ai_started,combat_cancelled,combat_dispatched,combat_latched,combat_refused,halo_partial,impact_emitted,impact_unsupported,impact_routed,impact_delivered,impact_empty,impact_records,impact_excluded,impact_retired,impact_unattributed,impact_pending,travel_projectile_wait_frames,impact_foreign_centers,credit_queued,credit_applied,credit_skipped,credit_pending,combat_rendezvous,combat_resumed,strategic_raids").map_err(|e|e.to_string())?;
@@ -585,10 +602,10 @@ fn run() -> Result<(), String> {
         }
         // Write the manifest last: a missing manifest denotes an incomplete run.
         let mut manifest = BufWriter::new(std::fs::File::create(output.join("run.csv"))?);
-        writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local,diplomacy,native_schedule,activity_frames,pressure_window,fixture_window")?;
-        writeln!(manifest, "{mode:?},{n},{workers},{},{},{ticks},{elapsed:.3},{total},{all_completed},{},{},{},{},{},{},{}",
+        writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local,diplomacy,native_schedule,activity_frames,pressure_window,fixture_window,tile_padding,native_tile_size")?;
+        writeln!(manifest, "{mode:?},{n},{workers},{},{},{ticks},{elapsed:.3},{total},{all_completed},{},{},{},{},{},{},{},{},{}",
             report.seats.len(), report.seats.iter().filter(|s|s.kind==SeatKind::Computer).count(),
-            if joint_performance {"joint_idle"} else if mode == Mode::Strict {"strict_independent"} else if managed {"managed_local_play"} else if mode == Mode::Playable {"strict_roster_identity"} else {"ordinary"}, !(active_local || joint_performance || mode == Mode::Playable), if fixed_ffa {"fixed_ffa"} else {"native"}, if serial_native {"serial_native"} else {"parallel_native"}, activity,pressure.map_or_else(||"none".to_string(),|p|format!("{}:{}:{}:{}",p.start,p.end,p.interval,p.units)),fixture.map_or_else(||"none".to_string(),|f|f.to_string()))?;
+            if joint_performance {"joint_idle"} else if mode == Mode::Strict {"strict_independent"} else if managed {"managed_local_play"} else if mode == Mode::Playable {"strict_roster_identity"} else {"ordinary"}, !(active_local || joint_performance || mode == Mode::Playable), if fixed_ffa {"fixed_ffa"} else {"native"}, if serial_native {"serial_native"} else {"parallel_native"}, activity,pressure.map_or_else(||"none".to_string(),|p|format!("{}:{}:{}:{}",p.start,p.end,p.interval,p.units)),fixture.map_or_else(||"none".to_string(),|f|f.to_string()),tile_padding,grid.map_or(0,Grid::native_size))?;
         manifest.flush()
     };
     write().map_err(|e| format!("write benchmark output: {e}"))?;

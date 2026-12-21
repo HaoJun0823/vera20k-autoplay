@@ -185,6 +185,29 @@ pub fn path_grid_snapshot(
 }
 
 impl Simulation {
+    /// Install the narrow opt-in flat regional owner guard at native boot.
+    /// Rebuild the authoritative native path/zone projections before tick 1.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_seal_overlap(&mut self,cells:&[(u16,u16)],rules:&RuleSet)->Result<(),String>{
+        if cells.is_empty(){return Ok(());}
+        let terrain=self.map.resolved_terrain.as_mut().ok_or("missing resolved terrain")?;
+        for &(x,y) in cells{terrain.federation_seal_overlap(x,y)?;}
+        self.movement_pass_cache=Default::default();
+        if !rebuild_dynamic_navigation_full(
+            self.playfield_bounds(),&self.substrate.entities,&self.interner,
+            &mut self.map.zone_grid,&mut self.map.path_grid,&mut self.map.structure_navigation_cells,
+            self.map.resolved_terrain.as_ref(),self.map.bridge_state.as_ref(),self.map.overlay_grid.as_ref(),rules){
+            return Err("padded owner navigation rebuild failed".into());
+        }
+        let path=self.path_grid().ok_or("padded owner missing native path grid")?;
+        for &(x,y) in cells{
+            if path.cell(x,y).is_none_or(|c|c.ground_walkable||c.bridge_walkable){
+                return Err(format!("native path admitted guarded overlap at {x},{y}"));
+            }
+        }
+        Ok(())
+    }
+
     /// Rebuild dynamic structure blockers, zones, and the canonical PathGrid
     /// as one simulation-owned projection.
     pub fn rebuild_dynamic_navigation(&mut self, rules: &RuleSet) -> bool {

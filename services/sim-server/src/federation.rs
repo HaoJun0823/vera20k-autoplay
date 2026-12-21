@@ -163,11 +163,17 @@ pub fn run(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode) -> Result<Repo
 pub(crate) fn validate_grid(runtime: &vera20k_core::sim::runtime::SimRuntime, grid: Option<Grid>, region: usize) -> Result<(), String> {
     if let Some(grid) = grid {
         let sim = &runtime.simulation;
-        let n = grid.size() as i32;
+        let n = grid.native_size() as i32;
         if sim.playfield_bounds().is_none_or(|b| b.base != n)
             || sim.playfield_size_height() != Some(n)
         {
             return Err(format!("region {region}: loaded map does not match declared square Size {n}"));
+        }
+        if let Some(raw)=grid.padded_local_size(region){
+            let expected=vera20k_core::sim::cell_rect::PlayfieldBounds::from_raw_local_size(n,n,raw);
+            if sim.playfield_bounds()!=Some(expected){
+                return Err(format!("region {region}: padded native LocalSize mismatch"));
+            }
         }
     }
     Ok(())

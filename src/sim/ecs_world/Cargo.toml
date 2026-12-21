@@ -20,7 +20,7 @@ path = "lib.rs"
 sim-world = ["sim"]
 
 [features]
-region-authority = []
+region-authority = ["vera20k-map/region-authority"]
 wasm = [
     "vera20k-util/wasm",
     "vera20k-assets/wasm",

@@ -63,7 +63,7 @@ def main():
         # Fixed expectations below are for 2x2 only. The lower-level
         # benchmark supports other square dimensions with custom gates.
         from tools.federation_playable_layout import validate
-        info=validate(a.source_map,a.layout)
+        info=validate(a.source_map,a.layout,allow_padded=True)
         if info["grid"]!="2x2":
             raise ValueError("preset matrix requires a 2x2 layout; use federation_12a for other grids")
         if not a.exe.is_file() or not a.ra2_dir.is_dir() or not a.out.parent.is_dir() or a.out.exists() or Path(str(a.out)+".zip").exists():

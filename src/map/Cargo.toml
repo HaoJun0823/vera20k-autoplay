@@ -28,6 +28,8 @@ map = ["map", "retail_battle_fixture", "skirmish_modes"]
 map = ["vera20k-util:util-random"]
 
 [features]
+# Boot-only experimental regional owner guard (never called by stock maps).
+region-authority = []
 # Browser builds: the archive reads hand out owned bytes there.
 wasm = ["vera20k-util/wasm", "vera20k-rules/wasm"]
 # The browser's online play: the map cache and received maps live in the

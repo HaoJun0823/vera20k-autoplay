@@ -101,13 +101,20 @@ def collect_projection(path, cols, rows, size, viewport, regions):
     return (tiles, audits, sorted(entity_rows))
 
 
-def compiled_layout(path):
+def compiled_layout(path, *, allow_padded=False):
     """Resolve only compiler-emitted sibling maps with checked identities."""
     info = json.loads(path.read_text(encoding="utf-8"))
     cols, rows = map(int, info["grid"].split("x"))
     size = info["tile_size"]
     entries = info["regions"]
-    if not (info["version"] == 1 and 2 <= cols == rows <= 5
+    version=info["version"]
+    padding=info.get("padding",0)
+    if not ((version==1 and padding==0) or
+            (version==2 and padding==8 and info.get("native_size")==size+2*padding)):
+        raise ValueError("invalid layout version/padding")
+    if padding and not allow_padded:
+        raise ValueError("padded layout is supported by 12A/12B headless runners only")
+    if not (2 <= cols == rows <= 5
             and 16 <= size <= 500 and info["source_size"] == cols*size <= 500
             and len(entries) == cols*rows):
         raise ValueError("invalid compiled layout geometry")

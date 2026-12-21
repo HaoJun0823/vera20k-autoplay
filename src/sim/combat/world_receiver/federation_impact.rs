@@ -16,8 +16,9 @@ pub const MAX_SPREAD:f64=4.0;
 
 #[derive(Clone,Copy,Debug)]
 pub struct Window {
-    /// Native Size, not the LocalSize rectangle. Ordered left/right/top/bottom.
+    /// Logical tile Size, not the LocalSize rectangle. Ordered left/right/top/bottom.
     pub size:u32,
+    pub padding:u32,
     pub neighbours:[bool;4],
 }
 impl Window {
@@ -26,7 +27,7 @@ impl Window {
     pub fn axes(self,impact:ProjectileCoord)->(i64,i64){
         let n=i64::from(self.size)*256;
         (i64::from(impact.x)-i64::from(impact.y)+n,
-         i64::from(impact.x)+i64::from(impact.y)-n-512)
+         i64::from(impact.x)+i64::from(impact.y)-n-i64::from(self.padding)*1024-512)
     }
     pub fn touches(self,impact:ProjectileCoord,spread:f64)->bool{
         if !self.neighbours.iter().any(|&v|v)||!spread.is_finite()||spread<=0.0{return false;}
@@ -297,8 +298,20 @@ fn stock_credit_type(ty:&str)->bool{matches!(ty,"MTNK"|"HTNK"|"LTNK"|"TNKD"|"APO
 mod tests{
     use super::*;
     #[test]
+    fn padded_window_preserves_logical_impact_axes(){
+        let plain=Window{size:32,padding:0,neighbours:[true,true,true,true]};
+        let padded=Window{padding:8,..plain};
+        for x in [0,17,32,47,65]{for y in [0,17,32,47,65]{
+            let a=ProjectileCoord::new(x*256+17,y*256+201,37);
+            let b=ProjectileCoord::new(a.x+16*256,a.y+16*256,a.z);
+            assert_eq!(plain.axes(a),padded.axes(b));
+            assert_eq!(plain.contains(a),padded.contains(b));
+            assert_eq!(plain.touches(a,2.0),padded.touches(b,2.0));
+        }}
+    }
+    #[test]
     fn window_filters_midfield_and_only_uses_present_neighbours(){
-        let w=Window{size:32,neighbours:[false,true,false,false]};
+        let w=Window{size:32,padding:0,neighbours:[false,true,false,false]};
         let center=|x,y|ProjectileCoord::new(x*256+128,y*256+128,0);
         assert!(!w.touches(center(32,32),2.0));
         assert!(w.touches(center(47,17),2.0));
@@ -311,7 +324,7 @@ mod tests{
         use crate::sim::projectile::{ProjectileDetonationReason,ProjectilePayload,
             ProjectileSpawn,ProjectileStore,ProjectileTarget,ProjectileTrajectory,
             ProjectileVelocity,ProjectileVisualState,ProjectileCollisionPolicy,TargetExpiryPolicy};
-        let w=Window{size:32,neighbours:[false,true,false,false]};
+        let w=Window{size:32,padding:0,neighbours:[false,true,false,false]};
         let point=|x,y|ProjectileCoord::new(x*256+128,y*256+128,0);
         let origin=point(46,17);
         let outside=point(49,16);
@@ -367,7 +380,7 @@ mod tests{
         let mut ordinary=world.clone();
         ordinary.detonate_warhead_at(rules,Some(rules.overlay_registry()),impact,50,w,Some(source),
             &mut FrameEffects::default());
-        world.enable_federation_impacts(Window{size:32,neighbours:[false,true,false,false]});
+        world.enable_federation_impacts(Window{size:32,padding:0,neighbours:[false,true,false,false]});
         assert!(world.federation_fragment_has_occupants(rules,impact,50,"HE",w.cell_spread_f64.to_bits()).unwrap());
         let receipt=world.federation_receive_fragment(rules,impact,50,"HE",w.cell_spread_f64.to_bits(),
             Some(owner),Some(source),&BTreeSet::new(),&mut FrameEffects::default()).unwrap();
@@ -396,7 +409,7 @@ mod tests{
         let enemy=world.substrate.entities.owner_of(victim).unwrap();
         let impact=ProjectileCoord::new(18*256+128,16*256+128,0);
         let w=rules.warhead("HE").unwrap();
-        world.enable_federation_impacts(Window{size:32,neighbours:[false,true,false,false]});
+        world.enable_federation_impacts(Window{size:32,padding:0,neighbours:[false,true,false,false]});
         let before=world.substrate.entities.get(source).unwrap().veterancy;
         let receipt=world.federation_receive_fragment_with_credit(rules,impact,100000,"HE",w.cell_spread_f64.to_bits(),
             Some(owner),None,&BTreeSet::new(),Some("MTNK"),&mut FrameEffects::default()).unwrap();
@@ -428,7 +441,7 @@ mod tests{
         assert!(!bounds.contains_geometry_packed(18,16));
         assert!(bounds.contains_geometry_packed(19,16));
         world.set_playfield_bounds_for_test(Some(bounds));
-        world.enable_federation_impacts(Window{size:32,neighbours:[true,false,false,false]});
+        world.enable_federation_impacts(Window{size:32,padding:0,neighbours:[true,false,false,false]});
         let cells=fragment_cells(&world,w,impact).unwrap();
         assert!(!cells.iter().any(|&(_,_,center)|center));
         assert!(cells.contains(&(19,16,false)));

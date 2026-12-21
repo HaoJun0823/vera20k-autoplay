@@ -14,7 +14,7 @@ const MAX_CREDITS:usize=8192;
 pub(super) fn window(grid:Grid,region:usize)->Window{
     let tile=grid.tile(region).expect("validated region");
     let world=grid.world();
-    Window{size:grid.size(),neighbours:[tile.u>0,tile.u+tile.width<world.width,
+    Window{size:grid.size(),padding:grid.padding(),neighbours:[tile.u>0,tile.u+tile.width<world.width,
         tile.v>0,tile.v+tile.height<world.height]}
 }
 

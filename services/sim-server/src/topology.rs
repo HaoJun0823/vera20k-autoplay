@@ -10,6 +10,7 @@ pub struct Grid {
     cols: u32,
     rows: u32,
     size: u32,
+    padding: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,9 +58,67 @@ impl Grid {
         {
             return Err("grid requires 1..=32 regions and square native Size 16..=500".into());
         }
-        Ok(Self { cols, rows, size })
+        Ok(Self { cols, rows, size, padding: 0 })
     }
 
+    /// Uniform native padding is opt-in. Logical world size does not change.
+    pub fn padded(cols:u32,rows:u32,size:u32,padding:u32)->Result<Self,String>{
+        let mut grid=Self::new(cols,rows,size)?;
+        if padding!=8 || cols!=rows || !(2..=5).contains(&cols) || size*cols>500 {
+            return Err("padded grid requires square 2..5 tiles, logical source Size <=500 and padding=8".into());
+        }
+        grid.padding=padding;
+        Ok(grid)
+    }
+    pub fn padding(self)->u32 { self.padding }
+    pub fn native_size(self)->u32 { self.size+2*self.padding }
+    /// Stock flat LocalSize retains the original source's exterior margins.
+    /// Only non-left tiles have an extra native-playable left column.
+    pub fn padded_local_size(self,region:usize)->Option<[i32;4]>{
+        if self.padding==0{return None;}
+        let tile=self.tile(region)?;let world=self.world();
+        let p=self.padding as i32;let n=self.size as i32;
+        let left=if tile.u==0{p+2}else{p-1};
+        let top=if tile.v==0{p+4}else{p};
+        let right=if tile.u+tile.width==world.width{p+n-2}else{p+n};
+        let bottom=if tile.v+tile.height==world.height{p+n-6}else{p+n-1};
+        Some([left,top,right-left,bottom-top])
+    }
+    /// Native-playable but not logically owned extra column (flat maps only).
+    pub fn overlap_column(self,region:usize)->Vec<LocalCell>{
+        let Some([_,top,_,height])=self.padded_local_size(region) else{return vec![];};
+        if self.tile(region).is_none_or(|t|t.u==0){return vec![];}
+        let n=self.native_size() as i32;
+        let u=2*self.padding as i32-1;
+        (2*top..=2*(top+height)+1).filter(|v|(u+v)%2==1)
+            .map(|v|LocalCell{x:((u+v+1)/2) as u16,y:((v-u+2*n+1)/2) as u16}).collect()
+    }
+    /// An occupied footprint crossing the owner cut must intersect this
+    /// two-lattice-position ring (one native neighbour step). The whole
+    /// allocation pad is not scanned each frame.
+    pub fn owner_perimeter(self)->Vec<LocalCell>{
+        if self.padding==0{return vec![];}
+        let start=2*self.padding as i32;
+        let end=start+self.pitch() as i32;
+        let n=self.native_size() as i32;
+        let mut cells=Vec::new();
+        let mut push=|u:i32,v:i32|{
+            if (u+v)%2==1 {
+                let x=(u+v+1)/2;let y=(v-u+2*n+1)/2;
+                if (1..2*n).contains(&x)&&(1..2*n).contains(&y)
+                    &&(x-y).abs()<n&&x+y>n&&x+y<=3*n{
+                    cells.push(LocalCell{x:x as u16,y:y as u16});
+                }
+            }
+        };
+        for v in start-2..end+2{
+            for u in [start-2,start-1,end,end+1]{push(u,v);}
+        }
+        for u in start..end{
+            for v in [start-2,start-1,end,end+1]{push(u,v);}
+        }
+        cells
+    }
     pub fn size(self) -> u32 { self.size }
     pub fn pitch(self) -> u32 { 2 * self.size }
     pub fn count(self) -> usize { (self.cols * self.rows) as usize }
@@ -87,7 +146,7 @@ impl Grid {
     /// traversal/terrain/LocalSize test.
     pub fn project(self, region: usize, cell: LocalCell) -> Option<WorldCell> {
         let tile = self.tile(region)?;
-        let n = self.size as i32;
+        let n = self.native_size() as i32;
         let x = i32::from(cell.x);
         let y = i32::from(cell.y);
         if !(1..2*n).contains(&x) || !(1..2*n).contains(&y)
@@ -95,7 +154,10 @@ impl Grid {
         {
             return None;
         }
-        Some(WorldCell { u: tile.u + (x-y+n) as u32, v: tile.v + (x+y-n-1) as u32 })
+        let u=x-y+n-2*self.padding as i32;
+        let v=x+y-n-1-2*self.padding as i32;
+        if !(0..self.pitch() as i32).contains(&u)||!(0..self.pitch() as i32).contains(&v){return None;}
+        Some(WorldCell { u: tile.u+u as u32,v: tile.v+v as u32 })
     }
 
     /// Transform a signed native lepton coordinate between region origins.
@@ -114,12 +176,12 @@ impl Grid {
     pub fn unproject(self, cell: WorldCell) -> Option<(usize, LocalCell)> {
         let region = self.region_at(cell)?;
         let tile = self.tile(region)?;
-        let u = cell.u - tile.u;
-        let v = cell.v - tile.v;
+        let u = cell.u - tile.u+2*self.padding;
+        let v = cell.v - tile.v+2*self.padding;
         if (u+v) % 2 != 1 { return None; }
         let local = LocalCell {
             x: ((u+v+1)/2) as u16,
-            y: ((v as i32-u as i32+2*self.size as i32+1)/2) as u16,
+            y: ((v as i32-u as i32+2*self.native_size() as i32+1)/2) as u16,
         };
         (self.project(region, local) == Some(cell)).then_some((region, local))
     }
@@ -136,6 +198,31 @@ pub struct EntityCell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_grid_round_trips_every_owned_lattice_cell(){
+        let grid=Grid::padded(2,2,32,8).unwrap();
+        assert_eq!(grid.native_size(),48);
+        for v in 0..128 {for u in 0..128 {
+            let w=WorldCell{u,v};
+            match grid.unproject(w){
+                Some((owner,cell))=>{assert_eq!((u+v)%2,1);assert_eq!(grid.project(owner,cell),Some(w));}
+                None=>assert_eq!((u+v)%2,0),
+            }
+        }}
+        let ring=grid.owner_perimeter();
+        let unique:std::collections::BTreeSet<_>=ring.iter().map(|c|(c.x,c.y)).collect();
+        assert_eq!(ring.len(),unique.len());
+        assert!(ring.iter().all(|&c|grid.project(0,c).is_none()));
+        for region in 0..4{
+            let raw=grid.padded_local_size(region).unwrap();
+            let bounds=vera20k_core::sim::cell_rect::PlayfieldBounds::from_raw_local_size(48,48,raw);
+            for c in grid.overlap_column(region){
+                assert!(grid.project(region,c).is_none());
+                assert!(bounds.contains_geometry_packed(i32::from(c.x),i32::from(c.y)));
+            }
+        }
+    }
 
     #[test]
     fn round_trip_every_allocated_cell_in_four_tiles() {

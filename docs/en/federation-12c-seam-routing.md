@@ -73,9 +73,7 @@ projection. In padded lattice coordinates, the logical tile occupies
 (left=7, top=8, width=n+1, height=n-1) contains the whole logical tile
 plus one playable column on its left. The **owner rectangle**, not native
 LocalSize alone, must control membership. The exterior of the global
-playable map must also remain excluded. Padded allocation is not
-currently consumed by the existing Grid, impact window, renderer or
-map splitter.
+playable map must also remain excluded. At 12C.1, padded allocation was not yet consumed by the existing Grid, impact window, renderer or map splitter. See [12C.2/12C.3](federation-12c23-padded-owners.md) for the opt-in headless implementation and its limitations.
 
 12C.2 should implement the owner rectangle/projection and derive real
 world source content in a padded native map, followed by native boundary

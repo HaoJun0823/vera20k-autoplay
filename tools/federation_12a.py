@@ -211,10 +211,12 @@ TRAVEL_METRICS = ("queued","active","finished","cancelled","pruned","rejected","
     "engaged_away_frames","projectile_wait_frames","destination_blocked_attempts") + TRAVEL_TERMINAL_REASONS
 
 
-def read_travel_metrics(path, audit, active, owners):
+def read_travel_metrics(path, audit, active, owners, padding=0):
     """12C optional diagnostics, validated independently of native accounting."""
     travel_path,seam_path=path/"travel-audit.csv",path/"seam-atlas.csv"
     if not travel_path.exists() and not seam_path.exists():
+        if padding:
+            raise ValueError("padded owner missing native seam evidence")
         return {}
     if not travel_path.is_file() or not seam_path.is_file():
         raise ValueError("incomplete travel/seam evidence")
@@ -236,6 +238,10 @@ def read_travel_metrics(path, audit, active, owners):
         raise ValueError("destination refusal accounting mismatch")
     if metrics["freeze_rejected"]!=sum(v for k,v in metrics.items() if k.startswith("freeze_reason_")):
         raise ValueError("freeze refusal accounting mismatch")
+    if "adjacent_crossed" in metrics and not 0<=metrics["adjacent_crossed"]<=metrics["crossed"]:
+        raise ValueError("invalid adjacent crossing count")
+    if padding and metrics.get("adjacent_crossed")!=metrics["crossed"]:
+        raise ValueError("padded handoff was not proven adjacent")
     atlas=[]
     side=int(owners**.5)
     expected={(r,p) for r in range(owners) for p in range(owners)
@@ -253,18 +259,71 @@ def read_travel_metrics(path, audit, active, owners):
                 or (r["paired_tangents"]>0 and (r["min_gap_lattice"]<2 or r["min_gap_lattice"]%2 or r["max_gap_lattice"]%2))
                 or (r["adjacent_pairs"]>0)!=(r["min_gap_lattice"]==2)):
             raise ValueError("invalid seam geometry audit")
+        if padding and (not r["paired_tangents"] or r["adjacent_pairs"]!=r["paired_tangents"] or r["max_gap_lattice"]!=2):
+            raise ValueError("padded seam has missing or nonadjacent native gates")
         atlas.append(r)
     if expected:
         raise ValueError("missing directed seam links")
     return dict(travel_metrics=metrics,seam_atlas=atlas)
 
 
-def summarize(path, name, ticks, warmup, workers, seats, owners, window, period, pressure, fixture=None):
+def read_crossing_audit(path, activity, owners, native_size, padding):
+    from tools.federation_split import local, project
+    side=int(owners**.5)
+    pitch=2*(native_size-2*padding)
+    by_frame=[0]*len(activity)
+    seen=set()
+    last={}
+    rows=table(path/"crossing-audit.csv")
+    for raw in rows:
+        r={k:int(raw[k]) for k in ("frame","global_origin","global_serial","source","destination",
+          "source_id","destination_id","source_x","source_y","destination_x","destination_y",
+          "source_u","source_v","destination_u","destination_v")}
+        frame=r["frame"]
+        origin=r["global_origin"]
+        serial=r["global_serial"]
+        src,dst=r["source"],r["destination"]
+        if not (1<=frame<=len(activity) and 0<=origin<owners and serial>0 and
+                0<=src<owners and 0<=dst<owners and r["source_id"]>0 and r["destination_id"]>0 and
+                abs(src%side-dst%side)+abs(src//side-dst//side)==1):
+            raise ValueError("invalid committed native crossing identity")
+        key=(origin,serial)
+        if (frame,key) in seen or (key in last and frame<=last[key][0]):
+            raise ValueError("duplicate or unordered crossing")
+        if key in last and last[key][1:]!=(src,r["source_id"]):
+            raise ValueError("crossing identity continuity mismatch")
+        seen.add((frame,key))
+        last[key]=(frame,dst,r["destination_id"])
+        for label,region in (("source",src),("destination",dst)):
+            xy=r[label+"_x"],r[label+"_y"]
+            u,v=project(native_size,*xy)
+            if local(native_size,u,v)!=xy:
+                raise ValueError("crossing native lattice mismatch")
+            u-=2*padding
+            v-=2*padding
+            if not(0<=u<pitch and 0<=v<pitch) or (u+region%side*pitch,v+region//side*pitch)!=(r[label+"_u"],r[label+"_v"]):
+                raise ValueError("crossing projection/owner mismatch")
+        du=abs(r["source_u"]-r["destination_u"])
+        dv=abs(r["source_v"]-r["destination_v"])
+        if du+dv!=2:
+            raise ValueError("nonadjacent committed crossing")
+        by_frame[frame-1]+=1
+    if by_frame!=[row["crossed"] for row in activity]:
+        raise ValueError("crossing audit/frame count mismatch")
+    return rows
+
+
+def summarize(path, name, ticks, warmup, workers, seats, owners, window, period, pressure, fixture=None, padding=0, native_size=None):
     regional = name != "monolith"
     report = analyze(path, regional, ticks, warmup, workers, seats, owners)
     run, = table(path/"run.csv")
     if run.get("native_schedule") != ("serial_native" if name == "serial" else "parallel_native") or run.get("activity_frames") != str(regional).lower() or run.get("pressure_window") != (pressure or "none") or run.get("fixture_window","none") != (fixture or "none"):
         raise ValueError("benchmark options not confirmed by native manifest")
+    if regional and padding:
+        if int(run.get("tile_padding",0))!=padding or int(run.get("native_tile_size",0))!=native_size:
+            raise ValueError("native manifest did not confirm exact padded geometry")
+    elif int(run.get("tile_padding",0))!=0:
+        raise ValueError("unexpected native padded geometry")
     n = owners if regional else 1
     samples = [read_samples(path/f"region-{r}.csv", ticks, "federation") for r in range(n)]
     activity = None
@@ -282,7 +341,9 @@ def summarize(path, name, ticks, warmup, workers, seats, owners, window, period,
         if fixture:
             report["fixture_attempts"] = fixture_attempts(path/"strict-fixture.csv",fixture,ticks,warmup,owners,activity)
         report["activity_trace"] = activity  # precise state/traffic parity, raw CSV retained
-        report.update(read_travel_metrics(path,report["playable_audit"],activity[-1]["travel_active"],owners))
+        report.update(read_travel_metrics(path,report["playable_audit"],activity[-1]["travel_active"],owners,padding))
+        if padding:
+            report["crossing_audit"]=read_crossing_audit(path,activity,owners,native_size,padding)
         if "travel_metrics" in report:
             reason_count=sum(v for k,v in report["travel_metrics"].items() if k.startswith("pressure_reason_"))
             totals=report["activity_totals"]
@@ -325,7 +386,7 @@ def compare(results, minimum):
         keys = ("final_hashes","final_objects","playable_audit","ledger","final_players",
                 "world_objects_by_frame","activity_trace")
         mismatches = [k for k in keys if a[k]!=b[k]]
-        for key in ("fixture_attempts","travel_metrics","seam_atlas"):
+        for key in ("fixture_attempts","travel_metrics","seam_atlas","crossing_audit"):
             if a.get(key)!=b.get(key):
                 mismatches.append(key)
         result["regional_parity_mismatches"] = mismatches
@@ -383,6 +444,8 @@ def commands(a, info, seed, out):
             cmd += ["--mode","playable","--instances",str(n),"--computers",str(seats//n-1),
                     "--workers",str(a.workers),"--grid",info["grid"],"--tile-size",str(info["size"]//int(info["grid"].split("x")[0])),
                     "--activity-frames"]
+            if info.get("padding",0):
+                cmd += ["--tile-padding",str(info["padding"])]
             if name=="serial":
                 cmd += ["--serial-native-steps"]
             if a.pressure:
@@ -446,7 +509,7 @@ def main():
     try:
         for k in ("exe","ra2_dir","source_map","layout","out"):
             setattr(a,k,getattr(a,k).resolve())
-        info=validate(a.source_map,a.layout)
+        info=validate(a.source_map,a.layout,allow_padded=True)
         n=len(info["region_maps"])
         seeds=a.seed or [24301]
         cpus=sorted(map(int,a.cpus.split(",")))
@@ -521,7 +584,9 @@ def main():
                             if rc or child.log_error or child.forced:
                                 raise ValueError(f"native exit={rc}; inspect raw CSV and logs")
                             trial["results"][name]=summarize(dest/name,name,a.ticks,a.warmup,
-                                a.mono_workers if name=="monolith" else a.workers,info["seats"],n,a.window,a.phase_period,a.pressure,a.fixture)
+                                a.mono_workers if name=="monolith" else a.workers,info["seats"],n,a.window,a.phase_period,a.pressure,a.fixture,
+                                info["padding"] if name!="monolith" else 0,
+                                info["size"]//int(info["grid"].split("x")[0])+2*info["padding"])
                             trial["status"][name]="passed"
                             if child.truncated:
                                 trial["status"][name]="passed (log capped)"

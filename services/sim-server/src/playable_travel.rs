@@ -11,6 +11,7 @@ const DEADLINE:u64=1024;
 // Fixed sampling budget for existing fixture/halo semantics, not travel capacity.
 const SAMPLE_GATES:usize=16;
 const MAX_BLOCKED_RETRIES:usize=3;
+const MAX_CROSSING_AUDIT:usize=262_144;
 type Gates=BTreeMap<(usize,usize),Vec<GatePair>>;
 
 #[derive(Clone,Copy,Debug)]
@@ -34,17 +35,23 @@ pub(super) enum Refusal { Order,Source,Eligibility }
 #[derive(Default)]
 struct TravelCounts {
     queued:u64, queue_full:u64, queue_duplicate:u64, queue_invalid:u64,
-    assigned:u64, gate_wait_frames:u64, resting_away_frames:u64, engaged_away_frames:u64,
+    assigned:u64, adjacent_crossed:u64, gate_wait_frames:u64, resting_away_frames:u64, engaged_away_frames:u64,
     finished:u64,cancelled:u64,pruned:u64,
     timeout_gate:u64,timeout_move:u64,timeout_final:u64,invalid_target:u64,no_route:u64,
     order_refused:u64,source_lost:u64,eligibility_refused:u64,stale_route:u64,
     freeze_rejected:u64,destination_rejected:u64,destination_blocked:u64,
     freeze_reasons:BTreeMap<&'static str,u64>,
 }
+/// A successfully admitted and retired native handoff, not a plan or spawn.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Crossing{
+    pub frame:u64,pub id:GlobalId,pub source:Candidate,pub destination:Candidate,
+    pub source_id:u64,pub destination_id:u64,
+}
 #[derive(Default)]
 pub(super) struct Travel {
     gates:Gates, hops:BTreeMap<(usize,usize),usize>, journeys:BTreeMap<GlobalId,Journey>, handoffs:BTreeMap<GlobalId,Handoff>,
-    statuses:BTreeMap<GlobalId,Status>, counts:TravelCounts, pub(super) crossed:u64,pub(super) rejected:u64, pub(super) retried:u64, pub(super) projectile_wait_frames:u64,
+    statuses:BTreeMap<GlobalId,Status>, crossings:Vec<Crossing>, counts:TravelCounts, pub(super) crossed:u64,pub(super) rejected:u64, pub(super) retried:u64, pub(super) projectile_wait_frames:u64,
 }
 fn cell_key(c:Candidate)->(usize,u16,u16){(c.region,c.local.x,c.local.y)}
 
@@ -56,8 +63,19 @@ pub(super) fn build_gates(grid:Grid,boots:Vec<BTreeMap<usize,Vec<Candidate>>>)->
         for (&b,source) in links{
             let Some(dest)=boots.get(b).and_then(|r|r.get(&a)) else{continue;};
             let by_tangent:BTreeMap<_,_>=dest.iter().map(|c|(c.tangent,*c)).collect();
-            let mut pairs:Vec<_>=source.iter().filter_map(|s|by_tangent.get(&s.tangent)
-                .map(|d|GatePair{source:*s,destination:*d})).collect();
+            let mut pairs:Vec<_>=source.iter().filter_map(|s|{
+                if grid.padding()==0{
+                    return by_tangent.get(&s.tangent).map(|d|GatePair{source:*s,destination:*d});
+                }
+                if grid.project(s.region,s.local)!=Some(s.world){return None;}
+                // One cell in native x/y, never a jump over a blocked seam.
+                // Prefer a cardinal step (du=dv=1) to a diagonal step.
+                [s.tangent.checked_sub(1),Some(s.tangent),s.tangent.checked_add(1)]
+                    .into_iter().flatten().filter_map(|t|by_tangent.get(&t))
+                    .filter(|d|distance(s.world,d.world)==2&&grid.project(d.region,d.local)==Some(d.world))
+                    .min_by_key(|d|{let du=s.world.u.abs_diff(d.world.u);let dv=s.world.v.abs_diff(d.world.v);(du*du+dv*dv,d.tangent)})
+                    .map(|d|GatePair{source:*s,destination:*d})
+            }).collect();
             pairs.sort_by_key(|p|(p.source.depth+p.destination.depth,
                 p.source.tangent.abs_diff(grid.pitch()/2),p.source.tangent));
             // Keep every independently native-accepted paired tangent. The
@@ -132,6 +150,12 @@ impl Travel{
         j.gate=Some(pair);self.counts.assigned+=1;
         if arrived{self.record(id,Status::Arrived)?;}
         Ok(())
+    }
+    pub(super) fn take_crossings(&mut self)->Result<Vec<Crossing>>{
+        if self.crossings.len() as u64!=self.crossed||self.counts.adjacent_crossed!=self.crossed{
+            return Err("padded crossing audit conservation failed".into());
+        }
+        Ok(std::mem::take(&mut self.crossings))
     }
     pub(super) fn active_count(&self)->usize{self.journeys.len()}
     pub(super) fn new(gates:Gates)->Self{
@@ -232,7 +256,7 @@ impl Travel{
             ("queued",c.queued),("active",active),("finished",c.finished),("cancelled",c.cancelled),("pruned",c.pruned),
             ("rejected",self.rejected),("crossed",self.crossed),("retried",self.retried),
             ("queue_full",c.queue_full),("queue_duplicate",c.queue_duplicate),("queue_invalid",c.queue_invalid),
-            ("assigned",c.assigned),("gate_wait_frames",c.gate_wait_frames),
+            ("assigned",c.assigned),("adjacent_crossed",c.adjacent_crossed),("gate_wait_frames",c.gate_wait_frames),
             ("resting_away_frames",c.resting_away_frames),("engaged_away_frames",c.engaged_away_frames),
             ("projectile_wait_frames",self.projectile_wait_frames),
             ("timeout_gate",c.timeout_gate),("timeout_move",c.timeout_move),("timeout_final",c.timeout_final),
@@ -245,7 +269,7 @@ impl Travel{
         Ok(rows)
     }
     /// Boot-time paired candidate geometry, NOT evidence of native path
-    /// reachability. Equal tangents mean distance is the normal lattice gap.
+    /// reachability. For padded pairs the distance includes a possible one-step tangent change.
     pub(super) fn seam_rows(&self,grid:Grid)->Vec<(usize,usize,usize,usize,u64,u64,usize)>{
         let mut rows=Vec::new();
         for from in 0..grid.count(){for to in 0..grid.count(){
@@ -403,6 +427,10 @@ impl Book{
             if !h.retired || h.frozen.is_none(){return Err("incomplete transfer receipt".into());}
             match h.admitted.ok_or("missing destination result")?{
                 Some(local_id)=>{
+                    if self.grid.padding()!=0&&(distance(h.pair.source.world,h.pair.destination.world)!=2
+                        ||self.travel.crossings.len()>=MAX_CROSSING_AUDIT){
+                        return Err("padded crossing nonadjacent or audit capacity exceeded".into());
+                    }
                     let dest=NativeKey{region:h.tx.destination,local_id};
                     self.directory.staged(h.tx,dest).map_err(|e|format!("{e:?}"))?;
                     self.directory.request_activation(h.tx).map_err(|e|format!("{e:?}"))?;
@@ -419,6 +447,13 @@ impl Book{
                         self.travel.journeys.remove(&id);self.travel.counts.finished+=1;
                     }
                     self.travel.crossed+=1;
+                    if distance(h.pair.source.world,h.pair.destination.world)==2{
+                        self.travel.counts.adjacent_crossed+=1;
+                    }
+                    if self.grid.padding()!=0{
+                        self.travel.crossings.push(Crossing{frame,id,source:h.pair.source,destination:h.pair.destination,
+                            source_id:h.tx.from.local_id,destination_id:local_id});
+                    }
                     if let Some(fixture)=self.fixture.as_mut(){fixture.crossed(id,dest.region,dest.local_id,frame);}
                 }
                 None=>{
@@ -641,6 +676,28 @@ mod tests{
         b.travel.record(route.id,Status::Finished).unwrap();
         {let book=&mut *b;book.travel.ready(&mut book.directory,7).unwrap();}
         assert!(!b.travel.active(route.id));
+    }
+
+    #[test]
+    fn padded_atlas_has_only_native_neighbour_steps(){
+        let grid=Grid::padded(2,2,32,8).unwrap();
+        let mut boots=vec![BTreeMap::new();grid.count()];
+        for a in 0..grid.count(){for b in 0..grid.count(){
+            if crate::border::strip(grid,a,b).is_some(){
+                boots[a].insert(b,crate::native_probe::candidates(grid,a,b,|_|true));
+            }
+        }}
+        let gates=build_gates(grid,boots.clone());
+        assert_eq!(gates.len(),8);
+        for pairs in gates.values(){
+            assert!(!pairs.is_empty());
+            assert!(pairs.iter().all(|p|distance(p.source.world,p.destination.world)==2));
+            assert!(pairs.iter().any(|p|p.source.tangent.abs_diff(p.destination.tangent)==1));
+        }
+        // If all source candidates are pushed inland, do not bridge the gap.
+        boots[0].insert(1,crate::native_probe::candidates(grid,0,1,|c|
+            grid.project(0,c).is_some_and(|w|w.u+4<grid.pitch())));
+        assert!(!build_gates(grid,boots).contains_key(&(0,1)));
     }
 
     #[test]
