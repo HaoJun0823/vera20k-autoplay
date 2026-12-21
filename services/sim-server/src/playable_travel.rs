@@ -71,6 +71,41 @@ fn next_hop(gates:&Gates,from:usize,to:usize)->Option<usize>{
     None
 }
 impl Travel{
+    /// Select disjoint directed neighbour links, never bidirectionally
+    /// inject into the same pair in one wave. Refuse an undersized fixture.
+    pub(super) fn fixture_pairs(&self,grid:Grid,vertical:bool,units:usize)->Result<Vec<GatePair>>{
+        let cols=(grid.world().width/grid.pitch()) as usize;
+        let rows=(grid.world().height/grid.pitch()) as usize;
+        let mut result=Vec::new();
+        for from in 0..grid.count(){
+            let (col,row)=(from%cols,from/cols);
+            let to=if vertical{
+                if row%2!=0||row+1>=rows{continue;}from+cols
+            }else{
+                if col%2!=0||col+1>=cols{continue;}from+1
+            };
+            let candidates=self.gates.get(&(from,to)).ok_or("fixture link has no native gate pairs")?;
+            if candidates.len()<units{return Err(format!("fixture {from}->{to}: requested {units} gates, only {}",candidates.len()));}
+            result.extend(candidates.iter().take(units).copied());
+        }
+        if result.is_empty(){return Err("fixture has no adjacent pairs".into());}
+        Ok(result)
+    }
+    pub(super) fn fixture_gate_available(&self,pair:GatePair)->bool{
+        self.gates.get(&(pair.source.region,pair.destination.region)).is_some_and(|v|v.contains(&pair))
+            && !self.journeys.values().filter_map(|j|j.gate).any(|g|
+                [cell_key(g.source),cell_key(g.destination)].into_iter().any(|c|c==cell_key(pair.source)||c==cell_key(pair.destination)))
+    }
+    /// Used only by the fixture after an owner proved actual native
+    /// placement. The original freeze/admit/retire phases are unchanged.
+    pub(super) fn assign_fixture_gate(&mut self,id:GlobalId,pair:GatePair,arrived:bool)->Result<()>{
+        if !self.fixture_gate_available(pair){return Err("fixture gate no longer available".into());}
+        let j=self.journeys.get_mut(&id).ok_or("missing fixture journey")?;
+        if j.route.native.region!=pair.source.region||j.gate.is_some(){return Err("fixture journey/gate mismatch".into());}
+        j.gate=Some(pair);
+        if arrived{self.record(id,Status::Arrived)?;}
+        Ok(())
+    }
     pub(super) fn active_count(&self)->usize{self.journeys.len()}
     pub(super) fn new(gates:Gates)->Self{
         // Boot terrain graph is immutable. Runtime occupancy still validated at each crossing.
@@ -278,6 +313,7 @@ impl Book{
                     let j=self.travel.journeys.get_mut(&id).ok_or("missing journey")?;
                     j.route=route;j.gate=None;j.issued=false;j.blocked.clear();j.deadline=frame.saturating_add(DEADLINE);
                     self.travel.crossed+=1;
+                    if let Some(fixture)=self.fixture.as_mut(){fixture.crossed(id,dest.region,dest.local_id,frame);}
                 }
                 None=>{
                     let route=self.directory.rejected_and_restored(h.tx,None,h.tx.from).map_err(|e|format!("{e:?}"))?;
@@ -317,6 +353,27 @@ mod tests{
             assert_eq!(cached.hop(from,to),next_hop(&gates,from,to));
         }}
     }
+    #[test]
+    fn fixture_links_are_one_way_and_gate_reservation_is_exclusive(){
+        let grid=Grid::new(2,2,32).unwrap();
+        let c=|region,cell|Candidate{region,tangent:32,depth:0,world:grid.project(region,cell).unwrap(),local:cell};
+        let pair=|a,b|GatePair{source:c(a,LocalCell{x:32,y:32}),destination:c(b,LocalCell{x:32,y:32})};
+        let gates=BTreeMap::from([((0,1),vec![pair(0,1)]),((2,3),vec![pair(2,3)]),
+            ((0,2),vec![pair(0,2)]),((1,3),vec![pair(1,3)])]);
+        let mut t=Travel::new(gates);
+        assert_eq!(t.fixture_pairs(grid,false,1).unwrap(),vec![pair(0,1),pair(2,3)]);
+        assert_eq!(t.fixture_pairs(grid,true,1).unwrap(),vec![pair(0,2),pair(1,3)]);
+        assert!(t.fixture_pairs(grid,false,2).is_err());
+        let r=Route{id:GlobalId{match_id:1,origin:0,serial:1},player:0,epoch:0,native:NativeKey{region:0,local_id:1}};
+        assert!(t.queue_region(r,1,1));
+        t.assign_fixture_gate(r.id,pair(0,1),true).unwrap();
+        assert!(!t.fixture_gate_available(pair(0,1)));
+        assert!(!t.fixture_gate_available(pair(0,2)));
+        assert_eq!(t.statuses.get(&r.id),Some(&Status::Arrived));
+        // A reservation/arrival is NOT a migration receipt.
+        assert_eq!(t.crossed,0);
+    }
+
     #[test]
     fn parallel_gate_reservation_and_transfer_keep_original_global_ids(){
         let grid=Grid::new(2,1,32).unwrap();

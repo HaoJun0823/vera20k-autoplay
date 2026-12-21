@@ -52,27 +52,33 @@ fn isolated(runtime:&SimRuntime,id:u64,gate:Candidate)->bool {
     s.entities().in_limbo(id) && !s.entities().is_live_on_map(id) && !s.in_logic_vector(id)
         && !s.occupancy().contains_entity(gate.local.x,gate.local.y,id) && !s.object_is_pending_delete(id)
 }
-fn eligible_payload(runtime:&SimRuntime,owner:InternedId,id:u64)->Option<Payload>{
-    let p=payload(runtime,owner,id)?;
+/// One canonical transfer contract, also used for fixture diagnostics.
+/// Distinguishing first rejection does not relax any eligibility condition.
+fn checked_payload(runtime:&SimRuntime,owner:InternedId,id:u64)->Result<Payload,&'static str>{
+    let p=payload(runtime,owner,id).ok_or("ineligible_payload")?;
     let sim=&runtime.simulation;
-    let (actor,core)=sim.entities().get_with_core(id)?;
-    let object=runtime.resources.rules.object(p.tank.name())?;
-    // Explicit limited profile. Do not recreate a transport, active reload,
-    // combat target, cloak, EMP, attached effect or arbitrary native graph.
-    if p.health>object.strength || actor.ammo().is_some()
-        || sim.team_script_vm().team_for_member(id).is_some() || sim.trigger_runtime().object_tag(id).is_some()
-        || actor.seldom.mind_control.is_stored() || actor.capture_manager().is_some()
-        || actor.unit_follower().is_some() || actor.is_unit_follower()
-        || actor.passenger_role().is_transport() || actor.passenger_role().transporter().is_some()
-        || actor.cloak().is_some() || actor.disguise_state().is_some() || actor.shield().is_some()
-        || actor.ares_chronoshifting() || sim.entities().is_under_emp(id)
-        || actor.invulnerability().is_some() || actor.berserk().is_active()
-        || !actor.parasite().is_unlinked() || core.status().is_offline()
-        || core.status().is_warped_out() || core.status().on_bridge()
-        || !actor.seldom.ares.attach_effects_idle(object) || actor.phobos_attach_effects_is_stored() || actor.is_tethered() || actor.held_anims().next().is_some()
-        || core.attack_target().target().is_some() || core.rearm_timer().remaining(sim.session().binary_frame() as i32)>0
-    {return None;}
-    Some(p)
+    let (actor,core)=sim.entities().get_with_core(id).ok_or("ineligible_entity")?;
+    let object=runtime.resources.rules.object(p.tank.name()).ok_or("ineligible_type")?;
+    if p.health>object.strength||actor.ammo().is_some(){return Err("ineligible_health_or_ammo");}
+    if sim.team_script_vm().team_for_member(id).is_some()||sim.trigger_runtime().object_tag(id).is_some(){return Err("ineligible_team_or_trigger");}
+    if actor.seldom.mind_control.is_stored()||actor.capture_manager().is_some()
+        ||actor.unit_follower().is_some()||actor.is_unit_follower()
+        ||actor.passenger_role().is_transport()||actor.passenger_role().transporter().is_some(){return Err("ineligible_relationship");}
+    if actor.cloak().is_some()||actor.disguise_state().is_some()||actor.shield().is_some()
+        ||actor.ares_chronoshifting()||sim.entities().is_under_emp(id)||actor.invulnerability().is_some()
+        ||actor.berserk().is_active()||!actor.parasite().is_unlinked()
+        ||core.status().is_offline()||core.status().is_warped_out()||core.status().on_bridge(){return Err("ineligible_status");}
+    if !actor.seldom.ares.attach_effects_idle(object)||actor.phobos_attach_effects_is_stored()
+        ||actor.is_tethered()||actor.held_anims().next().is_some(){return Err("ineligible_attachment");}
+    if core.attack_target().target().is_some(){return Err("ineligible_target");}
+    if core.rearm_timer().remaining(sim.session().binary_frame() as i32)>0{return Err("ineligible_rearm");}
+    Ok(p)
+}
+fn eligible_payload(runtime:&SimRuntime,owner:InternedId,id:u64)->Option<Payload>{
+    checked_payload(runtime,owner,id).ok()
+}
+pub(crate) fn eligibility_rejection(runtime:&SimRuntime,owner:InternedId,id:u64)->Option<&'static str>{
+    checked_payload(runtime,owner,id).err()
 }
 pub(crate) fn eligible(runtime:&SimRuntime,owner:InternedId,id:u64)->bool{
     eligible_payload(runtime,owner,id).is_some()

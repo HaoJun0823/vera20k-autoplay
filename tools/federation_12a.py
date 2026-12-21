@@ -5,6 +5,7 @@ The regional pair isolates concurrent native steps (not all coordinator work).
 Artificial AI travel pressure is a separate, non-stock regional-only experiment.
 """
 import argparse
+from collections import Counter
 import json
 import platform
 import statistics
@@ -21,6 +22,13 @@ from tools.federation_playable_layout import validate
 COUNTERS = ("crossed", "pursuit_started", "combat_dispatched", "impact_delivered",
             "impact_unsupported", "halo_partial", "strategic_raids", "income_applied",
             "eliminated", "pressure_candidates", "pressure_queued", "travel_rejected", "travel_retried", "impact_empty", "impact_records")
+FIXTURE_COUNTERS = ("fixture_attempted", "fixture_spawned", "fixture_eligible",
+                    "fixture_target_spawned", "fixture_queued", "fixture_crossed",
+                    "fixture_attack_accepted", "fixture_attack_latched")
+PRESSURE_DIAGNOSTICS = ("pressure_profiles", "pressure_eligible", "pressure_targeted",
+                        "pressure_rearming", "pressure_other_only")
+LEGACY_COUNTERS = COUNTERS
+COUNTERS += PRESSURE_DIAGNOSTICS + FIXTURE_COUNTERS
 GAUGES = ("pursuit_active", "travel_active")
 TRAFFIC = ("crossed", "pursuit_started", "combat_dispatched", "impact_delivered", "impact_records", "income_applied")
 AUDIT_KEYS = {"crossed": "crossed", "pursuit_started": "combat_started",
@@ -30,7 +38,7 @@ AUDIT_KEYS = {"crossed": "crossed", "pursuit_started": "combat_started",
 CASES = ("monolith", "serial", "parallel")
 
 
-def activity_rows(path, ticks, audit, ledger):
+def activity_rows(path, ticks, audit, ledger, fixture=False, pressure_diagnostics=False):
     rows = table(path)
     if len(rows) != ticks:
         raise ValueError("wrong activity frame count")
@@ -39,10 +47,22 @@ def activity_rows(path, ticks, audit, ledger):
     for i, row in enumerate(rows, 1):
         if int(row["frame"]) != i:
             raise ValueError("activity watermark mismatch")
-        values = {k: int(row[k]) for k in COUNTERS + GAUGES}
+        required=LEGACY_COUNTERS + GAUGES
+        if fixture:
+            required+=FIXTURE_COUNTERS
+        if pressure_diagnostics:
+            required+=PRESSURE_DIAGNOSTICS
+        if any(k not in row for k in required):
+            raise ValueError("missing requested activity columns")
+        values = {k: int(row.get(k,0)) for k in COUNTERS + GAUGES}
         delta = {k: values[k] - previous[k] for k in COUNTERS}
         if min(delta.values()) < 0 or min(values.values()) < 0:
             raise ValueError("activity counter regressed")
+        if values["pressure_eligible"]>values["pressure_profiles"] or values["fixture_crossed"]>values["fixture_queued"] or values["fixture_queued"]>values["fixture_eligible"] or values["fixture_eligible"]>values["fixture_spawned"] or values["fixture_spawned"]>values["fixture_attempted"] or values["fixture_attack_latched"]>values["fixture_attack_accepted"] or values["fixture_crossed"]>values["crossed"] or values["fixture_attack_accepted"]>values["combat_dispatched"]:
+            raise ValueError("inconsistent fixture/pressure counters")
+        if pressure_diagnostics and (values["pressure_candidates"]>values["pressure_eligible"]
+                or values["pressure_targeted"]+values["pressure_rearming"]+values["pressure_other_only"]!=values["pressure_profiles"]-values["pressure_eligible"]):
+            raise ValueError("inconsistent pressure rejection counts")
         previous = {k: values[k] for k in COUNTERS}
         result.append(dict(frame=i, **delta, **{k: values[k] for k in GAUGES}))
     for key, field in AUDIT_KEYS.items():
@@ -51,7 +71,102 @@ def activity_rows(path, ticks, audit, ledger):
     for key in ("income_applied", "eliminated"):
         if previous[key] != int(ledger[key]):
             raise ValueError(f"activity/final ledger mismatch: {key}")
+    if fixture and previous["fixture_attack_latched"]>int(audit["combat_latched"]):
+        raise ValueError("fixture latches exceed native combat audit")
     return result
+
+
+def parse_fixture(text, ticks, warmup, owners):
+    kind,axis,lo,hi,interval,units=text.split(":")
+    lo,hi,interval,units=map(int,(lo,hi,interval,units))
+    side=int(owners**.5)
+    links=side*(side//2)
+    if (kind not in ("handoff","march","pursuit") or axis not in ("x","y")
+            or side*side!=owners or not links or not max(warmup,1)<lo<=hi<ticks or interval<1
+            or not 1<=units<=16 or ((hi-lo)//interval+1)*links*units>4096):
+        raise ValueError("invalid fixture: KIND:x|y:START:END:INTERVAL:UNITS (after warmup, <=4096 slots)")
+    return kind,axis,lo,hi,interval,units,side
+
+
+def fixture_attempts(path, text, ticks, warmup, owners, activity):
+    """Independent receipt check: exact planned slots, actor identity and
+    native completion frames must agree with committed activity CSV."""
+    kind,axis,lo,hi,interval,units,side=parse_fixture(text,ticks,warmup,owners)
+    links=[]
+    for src in range(owners):
+        x,y=src%side,src//side
+        if axis=="x" and x%2==0 and x+1<side:
+            links.append((src,src+1))
+        elif axis=="y" and y%2==0 and y+1<side:
+            links.append((src,src+side))
+    expected={(f,src,dst,i*units+j) for f in range(lo,hi+1,interval)
+              for i,(src,dst) in enumerate(links) for j in range(units)}
+    rows=table(path)
+    seen=set()
+    identities=set()
+    by_frame=[dict.fromkeys(FIXTURE_COUNTERS,0) for _ in range(ticks)]
+    for row in rows:
+        f,src,dst,gate=(int(row[k]) for k in ("frame","source","destination","gate"))
+        key=(f,src,dst,gate)
+        if key not in expected or key in seen:
+            raise ValueError("duplicate or unexpected fixture slot")
+        seen.add(key)
+        if row["queued"] not in ("true","false") or row["source_arrived"] not in ("true","false"):
+            raise ValueError("invalid fixture booleans")
+        spawned=bool(row["source_id"])
+        defender=bool(row["target_id"])
+        eligible=row["source_status"]=="ready"
+        queued=row["queued"]=="true"
+        if row["source_arrived"]=="true" and (not eligible or kind=="march"):
+            raise ValueError("invalid direct native gate arrival")
+        if eligible and not spawned or queued and (not eligible or row["dest_status"]!="ready" or (kind=="pursuit")!=defender):
+            raise ValueError("queued fixture lacks verified native placement")
+        for present,origin,serial,native,owner in (
+            (spawned,"global_origin","global_serial","source_id",src),
+            (defender,"target_origin","target_serial","target_id",dst)):
+            if present:
+                identity=(int(row[origin]),int(row[serial]))
+                if identity[0]!=owner or identity[1]<=0 or int(row[native])<=0 or identity in identities:
+                    raise ValueError("invalid or reused fixture actor identity")
+                identities.add(identity)
+            elif row[origin] or row[serial]:
+                raise ValueError("fixture identity without native birth")
+        counts=by_frame[f-1]
+        counts["fixture_attempted"]+=1
+        counts["fixture_spawned"]+=spawned
+        counts["fixture_eligible"]+=eligible
+        counts["fixture_target_spawned"]+=defender
+        counts["fixture_queued"]+=queued
+        cf=int(row["crossed_frame"]) if row["crossed_frame"] else None
+        if cf is not None:
+            if not queued or not f<cf<=ticks or not row["dest_id"] or int(row["dest_id"])<=0:
+                raise ValueError("invalid native fixture crossing receipt")
+            by_frame[cf-1]["fixture_crossed"]+=1
+        elif row["dest_id"]:
+            raise ValueError("destination identity without completed crossing")
+        accepted,latched=int(row["attack_accepted"]),int(row["attack_latched"])
+        if not 0<=latched<=accepted or accepted and (kind!="pursuit" or cf is None):
+            raise ValueError("invalid fixture attack receipt")
+        for count,field,counter in ((accepted,"first_accepted_frame","fixture_attack_accepted"),
+                                    (latched,"first_latched_frame","fixture_attack_latched")):
+            # A pursuit normally dispatches once; if it moves again, only
+            # the first frame is stored here, but total count is still checked.
+            if count:
+                time=int(row[field])
+                if not cf<time<=ticks or activity[time-1][counter]<1:
+                    raise ValueError("invalid fixture attack watermark")
+            elif row[field]:
+                raise ValueError("attack watermark without native receipt")
+    if seen!=expected:
+        raise ValueError("missing fixture slots")
+    for frame,count in enumerate(by_frame):
+        for k in FIXTURE_COUNTERS[:-2]:
+            if count[k]!=activity[frame][k]:
+                raise ValueError(f"fixture receipt/frame mismatch: {k}")
+    for field,k in (("attack_accepted","fixture_attack_accepted"),("attack_latched","fixture_attack_latched")):
+        if sum(int(r[field]) for r in rows)!=sum(r[k] for r in activity):
+            raise ValueError(f"fixture attack total mismatch: {k}")
+    return rows
 
 
 def is_active(row):
@@ -74,17 +189,17 @@ def describe(frames, times, activity):
     return result
 
 
-def summarize(path, name, ticks, warmup, workers, seats, owners, window, period, pressure):
+def summarize(path, name, ticks, warmup, workers, seats, owners, window, period, pressure, fixture=None):
     regional = name != "monolith"
     report = analyze(path, regional, ticks, warmup, workers, seats, owners)
     run, = table(path/"run.csv")
-    if run.get("native_schedule") != ("serial_native" if name == "serial" else "parallel_native") or run.get("activity_frames") != str(regional).lower() or run.get("pressure_window") != (pressure or "none"):
+    if run.get("native_schedule") != ("serial_native" if name == "serial" else "parallel_native") or run.get("activity_frames") != str(regional).lower() or run.get("pressure_window") != (pressure or "none") or run.get("fixture_window","none") != (fixture or "none"):
         raise ValueError("benchmark options not confirmed by native manifest")
     n = owners if regional else 1
     samples = [read_samples(path/f"region-{r}.csv", ticks, "federation") for r in range(n)]
     activity = None
     if regional:
-        activity = activity_rows(path/"strict-activity.csv", ticks, report["playable_audit"], report["ledger"])
+        activity = activity_rows(path/"strict-activity.csv", ticks, report["playable_audit"], report["ledger"], fixture=bool(fixture), pressure_diagnostics=bool(pressure and "fixture_window" in run))
         sync = [read_sync(path/f"strict-sync-{r}.csv", ticks) for r in range(n)]
         waits = [[number(row["serial_wait_ms"]) for row in table(path/f"strict-sync-{r}.csv")] for r in range(n)]
         if name == "parallel" and any(any(row) for row in waits):
@@ -94,6 +209,8 @@ def summarize(path, name, ticks, warmup, workers, seats, owners, window, period,
         report["final_players"] = table(path/"global-players.csv")
         report["activity_totals"] = {k: sum(row[k] for row in activity) for k in COUNTERS}
         report["world_objects_by_frame"] = [sum(r[f]["objects"] for r in samples) for f in range(ticks)]
+        if fixture:
+            report["fixture_attempts"] = fixture_attempts(path/"strict-fixture.csv",fixture,ticks,warmup,owners,activity)
         report["activity_trace"] = activity  # precise state/traffic parity, raw CSV retained
     else:
         times = [s["host_ms"] for s in samples[0]]
@@ -116,6 +233,11 @@ def summarize(path, name, ticks, warmup, workers, seats, owners, window, period,
         report["active"] = describe([f for f in indices if is_active(activity[f])],times,activity)
         report["inactive"] = describe([f for f in indices if not is_active(activity[f])],times,activity)
         report["combat_events"] = describe([f for f in indices if activity[f]["combat_dispatched"] or activity[f]["impact_delivered"]],times,activity)
+        if fixture:
+            for name,k in (("fixture_injection_frames","fixture_attempted"),
+                           ("fixture_cross_frames","fixture_crossed"),
+                           ("fixture_attack_frames","fixture_attack_latched")):
+                report[name]=describe([f for f in indices if activity[f][k]],times,activity)
     report["post_warmup_sum_native_ms"] = sum(s["ms"] for row in samples for s in row[start:])
     return report
 
@@ -127,19 +249,29 @@ def compare(results, minimum):
         keys = ("final_hashes","final_objects","playable_audit","ledger","final_players",
                 "world_objects_by_frame","activity_trace")
         mismatches = [k for k in keys if a[k]!=b[k]]
+        if a.get("fixture_attempts")!=b.get("fixture_attempts"):
+            mismatches.append("fixture_attempts")
         result["regional_parity_mismatches"] = mismatches
         result["regional_samples_match"] = not mismatches
         if not mismatches:
             result["serial_over_parallel_elapsed"] = a["elapsed_ms"]/b["elapsed_ms"]
             result["serial_over_parallel_post_warmup"] = a["post_warmup"]["sum_ms"]/b["post_warmup"]["sum_ms"] if b["post_warmup"]["sum_ms"] else None
-            for key in ("active","inactive","combat_events","without_phase_5"):
+            for key in ("active","inactive","combat_events","without_phase_5","fixture_injection_frames","fixture_cross_frames","fixture_attack_frames"):
                 if a.get(key) and b.get(key) and b[key]["sum_ms"]:
                     result[f"serial_over_parallel_{key}"] = a[key]["sum_ms"]/b[key]["sum_ms"]
             totals = b["post_warmup"]["counters"]
             result["measured_traffic"] = totals
             result["longest_contiguous_active_frames"] = b.get("longest_contiguous_active_frames")
             result["active_fraction"] = b["post_warmup"]["active_frames"]/b["post_warmup"]["timing"]["frames"]
-            result["minimum_traffic_met"] = all(totals[k]>=v for k,v in minimum.items())
+            result["minimum_traffic_met"] = all(totals.get(k,0)>=v for k,v in minimum.items())
+            if "fixture_attempts" in b:
+                result["fixture_receipts"] = {k: totals[k] for k in FIXTURE_COUNTERS}
+                result["fixture_source_statuses"] = dict(Counter(r["source_status"] for r in b["fixture_attempts"]))
+                result["fixture_destination_statuses"] = dict(Counter(r["dest_status"] for r in b["fixture_attempts"]))
+                result["fixture_conversion"] = totals["fixture_crossed"]/totals["fixture_attempted"] if totals["fixture_attempted"] else 0
+                result["fixture_is_controlled_non_stock"] = True
+                result["fixture_qualified"] = result["minimum_traffic_met"]
+                result["fixture_qualified_elapsed_ratio"] = result["serial_over_parallel_elapsed"] if result["fixture_qualified"] else None
             result["traffic_label"] = ("combat_receiver_records" if totals["impact_records"] else "combat_receipts" if totals["combat_dispatched"] or totals["impact_delivered"]
                                        else "crossings" if totals["crossed"] else "attempted_or_pending" if b["post_warmup"]["active_frames"] else "idle")
             result["unsupported_impacts"] = totals["impact_unsupported"]
@@ -173,6 +305,8 @@ def commands(a, info, seed, out):
                 cmd += ["--serial-native-steps"]
             if a.pressure:
                 cmd += ["--pressure-window",a.pressure]
+            if getattr(a,"fixture",None):
+                cmd += ["--fixture-window",a.fixture]
             for path in info["region_maps"]:
                 cmd += ["--map",path]
         result[name]=cmd
@@ -200,7 +334,7 @@ def render(record):
     if ratios:
         lines+=["",f"Native schedule ratios (matched trials only): median {statistics.median(ratios):.3f}×; range {min(ratios):.3f}–{max(ratios):.3f}×, n={len(ratios)}."]
     lines+=["","Raw per-owner tick CSVs, per-frame traffic, phase buckets, fixed windows, active/inactive and combat-event intervals are retained. "
-             "Windows represent actual measured activity, not assumed sustained combat. Travel pressure is not stock AI. "
+             "Windows represent actual measured activity, not assumed sustained combat. Fixture and travel pressure are not stock AI. Fixture receipts prove only the tested native path, not seamless combat. "
              "Unsupported impacts and partial halos are reported; even a matching regional pair is not proof of full battlefield equivalence."]
     return "\n".join(lines)+"\n"
 
@@ -220,6 +354,7 @@ def main():
     p.add_argument("--difficulty",choices=("mixed","easy","normal","hard","vera"),default="hard")
     p.add_argument("--window",type=int,default=300)
     p.add_argument("--phase-period",type=int,default=8)
+    p.add_argument("--fixture",help="handoff|march|pursuit:x|y:START:END:INTERVAL:UNITS; controlled native entities")
     p.add_argument("--pressure",help="START:END:INTERVAL:MAX_UNITS_PER_OWNER; regional pair only")
     p.add_argument("--require",action="append",default=[],help="Post-warmup counter minimum (e.g. crossed=10)")
     p.add_argument("--timeout",type=int,default=7200)
@@ -246,11 +381,21 @@ def main():
                 raise ValueError("pressure requires regional-only cases and valid START:END:INTERVAL:UNITS")
             a.pressure=f"{lo}:{hi}:{interval}:{units}"
         minimum={}
+        if a.fixture:
+            if a.pressure or set(a.cases)!={"serial","parallel"}:
+                raise ValueError("fixture requires regional pair only and excludes live pressure")
+            kind,axis,lo,hi,interval,units,side=parse_fixture(a.fixture,a.ticks,a.warmup,n)
+            if info["size"]//side<32:
+                raise ValueError("fixture requires tile size >=32")
+            a.fixture=f"{kind}:{axis}:{lo}:{hi}:{interval}:{units}"
+            minimum={"fixture_crossed":1}
+            if kind=="pursuit":
+                minimum["fixture_attack_latched"]=1
         for entry in a.require:
             k,v=entry.split("=",1)
-            if k not in TRAFFIC or int(v)<0:
+            if k not in TRAFFIC+FIXTURE_COUNTERS or int(v)<0 or (k in FIXTURE_COUNTERS and not a.fixture):
                 raise ValueError("requirements must be nonnegative actual traffic counters")
-            minimum[k]=int(v)
+            minimum[k]=max(minimum.get(k,0),int(v))
         if minimum and not {"serial","parallel"}<=set(a.cases):
             raise ValueError("traffic gate requires both regional schedules")
         if not a.exe.is_file() or not a.ra2_dir.is_dir() or a.out.exists() or Path(str(a.out)+".zip").exists():
@@ -293,7 +438,7 @@ def main():
                             if rc or child.log_error or child.forced:
                                 raise ValueError(f"native exit={rc}; inspect raw CSV and logs")
                             trial["results"][name]=summarize(dest/name,name,a.ticks,a.warmup,
-                                a.mono_workers if name=="monolith" else a.workers,info["seats"],n,a.window,a.phase_period,a.pressure)
+                                a.mono_workers if name=="monolith" else a.workers,info["seats"],n,a.window,a.phase_period,a.pressure,a.fixture)
                             trial["status"][name]="passed"
                             if child.truncated:
                                 trial["status"][name]="passed (log capped)"

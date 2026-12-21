@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tools.federation_12a import (COUNTERS, GAUGES, AUDIT_KEYS, activity_rows,
-                                  compare, commands, describe, is_active)
+                                  compare, commands, describe, is_active, fixture_attempts, parse_fixture, FIXTURE_COUNTERS)
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -56,6 +56,42 @@ class BenchmarkTests(unittest.TestCase):
         self.assertFalse(res["regional_samples_match"])
         self.assertNotIn("serial_over_parallel_elapsed",res)
 
+    def test_fixture_receipts_require_real_crossing_watermark(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"strict-fixture.csv"
+            rows=[]
+            for gate,src in enumerate((0,2)):
+                rows.append(dict(frame=2,source=src,destination=src+1,gate=gate,
+                    source_x=100,source_y=100,dest_x=100,dest_y=100,
+                    source_arrived="true",source_status="ready",dest_status="ready",
+                    source_id=11,target_id="",global_origin=src,global_serial=1,
+                    target_origin="",target_serial="",queued="true",crossed_frame=3,
+                    dest_id=21,attack_accepted=0,attack_latched=0,
+                    first_accepted_frame="",first_latched_frame=""))
+            def save():
+                with path.open("w",newline="") as stream:
+                    w=csv.DictWriter(stream,fieldnames=list(rows[0]))
+                    w.writeheader();w.writerows(rows)
+            history=[dict.fromkeys(FIXTURE_COUNTERS,0) for _ in range(5)]
+            history[1].update(fixture_attempted=2,fixture_spawned=2,fixture_eligible=2,fixture_queued=2)
+            history[2]["fixture_crossed"]=2
+            save()
+            self.assertEqual(len(fixture_attempts(path,"handoff:x:2:2:1:1",5,1,4,history)),2)
+            rows[0]["crossed_frame"]=4
+            save()
+            with self.assertRaisesRegex(ValueError,"receipt/frame mismatch"):
+                fixture_attempts(path,"handoff:x:2:2:1:1",5,1,4,history)
+            rows.pop()
+            save()
+            with self.assertRaisesRegex(ValueError,"missing fixture slots"):
+                fixture_attempts(path,"handoff:x:2:2:1:1",5,1,4,history)
+
+    def test_fixture_plan_limits_and_axis(self):
+        self.assertEqual(parse_fixture("march:y:80:80:1:16",600,60,4)[-1],2)
+        for value in ("handoff:z:80:80:1:1","march:x:60:80:1:1","pursuit:x:80:90:0:1","handoff:x:1:99999:1:16"):
+            with self.assertRaises(ValueError):
+                parse_fixture(value,100000,60,4)
+
     def test_same_pool_and_native_inputs(self):
         a=SimpleNamespace(exe=Path("exe"),ra2_dir=Path("retail"),ticks=30,difficulty="hard",
                           cases=["serial","parallel"],workers=3,pressure="2:20:4:8")
@@ -63,7 +99,7 @@ class BenchmarkTests(unittest.TestCase):
         cmds=commands(a,info,42,Path("out"))
         serial=cmds["serial"].copy()
         serial.remove("--serial-native-steps")
-        serial[serial.index("--out")+1]="out/parallel"
+        serial[serial.index("--out")+1]=str(Path("out")/"parallel")
         self.assertEqual(serial,cmds["parallel"])
         self.assertEqual(serial[serial.index("--computers")+1],"9")
 
