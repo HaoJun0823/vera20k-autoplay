@@ -33,6 +33,73 @@ pub struct NativeMapOccupant {
     pub building: bool,
 }
 
+/// Sparse output of the actual instrumented native occupancy writers. A
+/// retained raw byte is not reconstructed from the list or from Foot position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeOccupancyValue {
+    pub coord:(u16,u16),
+    pub raw_ground:(u8,Option<InternedId>),
+    pub raw_deck:(u8,Option<InternedId>),
+    pub occupants:Vec<NativeMapOccupant>,
+}
+
+pub struct NativeOccupancyJournal {
+    pub access:crate::sim::occupancy::NativeCellAccess,
+    pub writes:Vec<NativeOccupancyValue>,
+}
+
+impl Simulation {
+    /// Selective actual native read, without scanning terrain or changing Dummy.
+    pub fn federation_capture_occupancy_values(&self,coords:impl IntoIterator<Item=(u16,u16)>)
+        -> Result<Vec<NativeOccupancyValue>,String>
+    {
+        let terrain=self.map.resolved_terrain.as_ref().ok_or("missing native terrain")?;
+        coords.into_iter().map(|(x,y)| {
+            let index=terrain.index(x,y).ok_or("occupancy journal outside real Cell")?;
+            if i16::try_from(x).ok().zip(i16::try_from(y).ok())
+                .and_then(|(x,y)|terrain.native_fixed_cell_index(x,y))!=Some(index) {
+                return Err("occupancy journal unknown/aliased Cell".into());
+            }
+            let (raw_ground,raw_deck)=self.substrate.raw_cell_occupation.occupants_both_at_xy(x,y);
+            let occupants=self.substrate.occupancy.get(x,y).into_iter().flat_map(|c|c.iter())
+                .map(|o|NativeMapOccupant{stable_id:o.entity_id,layer:o.layer,
+                    sub_cell:o.sub_cell,building:o.is_building}).collect();
+            Ok(NativeOccupancyValue{coord:(x,y),raw_ground,raw_deck,occupants})
+        }).collect()
+    }
+
+    /// Execute the normal native frame with the instrumented occupancy paths
+    /// enabled. This is a speculative native turn: the caller must not publish
+    /// its world if admission fails. This journal does NOT cover all native
+    /// path/zone/terrain/hidden/air/global reads and writers.
+    pub fn federation_advance_occupancy_audited_frame(&mut self,
+        commands:&[crate::sim::command::CommandEnvelope],rules:&crate::rules::ruleset::RuleSet,
+        tick_ms:u32,effects:&mut super::FrameEffects<'_>)
+        -> Result<(super::SimFrameOutput,NativeOccupancyJournal),String>
+    {
+        let audit=crate::sim::occupancy::NativeCellAudit::default();
+        let dummy_before=self.effective_shared_cell_dummy().state_words();
+        let unsupported_before=self.substrate.hidden_occupation.entry_count()!=0
+            || self.substrate.air_slots.entry_count()!=0;
+        self.substrate.raw_cell_occupation.federation_set_cell_audit(Some(audit.clone()));
+        self.substrate.occupancy.federation_set_cell_audit(Some(audit.clone()));
+        let result=self.advance_app_frame(commands,rules,tick_ms,super::TickLane::Ordinary,effects);
+        self.substrate.raw_cell_occupation.federation_set_cell_audit(None);
+        self.substrate.occupancy.federation_set_cell_audit(None);
+        let output=result.map_err(|e|format!("native audited frame: {e:?}"))?;
+        if self.has_suspended_frame() {return Err("native audited frame suspended".into());}
+        let mut access=std::sync::Arc::try_unwrap(audit).map_err(|_|"native occupancy audit escaped frame")?
+            .into_inner().map_err(|_|"native occupancy audit poisoned")?;
+        // These state planes do not yet have a native reader/writer contract.
+        // Refuse the raw-only publication on any evidence of their use.
+        access.incomplete |= unsupported_before || self.substrate.hidden_occupation.entry_count()!=0
+            || self.substrate.air_slots.entry_count()!=0;
+        access.dummy |= dummy_before!=self.effective_shared_cell_dummy().state_words();
+        let writes=self.federation_capture_occupancy_values(access.writes.iter().copied())?;
+        Ok((output,NativeOccupancyJournal{access,writes}))
+    }
+}
+
 /// Full resolved Cell record plus current map-owned value planes. Distinguish
 /// an absent grid (None) from an empty cell (Some(default)). Raw occupancy is
 /// not inferred from the occupant list: native Mark/Clear has its own bytes.

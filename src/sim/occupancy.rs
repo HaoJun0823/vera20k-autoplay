@@ -233,9 +233,24 @@ impl RawCellKey {
 /// cell invalidation across phases and ticks. Starts as `all = true` on
 /// `Default`, `Clone`, and `Deserialize` so fresh/cloned/restored grids force
 /// an O(1) generation bump on first sync. Never serialized or hashed.
+// Opt-in, bounded native occupancy access audit. Independent of the EntryFacts
+// invalidation drain; never part of serialization or a stock-game hash.
+#[cfg(feature = "region-authority")]
+#[derive(Debug, Default)]
+pub struct NativeCellAccess {
+    pub reads: std::collections::BTreeSet<(u16, u16)>,
+    pub writes: std::collections::BTreeSet<(u16, u16)>,
+    pub dummy: bool,
+    pub incomplete: bool,
+}
+#[cfg(feature = "region-authority")]
+pub type NativeCellAudit = std::sync::Arc<std::sync::Mutex<NativeCellAccess>>;
+
 struct EntryCellTouchLog {
     cells: Vec<(u16, u16)>,
     all: bool,
+    #[cfg(feature = "region-authority")]
+    audit: Option<NativeCellAudit>,
 }
 
 impl Default for EntryCellTouchLog {
@@ -257,11 +272,34 @@ impl EntryCellTouchLog {
         Self {
             cells: Vec::new(),
             all: true,
+            #[cfg(feature = "region-authority")]
+            audit: None,
+        }
+    }
+
+    #[cfg(feature = "region-authority")]
+    fn audit_access(&self, coord: Option<(u16,u16)>, write: bool) {
+        if let Some(log) = &self.audit {
+            let mut log = log.lock().expect("native cell audit poisoned");
+            if let Some(coord) = coord {
+                let set = if write { &mut log.writes } else { &mut log.reads };
+                if set.len() < 65536 { set.insert(coord); }
+                else if !set.contains(&coord) { log.incomplete = true; }
+            } else { log.dummy = true; }
+        }
+    }
+
+    #[cfg(feature = "region-authority")]
+    fn audit_unbounded_read(&self) {
+        if let Some(log)=&self.audit {
+            log.lock().expect("native cell audit poisoned").incomplete=true;
         }
     }
 
     #[inline]
     fn note(&mut self, rx: u16, ry: u16) {
+        #[cfg(feature = "region-authority")]
+        self.audit_access(Some((rx, ry)), true);
         if self.all {
             return;
         }
@@ -278,6 +316,10 @@ impl EntryCellTouchLog {
 
     #[inline]
     fn mark_all(&mut self) {
+        #[cfg(feature = "region-authority")]
+        if let Some(log) = &self.audit {
+            log.lock().expect("native cell audit poisoned").incomplete = true;
+        }
         self.cells.clear();
         self.all = true;
     }
@@ -344,6 +386,13 @@ impl PartialEq for RawCellOccupationGrid {
 impl Eq for RawCellOccupationGrid {}
 
 impl RawCellOccupationGrid {
+    /// Attach only for the duration of a native turn. This records the actual
+    /// native paths instrumented here, NOT all terrain/path/zone read sites.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_set_cell_audit(&mut self, audit: Option<NativeCellAudit>) {
+        self.entry_dirty.audit = audit;
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_for_test() -> Self {
         Self::new()
@@ -406,6 +455,8 @@ impl RawCellOccupationGrid {
     }
 
     fn dummy_mut(&mut self) -> &mut RawCellOccupation {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_access(None, true);
         self.writes = self.writes.wrapping_add(1);
         &mut self.dummy
     }
@@ -422,6 +473,8 @@ impl RawCellOccupationGrid {
         x: u16,
         y: u16,
     ) -> ((u8, Option<InternedId>), (u8, Option<InternedId>)) {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_access(Some((x,y)), false);
         match self.cells.get(&(x, y)) {
             Some(cell) => (
                 (cell.ground, cell.ground_infantry_owner),
@@ -443,6 +496,8 @@ impl RawCellOccupationGrid {
     /// The receiver's raw byte on `layer` and the infantry owner retained
     /// beside it, from one lookup.
     pub fn occupant_at(&self, key: RawCellKey, layer: MovementLayer) -> (u8, Option<InternedId>) {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_access(match key { RawCellKey::Real(x,y) => Some((x,y)), RawCellKey::Dummy => None }, false);
         let cell = match key {
             RawCellKey::Real(x, y) => self.cells.get(&(x, y)),
             RawCellKey::Dummy => Some(&self.dummy),
@@ -638,6 +693,8 @@ impl RawCellOccupationGrid {
     }
 
     pub fn ground_bits(&self, rx: u16, ry: u16) -> u8 {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_access(Some((rx,ry)), false);
         self.cells.get(&(rx, ry)).map_or(0, |cell| cell.ground)
     }
 
@@ -690,6 +747,8 @@ impl RawCellOccupationGrid {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn deck_bits(&self, rx: u16, ry: u16) -> u8 {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_access(Some((rx,ry)), false);
         self.cells.get(&(rx, ry)).map_or(0, |cell| cell.deck)
     }
 
@@ -1209,10 +1268,94 @@ impl Default for OccupancyGrid {
 }
 
 impl OccupancyGrid {
+    /// Attach only for the duration of a native turn. This records the actual
+    /// native paths instrumented here, NOT all terrain/path/zone read sites.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_set_cell_audit(&mut self, audit: Option<NativeCellAudit>) {
+        self.entry_dirty.audit = audit;
+    }
+
+    /// Preflight the deliberately narrow single-actor fixture's entire moving
+    /// cell envelope. Raw bits can also be held in a cell ahead of the actor:
+    /// never infer them from the list or the actor's current position.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_isolated_cells(
+        &self, raw: &RawCellOccupationGrid, destination: &Self,
+        destination_raw: &RawCellOccupationGrid, id: u64,
+    ) -> Result<Vec<(u16,u16)>, &'static str> {
+        let mut coords = BTreeSet::new();
+        let mut other_cells = BTreeSet::new();
+        for (coord, cell) in self.cells.iter() {
+            if cell.is_empty() { continue; }
+            if cell.iter().any(|o| o.entity_id == id) {
+                if cell.iter().any(|o| o.entity_id != id || o.is_building) {
+                    return Err("source contains a shared native cell");
+                }
+                coords.insert(coord);
+            } else { other_cells.insert(coord); }
+        }
+        if coords.is_empty() { return Err("isolated live Foot has no cell membership"); }
+        if raw.dummy != RawCellOccupation::default() || raw.dummy.ground_infantry_count != 0
+            || raw.counts_infantry != destination_raw.counts_infantry {
+            return Err("unsupported global raw occupancy state");
+        }
+        for (coord, _) in raw.cells.iter() {
+            if other_cells.is_empty() { coords.insert(coord); }
+            else if !coords.contains(&coord) && !other_cells.contains(&coord) {
+                return Err("unattributed raw occupation with multiple active Foot");
+            }
+        }
+        for coord in &coords {
+            if destination.cells.get(coord).is_some_and(|c| !c.is_empty())
+                || destination_raw.cells.get(coord).is_some() {
+                return Err("destination native Cell occupied");
+            }
+        }
+        Ok(coords.into_iter().collect())
+    }
+
+    /// Consume the previously preflighted, exclusive cell envelope at a
+    /// barrier. Move raw records verbatim (including retained owner/count);
+    /// preserve the native linked-list order. No gameplay Mark/Clear or Limbo.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_move_isolated_cells(
+        &mut self, raw: &mut RawCellOccupationGrid, destination: &mut Self,
+        destination_raw: &mut RawCellOccupationGrid, id:u64, coords:&[(u16,u16)],
+    ) -> Result<(), &'static str> {
+        if self.federation_isolated_cells(raw,destination,destination_raw,id)? != coords {
+            return Err("native Cell envelope changed since preflight");
+        }
+        for &(x,y) in coords {
+            let coord=(x,y);
+            if let Some(mut value)=self.cells.remove(&coord) {
+                // Slot hints are local, never transported as native pointers.
+                for member in value.as_mut_slice() { member.slot=None; }
+                *destination.cells.get_or_insert_with(coord,CellOccupancy::default)=value;
+                destination.has_unresolved_slots=true;
+            }
+            if let Some(value)=raw.cells.remove(&coord) {
+                *destination_raw.cells.get_or_insert_with(coord,RawCellOccupation::default)=value;
+                raw.writes=raw.writes.wrapping_add(1);
+                destination_raw.writes=destination_raw.writes.wrapping_add(1);
+                raw.entry_dirty.note(x,y);
+                destination_raw.entry_dirty.note(x,y);
+            }
+            self.bump_generation();
+            destination.bump_generation();
+            self.entry_dirty.note(x,y);
+            destination.entry_dirty.note(x,y);
+            self.targets.note(x,y);
+            destination.targets.note(x,y);
+        }
+        Ok(())
+    }
+
     /// Return `(has_ground_entity, has_bridge_entity)` for `(rx, ry)` from one
     /// flat `CellMap` lookup without constructing flattening iterators.
     #[inline]
     pub fn has_ground_and_deck_objects(&self, rx: u16, ry: u16) -> (bool, bool) {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_access(Some((rx,ry)), false);
         let Some(cell) = self.cells.get(&(rx, ry)) else {
             return (false, false);
         };
@@ -1479,12 +1622,16 @@ impl OccupancyGrid {
     /// for bitmask-accelerated ring scans when no out-of-range coordinates exist.
     #[inline]
     pub fn dense_filled(&self) -> Option<(usize, u8, &[u64])> {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_unbounded_read();
         self.cells.dense_filled()
     }
 
     /// Direct dense slot read after confirming the slot's bit in `dense_filled()`.
     #[inline]
     pub fn get_dense_slot(&self, slot: usize) -> Option<&CellOccupancy> {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_unbounded_read();
         self.cells.get_dense_slot(slot)
     }
 
@@ -1631,6 +1778,8 @@ impl OccupancyGrid {
 
     /// Get occupancy for a cell (all layers).
     pub fn get(&self, rx: u16, ry: u16) -> Option<&CellOccupancy> {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_access(Some((rx,ry)), false);
         self.cells.get(&(rx, ry))
     }
 
@@ -1734,6 +1883,8 @@ impl OccupancyGrid {
 
     /// Check if a cell has no occupants on a given layer.
     pub fn is_empty_on_layer(&self, rx: u16, ry: u16, layer: MovementLayer) -> bool {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_access(Some((rx,ry)), false);
         self.cells
             .get(&(rx, ry))
             .is_none_or(|occ| occ.is_empty_on(layer))
@@ -1741,6 +1892,8 @@ impl OccupancyGrid {
 
     /// Count total occupants on a layer in a cell.
     pub fn count_on_layer(&self, rx: u16, ry: u16, layer: MovementLayer) -> usize {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_access(Some((rx,ry)), false);
         self.cells
             .get(&(rx, ry))
             .map_or(0, |occ| occ.count_on(layer))
@@ -1754,6 +1907,8 @@ impl OccupancyGrid {
         &self,
         layer: MovementLayer,
     ) -> impl Iterator<Item = (u16, u16)> + '_ {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_unbounded_read();
         self.cells
             .iter()
             .filter_map(move |(cell, occupants)| (!occupants.is_empty_on(layer)).then_some(cell))
@@ -1761,6 +1916,8 @@ impl OccupancyGrid {
 
     /// Check if a specific entity is in a specific cell.
     pub fn contains_entity(&self, rx: u16, ry: u16, entity_id: u64) -> bool {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_access(Some((rx,ry)), false);
         self.cells
             .get(&(rx, ry))
             .is_some_and(|occ| occ.iter().any(|o| o.entity_id == entity_id))
@@ -1768,6 +1925,8 @@ impl OccupancyGrid {
 
     /// The list (ground or deck) this cell links the entity in, if any.
     pub fn listed_layer(&self, rx: u16, ry: u16, entity_id: u64) -> Option<MovementLayer> {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_access(Some((rx,ry)), false);
         self.cells
             .get(&(rx, ry))?
             .iter()
@@ -1778,6 +1937,8 @@ impl OccupancyGrid {
     /// Total number of occupied cells (for diagnostics).
     #[cfg(any(test, feature = "test-support"))]
     pub fn occupied_cell_count(&self) -> usize {
+        #[cfg(feature = "region-authority")]
+        self.entry_dirty.audit_unbounded_read();
         self.cells.len()
     }
 }
@@ -2181,5 +2342,56 @@ impl OccupancyGrid {
         entities: &crate::sim::entity_store::EntityStore,
     ) -> Result<(), String> {
         self.validate_memberships(entities)
+    }
+}
+
+
+#[cfg(all(test, feature = "region-authority"))]
+mod native_occupancy_audit_tests {
+    use super::*;
+
+    #[test]
+    fn actual_native_marks_lists_and_cache_drain_have_independent_audit() {
+        let mut raw=RawCellOccupationGrid::new();
+        let mut lists=OccupancyGrid::new();
+        let audit=NativeCellAudit::default();
+        raw.federation_set_cell_audit(Some(audit.clone()));
+        lists.federation_set_cell_audit(Some(audit.clone()));
+        raw.mark_ground(3,4,VEHICLE_OCCUPATION_BIT);
+        lists.add(3,4,7,MovementLayer::Ground,None,CellListInsertion::PrependNonBuilding);
+        assert!(raw.drain_entry_dirty(|_|{}));
+        assert!(lists.drain_entry_dirty(|_|{}));
+        assert_eq!(raw.occupant_at(RawCellKey::Real(3,4),MovementLayer::Ground).0,VEHICLE_OCCUPATION_BIT);
+        assert!(lists.contains_entity(3,4,7));
+        raw.clear_ground(3,4,VEHICLE_OCCUPATION_BIT);
+        lists.remove_on_layer(3,4,7,MovementLayer::Ground);
+        raw.mark_ground_at(RawCellKey::Dummy,VEHICLE_OCCUPATION_BIT);
+        let _=lists.dense_filled();
+        raw.federation_set_cell_audit(None);
+        lists.federation_set_cell_audit(None);
+        let log=audit.lock().unwrap();
+        assert_eq!(log.reads,BTreeSet::from([(3,4)]));
+        assert_eq!(log.writes,BTreeSet::from([(3,4)]));
+        assert!(log.dummy && log.incomplete);
+    }
+
+    #[test]
+    fn actual_cell_envelope_rejects_conflict_and_moves_raw_reservation_verbatim() {
+        let (mut a,mut b)=(OccupancyGrid::new(),OccupancyGrid::new());
+        let (mut ar,mut br)=(RawCellOccupationGrid::new(),RawCellOccupationGrid::new());
+        a.add(3,4,7,MovementLayer::Ground,None,CellListInsertion::PrependNonBuilding);
+        ar.mark_ground(3,4,VEHICLE_OCCUPATION_BIT);
+        ar.mark_ground(4,4,VEHICLE_OCCUPATION_BIT);
+        br.mark_ground(4,4,VEHICLE_OCCUPATION_BIT);
+        assert!(a.federation_isolated_cells(&ar,&b,&br,7).is_err());
+        assert!(a.contains_entity(3,4,7));
+        br.clear_ground(4,4,VEHICLE_OCCUPATION_BIT);
+        let coords=a.federation_isolated_cells(&ar,&b,&br,7).unwrap();
+        assert_eq!(coords,vec![(3,4),(4,4)]);
+        a.federation_move_isolated_cells(&mut ar,&mut b,&mut br,7,&coords).unwrap();
+        assert!(!a.contains_entity(3,4,7));
+        assert!(b.contains_entity(3,4,7));
+        assert_eq!(ar.entry_count(),0);
+        assert_eq!(br.ground_bits(4,4),VEHICLE_OCCUPATION_BIT);
     }
 }

@@ -431,3 +431,252 @@ impl Simulation {
             receiver_hash_before,receiver_hash_after,accepted,rejected })
     }
 }
+
+// Narrow 12G.2 execution fixture. It is deliberately not a server launch
+// option: a full Simulation frame also advances House/trigger/fog authorities,
+// which are not yet federated. Only the fixture may copy those read inputs.
+#[cfg(test)]
+mod native_worker_tests {
+    use super::*;
+    use super::super::{FrameEffects,ObjectKind,StableIdLane};
+    use super::super::native_namespace::{NativeDictionary,NativeNamespacePlan};
+    use crate::sim::{command::{Command,CommandEnvelope},house_state::HouseState,
+        occupancy::NativeCellAccess};
+    use crate::map::resolved_terrain::SharedCellDummy;
+    use crate::rules::{ini_parser::IniFile,ruleset::RuleSet};
+
+    /// Permanent native row + exact isolated cell-envelope handoff. No object
+    /// construction, no Limbo/Unlimbo, no clone of a Foot row. Test-only because
+    /// the fixture has no external references/managers and no global writers.
+    fn move_foot(source:&mut Simulation,destination:&mut Simulation,id:u64)
+        -> Result<(),String>
+    {
+        let a=source.federation_numeric_receipt()?;
+        let b=destination.federation_numeric_receipt()?;
+        if a.grant.session!=b.grant.session || a.grant.lane==b.grant.lane
+            || source.session().tick()!=destination.session().tick()
+            || source.has_suspended_frame() || destination.has_suspended_frame()
+            || source.object_placement_scope_active() || destination.object_placement_scope_active()
+            || source.idle_sleep.is_on() || destination.idle_sleep.is_on()
+        {return Err("fixture handoff requires distinct committed awake workers".into());}
+        NativeDictionary::from_interner(source.interner())?.validate_exact(destination.interner())?;
+        let before=source.federation_capture_native_foot()?.states.into_iter().find(|s|s.id==id)
+            .ok_or("source Foot missing")?;
+        let evidence=source.residency_row_evidence(id)?;
+        if !before.live || before.limbo || !before.logic || before.display_entries!=1
+            || before.pending_delete || before.tube.is_some() || before.on_bridge
+            || before.layer!=crate::sim::movement::locomotor::MovementLayer::Ground
+            || evidence.miner || evidence.bomb || evidence.spawn || evidence.slave
+            || evidence.capture || evidence.cloak || !evidence.references.is_empty()
+            || destination.substrate.entities.get(id).is_some()
+            || destination.in_logic_vector(id) || destination.substrate.display.layer_of(id).is_some()
+            || !destination.houses.contains_key(&before.house)
+            || source.substrate.hidden_occupation.entry_count()!=0
+            || destination.substrate.hidden_occupation.entry_count()!=0
+            || source.substrate.air_slots.entry_count()!=0
+            || destination.substrate.air_slots.entry_count()!=0
+            || source.substrate.base_reservations.entries().next().is_some()
+            || destination.substrate.base_reservations.entries().next().is_some()
+        {return Err("fixture cannot safely move this native Foot/membership".into());}
+        // Reject inbound references too, not merely the moving actor's links.
+        for sim in [&*source,&*destination] {
+            let actors=sim.federation_capture_native_foot()?.actors;
+            // Validate stable ID integrity, including stores not projected as Foot.
+            if sim.federation_identity_inventory()?.values().any(|&kind|kind!="EntityStore") {
+                return Err("fixture has a non-Foot native object store".into());
+            }
+            for (other,category) in actors {
+                if !category.is_foot() || sim.residency_row_evidence(other)?.references.iter().any(|r|r.target==id) {
+                    return Err("fixture has unsupported actor or inbound pointer".into());
+                }
+            }
+        }
+        let source_map=source.federation_capture_native_map()?;
+        let destination_map=destination.federation_capture_native_map()?;
+        if source_map.addressing!=destination_map.addressing || source_map.globals!=destination_map.globals
+            || source_map.cells.len()!=destination_map.cells.len()
+            || !source_map.globals.fringe.is_empty() || !source_map.globals.tubes.is_empty()
+        {return Err("fixture native maps do not share the same geometry".into());}
+        for (a,b) in source_map.cells.iter().zip(&destination_map.cells) {
+            let mut checked=a.clone();
+            checked.occupants=b.occupants.clone();
+            checked.raw_ground=b.raw_ground;
+            checked.raw_deck=b.raw_deck;
+            if checked!=*b {return Err("fixture has divergent non-occupancy Cell state".into());}
+        }
+        let coords=source.substrate.occupancy.federation_isolated_cells(
+            &source.substrate.raw_cell_occupation,&destination.substrate.occupancy,
+            &destination.substrate.raw_cell_occupation,id)?;
+        if coords.iter().any(|coord|!source_map.cells.iter().any(|cell|cell.coord()==*coord)) {
+            return Err("fixture cell transfer targets nonallocated Cell".into());
+        }
+        let layer=source.substrate.display.layer_of(id).ok_or("source display layer missing")?;
+        // Reserve Logic insertion before changing any storage. All additional
+        // operations have been preflighted. Assertion failures abort the test,
+        // which has no external observer or published server frontier.
+        if !destination.substrate.logic.try_register(id,ObjectKind::Entity,None)
+            .map_err(|err|format!("fixture Logic admission: {err:?}"))? {
+            return Err("fixture duplicate Logic member".into());
+        }
+        source.substrate.entities.relocate_foot_storage(&mut destination.substrate.entities,&[id])
+            .expect("preflighted Foot row");
+        source.substrate.occupancy.federation_move_isolated_cells(&mut source.substrate.raw_cell_occupation,
+            &mut destination.substrate.occupancy,&mut destination.substrate.raw_cell_occupation,id,&coords)
+            .expect("preflighted native cell envelope");
+        assert!(source.substrate.logic.remove_first(id));
+        assert!(source.substrate.display.remove(id));
+        assert!(destination.substrate.display.submit(id,Some(layer)));
+        for sim in [&mut *source,&mut *destination] {
+            sim.substrate.occupancy.restore_memberships(&sim.substrate.entities)?;
+            sim.path_batch=None; // local immutable derived job cache; never move stale slots
+        }
+        let after=destination.federation_capture_native_foot()?.states.into_iter().find(|s|s.id==id)
+            .ok_or("destination Foot missing")?;
+        if before!=after || source.substrate.entities.get(id).is_some() || source.in_logic_vector(id) {
+            return Err("fixture handoff changed native row or duplicated membership".into());
+        }
+        Ok(())
+    }
+
+    fn frame(sim:&mut Simulation,rules:&RuleSet,commands:Vec<CommandEnvelope>)
+        -> (super::super::native_foot::NativeFootFrame,NativeCellAccess)
+    {
+        let previous=sim.session().tick();
+        let (_,journal)=sim.federation_advance_occupancy_audited_frame(&commands,rules,33,&mut FrameEffects::default())
+            .expect("native worker frame");
+        assert_eq!(sim.session().tick(),previous+1);
+        assert_eq!(journal.access.writes.len(),journal.writes.len());
+        (sim.federation_capture_native_foot().expect("native worker Foot census"),journal.access)
+    }
+
+    fn bootstrap() -> (Simulation,RuleSet,crate::sim::intern::InternedId,u64,u64,super::super::native_numeric::NativeNumericBootstrap) {
+        let rules=RuleSet::from_ini(&IniFile::from_str(
+            "[VehicleTypes]\n0=TESTV\n[TESTV]\nStrength=400\nSpeed=5\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[Clear]\nBuildable=yes\nTrack=100%\nWheel=100%\n"
+        )).unwrap();
+        let mut a=Simulation::with_seed(17);
+        a.intern_rule_type_ids(&rules);
+        let house=a.intern("Americans");
+        let dictionary=NativeDictionary::from_interner(a.interner()).unwrap();
+        a.federation_install_namespace(&NativeNamespacePlan{lane:StableIdLane::new(0,2).unwrap(),dictionary}).unwrap();
+        crate::sim::arena_fixture::flat_arena(&mut a,&rules);
+        a.register_house(HouseState::new(house,0,None,true,0,10));
+        a.resolve_type_handles(&rules);
+        let mover=a.spawn_object("TESTV",house,14,8,0,&rules).unwrap();
+        let other=a.spawn_object("TESTV",house,24,24,0,&rules).unwrap();
+        let boot=a.federation_seal_numeric_bootstrap(29).unwrap();
+        (a,rules,house,mover,other,boot)
+    }
+
+    fn run(parallel:bool) -> Vec<Vec<super::super::native_foot::NativeFootState>> {
+        use std::sync::mpsc;
+        let (mut a,rules,house,mover,other,boot)=bootstrap();
+        let dictionary=NativeDictionary::from_interner(a.interner()).unwrap();
+        let mut b=Simulation::with_seed(17);
+        b.federation_install_namespace(&NativeNamespacePlan{lane:StableIdLane::new(1,2).unwrap(),dictionary}).unwrap();
+        b.federation_admit_numeric_receiver(boot).unwrap();
+        // One authored map and one native constructor sequence. Static state
+        // is taken from the bootstrap; no live actor store is cloned. Dummy
+        // is independently bound for this fixture, not global gameplay.
+        b.map=a.map.clone();
+        let dummy=SharedCellDummy::default();
+        dummy.adopt_prepared_load_state(&a.effective_shared_cell_dummy());
+        b.bind_shared_cell_dummy(dummy);
+        b.session=a.session.clone();
+        b.set_input_delay_ticks(0);
+        b.houses=a.houses.clone();
+        b.resolve_type_handles(&rules);
+        move_foot(&mut a,&mut b,other).unwrap();
+        let a=std::sync::Mutex::new(a);
+        let b=std::sync::Mutex::new(b);
+        std::thread::scope(|scope| {
+            // Persistent OS workers advance their own Simulation in place.
+            // Locks are whole-world custody at the barrier, never per Cell.
+            // The coordinator does not touch either live world mid-frame.
+            let (txa,rxa)=mpsc::channel::<Vec<CommandEnvelope>>();
+            let (txb,rxb)=mpsc::channel::<Vec<CommandEnvelope>>();
+            let (outa,ina)=mpsc::channel();
+            let (outb,inb)=mpsc::channel();
+            let rules_ref=&rules;
+            let aw=&a;
+            let bw=&b;
+            scope.spawn(move || {while let Ok(cmds)=rxa.recv(){
+                let report=frame(&mut aw.lock().unwrap(),rules_ref,cmds);
+                assert!(outa.send(report).is_ok());
+            }});
+            scope.spawn(move || {while let Ok(cmds)=rxb.recv(){
+                let report=frame(&mut bw.lock().unwrap(),rules_ref,cmds);
+                assert!(outb.send(report).is_ok());
+            }});
+            let mut history=Vec::new();
+            let mut crossed=None;
+            let mut writes=false;
+            let start=a.lock().unwrap().federation_capture_native_foot().unwrap().states[0].world;
+            for tick in 1..=240 {
+                let ca=if tick==1 {vec![CommandEnvelope::new(house,1,Command::Move{entity_id:mover,target_rx:20,target_ry:8})]}else{vec![]};
+                let cb=if tick==1 {vec![CommandEnvelope::new(house,1,Command::Move{entity_id:other,target_rx:27,target_ry:24})]}else{vec![]};
+                txa.send(ca).unwrap();
+                let next_a=if parallel {
+                    txb.send(cb).unwrap();
+                    ina.recv().unwrap()
+                } else {
+                    let next=ina.recv().unwrap();
+                    txb.send(cb).unwrap();
+                    next
+                };
+                let next_b=inb.recv().unwrap();
+                assert_eq!(next_a.0.tick,tick);
+                assert_eq!(next_b.0.tick,tick);
+                writes|=!next_a.1.writes.is_empty() || !next_b.1.writes.is_empty();
+                let mut states=next_a.0.states;
+                states.extend(next_b.0.states);
+                if crossed.is_none() && states.iter()
+                    .any(|s|s.id==mover&&s.physical_anchor().is_some_and(|p|p.0>=16)){
+                    let mut source=a.lock().unwrap();
+                    let mut dest=b.lock().unwrap();
+                    move_foot(&mut source,&mut dest,mover).unwrap();
+                    crossed=Some(tick);
+                    states=source.federation_capture_native_foot().unwrap().states;
+                    states.extend(dest.federation_capture_native_foot().unwrap().states);
+                }
+                states.sort_by_key(|s|s.id);
+                assert_eq!(states.len(),2);
+                assert_eq!(states.iter().map(|s|s.id).collect::<std::collections::BTreeSet<_>>().len(),2);
+                history.push(states);
+            }
+            drop(txa);drop(txb);
+            let cross=crossed.expect("actual native locomotor never crossed the seam");
+            assert!(writes,"no native occupation writer was observed");
+            assert!(cross<240 && a.lock().unwrap().entities().get(mover).is_none()
+                && b.lock().unwrap().entities().get(mover).is_some());
+            let moved=history.last().unwrap().iter().find(|s|s.id==mover).unwrap();
+            assert_ne!(moved.world,start);
+            assert_ne!(history[cross as usize-1].iter().find(|s|s.id==mover).unwrap().world,moved.world,
+                "receiver never advanced the migrated native pose");
+            history
+        })
+    }
+
+    #[test]
+    fn monolithic_native_pose_control_for_isolated_movement() {
+        let regional=run(false);
+        let (mut sim,rules,house,mover,other,_)=bootstrap();
+        for (i,expected) in regional.iter().enumerate() {
+            let commands=if i==0 {vec![
+                CommandEnvelope::new(house,1,Command::Move{entity_id:mover,target_rx:20,target_ry:8}),
+                CommandEnvelope::new(house,1,Command::Move{entity_id:other,target_rx:27,target_ry:24})
+            ]}else{vec![]};
+            let (actual,_)=frame(&mut sim,&rules,commands);
+            assert_eq!(actual.states.len(),expected.len());
+            for (actual,expected) in actual.states.iter().zip(expected) {
+                assert_eq!((actual.id,actual.numeric_id,actual.world,actual.nav),
+                    (expected.id,expected.numeric_id,expected.world,expected.nav),
+                    "monolithic/regional movement first diverged at {}",i+1);
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_native_workers_move_a_real_foot_then_continue_on_receiver() {
+        assert_eq!(run(false),run(true),"same partition serial/parallel native Foot history differs");
+    }
+}

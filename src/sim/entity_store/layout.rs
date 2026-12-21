@@ -163,7 +163,7 @@ impl EntityStore {
     /// this must never be used on live Simulation stores until world membership
     /// and references are committed by the coordinator.
     #[cfg(feature = "region-authority")]
-    fn relocate_foot_storage(&mut self, destination: &mut EntityStore, ids: &[u64])
+    pub fn relocate_foot_storage(&mut self, destination: &mut EntityStore, ids: &[u64])
         -> Result<(), &'static str>
     {
         if ids.is_empty() || ids.windows(2).any(|w| w[0] >= w[1]) {
@@ -184,7 +184,8 @@ impl EntityStore {
             destination.touched.note(id, stored);
             destination.looks.note(id, stored);
             destination.note_federation_lifecycle(id);
-            let (index, _) = destination.cols.put(id, actor, hot);
+            let (index, changed_owner) = destination.cols.put(id, actor, hot);
+            if changed_owner { destination.owner_changes = destination.owner_changes.wrapping_add(1); }
             destination.blocker_changes.mark(index);
         }
         Ok(())

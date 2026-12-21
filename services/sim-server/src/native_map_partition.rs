@@ -10,7 +10,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 use vera20k_core::{
     map::cell_index::CellGrid,
-    sim::world::native_map::{NativeMapCell, NativeMapFrame, NativeMapGlobals},
+    sim::world::native_map::{NativeMapCell, NativeMapFrame, NativeMapGlobals, NativeOccupancyValue},
 };
 use crate::world_ownership::{CellRect, WorldOwnership};
 
@@ -170,6 +170,50 @@ pub struct MapBatch {
     pub patches:Vec<CellPatch>,
 }
 
+/// A worker receives immutable, revisioned Cell values before native execution.
+/// The ticket cannot be enlarged after the turn with an unobserved read.
+#[derive(Debug)]
+pub struct OccupancyTurn {
+    owner: u16,
+    frontier: u64,
+    globals_revision: u64,
+    installed: bool,
+    inputs: BTreeMap<Coord, VersionedCell>,
+}
+
+impl OccupancyTurn {
+    pub fn inputs(&self) -> &BTreeMap<Coord, VersionedCell> { &self.inputs }
+
+    /// Verify actual worker-local native occupancy, not just a ticket DTO.
+    /// A worker without the correct halo inputs cannot enter this turn.
+    pub fn verify_installed_occupancy(&mut self, sim:&vera20k_core::sim::world::Simulation)
+        -> Result<(),String>
+    {
+        self.installed=false;
+        if sim.session().tick()!=self.frontier
+            || sim.federation_numeric_receipt()?.grant.lane!=self.owner
+        {return Err("worker not at ticket owner/frontier".into());}
+        for value in sim.federation_capture_occupancy_values(self.inputs.keys().copied())? {
+            let cell=&self.inputs[&value.coord].value;
+            if value.raw_ground!=cell.raw_ground || value.raw_deck!=cell.raw_deck
+                || value.occupants!=cell.occupants {
+                return Err("worker native occupancy differs from admitted ticket".into());
+            }
+        }
+        self.installed=true;
+        Ok(())
+    }
+}
+
+/// Only raw Mark/Clear and ordered Cell membership mutations are admitted here.
+/// Path/zone, terrain, hidden/air and Dummy are separate authority contracts.
+pub struct OccupancyTurnResult {
+    pub ticket: OccupancyTurn,
+    pub access: vera20k_core::sim::occupancy::NativeCellAccess,
+    /// Final actual Cell values for touched writes, including unchanged writes.
+    pub writes: Vec<NativeOccupancyValue>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedCell {
     pub owner:u16,
@@ -264,6 +308,84 @@ impl NativeMapPartition {
             last=Some(i);
         }
         Ok(())
+    }
+
+    /// Issue a bounded native occupancy turn from owned or halo snapshots.
+    /// Remote and shared Dummy must be scheduled by a different contract.
+    pub fn issue_occupancy_turn(&self, owner: u16, coords: &[Coord])
+        -> Result<OccupancyTurn, String>
+    {
+        let region = self.regions.get(usize::from(owner)).ok_or("invalid occupancy owner")?;
+        let mut inputs = BTreeMap::new();
+        for &coord in coords {
+            let (x,y) = (i16::try_from(coord.0).map_err(|_|"invalid Cell x")?,
+                         i16::try_from(coord.1).map_err(|_|"invalid Cell y")?);
+            let cell = match region.lookup((x,y)) {
+                CellLookup::Owned(cell) | CellLookup::Halo { cell, .. } => cell,
+                _ => return Err("occupancy read outside admitted map/halo".into()),
+            };
+            if cell.value.coord() != coord || inputs.insert(coord,cell.clone()).is_some() {
+                return Err("duplicate or aliased occupancy ticket coordinate".into());
+            }
+        }
+        Ok(OccupancyTurn {owner,frontier:self.frontier,globals_revision:self.globals_revision,installed:false,inputs})
+    }
+
+    /// Strict simultaneous *occupancy-only* publication from real writer
+    /// journals. Caller must separately certify that other map planes have
+    /// no mutations. This is not authorization to publish a complete game
+    /// frame. Reject a foreign write or read/write conflict;
+    /// the caller must discard the speculative turns, not publish an advanced
+    /// worker or silently execute them again. No halo ever becomes writable.
+    pub fn publish_occupancy_turns(&mut self, turns: Vec<OccupancyTurnResult>)
+        -> Result<Publication, String>
+    {
+        use std::collections::BTreeSet;
+        let mut owners = BTreeSet::new();
+        let mut readers = BTreeMap::<Coord,BTreeSet<u16>>::new();
+        let mut writers = BTreeMap::<Coord,u16>::new();
+        let mut patches = Vec::new();
+        for result in turns {
+            let OccupancyTurnResult {ticket,access,writes} = result;
+            let owner=ticket.owner;
+            if !ticket.installed || !owners.insert(owner) || ticket.frontier!=self.frontier
+                || ticket.globals_revision!=self.globals_revision || access.dummy || access.incomplete
+            { return Err("unadmitted/incomplete occupancy turn".into()); }
+            for coord in access.reads.union(&access.writes) {
+                let expected=ticket.inputs.get(coord).ok_or("native access outside turn ticket")?;
+                let (_, current)=self.owned_at(*coord).ok_or("native access has no real Cell")?;
+                if expected!=current { return Err("stale occupancy turn input".into()); }
+            }
+            for &coord in &access.reads { readers.entry(coord).or_default().insert(owner); }
+            let mut supplied=BTreeSet::new();
+            for write in writes {
+                let coord=write.coord;
+                if !access.writes.contains(&coord) || !supplied.insert(coord) {
+                    return Err("unreported or repeated native occupancy write".into());
+                }
+                let (canonical,old)=self.owned_at(coord).ok_or("write has no real Cell")?;
+                if canonical!=owner || writers.insert(coord,owner).is_some() {
+                    return Err("native writer does not own Cell".into());
+                }
+                let mut next=old.value.clone();
+                next.raw_ground=write.raw_ground;
+                next.raw_deck=write.raw_deck;
+                next.occupants=write.occupants;
+                if next!=old.value {
+                    patches.push(CellPatch{owner,expected_revision:old.revision,next});
+                }
+            }
+            if supplied!=access.writes { return Err("missing native occupancy write result".into()); }
+        }
+        if owners.len()!=self.regions.len() { return Err("missing occupancy owner turn".into()); }
+        for (coord,owner) in writers {
+            if readers.get(&coord).is_some_and(|set|set.iter().any(|&reader|reader!=owner)) {
+                return Err("cross-worker occupancy read/write conflict requires ordered replay".into());
+            }
+        }
+        patches.sort_by_key(|p|p.next.storage_index);
+        self.publish(MapBatch{from:self.frontier,to:self.frontier.checked_add(1).ok_or("frontier exhausted")?,
+            expected_globals_revision:self.globals_revision,globals:None,patches})
     }
 
     /// Diagnostic full-state diff against an actual stock committed frame.
@@ -400,6 +522,41 @@ mod tests{
         frame.cells.retain(|c|c.coord()!=(0,0)&&c.coord()!=(7,7));
         let layout=WorldOwnership::new(CellRect{x0:0,y0:0,x1:i32::from(frame.width),y1:i32::from(frame.height)},2,2).unwrap();
         (layout,frame)
+    }
+
+    #[test]
+    fn native_dirty_turns_reject_halo_write_or_conflicting_reader_atomically() {
+        use vera20k_core::sim::occupancy::NativeCellAccess;
+        let (layout,frame)=fixture();
+        let mut map=NativeMapPartition::bootstrap(layout,1,&frame).unwrap();
+        for (foreign,conflict) in [(true,false),(false,true),(false,false)] {
+            let mut turns=Vec::new();
+            for owner in 0..4 {
+                let mut ticket=map.issue_occupancy_turn(owner,&[(3,3)]).unwrap();
+                // This synthetic commit unit test isolates admission logic.
+                // It is not evidence of a native worker loading a halo.
+                ticket.installed=true;
+                let mut access=NativeCellAccess::default();
+                let mut writes=Vec::new();
+                if owner==(if foreign {1}else{0}) {
+                    access.writes.insert((3,3));
+                    let before=&ticket.inputs()[&(3,3)].value;
+                    writes.push(NativeOccupancyValue{coord:(3,3),raw_ground:(4,None),
+                        raw_deck:before.raw_deck,occupants:before.occupants.clone()});
+                }
+                if conflict && owner==1 { access.reads.insert((3,3)); }
+                turns.push(OccupancyTurnResult{ticket,access,writes});
+            }
+            let result=map.publish_occupancy_turns(turns);
+            if foreign || conflict {
+                assert!(result.is_err());
+                assert_eq!(map.frontier(),0);
+                assert_eq!(map.owned_at((3,3)).unwrap().1.revision,0);
+            } else {
+                assert_eq!(result.unwrap().cells.len(),1);
+                assert_eq!(map.frontier(),1);
+            }
+        }
     }
 
     #[test]

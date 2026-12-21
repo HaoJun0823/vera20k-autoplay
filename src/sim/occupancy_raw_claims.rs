@@ -190,6 +190,13 @@ pub(in crate::sim::occupancy) fn commit_with<T: Send>(
     apply_actor: impl Fn(T) + Sync,
 ) -> Option<Vec<bool>> {
     assert!(payloads.as_ref().is_none_or(|rows| rows.len() == requests.len()));
+    // Conservatively include all possible raw reservation inputs before
+    // splitting conflict components; even a refused claim read native bits.
+    if grid.entry_dirty.audit.is_some() {
+        for &request in requests {
+            request.cells(|at|grid.entry_dirty.audit_access(Some(at),false));
+        }
+    }
     let joint = payloads.is_some();
     let RawCellOccupationGrid {
         cells, writes, entry_dirty, counts_infantry, region_claim_stats: stats, ..
