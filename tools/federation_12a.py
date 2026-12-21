@@ -376,6 +376,7 @@ def main():
     p.add_argument("--require",action="append",default=[],help="Post-warmup counter minimum (e.g. crossed=10)")
     p.add_argument("--timeout",type=int,default=7200)
     p.add_argument("--dry-run",action="store_true")
+    p.add_argument("--no-archive",action="store_true",help="parent suite owns the evidence archive")
     a=p.parse_args()
     try:
         for k in ("exe","ra2_dir","source_map","layout","out"):
@@ -477,7 +478,7 @@ def main():
                         failed=True
         finally:
             checkpoint()
-            print("Return evidence:",archive(a.out),flush=True)
+            print("Return evidence:",a.out if a.no_archive else archive(a.out),flush=True)
         return int(failed)
     except (OSError,ValueError,KeyError,TypeError) as exc:
         p.exit(1,f"12A: {exc}\n")
