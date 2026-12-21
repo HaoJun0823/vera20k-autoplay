@@ -54,6 +54,13 @@ impl RealCellBridgeFlags0x1180 {
             && self.flags_or_unallocated.len() == grid.cells.len()
     }
 
+    /// Exact persisted real-cell flag projection, without a Dummy lookup.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_flags_at(&self, index: usize) -> Option<u16> {
+        self.flags_or_unallocated.get(index).copied()
+            .filter(|&flags| flags != UNALLOCATED_REAL_CELL_BRIDGE_FLAGS)
+    }
+
     pub fn set_allocated_cell(&mut self, index: usize, flags: u32) {
         let Some(slot) = self.flags_or_unallocated.get_mut(index) else {
             debug_assert!(false, "real-cell bridge flag update index must be in range");

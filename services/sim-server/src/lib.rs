@@ -44,3 +44,6 @@ pub mod namespace_probe;
 
 pub mod numeric_authority;
 pub mod handoff_probe;
+
+pub mod native_map_partition;
+pub mod native_map_probe;

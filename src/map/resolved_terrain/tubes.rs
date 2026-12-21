@@ -115,7 +115,7 @@ impl ResolvedTerrainGrid {
         Ok(entries)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
     pub fn tube_native_id(&self, tube_id: TubeId) -> Option<i32> {
         self.tube_native_ids
             .get(tube_id.as_usize())

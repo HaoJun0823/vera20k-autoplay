@@ -1981,6 +1981,13 @@ impl ScenarioSession {
         })
     }
 
+    /// Preserve authored waypoint slot identities, not just occupied coordinates.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_waypoints(&self) -> impl Iterator<Item = (u32, (i16, i16))> + '_ {
+        self.waypoints.range(..crate::map::waypoints::WAYPOINT_SLOT_COUNT)
+            .map(|(&index, &cell)| (index, cell))
+    }
+
     /// Defined waypoint cells in ascending slot order, excluding the empty cell.
     pub(crate) fn defined_waypoint_cells(&self) -> impl Iterator<Item = (i16, i16)> + '_ {
         self.waypoints

@@ -41,6 +41,8 @@ active unless --passive-local (headless benchmark-style).
 --stock-roundtrip-at N audits all native entity rows at committed frontier N (before next frame).
 --stock-namespace-probe DIR compares two creation lanes with a stock control (1..900 ticks, no timing).
 --stock-handoff-probe DIR uses one stock bootstrap and an empty receiver (requires --ticks 1, executes zero frames).
+--stock-map-probe DIR audits native map shards against one stock oracle (1..900 ticks).
+--map-probe-cols N --map-probe-rows N --map-probe-halo N --map-probe-interval N configure the map correctness probe.
 Stock oracle defaults to Original Hard AI, requires a new directory and cannot use --csv.
 ";
 
@@ -52,6 +54,8 @@ struct Args {
     stock_session: Option<PathBuf>,
     stock_namespace_probe: Option<PathBuf>,
     stock_handoff_probe: Option<PathBuf>,
+    stock_map_probe: Option<PathBuf>,
+    map_probe: vera20k_authority::native_map_probe::MapProbeConfig,
     oracle_interval: u64,
     stock_mode: i32,
     stock_probe_stop: bool,
@@ -73,6 +77,11 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut stock_session = None;
     let mut stock_namespace_probe = None;
     let mut stock_handoff_probe = None;
+    let mut stock_map_probe = None;
+    let mut map_probe_cols:Option<u16> = None;
+    let mut map_probe_rows:Option<u16> = None;
+    let mut map_probe_halo:Option<u16> = None;
+    let mut map_probe_interval:Option<u64> = None;
     let mut oracle_interval = None;
     let mut stock_mode = None;
     let mut stock_probe_stop = false;
@@ -101,6 +110,11 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--stock-session" => stock_session = Some(PathBuf::from(value()?)),
             "--stock-namespace-probe" => stock_namespace_probe = Some(PathBuf::from(value()?)),
             "--stock-handoff-probe" => stock_handoff_probe = Some(PathBuf::from(value()?)),
+            "--stock-map-probe" => stock_map_probe = Some(PathBuf::from(value()?)),
+            "--map-probe-cols" => map_probe_cols = Some(value()?.parse().map_err(|_|"invalid map-probe cols")?),
+            "--map-probe-rows" => map_probe_rows = Some(value()?.parse().map_err(|_|"invalid map-probe rows")?),
+            "--map-probe-halo" => map_probe_halo = Some(value()?.parse().map_err(|_|"invalid map-probe halo")?),
+            "--map-probe-interval" => map_probe_interval = Some(value()?.parse().map_err(|_|"invalid map-probe interval")?),
             "--oracle-interval" => oracle_interval = Some(value()?.parse().map_err(|_| "invalid oracle interval")?),
             "--stock-mode" => stock_mode = Some(value()?.parse().map_err(|_| "invalid stock mode ID")?),
             "--stock-probe-stop" => stock_probe_stop = true,
@@ -153,7 +167,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     if !(1..=128).contains(&workers) {
         return Err("--workers must be 1..=128".into());
     }
-    if (stock_session.is_some() || stock_namespace_probe.is_some() || stock_handoff_probe.is_some()) && !difficulty_explicit { difficulty = Difficulty::Hard; }
+    if (stock_session.is_some() || stock_namespace_probe.is_some() || stock_handoff_probe.is_some() || stock_map_probe.is_some()) && !difficulty_explicit { difficulty = Difficulty::Hard; }
     if stock_namespace_probe.is_some() && (stock_session.is_some() || csv.is_some() || paced
         || stock_probe_stop || stock_roundtrip_at.is_some() || oracle_interval.is_some() || ticks.get()>900)
     {
@@ -165,8 +179,22 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     {
         return Err("handoff probe requires separate unpaced --ticks 1 (executes zero native frames)".into());
     }
+    let map_probe=vera20k_authority::native_map_probe::MapProbeConfig{
+        cols:map_probe_cols.unwrap_or(2),rows:map_probe_rows.unwrap_or(2),
+        halo:map_probe_halo.unwrap_or(2),interval:map_probe_interval.unwrap_or(ticks.get()),
+    };
+    if stock_map_probe.is_none() && (map_probe_cols.is_some() || map_probe_rows.is_some()
+        || map_probe_halo.is_some() || map_probe_interval.is_some())
+    { return Err("map-probe options require --stock-map-probe".into()); }
+    if stock_map_probe.is_some() && (stock_session.is_some() || stock_namespace_probe.is_some()
+        || stock_handoff_probe.is_some() || csv.is_some() || paced || stock_probe_stop
+        || stock_roundtrip_at.is_some() || oracle_interval.is_some() || ticks.get()>900
+        || map_probe.cols==0 || map_probe.rows==0
+        || u32::from(map_probe.cols)*u32::from(map_probe.rows)>1024
+        || map_probe.halo>32 || map_probe.interval==0)
+    { return Err("map probe requires separate bounded correctness run, valid layout and halo".into()); }
     if (stock_probe_stop || stock_roundtrip_at.is_some() || oracle_interval.is_some()
-        || (stock_mode.is_some() && stock_namespace_probe.is_none() && stock_handoff_probe.is_none())) && stock_session.is_none() {
+        || (stock_mode.is_some() && stock_namespace_probe.is_none() && stock_handoff_probe.is_none() && stock_map_probe.is_none())) && stock_session.is_none() {
         return Err("stock oracle flags require --stock-session".into());
     }
     if stock_session.is_some() && (csv.is_some() || oracle_interval == Some(0)) {
@@ -180,7 +208,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,
-        csv, stock_session, stock_namespace_probe, stock_handoff_probe, oracle_interval: oracle_interval.unwrap_or(15), stock_mode: stock_mode.unwrap_or(1), stock_probe_stop, stock_roundtrip_at,
+        csv, stock_session, stock_namespace_probe, stock_handoff_probe, stock_map_probe, map_probe, oracle_interval: oracle_interval.unwrap_or(15), stock_mode: stock_mode.unwrap_or(1), stock_probe_stop, stock_roundtrip_at,
     })
 }
 
@@ -202,6 +230,10 @@ fn run(args: Args) -> Result<(), String> {
         .num_threads(args.workers)
         .build_global()
         .map_err(|e| format!("configure worker pool: {e}"))?;
+    if let Some(dir) = &args.stock_map_probe {
+        return vera20k_authority::native_map_probe::run(&args.load,dir,args.stock_mode,
+            args.run.max_frames.ok_or("map probe needs finite frame count")?.get(),args.run.tick_ms.get(),args.map_probe);
+    }
     if let Some(dir) = &args.stock_handoff_probe {
         return vera20k_authority::handoff_probe::run(&args.load,dir,args.stock_mode);
     }
@@ -395,6 +427,20 @@ mod tests {
         assert_eq!(args.stock_handoff_probe.as_deref(),Some(Path::new("handoff")));
         assert!(matches!(args.load.difficulty,Difficulty::Hard));
         for extra in [["--csv","x.csv"],["--stock-session","oracle"],["--stock-namespace-probe","ns"],["--ticks","2"]] {
+            assert!(parse(base.into_iter().chain(extra).map(str::to_owned)).is_err());
+        }
+    }
+
+    #[test]
+    fn native_map_probe_requires_bounded_separate_run() {
+        let base=["--ra2-dir","retail","--map","small.map","--stock-map-probe","map-proof",
+            "--ticks","60","--map-probe-cols","3","--map-probe-rows","2","--map-probe-halo","1","--map-probe-interval","15"];
+        let args=parse(base.into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(args.stock_map_probe.as_deref(),Some(Path::new("map-proof")));
+        assert_eq!((args.map_probe.cols,args.map_probe.rows,args.map_probe.halo,args.map_probe.interval),(3,2,1,15));
+        assert!(matches!(args.load.difficulty,Difficulty::Hard));
+        for extra in [["--ticks","901"],["--map-probe-cols","0"],["--map-probe-halo","33"],["--map-probe-interval","0"],
+            ["--csv","x.csv"],["--stock-session","oracle"],["--stock-handoff-probe","handoff"]]{
             assert!(parse(base.into_iter().chain(extra).map(str::to_owned)).is_err());
         }
     }
