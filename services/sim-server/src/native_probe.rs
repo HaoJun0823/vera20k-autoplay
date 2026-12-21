@@ -21,6 +21,12 @@ pub mod asynchronous;
 pub mod joint;
 pub(crate) mod proxy;
 pub(crate) mod transfer;
+
+/// Asset-free regression for the real transfer adapter's construction and
+/// isolated restoration contract. Not a crossing or scheduling benchmark.
+pub fn run_constructor_smoke()->Result<(),String>{
+    transfer::constructor_smoke()
+}
 use vera20k_core::sim::intern::InternedId;
 
 pub const DEPTH: u32 = 32;

@@ -583,13 +583,18 @@ impl Simulation {
     /// Restore transferable fields on a newly constructed, isolated native
     /// vehicle before Unlimbo. Never modify an active object's damage state.
     pub fn federation_restore_limbo_vehicle(&mut self,id:u64,health:i32,
-        veterancy:crate::sim::combat::veterancy::Veterancy,object_group:i32,control_group:i32)->bool {
+        veterancy:crate::sim::combat::veterancy::Veterancy,object_group:i32,control_group:i32,
+        reload:crate::sim::timer::CdTimer,disguise:crate::sim::cloak_disguise::DisguiseRuntime)->bool {
         if self.in_logic_vector(id)||self.object_is_pending_delete(id){return false;}
+        let frame=self.session.binary_frame();
         let entities=&mut self.substrate.entities;
         if health<=0 || !entities.in_limbo(id) || entities.is_live_on_map(id)
             || entities.get(id).is_none_or(|a|a.category()!=crate::map::entities::EntityCategory::Unit) {
             return false;
         }
+        // Validate raw state before mutating even the staged object.
+        let Some(entity)=entities.get_mut(id) else{return false;};
+        if !entity.restore_federation_idle_techno(reload,disguise,frame){return false;}
         let Some(actual)=entities.health_mut(id) else{return false;};
         actual.set(health);
         let Some(estimate)=entities.estimated_health_mut(id) else{return false;};

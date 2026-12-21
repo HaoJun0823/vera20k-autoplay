@@ -1563,6 +1563,33 @@ impl GameEntity {
         self.seldom.ammo_reload_timer
     }
 
+    /// Region authority only: reconstruct the exact pointer-free idle state
+    /// on a staged vehicle. The world caller must prove limbo/isolation first.
+    /// Never import a dock, disguise identity, active timer or altered ammo.
+    #[cfg(feature = "region-authority")]
+    pub fn restore_federation_idle_techno(
+        &mut self,
+        reload: crate::sim::timer::CdTimer,
+        disguise: DisguiseRuntime,
+        frame: u32,
+    ) -> bool {
+        let now = frame as i32;
+        if !self.ammo().is_some_and(TechnoAmmo::is_pristine_unlimited)
+            || self.ammo_reload_timer().duration() != 0
+            || self.ammo_reload_timer().remaining(now) != 0
+            || !self.disguise_state().is_some_and(DisguiseRuntime::is_pristine_undisguised)
+            || reload.duration() != 0 || reload.remaining(now) != 0
+            || !disguise.is_pristine_undisguised()
+            || disguise.reveal_timer().remaining(now) != 0
+            || disguise.blink_timer().remaining(now) != 0
+        {
+            return false;
+        }
+        self.seldom.ammo_reload_timer = reload;
+        self.seldom.disguise = Some(disguise);
+        true
+    }
+
     /// Ares BuildingClass_FireLaser (10016490) starts this clock (YRpp's
     /// `ReloadTimer`, Techno+1FC) with a Prism support beam's downtime.
     pub fn start_prism_support_downtime(&mut self, now: i32, duration: i32) {

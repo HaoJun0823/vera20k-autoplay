@@ -413,7 +413,7 @@ mod tests{
             book.travel.ready(&mut book.directory,1).unwrap();
         }
         for route in &original{assert!(b.directory.route(0,route.id,0).is_err());}
-        let payload=Payload{tank:transfer::Tank::Medium,strength:100,health:100,facing:0,veterancy:Default::default(),object_group:-1,control_group:-1};
+        let payload=Payload{tank:transfer::Tank::Medium,strength:100,health:100,facing:0,veterancy:Default::default(),object_group:-1,control_group:-1,ammo_reload:Default::default(),disguise:Some(Default::default())};
         for (i,h) in b.travel.handoffs.values_mut().enumerate(){
             h.frozen=Some(Some(payload));h.admitted=Some(Some(50+i as u64));h.retired=true;
         }
@@ -479,7 +479,7 @@ mod tests{
         b.travel.record(original.id,Status::Arrived).unwrap();
         {let book=&mut *b;book.travel.ready(&mut book.directory,1).unwrap();}
         let h=b.travel.handoffs.get_mut(&original.id).unwrap();
-        h.frozen=Some(Some(Payload{tank:transfer::Tank::Medium,strength:100,health:100,facing:0,veterancy:Default::default(),object_group:-1,control_group:-1}));
+        h.frozen=Some(Some(Payload{tank:transfer::Tank::Medium,strength:100,health:100,facing:0,veterancy:Default::default(),object_group:-1,control_group:-1,ammo_reload:Default::default(),disguise:Some(Default::default())}));
         h.admitted=Some(None);h.retired=true;
         b.finalize_handoffs(2).unwrap();
         let restored=b.directory.route(0,original.id,1).unwrap();
@@ -520,7 +520,7 @@ mod tests{
         assert!(b.directory.has_house(1,1));assert!(!b.directory.has_house(1,0));
         b.travel.record(route.id,Status::Arrived).unwrap();
         {let book=&mut *b;book.travel.ready(&mut book.directory,2).unwrap();}
-        let p=Payload{tank:transfer::Tank::Heavy,strength:400,health:230,facing:0,veterancy:Default::default(),object_group:-1,control_group:-1};
+        let p=Payload{tank:transfer::Tank::Heavy,strength:400,health:230,facing:0,veterancy:Default::default(),object_group:-1,control_group:-1,ammo_reload:Default::default(),disguise:Some(Default::default())};
         let h=b.travel.handoffs.get_mut(&route.id).unwrap();
         assert_eq!(h.player,1);h.frozen=Some(Some(p));h.admitted=Some(None);h.retired=true;
         b.finalize_handoffs(3).unwrap();

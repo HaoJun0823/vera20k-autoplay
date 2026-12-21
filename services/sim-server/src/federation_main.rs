@@ -33,6 +33,7 @@ and owner admission, detaches clients, then waits for a bounded paced run.
 Uses a small indexed view by default; --stored-view-smoke selects the old whole-grid view.
 Requires a grid of at least two regions; use --ticks 60 for a short check.
 --migration-smoke-only runs mock state machine, threaded transport and identity smoke without retail assets.
+--native-adapter-smoke-only checks real native constructor eligibility and staged raw-state restore without retail assets.
 --native-transfer-probe loads two disposable owner worlds; freeze/thaw and staged admission (no performance comparison).
 --native-async-probe runs cancel/commit in two independently ticking disposable native owners; --ticks is a 16..1024 per-owner frame limit.
 --joint-live-smoke starts all regular owner hosts and routes one native fixture across a seam and back.
@@ -53,6 +54,9 @@ optionally issues native AI travel orders (non-stock stress, requires activity).
 (headless only, requires activity, mutually exclusive with live pressure).";
 
 fn run() -> Result<(), String> {
+    if std::env::args().skip(1).eq(["--native-adapter-smoke-only".to_string()]) {
+        return vera20k_authority::native_probe::run_constructor_smoke();
+    }
     if std::env::args().skip(1).eq(["--migration-smoke-only".to_string()]) {
         for name in vera20k_authority::migration::run_mock_smoke()? {
             println!("migration_mock_passed {name}");

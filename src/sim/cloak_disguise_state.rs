@@ -84,6 +84,13 @@ impl DisguiseRuntime {
         }
     }
 
+    /// The pointer-free state installed by the Techno constructor, at any
+    /// construction frame. Lost disguises may retain identity or timers
+    /// and must not be confused with this state.
+    pub fn is_pristine_undisguised(&self) -> bool {
+        *self == Self::new(self.reveal_timer.start_frame() as u32)
+    }
+
     pub const fn is_disguised(&self) -> bool {
         self.disguised
     }
