@@ -1,0 +1,130 @@
+{
+  "tier": "smoke",
+  "commands": {
+    "handoff-x": [
+      "C:\\Users\\haojun0823\\.workbuddy\\binaries\\python\\versions\\3.13.12\\python.exe",
+      "-m",
+      "tools.federation_12a",
+      "--exe",
+      "E:\\Projects\\vera20k-autoplay\\target\\owned-worktrees\\a2154df3cf79d709\\release\\vera20k-federation.exe",
+      "--ra2-dir",
+      "I:\\SteamLibrary\\steamapps\\common\\Command & Conquer Red Alert II",
+      "--source-map",
+      "C:\\Users\\haojun0823\\AppData\\Local\\Temp\\vera20k-11r\\federation-120-source.map",
+      "--layout",
+      "C:\\Users\\haojun0823\\AppData\\Local\\Temp\\vera20k-11r\\federation-120-regions\\layout.json",
+      "--cpus",
+      "24,25,26,27,28,29,30,31",
+      "--workers",
+      "3",
+      "--cases",
+      "serial",
+      "parallel",
+      "--repeat",
+      "1",
+      "--timeout",
+      "7200",
+      "--seed",
+      "24301",
+      "--ticks",
+      "600",
+      "--warmup",
+      "60",
+      "--window",
+      "60",
+      "--fixture",
+      "handoff:x:80:80:1:1",
+      "--out",
+      "E:\\Projects\\vera20k-federation-12a1\\evidence\\12a2-handoff\\handoff-x",
+      "--require",
+      "fixture_crossed=2"
+    ]
+  },
+  "results": {
+    "handoff-x": {
+      "exit": 1,
+      "trials": [
+        {
+          "seed": 24301,
+          "repeat": 1,
+          "status": {
+            "serial": "passed",
+            "parallel": "passed"
+          },
+          "comparison": {
+            "gameplay_equivalent": false,
+            "throughput_verified_for_shared_battlefield": false,
+            "regional_parity_mismatches": [],
+            "regional_samples_match": true,
+            "serial_over_parallel_elapsed": 2.587224515257945,
+            "serial_over_parallel_post_warmup": 2.8835875628158356,
+            "serial_over_parallel_inactive": 2.8835875628158356,
+            "serial_over_parallel_without_phase_5": 2.879508166285626,
+            "serial_over_parallel_fixture_injection_frames": 3.3505039193729003,
+            "measured_traffic": {
+              "crossed": 0,
+              "pursuit_started": 0,
+              "combat_dispatched": 0,
+              "impact_delivered": 0,
+              "impact_unsupported": 0,
+              "halo_partial": 0,
+              "strategic_raids": 0,
+              "income_applied": 0,
+              "eliminated": 0,
+              "pressure_candidates": 0,
+              "pressure_queued": 0,
+              "travel_rejected": 0,
+              "travel_retried": 0,
+              "impact_empty": 0,
+              "impact_records": 0,
+              "pressure_profiles": 0,
+              "pressure_eligible": 0,
+              "pressure_targeted": 0,
+              "pressure_rearming": 0,
+              "pressure_other_only": 0,
+              "fixture_attempted": 2,
+              "fixture_spawned": 2,
+              "fixture_eligible": 0,
+              "fixture_target_spawned": 0,
+              "fixture_queued": 0,
+              "fixture_crossed": 0,
+              "fixture_attack_accepted": 0,
+              "fixture_attack_latched": 0
+            },
+            "longest_contiguous_active_frames": 0,
+            "active_fraction": 0.0,
+            "minimum_traffic_met": false,
+            "fixture_receipts": {
+              "fixture_attempted": 2,
+              "fixture_spawned": 2,
+              "fixture_eligible": 0,
+              "fixture_target_spawned": 0,
+              "fixture_queued": 0,
+              "fixture_crossed": 0,
+              "fixture_attack_accepted": 0,
+              "fixture_attack_latched": 0
+            },
+            "fixture_source_statuses": {
+              "ineligible_ammo_reload": 2
+            },
+            "fixture_destination_statuses": {
+              "ready": 2
+            },
+            "fixture_handoff_statuses": {
+              "not_queued": 2
+            },
+            "fixture_conversion": 0.0,
+            "fixture_is_controlled_non_stock": true,
+            "fixture_qualified": false,
+            "fixture_qualified_elapsed_ratio": null,
+            "traffic_label": "idle",
+            "unsupported_impacts": 0,
+            "partial_halos": 0
+          }
+        }
+      ]
+    }
+  },
+  "fail_fast": true,
+  "skipped": []
+}
