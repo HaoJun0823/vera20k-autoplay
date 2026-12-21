@@ -101,7 +101,7 @@ impl Pack {
             let has_glb=!existing&&base.with_extension("glb").is_file();
             let has_vxl=base.with_extension("vxl").is_file();
             if !has_glb&&!has_vxl{
-                if !existing&&self.cache.len()<4096{self.cache.insert(id,None);}
+                if !existing&&self.cache.len()<4096{self.cache.insert(id.clone(),None);}
                 return self.cache.get_key_value(&id).and_then(|(id,v)|Some((id.as_str(),v.as_ref()?)));
             }
             let reserve=if has_glb{MAX_GLB_VERTICES.max([303_000,63_000,18_000,3_000][requested])}
