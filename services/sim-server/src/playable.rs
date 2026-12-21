@@ -15,7 +15,7 @@ use vera20k_core::sim::intern::InternedId;
 use vera20k_core::sim::command::Command;
 use crate::host::Driver;
 #[path="playable_travel.rs"] mod travel;
-use travel::{Travel,Approach,Status};
+use travel::{Travel,Approach,Status,Refusal};
 #[path="playable_fixture.rs"] mod fixture;
 pub use fixture::{Spec as FixtureSpec,Attempt as FixtureAttempt};
 #[path="playable_combat.rs"] mod combat;
@@ -139,7 +139,8 @@ pub(crate) struct Book {
     activity:Option<Vec<Activity>>,
     fixture:Option<fixture::State>,
     pressure_profiles:u64,pressure_eligible:u64,pressure_targeted:u64,pressure_rearming:u64,pressure_other_only:u64,
-    pressure:Option<Pressure>, pressure_rows:Vec<Vec<u64>>, pressure_candidates:u64, pressure_queued:u64,
+    pressure_reasons:BTreeMap<&'static str,u64>,
+    pressure:Option<Pressure>, pressure_rows:Vec<Vec<(u64,WorldCell)>>, pressure_candidates:u64, pressure_queued:u64,
     actors:BTreeMap<GlobalId,Actor>, by_region:Vec<BTreeSet<u64>>,
     committed:u64, limit:u64, sequence:u64,
     pending:BTreeMap<u64,Vec<Pending>>,
@@ -249,6 +250,20 @@ impl Client {
             credit_skipped:b.relay.committed.credit_skipped,credit_pending:b.relay.committed.credit_pending,
             combat_rendezvous:b.combat.committed.rendezvous,combat_resumed:b.combat.committed.resumed,strategic_raids:b.combat.committed.strategic_raids})
     }
+    /// End-of-run headless diagnostics, independent of client protocol.
+    pub fn travel_metrics(&self)->Result<Vec<(String,u64)>>{
+        let b=lock(&self.shared)?;self.verify(&b)?;
+        let mut rows=b.travel.audit_rows()?;
+        if b.pressure_reasons.values().sum::<u64>()!=b.pressure_profiles-b.pressure_eligible{
+            return Err("pressure profile rejection accounting mismatch".into());
+        }
+        rows.extend(b.pressure_reasons.iter().map(|(k,v)|(format!("pressure_reason_{k}"),*v)));
+        Ok(rows)
+    }
+    pub fn seam_metrics(&self)->Result<Vec<(usize,usize,usize,usize,u64,u64,usize)>>{
+        let b=lock(&self.shared)?;self.verify(&b)?;
+        Ok(b.travel.seam_rows(b.grid))
+    }
     pub fn take_activity(&self)->Result<Vec<Activity>>{
         let mut b=lock(&self.shared)?;self.verify(&b)?;
         if b.committed!=b.limit{return Err("activity requires completed run".into());}
@@ -284,7 +299,7 @@ impl Book {
             || initial.len()!=grid.count() || limit==0 {return Err("invalid playable roster".into());}
         let bindings=HouseBindings::new(grid,&players,proxies).map_err(|e|format!("{e:?}"))?;
         let ledger=Ledger::new(&players,grid.count());
-        let mut book=Self{grid,players,activity:None,fixture:None,pressure_profiles:0,pressure_eligible:0,pressure_targeted:0,pressure_rearming:0,pressure_other_only:0,pressure:None,pressure_rows:vec![vec![];grid.count()],pressure_candidates:0,pressure_queued:0,directory:Directory::new(bindings,match_id,MAX_ACTORS).map_err(|e|format!("{e:?}"))?,
+        let mut book=Self{grid,players,activity:None,fixture:None,pressure_profiles:0,pressure_eligible:0,pressure_targeted:0,pressure_rearming:0,pressure_other_only:0,pressure_reasons:BTreeMap::new(),pressure:None,pressure_rows:vec![vec![];grid.count()],pressure_candidates:0,pressure_queued:0,directory:Directory::new(bindings,match_id,MAX_ACTORS).map_err(|e|format!("{e:?}"))?,
             actors:BTreeMap::new(),by_region:vec![BTreeSet::new();grid.count()],committed:0,limit,sequence:0,
             pending:BTreeMap::new(),staged:(0..grid.count()).map(|_|None).collect(),receipts:Vec::new(),admitted:0,refused:0,attached:None,ever_attached:false,failed:false,closing:false,travel,combat:Combat::new(grid.count()),relay:Relay::new(grid.count()),ledger,planned_frame:0,view:None,content:None,view_allowed:false,profiles:BTreeMap::new(),proxy_receipts:vec![],ai_journeys:BTreeMap::new(),
             sight_queries:vec![vec![];grid.count()],sight_expected:vec![vec![];grid.count()],
@@ -541,10 +556,10 @@ impl Book {
                 let col=region%cols;
                 let peer=if col%2==1||col+1==cols{region-1}else{region+1};
                 let mut issued=0;
-                for id in ids{
+                for (id,origin) in ids{
                     let Ok(Some(route))=b.directory.by_native(NativeKey{region,local_id:id})else{continue;};
                     if b.ledger.eliminated(route.player)||b.combat.active(route.id)||b.travel.active(route.id){continue;}
-                    if b.travel.queue_region(route,peer,frame+1){
+                    if b.travel.queue_region_from(route,peer,frame+1,Some(origin)){
                         b.pressure_queued+=1;issued+=1;
                         if issued==p.units{break;}
                     }
@@ -590,12 +605,12 @@ impl Book {
 }
 
 /// Owner-local adapter: native IDs and interned type IDs never leave this boundary.
-pub(crate) struct Lane { pub region:usize,pub houses:Vec<(InternedId,usize)>,pub shared:Shared, receipts:Vec<Receipt>, approaches:Vec<(Approach,bool)>,
+pub(crate) struct Lane { pub region:usize,pub houses:Vec<(InternedId,usize)>,pub shared:Shared, receipts:Vec<Receipt>, approaches:Vec<(Approach,Option<Refusal>)>,
     grid:Grid,halo_cells:Vec<(u16,u16)>,attack_checks:Vec<(Route,Route,bool)>,impact_receipts:Vec<impact::Receipt>,credit_receipts:Vec<impact::CreditReceipt>,
     income_receipts:Vec<global::Payment>,alliance_stamp:Option<(u64,usize)>,view_allowed:bool,pressure:Option<Pressure>,fixture_spec:Option<FixtureSpec> }
 impl Lane {
     pub(crate) fn new(region:usize,houses:Vec<(InternedId,usize)>,shared:Shared)->Result<Self>{
-        let (grid,gate_cells,view_allowed,pressure,fixture_spec)={let b=lock(&shared)?;(b.grid,b.travel.gate_cells(region),b.view_allowed,b.pressure,b.fixture.as_ref().map(|f|f.spec))};
+        let (grid,gate_cells,view_allowed,pressure,fixture_spec)={let b=lock(&shared)?;(b.grid,b.travel.gate_cells(b.grid,region),b.view_allowed,b.pressure,b.fixture.as_ref().map(|f|f.spec))};
         Ok(Self{region,houses,shared,receipts:vec![],approaches:vec![],grid,halo_cells:combat::halo_cells(grid,region,&gate_cells),attack_checks:vec![],impact_receipts:vec![],credit_receipts:vec![],income_receipts:vec![],alliance_stamp:None,view_allowed,pressure,fixture_spec})
     }
     fn house(&self,player:usize)->Option<InternedId>{self.houses.iter().find(|(_,p)|*p==player).map(|(id,_)|*id)}
@@ -666,27 +681,35 @@ impl Lane {
             }
         }
         self.approaches=Book::take_approaches(&self.shared,self.region)?.into_iter().map(|a|{
-            let accepted=!a.issue||self.house(a.route.player).is_some_and(|owner|
-                (a.route.player==0||a.final_leg||crate::native_probe::transfer::eligible(engine.runtime(),owner,a.route.native.local_id))
-                && submit_native_order(engine,owner,NativeIntent::Move(a.route,a.cell),true));
-            (a,accepted)
+            let refused=if !a.issue{None}
+                else if let Some(owner)=self.house(a.route.player){
+                    if a.route.player!=0&&!a.final_leg&&!crate::native_probe::transfer::eligible(engine.runtime(),owner,a.route.native.local_id){
+                        Some(Refusal::Eligibility)
+                    }else if !submit_native_order(engine,owner,NativeIntent::Move(a.route,a.cell),true){
+                        Some(Refusal::Order)
+                    }else{None}
+                }else{Some(Refusal::Source)};
+            (a,refused)
         }).collect();
         self.receipts=receipts;Ok(())
     }
     pub(crate) fn stage(&mut self,engine:&mut Engine,frame:u64)->Result<()> {
         travel::prove_retirement(&self.shared,self.region,engine)?;
-        let results:Vec<_>=std::mem::take(&mut self.approaches).into_iter().map(|(a,accepted)|{
+        let results:Vec<_>=std::mem::take(&mut self.approaches).into_iter().map(|(a,refused)|{
             let owner=self.house(a.route.player);
             let sim=&engine.runtime().simulation;
             let valid=owner.is_some_and(|owner|sim.entities().owner_of(a.route.native.local_id)==Some(owner)
                 && sim.entities().is_live_on_map(a.route.native.local_id));
-            let status=if !accepted||!valid{Status::Rejected}
+            let status=if !valid{Status::Rejected(Refusal::Source)}
+                else if let Some(reason)=refused{Status::Rejected(reason)}
                 else if owner.is_some_and(|owner|crate::native_probe::transfer::arrived(engine.runtime(),owner,a.route.native.local_id,a.cell)){
                     if a.final_leg{Status::Finished}
                     else if engine.runtime_mut().simulation.federation_has_projectile_reference(a.route.native.local_id){
                         Status::ProjectilePending
                     }else{Status::Arrived}
                 }
+                else if sim.entities().attack_target_of(a.route.native.local_id).is_some(){Status::EngagedAway}
+                else if sim.entities().is_locomotor_resting(a.route.native.local_id){Status::RestingAway}
                 else{Status::Waiting};
             (a.id,status)
         }).collect();
@@ -698,6 +721,7 @@ impl Lane {
         let pressure_scan=self.pressure.filter(|p|p.due(frame)).map(|p|{
             let sim=&engine.runtime().simulation;
             let mut ids=Vec::new();
+            let mut reasons=BTreeMap::new();
             let(mut profiles,mut eligible,mut targeted,mut rearming,mut other_only)=(0u64,0u64,0u64,0u64,0u64);
             for(id,actor)in sim.entities().iter_sorted(){
                 let Some(h)=sim.houses().get(&actor.owner())else{continue;};
@@ -705,13 +729,32 @@ impl Lane {
                     ||crate::native_probe::transfer::Tank::parse(sim.resolve(actor.type_ref())).is_none(){continue;}
                 profiles+=1;
                 match crate::native_probe::transfer::eligibility_rejection(engine.runtime(),actor.owner(),id){
-                    None=>{eligible+=1;if ids.len()<p.units*4{ids.push(id);}},
-                    Some("ineligible_target")=>targeted+=1,
-                    Some("ineligible_rearm")=>rearming+=1,
-                    Some(_)=>other_only+=1,
+                    None=>{
+                        eligible+=1;
+                        if let Some(world)=self.grid.project(self.region,LocalCell{x:actor.position.rx(),y:actor.position.ry()}){
+                            ids.push((id,world));
+                        }
+                    },
+                    Some(reason)=>{
+                        *reasons.entry(reason).or_insert(0u64)+=1;
+                        match reason{"ineligible_target"=>targeted+=1,"ineligible_rearm"=>rearming+=1,_=>other_only+=1}
+                    },
                 }
             }
-            (ids,profiles,eligible,targeted,rearming,other_only)
+            // Pick actual eligible actors nearest the chosen horizontal
+            // seam, not the first low native IDs scattered over the map.
+            let tile=self.grid.tile(self.region).expect("valid pressure owner");
+            let cols=(self.grid.world().width/self.grid.pitch()) as usize;
+            let col=self.region%cols;
+            let edge=if col%2==1||col+1==cols{tile.u}else{tile.u+tile.width-1};
+            let cutoff=p.units*4;
+            let rank=|(id,world):&(u64,WorldCell)|(world.u.abs_diff(edge),*id);
+            if ids.len()>cutoff{
+                ids.select_nth_unstable_by_key(cutoff,rank);
+                ids.truncate(cutoff);
+            }
+            ids.sort_unstable_by_key(rank);
+            (ids,profiles,eligible,targeted,rearming,other_only,reasons)
         });
         let fixture_rows=if self.fixture_spec.is_some_and(|s|s.due(frame)){fixture::observe(self,engine,frame)?}else{vec![]};
         let halo=combat::observe(engine,self.grid,self.region,&self.houses,&self.halo_cells,frame);
@@ -752,9 +795,10 @@ impl Lane {
                 if let Some(f)=b.fixture.as_mut(){f.attack(frame,r,t,accepted,latched);}
             }
             if let Some(halo)=halo{b.combat.publish(self.region,halo)?;}
-            if let Some((ids,profiles,eligible,targeted,rearming,other_only))=pressure_scan{
+            if let Some((ids,profiles,eligible,targeted,rearming,other_only,reasons))=pressure_scan{
                 b.pressure_rows[self.region]=ids;b.pressure_profiles+=profiles;b.pressure_eligible+=eligible;
                 b.pressure_targeted+=targeted;b.pressure_rearming+=rearming;b.pressure_other_only+=other_only;
+                for (reason,count) in reasons{*b.pressure_reasons.entry(reason).or_default()+=count;}
             }
             if let Some(f)=b.fixture.as_mut(){f.record(fixture_rows);}
             b.stage_locked(self.region,frame,delta,std::mem::take(&mut self.receipts))?;

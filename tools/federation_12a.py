@@ -204,6 +204,61 @@ def describe(frames, times, activity):
     return result
 
 
+TRAVEL_TERMINAL_REASONS = ("timeout_gate","timeout_move","timeout_final","invalid_target","no_route",
+    "order_refused","source_lost","eligibility_refused","stale_route","freeze_rejected","destination_rejected")
+TRAVEL_METRICS = ("queued","active","finished","cancelled","pruned","rejected","crossed","retried",
+    "queue_full","queue_duplicate","queue_invalid","assigned","gate_wait_frames","resting_away_frames",
+    "engaged_away_frames","projectile_wait_frames","destination_blocked_attempts") + TRAVEL_TERMINAL_REASONS
+
+
+def read_travel_metrics(path, audit, active, owners):
+    """12C optional diagnostics, validated independently of native accounting."""
+    travel_path,seam_path=path/"travel-audit.csv",path/"seam-atlas.csv"
+    if not travel_path.exists() and not seam_path.exists():
+        return {}
+    if not travel_path.is_file() or not seam_path.is_file():
+        raise ValueError("incomplete travel/seam evidence")
+    rows=table(travel_path)
+    metrics={r["metric"]:int(r["value"]) for r in rows}
+    if len(metrics)!=len(rows) or not set(TRAVEL_METRICS)<=metrics.keys() or any(v<0 for v in metrics.values()):
+        raise ValueError("invalid travel metric schema")
+    if metrics["queued"]!=sum(metrics[k] for k in ("active","finished","cancelled","pruned","rejected")):
+        raise ValueError("journey conservation mismatch")
+    if metrics["rejected"]!=sum(metrics[k] for k in TRAVEL_TERMINAL_REASONS):
+        raise ValueError("journey rejection accounting mismatch")
+    for key,field in (("crossed","crossed"),("rejected","travel_rejected"),("retried","travel_retried"),
+                      ("projectile_wait_frames","travel_projectile_wait_frames")):
+        if metrics[key]!=int(audit[field]):
+            raise ValueError("travel final audit mismatch: "+key)
+    if active!=metrics["active"]:
+        raise ValueError("travel active gauge mismatch")
+    if metrics["destination_blocked_attempts"]!=metrics["retried"]+metrics["destination_rejected"]:
+        raise ValueError("destination refusal accounting mismatch")
+    if metrics["freeze_rejected"]!=sum(v for k,v in metrics.items() if k.startswith("freeze_reason_")):
+        raise ValueError("freeze refusal accounting mismatch")
+    atlas=[]
+    side=int(owners**.5)
+    expected={(r,p) for r in range(owners) for p in range(owners)
+              if abs(r%side-p%side)+abs(r//side-p//side)==1}
+    for raw in table(seam_path):
+        r={k:int(raw[k]) for k in ("source","destination","paired_tangents","sampled_tangents",
+                                  "min_gap_lattice","max_gap_lattice","adjacent_pairs")}
+        pair=(r["source"],r["destination"])
+        if pair not in expected:
+            raise ValueError("invalid or duplicate seam link")
+        expected.remove(pair)
+        if (min(r.values())<0 or not 0<=r["sampled_tangents"]<=min(16,r["paired_tangents"])
+                or r["adjacent_pairs"]>r["paired_tangents"] or r["min_gap_lattice"]>r["max_gap_lattice"]
+                or (r["paired_tangents"]==0)!=(r["max_gap_lattice"]==0)
+                or (r["paired_tangents"]>0 and (r["min_gap_lattice"]<2 or r["min_gap_lattice"]%2 or r["max_gap_lattice"]%2))
+                or (r["adjacent_pairs"]>0)!=(r["min_gap_lattice"]==2)):
+            raise ValueError("invalid seam geometry audit")
+        atlas.append(r)
+    if expected:
+        raise ValueError("missing directed seam links")
+    return dict(travel_metrics=metrics,seam_atlas=atlas)
+
+
 def summarize(path, name, ticks, warmup, workers, seats, owners, window, period, pressure, fixture=None):
     regional = name != "monolith"
     report = analyze(path, regional, ticks, warmup, workers, seats, owners)
@@ -227,6 +282,12 @@ def summarize(path, name, ticks, warmup, workers, seats, owners, window, period,
         if fixture:
             report["fixture_attempts"] = fixture_attempts(path/"strict-fixture.csv",fixture,ticks,warmup,owners,activity)
         report["activity_trace"] = activity  # precise state/traffic parity, raw CSV retained
+        report.update(read_travel_metrics(path,report["playable_audit"],activity[-1]["travel_active"],owners))
+        if "travel_metrics" in report:
+            reason_count=sum(v for k,v in report["travel_metrics"].items() if k.startswith("pressure_reason_"))
+            totals=report["activity_totals"]
+            if reason_count!=totals["pressure_profiles"]-totals["pressure_eligible"]:
+                raise ValueError("pressure profile rejection accounting mismatch")
     else:
         times = [s["host_ms"] for s in samples[0]]
     # Both sides exclude frame 1 to align the only true global intervals.
@@ -264,8 +325,9 @@ def compare(results, minimum):
         keys = ("final_hashes","final_objects","playable_audit","ledger","final_players",
                 "world_objects_by_frame","activity_trace")
         mismatches = [k for k in keys if a[k]!=b[k]]
-        if a.get("fixture_attempts")!=b.get("fixture_attempts"):
-            mismatches.append("fixture_attempts")
+        for key in ("fixture_attempts","travel_metrics","seam_atlas"):
+            if a.get(key)!=b.get(key):
+                mismatches.append(key)
         result["regional_parity_mismatches"] = mismatches
         result["regional_samples_match"] = not mismatches
         if not mismatches:
@@ -293,6 +355,9 @@ def compare(results, minimum):
                                        else "crossings" if totals["crossed"] else "attempted_or_pending" if b["post_warmup"]["active_frames"] else "idle")
             result["unsupported_impacts"] = totals["impact_unsupported"]
             result["partial_halos"] = totals["halo_partial"]
+            if "travel_metrics" in b:
+                result["travel_metrics"] = b["travel_metrics"]
+                result["seam_atlas"] = b["seam_atlas"]
     m = results.get("monolith")
     if m and b:
         result["monolith_over_partition_parallel_descriptive_only"] = m["elapsed_ms"]/b["elapsed_ms"]

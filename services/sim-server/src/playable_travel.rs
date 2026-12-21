@@ -8,14 +8,15 @@ use std::collections::VecDeque;
 
 const MAX_JOURNEYS:usize=128;
 const DEADLINE:u64=1024;
-const MAX_GATES:usize=16;
+// Fixed sampling budget for existing fixture/halo semantics, not travel capacity.
+const SAMPLE_GATES:usize=16;
 const MAX_BLOCKED_RETRIES:usize=3;
 type Gates=BTreeMap<(usize,usize),Vec<GatePair>>;
 
 #[derive(Clone,Copy,Debug)]
 enum Destination { Cell(WorldCell), Region(usize) }
 #[derive(Clone,Debug)]
-pub(super) struct Journey { route:Route,target:Destination,gate:Option<GatePair>,deadline:u64,issued:bool,blocked:Vec<GatePair> }
+pub(super) struct Journey { route:Route,target:Destination,origin:Option<WorldCell>,gate:Option<GatePair>,deadline:u64,issued:bool,blocked:Vec<GatePair> }
 #[derive(Clone,Copy,Debug)]
 struct Handoff { tx:Transaction,player:usize,pair:GatePair,frozen:Option<Option<Payload>>,admitted:Option<Option<u64>>,retired:bool }
 #[derive(Clone,Copy,Debug)]
@@ -27,11 +28,23 @@ pub(super) struct Approach {
     pub(super) final_leg:bool,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(super) enum Status { Waiting,ProjectilePending,Arrived,Rejected,Finished }
+pub(super) enum Status { Waiting,RestingAway,EngagedAway,ProjectilePending,Arrived,Rejected(Refusal),Finished }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum Refusal { Order,Source,Eligibility }
+#[derive(Default)]
+struct TravelCounts {
+    queued:u64, queue_full:u64, queue_duplicate:u64, queue_invalid:u64,
+    assigned:u64, gate_wait_frames:u64, resting_away_frames:u64, engaged_away_frames:u64,
+    finished:u64,cancelled:u64,pruned:u64,
+    timeout_gate:u64,timeout_move:u64,timeout_final:u64,invalid_target:u64,no_route:u64,
+    order_refused:u64,source_lost:u64,eligibility_refused:u64,stale_route:u64,
+    freeze_rejected:u64,destination_rejected:u64,destination_blocked:u64,
+    freeze_reasons:BTreeMap<&'static str,u64>,
+}
 #[derive(Default)]
 pub(super) struct Travel {
     gates:Gates, hops:BTreeMap<(usize,usize),usize>, journeys:BTreeMap<GlobalId,Journey>, handoffs:BTreeMap<GlobalId,Handoff>,
-    statuses:BTreeMap<GlobalId,Status>, pub(super) crossed:u64,pub(super) rejected:u64, pub(super) retried:u64, pub(super) projectile_wait_frames:u64,
+    statuses:BTreeMap<GlobalId,Status>, counts:TravelCounts, pub(super) crossed:u64,pub(super) rejected:u64, pub(super) retried:u64, pub(super) projectile_wait_frames:u64,
 }
 fn cell_key(c:Candidate)->(usize,u16,u16){(c.region,c.local.x,c.local.y)}
 
@@ -47,15 +60,28 @@ pub(super) fn build_gates(grid:Grid,boots:Vec<BTreeMap<usize,Vec<Candidate>>>)->
                 .map(|d|GatePair{source:*s,destination:*d})).collect();
             pairs.sort_by_key(|p|(p.source.depth+p.destination.depth,
                 p.source.tangent.abs_diff(grid.pitch()/2),p.source.tangent));
-            // Reserve at most one best crossing per tangent band. Prefer shallow
-            // gates inside each band, not 16 adjacent cells at the midpoint.
-            let mut bands=BTreeSet::new();
-            pairs.retain(|p|bands.insert((u64::from(p.source.tangent)*MAX_GATES as u64/u64::from(grid.pitch())) as usize));
-            pairs.truncate(MAX_GATES);
+            // Keep every independently native-accepted paired tangent. The
+            // immutable atlas is not an occupancy reservation and does not
+            // make the native LocalSize guard traversable.
             if !pairs.is_empty(){gates.insert((a,b),pairs);}
         }
     }
     gates
+}
+// Historical spatially spread subset, solely for the bounded Halo and
+// deterministic fixture wave geometry. Do not expand their scan by accident.
+fn sampled_gates(grid:Grid,pairs:&[GatePair])->Vec<GatePair>{
+    let mut bands=BTreeSet::new();
+    pairs.iter().filter(|p|bands.insert(u64::from(p.source.tangent)*SAMPLE_GATES as u64/u64::from(grid.pitch())))
+        .take(SAMPLE_GATES).copied().collect()
+}
+fn distance(a:WorldCell,b:WorldCell)->u64{
+    u64::from(a.u.abs_diff(b.u))+u64::from(a.v.abs_diff(b.v))
+}
+fn gate_score(j:&Journey,g:&GatePair)->u64{
+    let approach=j.origin.map_or(0,|p|distance(p,g.source.world));
+    let onward=match j.target{Destination::Cell(p)=>distance(p,g.destination.world),Destination::Region(_)=>0};
+    approach+onward
 }
 fn next_hop(gates:&Gates,from:usize,to:usize)->Option<usize>{
     if from==to{return Some(to);}
@@ -85,8 +111,9 @@ impl Travel{
                 if col%2!=0||col+1>=cols{continue;}from+1
             };
             let candidates=self.gates.get(&(from,to)).ok_or("fixture link has no native gate pairs")?;
-            if candidates.len()<units{return Err(format!("fixture {from}->{to}: requested {units} gates, only {}",candidates.len()));}
-            result.extend(candidates.iter().take(units).copied());
+            let candidates=sampled_gates(grid,candidates);
+            if candidates.len()<units{return Err(format!("fixture {from}->{to}: requested {units} sampled gates, only {}",candidates.len()));}
+            result.extend(candidates.into_iter().take(units));
         }
         if result.is_empty(){return Err("fixture has no adjacent pairs".into());}
         Ok(result)
@@ -102,7 +129,7 @@ impl Travel{
         if !self.fixture_gate_available(pair){return Err("fixture gate no longer available".into());}
         let j=self.journeys.get_mut(&id).ok_or("missing fixture journey")?;
         if j.route.native.region!=pair.source.region||j.gate.is_some(){return Err("fixture journey/gate mismatch".into());}
-        j.gate=Some(pair);
+        j.gate=Some(pair);self.counts.assigned+=1;
         if arrived{self.record(id,Status::Arrived)?;}
         Ok(())
     }
@@ -128,19 +155,25 @@ impl Travel{
         self.hop(route.native.region,dest).is_some()
     }
     pub(super) fn queue_region(&mut self,route:Route,dest:usize,frame:u64)->bool{
-        if route.native.region==dest || !self.can_reach_region(route,dest){return false;}
-        self.queue_destination(route,Destination::Region(dest),frame)
+        self.queue_region_from(route,dest,frame,None)
+    }
+    pub(super) fn queue_region_from(&mut self,route:Route,dest:usize,frame:u64,origin:Option<WorldCell>)->bool{
+        if route.native.region==dest || !self.can_reach_region(route,dest){self.counts.queue_invalid+=1;return false;}
+        self.queue_destination(route,Destination::Region(dest),frame,origin)
     }
     pub(super) fn queue(&mut self,route:Route,target:WorldCell,frame:u64)->bool{
-        self.queue_destination(route,Destination::Cell(target),frame)
+        self.queue_destination(route,Destination::Cell(target),frame,None)
     }
-    fn queue_destination(&mut self,route:Route,target:Destination,frame:u64)->bool{
-        if self.journeys.len()>=MAX_JOURNEYS||self.active(route.id){return false;}
-        self.journeys.insert(route.id,Journey{route,target,gate:None,deadline:frame.saturating_add(DEADLINE),issued:false,blocked:vec![]});true
+    fn queue_destination(&mut self,route:Route,target:Destination,frame:u64,origin:Option<WorldCell>)->bool{
+        if self.active(route.id){self.counts.queue_duplicate+=1;return false;}
+        if self.journeys.len()>=MAX_JOURNEYS{self.counts.queue_full+=1;return false;}
+        self.journeys.insert(route.id,Journey{route,target,origin,gate:None,deadline:frame.saturating_add(DEADLINE),issued:false,blocked:vec![]});
+        self.counts.queued+=1;true
     }
     pub(super) fn cancel(&mut self,id:GlobalId)->bool{
         if self.handoffs.contains_key(&id){return false;}
-        self.journeys.remove(&id);true
+        if self.journeys.remove(&id).is_some(){self.counts.cancelled+=1;}
+        true
     }
     /// Allocate approaches in global-ID order once per frame, distinct
     /// source/destination cells across simultaneous crossings.
@@ -151,11 +184,16 @@ impl Travel{
         let mut expired=Vec::new();let mut complete=Vec::new();
         for (&id,j) in &mut self.journeys{
             if self.handoffs.contains_key(&id){continue;}
-            if frame>j.deadline{expired.push(id);continue;}
             let (dest,cell)=match j.target{
-                Destination::Cell(target)=>match grid.unproject(target){Some((dest,cell))=>(dest,Some(cell)),None=>{expired.push(id);continue;}},
+                Destination::Cell(target)=>match grid.unproject(target){Some((dest,cell))=>(dest,Some(cell)),None=>{self.counts.invalid_target+=1;expired.push(id);continue;}},
                 Destination::Region(dest)=>(dest,None),
             };
+            if frame>j.deadline{
+                if dest==j.route.native.region{self.counts.timeout_final+=1;}
+                else if j.gate.is_some(){self.counts.timeout_move+=1;}
+                else{self.counts.timeout_gate+=1;}
+                expired.push(id);continue;
+            }
             if dest==j.route.native.region{
                 if let Some(cell)=cell{
                     result.push(Approach{id,route:j.route,cell,issue:!j.issued,final_leg:true});j.issued=true;
@@ -163,30 +201,75 @@ impl Travel{
                 continue;
             }
             if j.gate.is_none(){
-                let Some(hop)=self.hops.get(&(j.route.native.region,dest)).copied() else{expired.push(id);continue;};
-                if let Some(g)=self.gates.get(&(j.route.native.region,hop)).and_then(|v|v.iter().find(|g|
-                    !j.blocked.contains(g)&&!reserved.contains(&cell_key(g.source))&&!reserved.contains(&cell_key(g.destination)))).copied(){
+                let Some(hop)=self.hops.get(&(j.route.native.region,dest)).copied() else{self.counts.no_route+=1;expired.push(id);continue;};
+                if let Some(g)=self.gates.get(&(j.route.native.region,hop)).and_then(|v|v.iter().filter(|g|
+                    !j.blocked.contains(g)&&!reserved.contains(&cell_key(g.source))&&!reserved.contains(&cell_key(g.destination)))
+                    .min_by_key(|g|gate_score(j,g))).copied(){
                     reserved.insert(cell_key(g.source));reserved.insert(cell_key(g.destination));j.gate=Some(g);
-                }
+                    self.counts.assigned+=1;
+                    // Queue wait and first native approach each get a bounded
+                    // budget; blocked retries must NOT renew the hop deadline.
+                    if j.blocked.is_empty(){j.deadline=frame.saturating_add(DEADLINE);}
+                }else{self.counts.gate_wait_frames+=1;}
             }
             if let Some(g)=j.gate{
                 result.push(Approach{id,route:j.route,cell:g.source.local,issue:!j.issued,final_leg:false});j.issued=true;
             }
         }
         for id in expired{self.journeys.remove(&id);self.rejected+=1;}
-        for id in complete{self.journeys.remove(&id);}
+        for id in complete{self.journeys.remove(&id);self.counts.finished+=1;}
         result
+    }
+    pub(super) fn audit_rows(&self)->Result<Vec<(String,u64)>>{
+        let c=&self.counts;
+        let terminal_rejected=c.timeout_gate+c.timeout_move+c.timeout_final+c.invalid_target+c.no_route+
+            c.order_refused+c.source_lost+c.eligibility_refused+c.stale_route+c.freeze_rejected+c.destination_rejected;
+        let active=self.active_count() as u64;
+        if terminal_rejected!=self.rejected||c.queued!=active+c.finished+c.cancelled+c.pruned+self.rejected{
+            return Err("travel journey accounting mismatch".into());
+        }
+        let mut rows=vec![
+            ("queued",c.queued),("active",active),("finished",c.finished),("cancelled",c.cancelled),("pruned",c.pruned),
+            ("rejected",self.rejected),("crossed",self.crossed),("retried",self.retried),
+            ("queue_full",c.queue_full),("queue_duplicate",c.queue_duplicate),("queue_invalid",c.queue_invalid),
+            ("assigned",c.assigned),("gate_wait_frames",c.gate_wait_frames),
+            ("resting_away_frames",c.resting_away_frames),("engaged_away_frames",c.engaged_away_frames),
+            ("projectile_wait_frames",self.projectile_wait_frames),
+            ("timeout_gate",c.timeout_gate),("timeout_move",c.timeout_move),("timeout_final",c.timeout_final),
+            ("invalid_target",c.invalid_target),("no_route",c.no_route),("order_refused",c.order_refused),
+            ("source_lost",c.source_lost),("eligibility_refused",c.eligibility_refused),("stale_route",c.stale_route),
+            ("freeze_rejected",c.freeze_rejected),("destination_rejected",c.destination_rejected),
+            ("destination_blocked_attempts",c.destination_blocked),
+        ].into_iter().map(|(k,v)|(k.to_owned(),v)).collect::<Vec<_>>();
+        rows.extend(c.freeze_reasons.iter().map(|(k,v)|(format!("freeze_reason_{k}"),*v)));
+        Ok(rows)
+    }
+    /// Boot-time paired candidate geometry, NOT evidence of native path
+    /// reachability. Equal tangents mean distance is the normal lattice gap.
+    pub(super) fn seam_rows(&self,grid:Grid)->Vec<(usize,usize,usize,usize,u64,u64,usize)>{
+        let mut rows=Vec::new();
+        for from in 0..grid.count(){for to in 0..grid.count(){
+            if crate::border::strip(grid,from,to).is_none(){continue;}
+            let pairs=self.gates.get(&(from,to)).map_or(&[][..],Vec::as_slice);
+            let gap=|g:&GatePair|distance(g.source.world,g.destination.world);
+            rows.push((from,to,pairs.len(),sampled_gates(grid,pairs).len(),
+                pairs.iter().map(gap).min().unwrap_or(0),pairs.iter().map(gap).max().unwrap_or(0),
+                pairs.iter().filter(|g|gap(g)==2).count()));
+        }}
+        rows
     }
     /// Called after global player commit, before any new handoff fence.
     pub(super) fn prune_players(&mut self,ledger:&Ledger){
         let handoffs=&self.handoffs;
+        let before=self.journeys.len();
         self.journeys.retain(|id,j|handoffs.contains_key(id)||
             (!ledger.ended()&&!ledger.eliminated(j.route.player)));
+        self.counts.pruned+=(before-self.journeys.len()) as u64;
     }
-    pub(super) fn gate_cells(&self,region:usize)->Vec<LocalCell>{
+    pub(super) fn gate_cells(&self,grid:Grid,region:usize)->Vec<LocalCell>{
         let mut cells=BTreeSet::new();
         for (&(from,_),pairs) in &self.gates{
-            if from==region{for pair in pairs{cells.insert((pair.source.local.x,pair.source.local.y));}}
+            if from==region{for pair in sampled_gates(grid,pairs){cells.insert((pair.source.local.x,pair.source.local.y));}}
         }
         cells.into_iter().map(|(x,y)|LocalCell{x,y}).collect()
     }
@@ -213,16 +296,21 @@ impl Travel{
         for (id,state) in std::mem::take(&mut self.statuses){
             let Some(j)=self.journeys.get(&id).cloned() else{continue;};
             match state{
-                Status::Rejected=>{self.journeys.remove(&id);self.rejected+=1;}
-                Status::Finished=>{self.journeys.remove(&id);}
+                Status::Rejected(reason)=>{
+                    match reason{Refusal::Order=>self.counts.order_refused+=1,Refusal::Source=>self.counts.source_lost+=1,Refusal::Eligibility=>self.counts.eligibility_refused+=1}
+                    self.journeys.remove(&id);self.rejected+=1;
+                }
+                Status::Finished=>{self.journeys.remove(&id);self.counts.finished+=1;}
                 Status::Waiting=>{}
+                Status::RestingAway=>{self.counts.resting_away_frames+=1;}
+                Status::EngagedAway=>{self.counts.engaged_away_frames+=1;}
                 // Keep the existing route, gate and deadline. No directory
                 // fence or handoff phases while native bullets are alive.
                 Status::ProjectilePending=>{self.projectile_wait_frames+=1;}
                 Status::Arrived=>{
                     let Some(pair)=j.gate else{return Err("arrival without gate".into());};
                     if directory.route(j.route.player,id,j.route.epoch).is_err(){
-                        self.journeys.remove(&id);self.rejected+=1;continue;
+                        self.journeys.remove(&id);self.rejected+=1;self.counts.stale_route+=1;continue;
                     }
                     let tx=directory.begin(j.route.player,id,j.route.epoch,pair.destination.region).map_err(|e|format!("{e:?}"))?;
                     self.handoffs.insert(id,Handoff{tx,player:j.route.player,pair,frozen:None,admitted:None,retired:false});
@@ -248,6 +336,7 @@ pub(super) fn perform(shared:&Shared,region:usize,engine:&mut Engine,houses:&[(I
             .map_err(|e|format!("frame {frame} owner {region} source {}: {e}",h.tx.from.local_id))?;
         let status=match &out{Ok(_)=>"frozen",Err(reason)=>*reason};
         let mut b=lock(shared)?;
+        if let Err(reason)=&out{*b.travel.counts.freeze_reasons.entry(*reason).or_default()+=1;}
         if let Some(fixture)=b.fixture.as_mut(){fixture.handoff_status(h.tx.id,status);}
         let live=b.travel.handoffs.get_mut(&h.tx.id).ok_or("missing freeze plan")?;
         if live.frozen.replace(out.ok()).is_some(){return Err("duplicate freeze".into());}
@@ -262,6 +351,7 @@ pub(super) fn perform(shared:&Shared,region:usize,engine:&mut Engine,houses:&[(I
         };
         let mut b=lock(shared)?;
         if frozen.is_some(){
+            if admitted.is_none(){b.travel.counts.destination_blocked+=1;}
             if let Some(fixture)=b.fixture.as_mut(){
                 fixture.handoff_status(h.tx.id,if admitted.is_some(){"admitted"}else{"destination_blocked"});
             }
@@ -322,7 +412,12 @@ impl Book{
                     self.by_region[dest.region].insert(dest.local_id);
                     self.actors.get_mut(&id).ok_or("missing transferred actor")?.route=route;
                     let j=self.travel.journeys.get_mut(&id).ok_or("missing journey")?;
-                    j.route=route;j.gate=None;j.issued=false;j.blocked.clear();j.deadline=frame.saturating_add(DEADLINE);
+                    j.route=route;j.origin=Some(h.pair.destination.world);j.gate=None;j.issued=false;j.blocked.clear();j.deadline=frame.saturating_add(DEADLINE);
+                    // Region-only journeys finish at the committed native
+                    // admission. A cell destination still has a final move.
+                    if matches!(j.target,Destination::Region(dest_region) if dest_region==dest.region){
+                        self.travel.journeys.remove(&id);self.travel.counts.finished+=1;
+                    }
                     self.travel.crossed+=1;
                     if let Some(fixture)=self.fixture.as_mut(){fixture.crossed(id,dest.region,dest.local_id,frame);}
                 }
@@ -336,10 +431,14 @@ impl Book{
                         && self.travel.gates.get(&(h.pair.source.region,h.pair.destination.region))
                             .is_some_and(|gates|gates.iter().any(|g|!j.blocked.contains(g)));
                     if alternative {
-                        j.route=route;j.gate=None;j.issued=false;
+                        j.route=route;j.origin=Some(h.pair.source.world);j.gate=None;j.issued=false;
                         // Keep original deadline: bounded retries cannot extend a blocked hop forever.
                         self.travel.retried+=1;
-                    } else {self.travel.journeys.remove(&id);self.travel.rejected+=1;}
+                    } else {
+                        if h.frozen.is_some_and(|p|p.is_some()){self.travel.counts.destination_rejected+=1;}
+                        else{self.travel.counts.freeze_rejected+=1;}
+                        self.travel.journeys.remove(&id);self.travel.rejected+=1;
+                    }
                 }
             }
         }
@@ -513,7 +612,7 @@ mod tests{
         Book::commit(&shared,1).unwrap();
         let mut b=lock(&shared).unwrap();
         assert!(b.travel.active(route.id));
-        assert_eq!(b.travel.approaches(grid,2)[0].cell,g1.source.local);
+        assert_eq!(b.travel.approaches(grid,2)[0].cell,g2.source.local);
         assert_eq!(b.travel.required_bindings(),BTreeSet::from([(1,1)]));
         assert!(!b.directory.has_house(1,1));
         b.directory.add_proxy(crate::identity::ProxyBinding{region:1,player:1,native_house:"VERA_FED_PROXY_1".into()}).unwrap();
@@ -526,7 +625,7 @@ mod tests{
         b.finalize_handoffs(3).unwrap();
         assert_eq!(b.travel.retried,1);assert_eq!(b.travel.rejected,0);
         let retry=b.travel.approaches(grid,4)[0];
-        assert_eq!(retry.cell,g2.source.local);assert_eq!(retry.route.epoch,1);
+        assert_eq!(retry.cell,g1.source.local);assert_eq!(retry.route.epoch,1);
         b.travel.record(route.id,Status::Arrived).unwrap();
         {let book=&mut *b;book.travel.ready(&mut book.directory,4).unwrap();}
         let h=b.travel.handoffs.get_mut(&route.id).unwrap();
@@ -545,6 +644,64 @@ mod tests{
     }
 
     #[test]
+    fn dense_atlas_can_reserve_one_hundred_distinct_native_pairs(){
+        let grid=Grid::new(2,1,128).unwrap();
+        let make=|region,tangent|{
+            let u=if region==0{grid.pitch()-6}else{grid.pitch()+6};
+            let world=WorldCell{u,v:tangent};
+            let (_,local)=grid.unproject(world).unwrap();
+            Candidate{region,tangent,depth:6,world,local}
+        };
+        let boots=vec![BTreeMap::from([(1,(1..grid.pitch()).step_by(2).map(|v|make(0,v)).collect())]),
+            BTreeMap::from([(0,(1..grid.pitch()).step_by(2).map(|v|make(1,v)).collect())])];
+        let mut t=Travel::new(build_gates(grid,boots));
+        assert_eq!(t.gates[&(0,1)].len(),128);
+        assert_eq!(t.gate_cells(grid,0).len(),SAMPLE_GATES);
+        for i in 0..100u64{
+            let r=Route{id:GlobalId{match_id:1,origin:0,serial:i+1},player:0,epoch:0,
+                native:NativeKey{region:0,local_id:i+1}};
+            assert!(t.queue_region_from(r,1,1,Some(make(0,2*i as u32+1).world)));
+        }
+        let a=t.approaches(grid,1);
+        assert_eq!(a.len(),100);
+        for (i,a) in a.iter().enumerate(){
+            assert_eq!(a.cell,make(0,2*i as u32+1).local);
+        }
+        let rows=t.audit_rows().unwrap().into_iter().collect::<BTreeMap<_,_>>();
+        assert_eq!(rows["queued"],100);
+        assert_eq!(rows["assigned"],100);
+        assert_eq!(rows["active"],100);
+        assert_eq!(rows["crossed"],0); // routing reservation is not a crossing
+        assert_eq!(t.seam_rows(grid)[0],(0,1,128,SAMPLE_GATES,12,12,0));
+        for a in &a[..10]{assert!(t.cancel(a.id));}
+        assert!(t.approaches(grid,DEADLINE+2).is_empty());
+        let rows=t.audit_rows().unwrap().into_iter().collect::<BTreeMap<_,_>>();
+        assert_eq!(rows["cancelled"],10);
+        assert_eq!(rows["timeout_move"],90);
+        assert_eq!(rows["rejected"],90);
+        assert_eq!(rows["active"],0);
+    }
+
+    #[test]
+    fn queued_wait_and_first_approach_have_separate_bounded_deadlines(){
+        let grid=Grid::new(2,1,32).unwrap();
+        let make=|region|Candidate{region,tangent:1,depth:0,world:WorldCell{u:1,v:2},local:LocalCell{x:32,y:32}};
+        let mut t=Travel::new(BTreeMap::from([((0,1),vec![GatePair{source:make(0),destination:make(1)}])]));
+        let route=|serial|Route{id:GlobalId{match_id:1,origin:0,serial},player:0,epoch:0,
+            native:NativeKey{region:0,local_id:serial}};
+        assert!(t.queue_region(route(1),1,1));
+        assert!(t.queue_region(route(2),1,1));
+        assert_eq!(t.approaches(grid,1).len(),1);
+        assert!(t.cancel(route(1).id));
+        assert_eq!(t.approaches(grid,DEADLINE+1)[0].id,route(2).id);
+        assert!(t.journeys[&route(2).id].deadline>DEADLINE+1);
+        assert!(t.approaches(grid,2*DEADLINE+2).is_empty());
+        let rows=t.audit_rows().unwrap().into_iter().collect::<BTreeMap<_,_>>();
+        assert_eq!(rows["gate_wait_frames"],1);
+        assert_eq!(rows["timeout_move"],1);
+    }
+
+    #[test]
     fn gate_selection_spreads_across_tangent_bands(){
         let grid=Grid::new(2,1,32).unwrap();
         let candidates=|region|(0..grid.pitch()).map(|tangent|Candidate{
@@ -552,7 +709,9 @@ mod tests{
         }).collect();
         let gates=build_gates(grid,vec![BTreeMap::from([(1,candidates(0))]),BTreeMap::from([(0,candidates(1))])]);
         let pairs=&gates[&(0,1)];
-        assert_eq!(pairs.len(),MAX_GATES);
+        assert_eq!(pairs.len(),grid.pitch() as usize);
+        let pairs=sampled_gates(grid,pairs);
+        assert_eq!(pairs.len(),SAMPLE_GATES);
         assert!(pairs.iter().any(|g|g.source.tangent<4));
         assert!(pairs.iter().any(|g|g.source.tangent>=60));
     }

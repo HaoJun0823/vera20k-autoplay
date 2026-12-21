@@ -458,6 +458,19 @@ fn run() -> Result<(), String> {
             }
             file.flush().map_err(|e|e.to_string())?;
         }
+        // Keep schema separate so older 12A/12B readers and logs remain valid.
+        let mut travel=BufWriter::new(std::fs::File::create(output.join("travel-audit.csv")).map_err(|e|e.to_string())?);
+        writeln!(travel,"metric,value").map_err(|e|e.to_string())?;
+        for (metric,value) in client.travel_metrics()?{
+            writeln!(travel,"{metric},{value}").map_err(|e|e.to_string())?;
+        }
+        travel.flush().map_err(|e|e.to_string())?;
+        let mut seams=BufWriter::new(std::fs::File::create(output.join("seam-atlas.csv")).map_err(|e|e.to_string())?);
+        writeln!(seams,"source,destination,paired_tangents,sampled_tangents,min_gap_lattice,max_gap_lattice,adjacent_pairs").map_err(|e|e.to_string())?;
+        for (from,to,pairs,sampled,min,max,adjacent) in client.seam_metrics()?{
+            writeln!(seams,"{from},{to},{pairs},{sampled},{min},{max},{adjacent}").map_err(|e|e.to_string())?;
+        }
+        seams.flush().map_err(|e|e.to_string())?;
         let audit=client.audit()?;
         let mut file=BufWriter::new(std::fs::File::create(output.join("playable-audit.csv")).map_err(|e|e.to_string())?);
         writeln!(file,"global_committed,actors,native_admitted,native_refused,crossed,travel_rejected,travel_retried,combat_started,combat_ai_started,combat_cancelled,combat_dispatched,combat_latched,combat_refused,halo_partial,impact_emitted,impact_unsupported,impact_routed,impact_delivered,impact_empty,impact_records,impact_excluded,impact_retired,impact_unattributed,impact_pending,travel_projectile_wait_frames,impact_foreign_centers,credit_queued,credit_applied,credit_skipped,credit_pending,combat_rendezvous,combat_resumed,strategic_raids").map_err(|e|e.to_string())?;

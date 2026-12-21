@@ -134,6 +134,9 @@ def describe_case(path, case, native, ticks, warmup, late_after, window):
         result["late_traffic"] = {k: sum(row[k] for row in native["activity_trace"][late_after:])
                                   for k in native["activity_totals"]}
         result["post_warmup_traffic"] = native["post_warmup"]["counters"]
+        if "travel_metrics" in native:
+            result["travel_metrics"]=native["travel_metrics"]
+            result["seam_atlas"]=native["seam_atlas"]
     return result
 
 
@@ -141,7 +144,7 @@ def signature(native, derived):
     # Exact sampled parity across pools. Hashes are native final hashes,
     # not a claim of continuous full state equivalence.
     fields = ("final_hashes","final_objects","playable_audit","ledger","final_players",
-              "world_objects_by_frame","activity_trace")
+              "world_objects_by_frame","activity_trace","travel_metrics","seam_atlas")
     encoded = json.dumps({k:native.get(k) for k in fields},sort_keys=True,separators=(",",":")).encode("utf-8")
     return (hashlib.sha256(encoded).hexdigest(), derived["object_trace_sha256"])
 

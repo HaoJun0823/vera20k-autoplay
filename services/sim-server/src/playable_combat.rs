@@ -130,8 +130,11 @@ impl Book {
             && self.travel.can_reach_region(r,t.native.region)
     }
     pub(super) fn start_pursuit(&mut self,r:Route,t:Route,frame:u64,ai:bool)->bool{
+        self.start_pursuit_from(r,t,frame,ai,None)
+    }
+    fn start_pursuit_from(&mut self,r:Route,t:Route,frame:u64,ai:bool,origin:Option<WorldCell>)->bool{
         if self.combat.pursuits.len()>=MAX_PURSUITS || !self.can_pursue(r,t)
-            || !self.travel.queue_region(r,t.native.region,frame){return false;}
+            || !self.travel.queue_region_from(r,t.native.region,frame,origin){return false;}
         self.combat.pursuits.insert(r.id,Pursuit{player:r.player,target:t.id,target_player:t.player,
             destination:t.native.region,deadline:frame.saturating_add(MAX_PURSUIT_FRAMES),engaged:None});
         self.combat.counts.started+=1;if ai{self.combat.counts.ai_started+=1;}true
@@ -210,7 +213,7 @@ impl Book {
         for(region,halo)in halos.iter().enumerate(){
             let halo=halo.as_ref().expect("verified halo");
             if halo.partial{continue;}
-            let mut best:Option<((u64,GlobalId,GlobalId),Route,Route)>=None;
+            let mut best:Option<((u64,GlobalId,GlobalId),Route,Route,WorldCell)>=None;
             for a in halo.rows.iter().filter(|a|a.ai_ready).take(16){
                 let Ok(Some(r))=self.directory.by_native(NativeKey{region,local_id:a.local_id})else{continue;};
                 if r.player!=a.player || self.players.get(r.player).is_none_or(|p|p.seat.kind!=SeatKind::Computer){continue;}
@@ -224,13 +227,13 @@ impl Book {
                         let u=u64::from(a.world.u.abs_diff(b.world.u));
                         let v=u64::from(a.world.v.abs_diff(b.world.v));
                         let key=(u*u+v*v,r.id,t.id);
-                        if best.as_ref().is_none_or(|(old,_,_)|key<*old){best=Some((key,r,t));}
+                        if best.as_ref().is_none_or(|(old,_,_,_)|key<*old){best=Some((key,r,t,a.world));}
                     }
                 }
             }
-            if let Some((_,r,t))=best{proposals.push((r,t));}
+            if let Some((_,r,t,origin))=best{proposals.push((r,t,origin));}
             else if frame%STRATEGIC_INTERVAL==0{
-                let mut raid:Option<((u32,GlobalId,usize),Route,usize)>=None;
+                let mut raid:Option<((u32,GlobalId,usize),Route,usize,WorldCell)>=None;
                 for a in halo.rows.iter().filter(|a|a.ai_ready).take(16){
                     let Ok(Some(r))=self.directory.by_native(NativeKey{region,local_id:a.local_id})else{continue;};
                     if r.player!=a.player||self.travel.active(r.id)||self.combat.active(r.id)
@@ -241,18 +244,18 @@ impl Book {
                         let src=self.grid.tile(region).expect("valid owner");
                         let dst=self.grid.tile(dest).expect("valid peer");
                         let key=(src.u.abs_diff(dst.u)+src.v.abs_diff(dst.v),r.id,dest);
-                        if raid.as_ref().is_none_or(|(old,_,_)|key<*old){raid=Some((key,r,dest));}
+                        if raid.as_ref().is_none_or(|(old,_,_,_)|key<*old){raid=Some((key,r,dest,a.world));}
                     }
                 }
-                if let Some((_,r,dest))=raid{raids.push((r,dest));}
+                if let Some((_,r,dest,origin))=raid{raids.push((r,dest,origin));}
             }
         }
-        proposals.sort_by_key(|(r,t)|(r.id,t.id));
+        proposals.sort_by_key(|(r,t,_)|(r.id,t.id));
         if frame<self.limit{
-            for(r,t)in proposals{self.start_pursuit(r,t,frame+1,true);}
-            raids.sort_by_key(|(r,dest)|(r.id,*dest));
-            for(r,dest)in raids{
-                if !self.combat.active(r.id)&&self.travel.queue_region(r,dest,frame+1){
+            for(r,t,origin)in proposals{self.start_pursuit_from(r,t,frame+1,true,Some(origin));}
+            raids.sort_by_key(|(r,dest,_)|(r.id,*dest));
+            for(r,dest,origin)in raids{
+                if !self.combat.active(r.id)&&self.travel.queue_region_from(r,dest,frame+1,Some(origin)){
                     self.combat.counts.strategic_raids+=1;
                 }
             }
