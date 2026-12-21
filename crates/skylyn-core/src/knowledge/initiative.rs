@@ -163,6 +163,15 @@ impl AssemblyWatch{
     }
 }
 
+/// AP104: one explicit first action is evaluated against actual free cash.
+/// A witnessed, positively measured stream already supports the portable
+/// readiness quota and the portfolio protects real recovery/commitments.
+/// Without that evidence retain the old two-product liquidity floor.
+/// This is a candidate filter, never purchase authorization.
+pub fn single_response_affordable(free:u64,price:u64,working_income:bool,measured_income:bool)->bool{
+    price<=free&&(working_income&&measured_income||price.saturating_mul(2)<=free)
+}
+
 /// Demand-driven readiness if no worthwhile exact front exists. Use actual
 /// protected income sites and observed threats, not elapsed opening time.
 /// Unit cost is a feasible ordinary ground product proxy. One bounded
@@ -311,4 +320,14 @@ mod ap079_tests{
         assert_eq!(readiness(Readiness{existing:2,..r}),None);
         assert_eq!(readiness(Readiness{funding:Funding{income_per_900:Some(90000),..r.funding},..r}),Some(2));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ap104_one_action_does_not_require_two_prices_when_income_is_observed(){
+    assert!(single_response_affordable(1340,900,true,true));
+    assert!(!single_response_affordable(899,900,true,true));
+    assert!(!single_response_affordable(1340,900,false,true));
+    assert!(!single_response_affordable(1340,900,true,false));
+    assert!(single_response_affordable(1800,900,true,false));
 }

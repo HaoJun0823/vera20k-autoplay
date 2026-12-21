@@ -538,7 +538,7 @@ fn field_bonus(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType,gaps:&[FieldGa
     }).max_by_key(|&(bonus,id,_)|(bonus,Reverse(id)))
 }
 fn products(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,free:i32,
-    catalog:&[Catalog<'_>],primary:Option<u64>,air:Option<u64>,gaps:&[FieldGap],mix:Mix,pressure:(u32,u32))->Vec<Product<Provider>>{
+    catalog:&[Catalog<'_>],primary:Option<u64>,air:Option<u64>,gaps:&[FieldGap],mix:Mix,pressure:(u32,u32),measured_working_income:bool)->Vec<Product<Provider>>{
     let target=target_for(need,primary,air);
     let mut rows:Vec<_>=catalog.iter().copied()
         .filter(|r|fits(rules,r.ty,r.traits,need.key.capability)).collect();
@@ -550,6 +550,8 @@ fn products(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,need:Need,ope
         r.price,r.key));
     let foundation=matches!(need.goal,Goal::Foundation(_)|Goal::Infrastructure{..});
     let readiness=matches!(need.goal,Goal::Muster|Goal::Reserve);
+    let response_affordable=|price:u64|vera20k_skylyn_core::knowledge::initiative::single_response_affordable(
+        free.max(0) as u64,price,measured_working_income,measured_working_income);
     let line=|ty:&ObjectType|crate::sim::production::category_for_object(ty);
     let available=|ty:&ObjectType|super::procurement::line_available(&brain.procurement,obs,line(ty));
     // Preserve distinct available-line candidates before spending the
@@ -589,7 +591,7 @@ fn products(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,need:Need,ope
                 product.suitability,foot,mobile,mobile_response(rules,row.ty,soft,hard));
             if !gaps.is_empty()&&matches!(need.goal,Goal::Muster){
                 let evidence=field_bonus(rules,obs,row.ty,gaps)
-                    .filter(|_|available(row.ty)&&row.price.saturating_mul(2)<=free.max(0) as u64);
+                    .filter(|_|available(row.ty)&&response_affordable(row.price));
                 product.suitability=vera20k_skylyn_core::knowledge::front_supply::quality(
                     product.suitability,evidence.map_or(0,|e|e.0));
                 if let Some(e)=evidence{field_evidence.insert(row.key,e);}
@@ -691,7 +693,7 @@ fn products(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,need:Need,ope
         // line instead of discarding infantry while the vehicle line is busy.
         let ranked:Vec<_>=result.iter().map(|p|catalog.iter().find(|r|r.key==p.key)
             .map_or((ProductionCategory::Infantry,false),|r|(line(r.ty),available(r.ty)
-                &&p.price.saturating_mul(2)<=free.max(0) as u64))).collect();
+                &&response_affordable(p.price)))).collect();
         let mut picks=vera20k_skylyn_core::knowledge::continuity::line_diverse_indices(&ranked,4);
         // Keep an affordable low-cost quote on any available line as well
         // as the highest capability choice. Replace only a redundant line.
@@ -1399,6 +1401,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let economy_stable=signals.yards>0&&(signals.alternate_income||(signals.refineries>0&&signals.harvesters>0))
         &&!brain.director.recovering_income()&&!emergency;
     let (forecast_air,forecast_ground)=forecast.quotas(economy_stable&&!recovery);
+    let measured_working_income=signals.income_per_minute.is_some_and(|v|v>0)
+        &&initiative_adapter::witnessed_income(brain,rules,obs,signals);
     let breach_commitment=brain.director.l1.council.records().any(|r|
         matches!(r.need.goal,Goal::Breach(_))&&brain.director.l1.council.demand(now,r.need.goal)
             .is_some_and(|d|brain.procurement.has_commitment(d,r.need.key,obs)));
@@ -1720,7 +1724,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             need.threshold=stock.min(3);
             need.max_new=0;
         }else if need.max_new>0{
-            siege_products=products(brain,rules,obs,*need,facts.opening,free,&catalog,primary.map(|t|t.1),air.map(|t|t.1),&gaps,mix,pressure);
+            siege_products=products(brain,rules,obs,*need,facts.opening,free,&catalog,primary.map(|t|t.1),air.map(|t|t.1),&gaps,mix,pressure,measured_working_income);
         }
         // No actual stock, safe producer geometry, or existing commitment:
         // do not monopolize strategic initiative with an impossible siege.
@@ -1893,7 +1897,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             Proposal{need,stock_hint:assets.iter().find(|a|a.target==site).map_or(0,|a|a.control_stock),products:Vec::new()}
         }else{
             Proposal{need,stock_hint:stock_hint(brain,rules,obs,need,visible),products:if scope.production&&need.max_new>0{
-                products(brain,rules,obs,need,facts.opening,free,&catalog,primary.map(|t|t.1),air.map(|t|t.1),&gaps,mix,pressure)}
+                products(brain,rules,obs,need,facts.opening,free,&catalog,primary.map(|t|t.1),air.map(|t|t.1),&gaps,mix,pressure,measured_working_income)}
                 else{Vec::new()}}
         };
         // If an observed aircraft is still on the producer's footprint,
@@ -1901,7 +1905,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         // role is allowed for readiness, never as an exact engagement.
         if p.need.goal==Goal::AirDefense&&facts.forecast_only(p.need.goal)&&scope.production
             &&p.need.max_new>0&&air.is_some()&&!p.products.iter().any(|r|r.readiness==Readiness::Ready){
-            p.products=products(brain,rules,obs,p.need,facts.opening,free,&catalog,None,None,&gaps,mix,pressure);
+            p.products=products(brain,rules,obs,p.need,facts.opening,free,&catalog,None,None,&gaps,mix,pressure,measured_working_income);
         }
         if p.need.goal==Goal::Muster{
             p.stock_hint=facts.existing_line;
@@ -2338,7 +2342,7 @@ mod tests {
                 .expect("first refinery need");
             let catalog=catalog(&rules,&obs);
             let p=Proposal{need,stock_hint:0,
-                products:products(&AssistBrain::new(0xA51),&rules,&obs,need,true,10000,&catalog,None,None,&[],Mix::default(),(0,0))};
+                products:products(&AssistBrain::new(0xA51),&rules,&obs,need,true,10000,&catalog,None,None,&[],Mix::default(),(0,0),false)};
             let chain=support(&rules,&obs,&p,10000).expect("funded conditional refinery route");
             assert_eq!(chain.parent,need.goal);
             assert!(chain.cost<=10000&&chain.ticks>0);

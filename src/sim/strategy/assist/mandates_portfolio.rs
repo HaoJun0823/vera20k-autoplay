@@ -205,6 +205,7 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
     let mut tails=Vec::new();
     let mut full_costs=Vec::new();
     let mut phased=Vec::new();
+    let mut incremental_released=BTreeSet::new();
     for p in proposals.iter(){
         if !facts.scope.production||p.need.max_new==0||p.stock_hint>=p.need.threshold{continue;}
         // A different candidate on an occupied infantry line must not
@@ -244,7 +245,17 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
             let first=(p.need.goal,product.key);
             let incremental_readiness=matches!(p.need.goal,Goal::Muster|Goal::Reserve)
                 &&facts.readiness_size.is_some();
-            if product.price>funds||incremental_readiness&&product.price.saturating_mul(2)>funds{continue;}
+            if product.price>funds||incremental_readiness
+                &&!vera20k_skylyn_core::knowledge::initiative::single_response_affordable(
+                    funds,product.price,working_income,measured){
+                if incremental_readiness{bootstrap_trace(obs,p.need,Some(product.key),"Portfolio","CurrentLiquidity");}
+                continue;
+            }
+            // Distinguish the particular historical exclusion from the
+            // later aggregate selection/native receipt. No special grant.
+            if incremental_readiness&&product.price.saturating_mul(2)>funds{
+                incremental_released.insert(first);
+            }
             let n=line_quotes.entry(line).or_default();
             if multi_line&&*n>=2{continue;}
             *n+=1;
@@ -387,6 +398,17 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
     brain.director.l1.plans=plans;
     brain.director.l1.tail_hold=result.held;
     brain.director.l1.selected_purchases=chosen.clone();
+    if !incremental_released.is_empty(){
+        log::info!("auto play: ap104_incremental_quote {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"free":funds,"working_income":working_income,
+            "measured_income":signals.income_per_minute,"tail":result.held,"income_contingency":contingency,
+            "products":incremental_released.iter().map(|&(goal,key)|serde_json::json!({
+                "goal":format!("{goal:?}"),"type_id":key.type_id.index(),
+                "admitted_to_portfolio":projects.iter().any(|p|p.project.first==(goal,key)),
+                "selected":chosen.contains(&(goal,key))
+            })).collect::<Vec<_>>()
+        }));
+    }
     // AP069: a deferred first step is not a different strategic duty.
     // Preserve the L0 candidate set and the policy's max_new on unselected
     // rows. The portable council gates *grants* on chosen, and the native
