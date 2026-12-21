@@ -294,7 +294,7 @@ impl NativeMapPartition {
         Some((owner,&region.owned[region.own_slot(coord)?]))
     }
 
-    fn validate_observation(&self,frame:&NativeMapFrame)->Result<(),String>{
+    pub(crate) fn validate_observation(&self,frame:&NativeMapFrame)->Result<(),String>{
         if frame.width!=self.geometry.width || frame.height!=self.geometry.height
             || frame.addressing!=self.geometry.addressing
             || frame.cells.len()!=self.geometry.allocated.iter().filter(|&&v|v).count()

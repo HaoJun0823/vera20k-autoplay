@@ -22,3 +22,6 @@ workspace = true
 [[bin]]
 name = "vera20k-federation"
 path = "src/federation_main.rs"
+
+[dev-dependencies]
+vera20k-core = { path = "../../src", features = ["region-authority", "test-support"] }

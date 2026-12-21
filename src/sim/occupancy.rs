@@ -240,6 +240,9 @@ impl RawCellKey {
 pub struct NativeCellAccess {
     pub reads: std::collections::BTreeSet<(u16, u16)>,
     pub writes: std::collections::BTreeSet<(u16, u16)>,
+    /// Actual native +1AC examinations of another actor's blocker facts.
+    /// A pair is evidence of interaction, not necessarily refusal or damage.
+    pub blocker_pairs: std::collections::BTreeSet<(u64,u64)>,
     pub dummy: bool,
     pub incomplete: bool,
 }
@@ -391,6 +394,29 @@ impl RawCellOccupationGrid {
     #[cfg(feature = "region-authority")]
     pub fn federation_set_cell_audit(&mut self, audit: Option<NativeCellAudit>) {
         self.entry_dirty.audit = audit;
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn federation_cell_audit_active(&self)->bool {
+        self.entry_dirty.audit.is_some()
+    }
+
+    /// EntryFacts can serve a cached answer without touching raw/list getters.
+    /// Log that actual native decision's input too.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_note_entry_read(&self,coord:Option<(u16,u16)>){
+        self.entry_dirty.audit_access(coord,false);
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn federation_note_blocker(&self,mover:u64,blocker:u64){
+        if mover==blocker {return;}
+        if let Some(audit)=&self.entry_dirty.audit {
+            let mut log=audit.lock().expect("native cell audit poisoned");
+            let pair=(mover,blocker);
+            if log.blocker_pairs.len()<65536 {log.blocker_pairs.insert(pair);}
+            else if !log.blocker_pairs.contains(&pair){log.incomplete=true;}
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2363,6 +2389,9 @@ mod native_occupancy_audit_tests {
         assert!(lists.drain_entry_dirty(|_|{}));
         assert_eq!(raw.occupant_at(RawCellKey::Real(3,4),MovementLayer::Ground).0,VEHICLE_OCCUPATION_BIT);
         assert!(lists.contains_entity(3,4,7));
+        raw.federation_note_entry_read(Some((7,8)));
+        raw.federation_note_blocker(7,9);
+        raw.federation_note_blocker(7,7);
         raw.clear_ground(3,4,VEHICLE_OCCUPATION_BIT);
         lists.remove_on_layer(3,4,7,MovementLayer::Ground);
         raw.mark_ground_at(RawCellKey::Dummy,VEHICLE_OCCUPATION_BIT);
@@ -2370,7 +2399,8 @@ mod native_occupancy_audit_tests {
         raw.federation_set_cell_audit(None);
         lists.federation_set_cell_audit(None);
         let log=audit.lock().unwrap();
-        assert_eq!(log.reads,BTreeSet::from([(3,4)]));
+        assert_eq!(log.reads,BTreeSet::from([(3,4),(7,8)]));
+        assert_eq!(log.blocker_pairs,BTreeSet::from([(7,9)]));
         assert_eq!(log.writes,BTreeSet::from([(3,4)]));
         assert!(log.dummy && log.incomplete);
     }

@@ -435,20 +435,23 @@ impl Simulation {
 // Narrow 12G.2 execution fixture. It is deliberately not a server launch
 // option: a full Simulation frame also advances House/trigger/fog authorities,
 // which are not yet federated. Only the fixture may copy those read inputs.
-#[cfg(test)]
-mod native_worker_tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod native_worker_tests {
     use super::*;
-    use super::super::{FrameEffects,ObjectKind,StableIdLane};
+    use super::super::{ObjectKind,StableIdLane};
+    #[cfg(test)]
+    use super::super::FrameEffects;
     use super::super::native_namespace::{NativeDictionary,NativeNamespacePlan};
-    use crate::sim::{command::{Command,CommandEnvelope},house_state::HouseState,
-        occupancy::NativeCellAccess};
+    use crate::sim::house_state::HouseState;
+    #[cfg(test)]
+    use crate::sim::{command::{Command,CommandEnvelope},occupancy::NativeCellAccess};
     use crate::map::resolved_terrain::SharedCellDummy;
     use crate::rules::{ini_parser::IniFile,ruleset::RuleSet};
 
     /// Permanent native row + exact isolated cell-envelope handoff. No object
     /// construction, no Limbo/Unlimbo, no clone of a Foot row. Test-only because
     /// the fixture has no external references/managers and no global writers.
-    fn move_foot(source:&mut Simulation,destination:&mut Simulation,id:u64)
+    pub fn move_foot(source:&mut Simulation,destination:&mut Simulation,id:u64)
         -> Result<(),String>
     {
         let a=source.federation_numeric_receipt()?;
@@ -538,6 +541,7 @@ mod native_worker_tests {
         Ok(())
     }
 
+    #[cfg(test)]
     fn frame(sim:&mut Simulation,rules:&RuleSet,commands:Vec<CommandEnvelope>)
         -> (super::super::native_foot::NativeFootFrame,NativeCellAccess)
     {
@@ -549,7 +553,8 @@ mod native_worker_tests {
         (sim.federation_capture_native_foot().expect("native worker Foot census"),journal.access)
     }
 
-    fn bootstrap() -> (Simulation,RuleSet,crate::sim::intern::InternedId,u64,u64,super::super::native_numeric::NativeNumericBootstrap) {
+    pub fn bootstrap_at(left:(u16,u16),right:(u16,u16))
+        -> (Simulation,RuleSet,crate::sim::intern::InternedId,u64,u64,super::super::native_numeric::NativeNumericBootstrap) {
         let rules=RuleSet::from_ini(&IniFile::from_str(
             "[VehicleTypes]\n0=TESTV\n[TESTV]\nStrength=400\nSpeed=5\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[Clear]\nBuildable=yes\nTrack=100%\nWheel=100%\n"
         )).unwrap();
@@ -561,15 +566,22 @@ mod native_worker_tests {
         crate::sim::arena_fixture::flat_arena(&mut a,&rules);
         a.register_house(HouseState::new(house,0,None,true,0,10));
         a.resolve_type_handles(&rules);
-        let mover=a.spawn_object("TESTV",house,14,8,0,&rules).unwrap();
-        let other=a.spawn_object("TESTV",house,24,24,0,&rules).unwrap();
+        let mover=a.spawn_object("TESTV",house,left.0,left.1,0,&rules).unwrap();
+        let other=a.spawn_object("TESTV",house,right.0,right.1,0,&rules).unwrap();
         let boot=a.federation_seal_numeric_bootstrap(29).unwrap();
         (a,rules,house,mover,other,boot)
     }
 
-    fn run(parallel:bool) -> Vec<Vec<super::super::native_foot::NativeFootState>> {
-        use std::sync::mpsc;
-        let (mut a,rules,house,mover,other,boot)=bootstrap();
+    #[cfg(test)]
+    fn bootstrap() -> (Simulation,RuleSet,crate::sim::intern::InternedId,u64,u64,super::super::native_numeric::NativeNumericBootstrap) {
+        bootstrap_at((14,8),(24,24))
+    }
+
+    /// Fixture-only receiver, no actor or manager store cloned. Same native
+    /// static geometry, copied House inputs and private Dummy, not a complete
+    /// production region session.
+    pub fn receiver(a:&Simulation,rules:&RuleSet,boot:super::super::native_numeric::NativeNumericBootstrap)
+        -> Simulation {
         let dictionary=NativeDictionary::from_interner(a.interner()).unwrap();
         let mut b=Simulation::with_seed(17);
         b.federation_install_namespace(&NativeNamespacePlan{lane:StableIdLane::new(1,2).unwrap(),dictionary}).unwrap();
@@ -584,7 +596,15 @@ mod native_worker_tests {
         b.session=a.session.clone();
         b.set_input_delay_ticks(0);
         b.houses=a.houses.clone();
-        b.resolve_type_handles(&rules);
+        b.resolve_type_handles(rules);
+        b
+    }
+
+    #[cfg(test)]
+    fn run(parallel:bool) -> Vec<Vec<super::super::native_foot::NativeFootState>> {
+        use std::sync::mpsc;
+        let (mut a,rules,house,mover,other,boot)=bootstrap();
+        let mut b=receiver(&a,&rules,boot);
         move_foot(&mut a,&mut b,other).unwrap();
         let a=std::sync::Mutex::new(a);
         let b=std::sync::Mutex::new(b);

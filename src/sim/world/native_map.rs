@@ -100,6 +100,55 @@ impl Simulation {
     }
 }
 
+/// Actual native shared navigation input. Hold the immutable PathGrid Arc
+/// that the native locomotors read; verify terrain/Zone mutators do not
+/// advance during the bounded static-map turn. Zone history is the stock
+/// deterministic digest plus exact per-Cell data checked by the coordinator.
+#[derive(Clone)]
+pub struct NativeNavigationInput {
+    terrain_epoch:(u64,u64),
+    overlay_epoch:Option<u64>,
+    path:Option<std::sync::Arc<crate::sim::pathfinding::PathGrid>>,
+    zone_revision:Option<(u64,u64)>,
+    zone_history:Option<u64>,
+}
+impl NativeNavigationInput {
+    /// Distinct worker-local revisions need not match at bootstrap; the
+    /// actual immutable path data and retained hierarchy history must match.
+    pub fn same_navigation(&self,other:&Self)->bool{
+        self.path==other.path && self.zone_history==other.zone_history
+    }
+    /// Strict worker-local guard. Replacing the shared immutable PathGrid
+    /// while executing a leased turn is not admitted even with equal rows.
+    pub fn unchanged(&self,other:&Self)->bool{
+        self.terrain_epoch==other.terrain_epoch && self.overlay_epoch==other.overlay_epoch
+            && self.zone_revision==other.zone_revision && self.zone_history==other.zone_history
+            && match (&self.path,&other.path){
+                (Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),
+                (None,None)=>true,
+                _=>false,
+            }
+    }
+}
+impl Simulation {
+    pub fn federation_native_navigation_input(&self)->Result<NativeNavigationInput,String>{
+        use std::hash::Hasher;
+        let terrain=self.resolved_terrain().ok_or("native navigation requires terrain")?;
+        let zone=self.zone_grid();
+        let zone_history=zone.map(|grid|{
+            let mut h=std::collections::hash_map::DefaultHasher::new();
+            grid.fold_navigation_history(&mut h);
+            h.finish()
+        });
+        Ok(NativeNavigationInput{
+            terrain_epoch:(terrain.mutation_epoch(),terrain.cells_writes()),
+            overlay_epoch:self.overlay_grid().map(|grid|grid.mutation_epoch()),
+            path:self.path_grid_snapshot(),
+            zone_revision:zone.map(|grid|grid.map_revision()),zone_history,
+        })
+    }
+}
+
 /// Full resolved Cell record plus current map-owned value planes. Distinguish
 /// an absent grid (None) from an empty cell (Some(default)). Raw occupancy is
 /// not inferred from the occupant list: native Mark/Clear has its own bytes.

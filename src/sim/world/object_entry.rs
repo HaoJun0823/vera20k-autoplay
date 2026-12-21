@@ -171,8 +171,23 @@ impl<'a> EntryReadContext<'a> {
         self.terrain.expect("live cell-entry terrain")
     }
 
+    #[cfg(feature = "region-authority")]
+    #[inline]
+    fn audit_entry_cell(&self,cell:Cell){
+        if self.raw_occupation.federation_cell_audit_active(){
+            let coord=match cell {
+                Cell::Real(_) => self.terrain.map(|t|t.native_cell_coord(cell))
+                    .and_then(|(x,y)|u16::try_from(x).ok().zip(u16::try_from(y).ok())),
+                Cell::Dummy => None,
+            };
+            self.raw_occupation.federation_note_entry_read(coord);
+        }
+    }
+
     #[inline]
     fn entry_cell(&self, cell: Cell) -> EntryCell<'a> {
+        #[cfg(feature = "region-authority")]
+        self.audit_entry_cell(cell);
         match (cell, self.facts) {
             (Cell::Real(index), Some(facts)) => EntryCell::Kept(facts.cell_ref(index, || {
                 CellFacts::of(
@@ -192,6 +207,8 @@ impl<'a> EntryReadContext<'a> {
     /// Real cell `index`'s [`CellFacts`], read through kept `facts`.
     #[inline]
     fn cell_facts<'b>(&self, facts: &'b EntryFacts, index: usize) -> CellFactsRef<'b> {
+        #[cfg(feature = "region-authority")]
+        self.audit_entry_cell(Cell::Real(index));
         facts.cell_ref(index, || {
             CellFacts::of(
                 self.playfield_bounds,
@@ -209,6 +226,8 @@ impl<'a> EntryReadContext<'a> {
     /// without populating `EntryFacts::cells`.
     #[inline]
     fn plain_cell(&self, facts: &EntryFacts, index: usize, has_tubes: bool) -> PlainCell {
+        #[cfg(feature = "region-authority")]
+        self.audit_entry_cell(Cell::Real(index));
         facts.plain(index, || {
             PlainCell::of(
                 self.playfield_bounds,
@@ -513,6 +532,15 @@ struct PreludeReads<'a> {
 impl PreludeReads<'_> {
     /// `see` of a real cell's kept facts, in a batch.
     fn kept<R>(&self, cell: Cell, see: impl FnOnce(&CellFacts) -> R) -> Option<R> {
+        #[cfg(feature = "region-authority")]
+        if self.raw_occupation.federation_cell_audit_active(){
+            let coord=match cell{
+                Cell::Real(_)=>self.terrain.map(|t|t.native_cell_coord(cell))
+                    .and_then(|(x,y)|u16::try_from(x).ok().zip(u16::try_from(y).ok())),
+                Cell::Dummy=>None,
+            };
+            self.raw_occupation.federation_note_entry_read(coord);
+        }
         let (Cell::Real(index), Some(facts)) = (cell, self.facts) else {
             return None;
         };
@@ -541,7 +569,12 @@ impl PreludeCells for PreludeReads<'_> {
     }
 
     fn lookup(&self, coord: (i16, i16)) -> Cell {
-        self.query.lookup(coord)
+        let cell=self.query.lookup(coord);
+        #[cfg(feature = "region-authority")]
+        if cell==Cell::Dummy {
+            self.raw_occupation.federation_note_entry_read(None);
+        }
+        cell
     }
 
     fn level_slope(&self, cell: Cell) -> (i32, u8) {
@@ -1312,6 +1345,8 @@ fn classify_foot_entry_step<'a>(
     args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
     backstep_verified: bool,
 ) -> Result<u8, String> {
+    #[cfg(feature = "region-authority")]
+    live.audit_entry_cell(cell);
     if let Some(step) = mover_plain_step(live, mover, cell, args, backstep_verified) {
         if let Some(code) = plain_step_entry(live, mover, step, args.direction) {
             debug_assert!(
@@ -1546,6 +1581,8 @@ fn plain_occupied_entry(
                 let Some((_, b)) = live.blocker(blocker_id, blocker_slot) else {
                     return std::ops::ControlFlow::Break(None);
                 };
+                #[cfg(feature = "region-authority")]
+                live.raw_occupation.federation_note_blocker(mover.id,blocker_id);
                 let b = b.get();
                 let b_cat = b.category;
                 if matches!(b_cat, EntityCategory::Structure | EntityCategory::Aircraft) {
@@ -2022,6 +2059,8 @@ fn full_foot_entry_inner<'a>(
         let (blocker_slot, b) = live
             .blocker(blocker_id, blocker_slot)
             .ok_or_else(|| format!("repair list has retired blocker {blocker_id} at cell {p:?}"))?;
+        #[cfg(feature = "region-authority")]
+        live.raw_occupation.federation_note_blocker(id,blocker_id);
         let b = b.get();
         if victim_cell.is_some_and(|cell| cell == crate::sim::movement::coord_cell(b.position)) {
             return Ok(0);
