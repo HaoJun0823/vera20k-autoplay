@@ -13,6 +13,15 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def current_revision(root: Path) -> str:
+    """Use the actual current Rust diagnostic identity, not a second stamp."""
+    path = root / "src/sim/strategy/assist/mod.rs"
+    matches = re.findall(r'^const SKYLYN_REVISION: &str = "(AP-\d+)";$', path.read_text(encoding="utf-8"), re.M)
+    if len(matches) != 1:
+        raise ValueError("missing or ambiguous native SKYLYN_REVISION")
+    return matches[0]
+
+
 def source_digest(root: Path) -> str:
     """Fingerprint relevant source/config, including uncommitted additions."""
     paths = [root / "Cargo.toml", root / "Cargo.lock", root / "rust-toolchain.toml",
@@ -22,6 +31,7 @@ def source_digest(root: Path) -> str:
         ("src/sim/control", "*.rs"), ("tools/skylyn_review", "*.py"),
     ]:
         paths.extend((root / folder).rglob(pattern))
+    paths.extend((root / "tools/skylyn_review").glob("native_regression_cases.json"))
     digest = hashlib.sha256()
     for path in sorted(set(paths)):
         # Normalize source line endings for Git checkout portability.
@@ -82,11 +92,11 @@ def run_gate(root: Path) -> dict:
                                                                "sim::strategy::assist::"], rust_tests=True)
     end = source_digest(root)
     results["source_stable"] = {"status": "PASS" if start == end else "FAIL"}
-    return {"version": "AP-099", "scope": "engineering checks, not game acceptance",
+    return {"version": current_revision(root), "scope": "engineering checks, not game acceptance",
             "source_sha256_before": start, "source_sha256_after": end,
             "engineering": verdict(results), "stages": results,
             "native_match_acceptance": {"status": "NOT_RUN",
-                                        "detail": "requires same-build native smoke and AP022/AP098/AP099 comparative logs"}}
+                                        "detail": "requires native smoke and AP022/AP077/AP099/AP100 paired logs"}}
 
 
 def main() -> int:

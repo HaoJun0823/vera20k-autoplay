@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "cases": {
+    "hillbtwn-engineer": {
+      "description": "AP099 observed GUI capture/recovery oscillation; headless controlled analogue, not an identical GUI replay",
+      "map": "HillBtwn.MAP",
+      "seed": 579584406,
+      "local": "libya",
+      "opponent": "libya",
+      "country_index": 5,
+      "profile": "original",
+      "config": {
+        "ticks": 10059,
+        "per_frame": 512,
+        "progress": 300,
+        "difficulty": "hard",
+        "opponents": 1,
+        "credits": 10000,
+        "units": 0,
+        "tech": 10,
+        "team": 3,
+        "wall_seconds": 600
+      },
+      "gui_evidence": {
+        "candidate_host": "AP-099",
+        "candidate_stamp": "AP-073",
+        "log_sha256": "dda80590801fe91303a8a22a05a45d3ebe8866e8e25a2ce210f7349a552298c0",
+        "replay_sha256": "1f5c15fe11670c53d61c374caddcd085676c7750b0ed040aaf11890befe68357",
+        "rules_hash": "58b44ea33bab7a6b",
+        "map_hash": "12d56236c43f539a",
+        "map_sha256": "b7a2742909ffb7c1d1091f2b0807afe37c06c5fbabfa486a8fbe3a15ef108783",
+        "tick_hz": 45,
+        "ending_state_hash": 738382272187153568,
+        "terminal_outcome": null
+      }
+    }
+  },
+  "versions": {
+    "AP-022": {"source_heads": ["deba49cf56e331b8f012960c86539d642d02708f"], "native_stamp": "AP-022", "host_baseline": null},
+    "AP-077": {"source_heads": ["6dea6948f6db855a7e8dca6825697365d8de8849"], "native_stamp": "AP-073", "host_baseline": "AP-073"},
+    "AP-099": {"source_heads": ["0617e28b987b25d789f198bf64296aa958cfecba", "f4e656ec6669bc6d3679f596dce16f386626fe25"], "native_stamp": "AP-073", "host_baseline": "AP-099"},
+    "AP-100": {"source_heads": [], "native_stamp": "AP-100", "host_baseline": "AP-100"}
+  }
+}

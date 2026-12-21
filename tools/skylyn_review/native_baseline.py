@@ -1,0 +1,341 @@
+"""Controlled short native probes; never a GUI replay or a win-rate estimate.
+
+Historical AP077/AP099 stamps are NOT rewritten. A clean pinned checkout and
+the binary hash provide provenance; the supplied checkout is not proof that
+the binary was built from it. Run only with a freshly built named executable.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from autoplay_benchmark import command as benchmark_command, input_fingerprint
+from skylyn_review import HEADER, END, sha, write_json
+
+MANIFEST = Path(__file__).with_name("native_regression_cases.json")
+LATENCY_US = (100, 250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 64000)
+STAMP = re.compile(r"auto play: skylyn_revision tick=\d+ candidate=(AP-\d+)\b")
+HOST = re.compile(r"auto play: ap072_host_profile ([^\n]*)")
+
+
+def load():
+    return json.loads(MANIFEST.read_text(encoding="utf-8"))
+
+
+def observed_identity(text, version):
+    stamps = sorted(set(STAMP.findall(text)))
+    hosts = []
+    malformed = False
+    for item in HOST.findall(text):
+        try:
+            e = json.loads(item)
+            if not isinstance(e, dict) or not isinstance(e.get("baseline"), str):
+                raise ValueError("missing baseline")
+            hosts.append(e)
+        except (ValueError, TypeError):
+            malformed = True
+    baselines = sorted({e["baseline"] for e in hosts})
+    expected_host = version["host_baseline"]
+    host_ok = baselines == ([expected_host] if expected_host is not None else [])
+    return {"native_stamps": stamps, "host_baselines": baselines,
+            "identity_ok": stamps == [version["native_stamp"]] and host_ok and not malformed,
+            "host_profiles": len(hosts), "malformed_host_profile": malformed}
+
+
+def source_identity(path, version):
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "core.autocrlf=true", *args],
+                                       cwd=path, text=True).strip()
+    head = git("rev-parse", "HEAD")
+    if version["source_heads"] and head not in version["source_heads"]:
+        raise ValueError(f"unexpected source HEAD {head}; expected {version['source_heads']}")
+    if not version["source_heads"]:
+        source = (path / "src/sim/strategy/assist/mod.rs").read_text(encoding="utf-8")
+        if f'const SKYLYN_REVISION: &str = "{version["native_stamp"]}";' not in source:
+            raise ValueError("source checkout does not declare the current native stamp")
+    if git("status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError("source checkout must be clean (including untracked files)")
+    return {"source_head": head, "source_dir": str(path),
+            "build_binding": "operator-supplied; binary hash recorded, compilation not independently proven"}
+
+
+def make_command(binary, ra2, case):
+    cfg = case["config"]
+    return benchmark_command(binary, ra2, case, cfg, case["profile"]) + [
+        "--economy-receipt", "--tech", str(cfg["tech"]), "--team", str(cfg["team"])]
+
+
+def event_summary(text):
+    counts = Counter()
+    veto = Counter()
+    engineers = set()
+    same = 0
+    for line in text.splitlines():
+        m = re.search(r"auto play: (\w+) (.*)", line)
+        if not m:
+            continue
+        kind, payload = m.groups()
+        if kind == "rc12_r11_capture_queued" and re.search(r"\brole=engineer\b", payload):
+            counts["capture_queued_engineer"] += 1
+        elif kind in ("ap020_capture_end", "ap052_capture_backoff", "ap026_asset_owned",
+                      "ap072_duty_replace", "ap092_watch_transfer"):
+            counts[kind] += 1
+        if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot"):
+            continue
+        try:
+            obj = json.loads(payload)
+            if not isinstance(obj, dict):
+                raise ValueError()
+        except ValueError:
+            counts["malformed_json"] += 1
+            continue
+        if kind == "ap072_capture_veto":
+            counts[kind] += 1
+            veto[str(obj.get("native_check", "Unknown"))] += 1
+        elif kind == "ap072_duty_replace":
+            a, b = obj.get("previous_decision"), obj.get("next_decision")
+            same += bool(a and b and a[0] == b[0] and obj.get("previous_goal") == obj.get("next_goal"))
+        else:
+            counts["snapshots"] += 1
+            for actor in obj.get("actors", []):
+                if actor.get("role") == "Engineer":
+                    engineers.add(actor["actor"])
+    # Older versions do not emit many of these event families. Absence is not
+    # evidence of zero events; preserve null, not an invented improvement.
+    keys = ("capture_queued_engineer", "ap020_capture_end", "ap052_capture_backoff",
+            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots")
+    result = {key: counts.get(key) for key in keys}
+    result.update(same_goal_decision_replacements=same if counts["ap072_duty_replace"] else None,
+                  observed_engineer_ids=sorted(engineers) if counts["snapshots"] else None,
+                  veto_native_checks=dict(veto) if counts["ap072_capture_veto"] else None,
+                  malformed_json=counts["malformed_json"],
+                  note="diagnostic event counts, not proven effects; absent event families are null")
+    return result
+
+
+def profile_windows(text):
+    profiles = {}
+    buckets = {}
+    errors = []
+    for line in text.splitlines():
+        p = re.search(r"stable_u13_profile tick=(\d+) samples=(\d+) own=(\d+) known=(\d+) mean_us=(\d+) peak_us=(\d+)", line)
+        h = re.search(r"stable_u19_latency tick=(\d+) samples=(\d+) p95_upper_us=\w+ buckets=(\[[^\]]*\])", line)
+        if "auto play: stable_u13_profile " in line and not p:
+            errors.append("malformed profile window")
+        if "auto play: stable_u19_latency " in line and not h:
+            errors.append("malformed latency window")
+        if p:
+            tick, n, own, known, mean, peak = map(int, p.groups())
+            if tick in profiles or n <= 0 or peak < mean:
+                errors.append(f"invalid/duplicate profile window {tick}")
+            profiles[tick] = dict(tick=tick, samples=n, own=own, known=known, mean_us=mean, peak_us=peak)
+        if h:
+            tick, n = int(h[1]), int(h[2])
+            try:
+                values = json.loads(h[3])
+                if (len(values) != 11 or any(type(v) is not int or v < 0 for v in values)
+                        or sum(values) != n or tick in buckets):
+                    raise ValueError()
+                buckets[tick] = (n, values)
+            except (ValueError, TypeError):
+                errors.append(f"invalid/duplicate latency window {tick}")
+    for tick, window in profiles.items():
+        if tick in buckets and buckets[tick][0] == window["samples"]:
+            window["buckets"] = buckets[tick][1]
+        else:
+            window["buckets"] = None
+    if set(buckets) - set(profiles) or any(t in buckets and buckets[t][0] != p["samples"] for t,p in profiles.items()):
+        errors.append("profile/latency sample windows do not match")
+    return {"status": "invalid" if errors else "observed" if profiles else "not_recorded",
+            "errors": errors, "windows": [profiles[t] for t in sorted(profiles)]}
+
+
+def aggregate(windows):
+    n = sum(w["samples"] for w in windows)
+    if not n:
+        return None
+    hist = [0] * 11
+    p95 = None
+    if all(w["buckets"] is not None for w in windows):
+        for w in windows:
+            for i,v in enumerate(w["buckets"]):
+                hist[i] += v
+        rank = (95*n+99)//100
+        cumulative = 0
+        for i, v in enumerate(hist):
+            cumulative += v
+            if cumulative >= rank:
+                p95 = LATENCY_US[i] if i < len(LATENCY_US) else "over64000"
+                break
+    return dict(samples=n, mean_us=round(sum(w["mean_us"]*w["samples"] for w in windows)/n, 2),
+                peak_us=max(w["peak_us"] for w in windows), p95_bucket_upper_us=p95,
+                window_count=len(windows),
+                own_min=min(w["own"] for w in windows), own_max=max(w["own"] for w in windows),
+                known_min=min(w["known"] for w in windows), known_max=max(w["known"] for w in windows))
+
+
+def assess(text, case, version, exit_code, wall_limit=False, launch_error=None):
+    cfg = case["config"]
+    identity = observed_identity(text, version)
+    headers = HEADER.findall(text)
+    header_ok = len(headers) == 1 and (headers[0][0].lower(), int(headers[0][1], 0), int(headers[0][2]),
+                                       int(headers[0][3])) == (case["map"].lower(), case["seed"], cfg["ticks"], cfg["per_frame"])
+    profiles = re.findall(r"^autoplay-match: ai_profile house=\S+ human=false profile=(Original|Vera) difficulty=(\w+)\b", text, re.M)
+    rules = re.findall(r"^autoplay-match: profile_rules rules_hash=([0-9a-fA-F]{16})\b", text, re.M)
+    profile_ok = profiles == [(case["profile"].capitalize(), cfg["difficulty"].capitalize())] and len(rules) == 1
+    ends = END.findall(text)
+    terminal = (ends[0][0],int(ends[0][1])) if len(ends)==1 else (None,None)
+    valid_terminal = terminal[1] is not None and 0 <= terminal[1] <= cfg["ticks"] and (
+        terminal[0] != "timeout" or terminal[1] == cfg["ticks"])
+    status = ("launch_error" if launch_error else "wall_limit" if wall_limit else
+              "process_error" if exit_code != 0 else "protocol_error" if not (
+                  identity["identity_ok"] and header_ok and profile_ok and valid_terminal) else
+              "probe_limit" if terminal[0] == "timeout" else terminal[0])
+    perf = profile_windows(text)
+    return dict(status=status, eligible=status in ("probe_limit","won","lost"), **identity,
+                header_ok=header_ok, profile_ok=profile_ok, observed_profile=[list(x) for x in profiles],
+                rules_hash=rules[0].lower() if len(rules)==1 else None,
+                terminal_tick=terminal[1], native_terminal=terminal[0], performance=perf,
+                diagnostics=event_summary(text), exit_code=exit_code, launch_error=launch_error)
+
+
+def environment():
+    # Do not force legacy strategy flags: compare the actual default policy of
+    # each version. Reject inherited behavior overrides rather than hide them.
+    bad = [k for k in os.environ if k.startswith(("AUTOPLAY_", "VERA20K_")) and k != "AUTOPLAY_U13_PROFILE"]
+    if bad:
+        raise ValueError("remove inherited overrides: " + ", ".join(sorted(bad)))
+    return {**os.environ, "AUTOPLAY_U13_PROFILE": "1", "RUST_LOG": "info"}
+
+
+def compare(a, b):
+    reasons = []
+    for key in ("case", "manifest_sha256", "retail_inputs", "environment", "machine"):
+        if a["plan"][key] != b["plan"][key]:
+            reasons.append(f"mismatched {key}")
+    for row in (a,b):
+        if not row["result"]["eligible"]:
+            reasons.append(f"ineligible {row['plan']['candidate']}: {row['result']['status']}")
+    if a["result"]["rules_hash"] != b["result"]["rules_hash"] or not a["result"]["rules_hash"]:
+        reasons.append("effective rules hashes missing or different")
+    def by_tick(row):
+        p=row["result"]["performance"]
+        return {w["tick"]:w for w in p["windows"]} if p["status"]=="observed" else {}
+    aw,bw=by_tick(a),by_tick(b)
+    if not aw or not bw:
+        reasons.append("performance missing or invalid")
+    ticks=sorted(t for t in aw.keys()&bw.keys() if aw[t]["samples"]==bw[t]["samples"])
+    if not ticks:
+        reasons.append("no aligned performance windows")
+    if reasons:
+        return {"status":"NOT_COMPARABLE","reasons":reasons,"performance":None}
+    return {"status":"COMPARABLE_PREFIX", "window_ticks":ticks,
+            "performance": {"baseline": {"candidate":a["plan"]["candidate"], **aggregate([aw[t] for t in ticks])},
+                            "candidate": {"candidate":b["plan"]["candidate"], **aggregate([bw[t] for t in ticks])}},
+            "diagnostics": {"baseline":a["result"]["diagnostics"],"candidate":b["result"]["diagnostics"]},
+            "note":"Same configured headless probe; entity loads and trajectories may differ. "
+                   "P95 is a histogram bound; no GUI replay equivalence or win-rate inference."}
+
+
+def read_run(path):
+    plan=json.loads((path/"run.json").read_text(encoding="utf-8"))
+    result=json.loads((path/"result.json").read_text(encoding="utf-8"))
+    if sha(path/"match.log") != result["log_sha256"] or sha(path/"run.json") != result["plan_sha256"]:
+        raise ValueError(f"changed raw evidence at {path}")
+    data=load()
+    if plan["manifest_sha256"]!=sha(MANIFEST) or plan["case"] not in data["cases"].values():
+        raise ValueError(f"foreign manifest or case at {path}")
+    version=data["versions"][plan["candidate"]]
+    if version["source_heads"] and plan["source_head"] not in version["source_heads"]:
+        raise ValueError(f"foreign legacy source at {path}")
+    # Reassess the raw log; a hand-edited result cannot certify an invalid run.
+    evidence=assess((path/"match.log").read_text(encoding="utf-8",errors="replace"),
+                    plan["case"],version,result["exit_code"],result["status"]=="wall_limit",result["launch_error"])
+    for key,value in evidence.items():
+        if result.get(key)!=value:
+            raise ValueError(f"inconsistent result field {key} at {path}")
+    if result.get("binary_stable") is not True:
+        raise ValueError(f"binary stability not verified at {path}")
+    return {"plan":plan,"result":result}
+
+
+def main(argv=None):
+    p=argparse.ArgumentParser(description=__doc__)
+    sp=p.add_subparsers(dest="action",required=True)
+    run=sp.add_parser("run",help="omit --run-dir to print a dry-run command")
+    run.add_argument("--case",default="hillbtwn-engineer")
+    run.add_argument("--candidate",required=True)
+    run.add_argument("--binary",type=Path,required=True)
+    run.add_argument("--source-dir",type=Path,required=True)
+    run.add_argument("--ra2-dir",type=Path,required=True)
+    run.add_argument("--run-dir",type=Path)
+    cmp=sp.add_parser("compare")
+    cmp.add_argument("baseline",type=Path)
+    cmp.add_argument("candidate",type=Path)
+    audit=sp.add_parser("audit-gui",help="verify exact supplied GUI evidence and summarize diagnostics (does not replay)")
+    audit.add_argument("--log",required=True,type=Path)
+    audit.add_argument("--replay",required=True,type=Path)
+    a=p.parse_args(argv)
+    data=load()
+    try:
+        if a.action=="compare":
+            result=compare(read_run(a.baseline),read_run(a.candidate))
+            print(json.dumps(result,indent=2));return 0 if result["status"]=="COMPARABLE_PREFIX" else 2
+        if a.action=="audit-gui":
+            case=data["cases"]["hillbtwn-engineer"]; evidence=case["gui_evidence"]
+            if sha(a.log)!=evidence["log_sha256"] or sha(a.replay)!=evidence["replay_sha256"]:
+                raise ValueError("input does not match registered GUI artifacts")
+            text=a.log.read_text(encoding="utf-8",errors="replace")
+            replay=json.loads(a.replay.read_text(encoding="utf-8"))
+            result={"scope":"registered GUI evidence; no native replay execution",
+                    "identity":observed_identity(text,data["versions"]["AP-099"]),
+                    "replay_tick_count":len(replay["ticks"]), "terminal_score_snapshot":replay["ending"]["terminal_score_snapshot"],
+                    "diagnostics":event_summary(text),"performance":profile_windows(text)}
+            print(json.dumps(result,indent=2));return 0 if result["identity"]["identity_ok"] else 2
+        case=data["cases"][a.case]; version=data["versions"][a.candidate]
+        binary,ra2,source=a.binary.resolve(),a.ra2_dir.resolve(),a.source_dir.resolve()
+        cmd=make_command(binary,ra2,case)
+        if not a.run_dir:
+            print(json.dumps({"status":"NOT_RUN","candidate":a.candidate,"case":case,"command":cmd,
+                              "required_source_heads":version["source_heads"],"expected_native_stamp":version["native_stamp"],
+                              "expected_host_baseline":version["host_baseline"],"environment":{"AUTOPLAY_U13_PROFILE":"1","RUST_LOG":"info"}},indent=2));return 0
+        env=environment()
+        if not binary.is_file() or not ra2.is_dir():
+            raise ValueError("binary and retail directory must exist")
+        plan=dict(candidate=a.candidate,case=case,command=cmd,manifest_sha256=sha(MANIFEST),
+                  binary_sha256=sha(binary),retail_inputs=input_fingerprint(ra2),
+                  environment={k:env[k] for k in ("AUTOPLAY_U13_PROFILE","RUST_LOG")},
+                  machine=dict(node=platform.node(),system=platform.platform(),cpu=platform.processor(),cpus=os.cpu_count()),
+                  **source_identity(source,version))
+        folder=a.run_dir.resolve()
+        folder.mkdir(parents=True,exist_ok=False)
+        write_json(folder/"run.json",plan)
+        start=time.monotonic();code=None;capped=False;error=None
+        log=folder/"match.log"
+        with log.open("xb") as f:
+            try:
+                code=subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.STDOUT,timeout=case["config"]["wall_seconds"]).returncode
+            except subprocess.TimeoutExpired:
+                capped=True
+            except OSError as exc:
+                error=str(exc)
+        result=assess(log.read_text(encoding="utf-8",errors="replace"),case,version,code,capped,error)
+        result.update(seconds=round(time.monotonic()-start,3),log_sha256=sha(log),plan_sha256=sha(folder/"run.json"),
+                      binary_stable=binary.is_file() and sha(binary)==plan["binary_sha256"])
+        write_json(folder/"result.json",result)
+        print(json.dumps(result,indent=2));return 0 if result["eligible"] and result["binary_stable"] else 2
+    except (ValueError,KeyError,OSError,subprocess.CalledProcessError) as exc:
+        p.error(str(exc))
+
+
+if __name__=="__main__":
+    raise SystemExit(main())

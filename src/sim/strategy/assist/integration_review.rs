@@ -88,7 +88,7 @@ pub(super) fn trace(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
     }
     let income_count=income.len();income.truncate(128);
     log::info!("auto play: ap068_snapshot {}",serde_json::json!({
-        "tick":now,"house":obs.house().index(),"version":"AP-099","forces":obs.forces_enabled(),
+        "tick":now,"house":obs.house().index(),"version":super::SKYLYN_REVISION,"forces":obs.forces_enabled(),
         "production":obs.production_enabled(),"credits":obs.credits(),"unit_count":unit_count,
         "actors":actors,"lines":lines,"producer_count":producer_count,"producers":producers,"ready":ready,"income_count":income_count,"income":income,
         "final_intent_count":out.intents.len(),"final_order_count":out.orders.len()}));

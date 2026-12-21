@@ -161,6 +161,52 @@ For current AutoPlay fixed-seed regression use `python -m tools.autoplay_benchma
 It saves each result immediately, guards resume identity and supports exact paired
 comparisons. The legacy runner below is retained for ad hoc checks.
 
+For a short, evidence-preserving native probe across historical SkyLyn builds,
+use `python tools/skylyn_review/native_baseline.py`. The registered
+`hillbtwn-engineer` case records the maintainer-supplied AP099 GUI replay/log
+hashes, Libya vs Libya, Original Hard, seed 579584406, and 10,059 ticks.
+The headless probe is a controlled analogue, **not** an exact GUI reconstruction:
+GUI startup, color/start selection, crates, map loading and engine revisions can
+differ. Never interpret a probe cap as a defeat or a tournament result.
+
+Build each exact checkout using the shared runner
+(`python -m tools.cargo_run -- build --locked --profile fast -p vera20k-core --bin autoplay-match`);
+use separate pinned executable paths, clean checkouts and the same retail data,
+hardware, effective rules and runtime configuration. Run sequentially. Do not
+force newer policy flags onto historical binaries. With no `--run-dir`, the
+following prints a dry-run plan (use your real paths).
+
+```text
+python tools/skylyn_review/native_baseline.py run --candidate AP-022 --binary PATH_TO_AP022 --source-dir AP022_CHECKOUT --ra2-dir RETAIL
+python tools/skylyn_review/native_baseline.py run --candidate AP-022 --binary PATH_TO_AP022 --source-dir AP022_CHECKOUT --ra2-dir RETAIL --run-dir target/skylyn-probes/ap022
+python tools/skylyn_review/native_baseline.py run --candidate AP-077 --binary PATH_TO_AP077 --source-dir AP077_CHECKOUT --ra2-dir RETAIL --run-dir target/skylyn-probes/ap077
+python tools/skylyn_review/native_baseline.py run --candidate AP-099 --binary PATH_TO_AP099 --source-dir AP099_CHECKOUT --ra2-dir RETAIL --run-dir target/skylyn-probes/ap099
+python tools/skylyn_review/native_baseline.py run --candidate AP-100 --binary PATH_TO_AP100 --source-dir AP100_CHECKOUT --ra2-dir RETAIL --run-dir target/skylyn-probes/ap100
+python tools/skylyn_review/native_baseline.py compare target/skylyn-probes/ap022 target/skylyn-probes/ap100
+python tools/skylyn_review/native_baseline.py compare target/skylyn-probes/ap077 target/skylyn-probes/ap099
+python tools/skylyn_review/native_baseline.py audit-gui --log ra2.log --replay replay_tick10059_1797878806.json
+```
+
+AP077 and AP099 historically emit AP073 in the revision field; the manifest
+pins their original source heads and different host baseline receipts.
+The tool preserves these observed labels and records the executable hash; it
+does not prove the executable was built from the supplied checkout. AP100's
+revision, host profile and snapshot share the current native revision.
+The paired comparison checks clean-source provenance, input and raw-log hashes,
+actual profile, effective rules hash and aligned profile windows. If runtime
+rules differ, report not comparable rather than reinterpret a different match
+as a fair result. Time measurements are diagnostics only; the weighted mean,
+peak and histogram P95 bound are not exact frame timings or proof of identical
+entity populations. Older releases lacking diagnostic families report null,
+not zero. The original GUI log had profiling disabled; rerun to obtain timing.
+
+For full strength evaluation continue to use the existing 24-case smoke and
+120-case dev manifest; preserve the denominator and all timeout/crash receipts.
+AP100 does not change gameplay or establish a measured performance improvement.
+The next integrated acceptance target is at least 61 wins out of the same
+120-case dev suite, followed by the maintainer's manual visual review;
+passing automated gates does not waive that review.
+
 ```sh
 python -m tools.autoplay_check                                   # the pinned seed
 python -m tools.autoplay_check --report target/autoplay-results/matrix.csv  # re-read a matrix

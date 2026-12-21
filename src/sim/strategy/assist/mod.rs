@@ -398,6 +398,10 @@ pub(super) mod tracked;
 pub(super) mod unstuck;
 pub(super) mod walls;
 
+// One candidate identity for all current native diagnostic receipts.
+const SKYLYN_REVISION: &str = "AP-100";
+const SKYLYN_PARENT: &str = "AP-099";
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::rules::ruleset::RuleSet;
@@ -2141,11 +2145,11 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if first_pass||obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=AP-073 parent=AP-072 contract=5",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate={} parent={} contract=5",obs.tick(),SKYLYN_REVISION,SKYLYN_PARENT);
             // Report actual runtime configuration, not v2.0 certification.
             log::info!("auto play: ap072_host_profile {}",serde_json::json!({
                 "tick":obs.tick(),"house":obs.house().index(),"adapter":"Vera20kNative",
-                "baseline":"AP-099","interaction":"in_process_borrowed",
+                "baseline":SKYLYN_REVISION,"interaction":"in_process_borrowed",
                 "rule_source_hash":rules.source_ini_hash(),"census_honest":self.honest,
                 "production":obs.production_enabled(),"forces":obs.forces_enabled(),
                 "abilities":obs.abilities_enabled(),"decision_profile":obs.decision_profile_enabled(),

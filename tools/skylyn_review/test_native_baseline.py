@@ -1,0 +1,130 @@
+import json
+import tempfile
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import native_baseline as nb
+import ap090_gate
+
+DATA=nb.load()
+CASE=DATA["cases"]["hillbtwn-engineer"]
+V=DATA["versions"]
+PREFIX=f"""autoplay-match: Libya on {CASE['map']}, seed {CASE['seed']}, 10059 ticks, 512 per frame
+autoplay-match: profile_rules rules_hash=1234567890abcdef vera_enabled=true game_speed=0
+autoplay-match: ai_profile house=enemy human=false profile=Original difficulty=Hard
+"""
+PERF="""auto play: stable_u13_profile tick=600 samples=600 own=8 known=2 mean_us=110 peak_us=800 orders=4 intents=3 phase_mean_us observation=10
+auto play: stable_u19_latency tick=600 samples=600 p95_upper_us=250 buckets=[500,100,0,0,0,0,0,0,0,0,0]
+"""
+END="autoplay-match: timeout at tick 10059\n"
+
+def log(candidate, host=None):
+    return (PREFIX+f"auto play: skylyn_revision tick=600 candidate={candidate} parent=AP-072 contract=5\n"
+            +(f'auto play: ap072_host_profile {{"baseline":"{host}","decision_profile":true}}\n' if host else "")
+            +PERF+END)
+
+class NativeBaselineTests(unittest.TestCase):
+    def test_replay_config_and_cli(self):
+        cmd=nb.make_command(Path("binary"),Path("retail"),CASE)
+        for flag,value in (("--seed","579584406"),("--country","libya"),("--opponent","libya"),
+                           ("--original-ai","1"),("--team","3"),("--tech","10"),("--ticks","10059")):
+            self.assertEqual(cmd[cmd.index(flag)+1],value)
+        self.assertNotIn("--replay-out",cmd)
+
+    def test_legacy_identity_is_not_relabelled(self):
+        a=nb.assess(log("AP-073","AP-073"),CASE,V["AP-077"],0)
+        self.assertTrue(a["eligible"])
+        self.assertEqual(a["native_stamps"],["AP-073"])
+        self.assertFalse(nb.assess(log("AP-073","AP-073"),CASE,V["AP-099"],0)["eligible"])
+        self.assertTrue(nb.assess(log("AP-073","AP-099"),CASE,V["AP-099"],0)["eligible"])
+        self.assertTrue(nb.assess(log("AP-022"),CASE,V["AP-022"],0)["eligible"])
+
+    def test_ap100_rejects_legacy_missing_mixed_or_malformed(self):
+        self.assertTrue(nb.assess(log("AP-100","AP-100"),CASE,V["AP-100"],0)["eligible"])
+        for bad in (log("AP-073","AP-100"),log("AP-100"),
+                    log("AP-100","AP-099"),log("AP-100","AP-100")+
+                    'auto play: ap072_host_profile {"baseline":"AP-099"}\n',
+                    log("AP-100","AP-100")+'auto play: ap072_host_profile {\n'):
+            self.assertEqual(nb.assess(bad,CASE,V["AP-100"],0)["status"],"protocol_error")
+
+    def test_nonterminal_and_failures_preserved(self):
+        correct=log("AP-100","AP-100")
+        self.assertEqual(nb.assess(correct,CASE,V["AP-100"],0)["status"],"probe_limit")
+        self.assertEqual(nb.assess(correct,CASE,V["AP-100"],1)["status"],"process_error")
+        self.assertEqual(nb.assess(correct,CASE,V["AP-100"],None,wall_limit=True)["status"],"wall_limit")
+        self.assertEqual(nb.assess(correct.replace(END,""),CASE,V["AP-100"],0)["status"],"protocol_error")
+        self.assertEqual(nb.assess(correct.replace(END,"autoplay-match: timeout at tick 1\n"),CASE,V["AP-100"],0)["status"],"protocol_error")
+        self.assertEqual(nb.assess(correct.replace("profile=Original","profile=Vera"),CASE,V["AP-100"],0)["status"],"protocol_error")
+
+    def test_profile_weighting_and_p95_bound(self):
+        prof=nb.profile_windows(PERF)
+        self.assertEqual(prof["status"],"observed")
+        self.assertEqual(nb.aggregate(prof["windows"])["p95_bucket_upper_us"],250)
+        self.assertEqual(nb.profile_windows(PERF+PERF)["status"],"invalid")
+        self.assertEqual(nb.profile_windows(PERF.replace("500,100","500,1"))["status"],"invalid")
+        self.assertEqual(nb.profile_windows("")["status"],"not_recorded")
+        self.assertIsNone(nb.aggregate([]))
+        self.assertIsNone(nb.aggregate(nb.profile_windows(PERF.splitlines()[0])["windows"])["p95_bucket_upper_us"])
+
+    def test_missing_evidence_is_null(self):
+        d=nb.event_summary("")
+        self.assertIsNone(d["ap072_duty_replace"])
+        self.assertIsNone(d["same_goal_decision_replacements"])
+        self.assertIsNone(d["observed_engineer_ids"])
+
+    def test_replacements_and_veto(self):
+        d=nb.event_summary('auto play: ap072_duty_replace {"previous_decision":[50,1,0],"next_decision":[50,2,0],"previous_goal":"Muster","next_goal":"Muster"}\n'
+                           'auto play: ap072_capture_veto {"native_check":"PerimeterUnreachable"}\n'
+                           'auto play: rc12_r11_capture_queued tick=1 actor=2 role=engineer target=3\n')
+        self.assertEqual(d["same_goal_decision_replacements"],1)
+        self.assertEqual(d["capture_queued_engineer"],1)
+        self.assertEqual(d["veto_native_checks"],{"PerimeterUnreachable":1})
+
+    def test_compare_requires_eligible_same_inputs_rules_and_windows(self):
+        plan=dict(case=CASE,manifest_sha256="abc",retail_inputs={"a":"b"},environment={"x":"1"},machine={"cpu":"x"})
+        a={"plan":dict(plan,candidate="AP-022"),"result":nb.assess(log("AP-022"),CASE,V["AP-022"],0)}
+        b={"plan":dict(plan,candidate="AP-100"),"result":nb.assess(log("AP-100","AP-100"),CASE,V["AP-100"],0)}
+        self.assertEqual(nb.compare(a,b)["status"],"COMPARABLE_PREFIX")
+        self.assertEqual(nb.compare(a,b)["performance"]["baseline"]["mean_us"],110.0)
+        for key in ("case","retail_inputs","environment","machine"):
+            bad={"plan":dict(b["plan"],**{key:None}),"result":b["result"]}
+            self.assertEqual(nb.compare(a,bad)["status"],"NOT_COMPARABLE")
+        b["result"]["rules_hash"]="different"
+        self.assertEqual(nb.compare(a,b)["status"],"NOT_COMPARABLE")
+
+    def test_reject_inherited_uncontrolled_behavior_flags(self):
+        with patch.dict(nb.os.environ,{"AUTOPLAY_SKYLYN_AP023":"0"},clear=True):
+            with self.assertRaises(ValueError):
+                nb.environment()
+        with patch.dict(nb.os.environ,{},clear=True):
+            self.assertEqual(nb.environment()["AUTOPLAY_U13_PROFILE"],"1")
+
+    def test_read_run_revalidates_raw_log_and_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            plan={"candidate":"AP-077","case":CASE,"manifest_sha256":nb.sha(nb.MANIFEST),
+                  "source_head":V["AP-077"]["source_heads"][0]}
+            (folder/"run.json").write_text(json.dumps(plan))
+            (folder/"match.log").write_text(log("AP-073","AP-073"))
+            result=nb.assess((folder/"match.log").read_text(),CASE,V["AP-077"],0)
+            result.update(log_sha256=nb.sha(folder/"match.log"),plan_sha256=nb.sha(folder/"run.json"),binary_stable=True)
+            (folder/"result.json").write_text(json.dumps(result))
+            self.assertTrue(nb.read_run(folder)["result"]["eligible"])
+            result["rules_hash"]="0000000000000000"
+            (folder/"result.json").write_text(json.dumps(result))
+            with self.assertRaisesRegex(ValueError,"inconsistent result"):
+                nb.read_run(folder)
+            (folder/"match.log").write_text("changed")
+            with self.assertRaisesRegex(ValueError,"changed raw evidence"):
+                nb.read_run(folder)
+
+    def test_current_runtime_and_gate_use_same_revision(self):
+        root=Path(__file__).resolve().parents[2]
+        module=(root/"src/sim/strategy/assist/mod.rs").read_text()
+        integration=(root/"src/sim/strategy/assist/integration_review.rs").read_text()
+        self.assertIn('const SKYLYN_REVISION: &str = "AP-100";',module)
+        self.assertIn('"baseline":SKYLYN_REVISION',module)
+        self.assertIn('"version":super::SKYLYN_REVISION',integration)
+        self.assertEqual(ap090_gate.current_revision(root),"AP-100")
+        self.assertNotIn("candidate=AP-073 parent=AP-072",module)
