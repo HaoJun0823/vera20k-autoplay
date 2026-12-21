@@ -6,7 +6,7 @@ use crate::assets::pal_file::{Color,Palette};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
-const MAX_CACHE_BYTES:u64=192*1024*1024;
+const MAX_CACHE_BYTES:u64=96*1024*1024;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -57,9 +57,9 @@ impl Cache{
         self.meshes.get_mut(&key).unwrap().last=self.frame;
         draws.push((key,instance));true
     }
-    pub fn report(&self,instances:usize,cached_vertices:usize,transient_vertices:usize){
+    pub fn report(&self,instances:usize,cached_vertices:usize,transient_vertices:usize,model_vertices:usize,far:f32,loads:usize,budget:usize){
         if self.frame%120==0{
-            log::info!("Perspective performance: instances={instances} cached_vertices={cached_vertices} transient_vertices={transient_vertices} resident_meshes={} resident_mib={} uploads_this_frame={}",self.meshes.len(),self.bytes/(1024*1024),self.uploads);
+            log::info!("Perspective performance: instances={instances} cached_vertices={cached_vertices} transient_vertices={transient_vertices} total_vertices={} model_vertices={model_vertices} far={far} budget={budget} loaded_assets={loads} resident_meshes={} resident_mib={} uploads_this_frame={}",cached_vertices+transient_vertices,self.meshes.len(),self.bytes/(1024*1024),self.uploads);
         }
     }
     pub fn draw(&self,pass:&mut wgpu::RenderPass<'_>,draws:&[(Key,Instance)],instances:&wgpu::Buffer){

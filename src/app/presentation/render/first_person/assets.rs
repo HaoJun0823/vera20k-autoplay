@@ -8,8 +8,9 @@ use serde_json::Value;
 use std::{collections::HashMap, path::{Path, PathBuf}};
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_MODELS: usize = 512;
-const MAX_RESIDENT_VERTICES:usize=16_000_000;
+const MAX_MODELS: usize = 256;
+const MAX_RESIDENT_VERTICES:usize=6_000_000;
+const MAX_NEW_MODELS_PER_FRAME:usize=2;
 const MAX_GLB_VERTICES: usize = 240_000;
 const MAX_TEXTURE: u32 = 2048;
 
@@ -27,6 +28,8 @@ pub(super) struct Pack {
     last_used: HashMap<String,u64>,
     frame: u64,
     deferred: std::collections::HashSet<String>,
+    new_loads:usize,
+    upgrades:std::collections::HashSet<String>,
 }
 fn id_ok(id:&str)->bool {
     !id.is_empty() && id.len()<=64 && id.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'))
@@ -52,11 +55,12 @@ fn embedded_palette(bytes: &[u8]) -> Option<Box<[[u8; 3]; 256]>> {
 impl Pack {
     pub fn new()->Self {
         let root=std::env::var_os("VERA_FIRST_PERSON_ASSETS").and_then(|p|PathBuf::from(p).canonicalize().ok());
-        Self{root,cache:HashMap::new(),last_used:HashMap::new(),frame:0,deferred:Default::default()}
+        Self{root,cache:HashMap::new(),last_used:HashMap::new(),frame:0,deferred:Default::default(),new_loads:0,upgrades:Default::default()}
     }
     pub fn begin_frame(&mut self) {
         self.frame=self.frame.saturating_add(1);
         self.deferred.clear();
+        self.new_loads=0;self.upgrades.clear();
         // Old unused entries can be evicted; make_room also evicts only
         // entries not referenced by any draw in this frame.
         if self.cache.values().filter(|m|m.is_some()).count()>=MAX_MODELS {
@@ -80,43 +84,62 @@ impl Pack {
             self.cache.remove(&victim);self.last_used.remove(&victim);
         }
     }
-    pub fn get(&mut self,renderer:&RendererState,id:&str)->Option<(&str,&Model)> {
-        if !id_ok(id) {return None;}
+    pub fn get(&mut self,renderer:&RendererState,id:&str,requested:usize)->Option<(&str,&Model)> {
+        if !id_ok(id){return None;}
         let id=id.to_ascii_uppercase();
         if self.deferred.contains(&id){return None;}
         let root=self.root.clone()?;
-        if !self.cache.contains_key(&id) {
+        let requested=requested.min(3);
+        let existing=self.cache.contains_key(&id);
+        let upgrade=matches!(self.cache.get(&id),Some(Some(Model::Vxl(lods))) if requested<lods.requested);
+        if existing&&self.cache.get(&id).is_some_and(|m|m.is_some()){
+            // Protect a currently used low tier while a detail upgrade waits.
+            self.last_used.insert(id.clone(),self.frame);
+        }
+        if !existing||(upgrade&&self.upgrades.insert(id.clone())){
             let base=root.join("assets_3d").join(&id);
-            if !base.with_extension("glb").is_file()&&!base.with_extension("vxl").is_file(){
-                if self.cache.len()<4096{self.cache.insert(id,None);}
-                return None;
+            let has_glb=!existing&&base.with_extension("glb").is_file();
+            let has_vxl=base.with_extension("vxl").is_file();
+            if !has_glb&&!has_vxl{
+                if !existing&&self.cache.len()<4096{self.cache.insert(id,None);}
+                return self.cache.get_key_value(&id).and_then(|(id,v)|Some((id.as_str(),v.as_ref()?)));
             }
-            // Reserve bounded space up front so a model is not parsed on
-            // every frame only to be discarded by a full cache.
-            if !self.make_room(0){
-                self.deferred.insert(id);
-                return None;
-            }
-            let model=read_file(&root,&base.with_extension("glb")).and_then(|b|glb(renderer,&b))
-                .or_else(||read_file(&root,&base.with_extension("vxl")).and_then(|b|{
-                    let vxl=VxlFile::from_bytes(&b).ok()?;
-                    let hva=read_file(&root,&base.with_extension("hva")).and_then(|h|HvaFile::from_bytes(&h).ok());
-                    let mesh=voxels::LodSet::new(&vxl,hva.as_ref(),embedded_palette(&b))?;
-                    Some(Model::Vxl(mesh))
-                }));
-            if let Some(m)=model.as_ref(){
-                // Admit the total storage of all successfully built tiers.
-                if !self.make_room(m.len()){
-                    self.deferred.insert(id);
-                    return None;
+            let reserve=if has_glb{MAX_GLB_VERTICES.max([303_000,63_000,18_000,3_000][requested])}
+                else{[303_000,63_000,18_000,3_000][requested]};
+            if self.new_loads>=MAX_NEW_MODELS_PER_FRAME||!self.make_room(reserve){
+                // Never hide a previously admitted coarse model while an
+                // upgrade is waiting for budget. Initial loads may defer.
+                if !existing{self.deferred.insert(id.clone());}
+            }else{
+                self.new_loads+=1;
+                let model=(if has_glb{read_file(&root,&base.with_extension("glb")).and_then(|b|glb(renderer,&b))}else{None})
+                    .or_else(||read_file(&root,&base.with_extension("vxl")).and_then(|b|{
+                        let vxl=VxlFile::from_bytes(&b).ok()?;
+                        let hva=read_file(&root,&base.with_extension("hva")).and_then(|h|HvaFile::from_bytes(&h).ok());
+                        let mesh=voxels::LodSet::new(&vxl,hva.as_ref(),embedded_palette(&b),requested)?;
+                        Some(Model::Vxl(mesh))
+                    }));
+                if let Some(m)=model{
+                    if self.make_room(m.len()){
+                        log::debug!("Perspective external model {id}: {} vertices requested tier {requested}",m.len());
+                        self.cache.insert(id.clone(),Some(m));
+                    }else if !existing{self.deferred.insert(id.clone());}
+                }else if !existing{
+                    log::debug!("No supported perspective model for {id}; using retail art");
+                    self.cache.insert(id.clone(),None);
                 }
-                log::debug!("Perspective external model {id}: {} vertices",m.len());
-            }else{log::debug!("No supported perspective model for {id}; using retail art");}
-            self.cache.insert(id.clone(),model);
+            }
         }
         if self.cache.get(&id).is_some_and(|m|m.is_some()){self.last_used.insert(id.clone(),self.frame);}
-        self.cache.get_key_value(&id).and_then(|(id,v)|Some((id.as_str(),v.as_ref()?)))
+        self.cached(&id)
     }
+    pub fn cached(&self,id:&str)->Option<(&str,&Model)>{
+        self.cache.get_key_value(id).and_then(|(id,v)|Some((id.as_str(),v.as_ref()?)))
+    }
+    pub fn radius_hint(&self,id:&str)->Option<f32>{
+        self.cache.get(&id.to_ascii_uppercase())?.as_ref().map(Model::radius)
+    }
+    pub fn loads(&self)->usize{self.new_loads}
     pub fn texture(&self,id:&str)->Option<&BatchTexture>{
         match self.cache.get(id)?.as_ref()? {Model::Glb{texture,..}=>Some(texture),_=>None}
     }

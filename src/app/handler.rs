@@ -751,8 +751,8 @@ impl App {
     /// Camera input is local: neither the cursor recenter nor relative grab
     /// issues a facing, movement or attack command.
     fn start_fps_mouse(state:&mut AppState){
-        if !state.match_state.input.first_person.is_some_and(|c|c.fps_look()){return;}
-        log::info!("Perspective infantry: free camera, window-pointer input (relative when captured)");
+        if !state.match_state.input.first_person.is_some_and(|c|c.relative_look()){return;}
+        log::info!("Perspective attached unit: free camera, window-pointer input (relative when captured)");
         #[cfg(all(feature="wasm",target_arch="wasm32",target_os="unknown"))]
         {state.platform.try_fps_relative();}
         #[cfg(not(all(feature="wasm",target_arch="wasm32",target_os="unknown")))]
@@ -804,6 +804,8 @@ impl App {
             && Self::first_person_order(state,actor,command)
         {
             camera.attack_target=Some(target);camera.last_move=None;
+            camera.last_attack_frame=state.match_state.sim_runtime.home_runtime()
+                .map(|rt|rt.simulation.session().binary_frame());
         }
     }
 
@@ -826,10 +828,15 @@ impl App {
         }
         let Some(rt) = state.match_state.sim_runtime.home_runtime() else { return; };
         let frame = rt.simulation.session().binary_frame();
+        // A quick TPS click must not be replaced by a held Move on the next
+        // tick. Give native turret/attack processing a short priority window.
+        // A new deliberate WASD edge explicitly cancels this window.
+        if camera.tps_attack_priority(frame){return;}
         if camera.last_move_frame.is_some_and(|last| frame.wrapping_sub(last) < 3) {
             return;
         }
-        let Some(dir)=first_person::movement_direction(camera.yaw,f,r) else{return;};
+        let drive_yaw=camera.movement_yaw();
+        let Some(dir)=first_person::movement_direction(drive_yaw,f,r) else{return;};
         let Some(pos)=first_person::actor_xy(rt,actor) else{return;};
         let lead=if camera.third_person{2.5}else{1.75};
         camera.last_move_frame = Some(frame);
@@ -837,7 +844,7 @@ impl App {
             state.match_state.input.first_person=Some(camera);
             return;
         }
-        let goal = first_person::move_goal(rt, actor, camera.yaw, f, r);
+        let goal = first_person::move_goal(rt, actor, drive_yaw, f, r);
         if let Some((x, y)) = goal
             && camera.last_move != goal
             && Self::first_person_order(state, actor, Command::Move {
@@ -847,6 +854,7 @@ impl App {
             camera.last_move = goal;
             camera.last_move_dir=Some(dir);
             camera.attack_target = None;
+            camera.last_attack_frame=None;
         }
         state.match_state.input.first_person = Some(camera);
     }
@@ -877,7 +885,7 @@ impl App {
             return true;
         }
         let Some(mut camera) = state.match_state.input.first_person else { return false; };
-        let was_fps=camera.fps_look();
+        let was_relative=camera.relative_look();
         let point=state.match_state.input.cursor_position();
         let size=state.renderer.render_size(state.frontend.chrome.screen());
         if matches!(input,Input::Move|Input::Button(MouseButton::Left,_)){
@@ -886,7 +894,7 @@ impl App {
             camera.set_aim(point,size);
             if camera.aim_ndc!=old {camera.pending_fire=false;}
         }
-        if matches!(input,Input::Move)&&camera.third_person&&camera.actor.is_some()
+        if matches!(input,Input::Move)&&camera.third_person&&camera.actor.is_some()&&!camera.relative_look()
             && let Some(old)=camera.orbit_pointer
         {
             camera.look(point.0-old.0,point.1-old.1);
@@ -912,13 +920,16 @@ impl App {
                 if camera.force!=force {camera.pending_fire=false;}
                 camera.force=force;
             } else if let Some(actor) = camera.actor {
-                if code==KeyCode::Space&&event.state.is_pressed()&&!event.repeat {
+                if code==KeyCode::Tab&&camera.third_person&&event.state.is_pressed()&&!event.repeat{
+                    camera.toggle_tps_aim();
+                }else if code==KeyCode::Space&&event.state.is_pressed()&&!event.repeat {
                     camera.pending_fire=false;camera.attack_target=None;camera.last_move=None;
-                    camera.last_move_frame=None;camera.last_move_dir=None;camera.movement=[false;4];
+                    camera.last_move_frame=None;camera.last_move_dir=None;camera.clear_drive();
                     Self::first_person_order(state,actor,Command::Stop{entity_id:actor});
                 } else if camera.movement_edge(code, event.state.is_pressed()) {
                     if event.repeat{return true;}
                     camera.pending_fire=false;
+                    if event.state.is_pressed(){camera.last_attack_frame=None;}
                     let (forward,right)=camera.direction();
                     camera.last_move_frame=None;
                     camera.last_move_dir=None;
@@ -951,7 +962,7 @@ impl App {
                 }
             }
         } else if let Input::Button(MouseButton::Right,edge)=input {
-            if camera.third_person{camera.orbit_pointer=edge.is_pressed().then_some(point);}
+            if camera.third_person&&!camera.relative_look(){camera.orbit_pointer=edge.is_pressed().then_some(point);}
         } else if let Input::Wheel(wheel)=input {
             camera.zoom_tps(wheel.zoom_lines);
         } else if let Input::Button(MouseButton::Left,edge)=input
@@ -963,7 +974,8 @@ impl App {
             } else if !edge.is_pressed() {camera.trigger_held=false;}
         }
         state.match_state.input.first_person = Some(camera);
-        if !was_fps&&camera.fps_look(){Self::start_fps_mouse(state);}
+        if !was_relative&&camera.relative_look(){Self::start_fps_mouse(state);}
+        else if was_relative&&!camera.relative_look(){state.platform.end_fps_relative();}
         true
     }
 
@@ -4676,7 +4688,7 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 if !from_touch && Self::first_person_allowed(state)
                     && state.platform.focus.window_active()
-                    && state.match_state.input.first_person.is_some_and(|c|c.fps_look()){
+                    && state.match_state.input.first_person.is_some_and(|c|c.relative_look()){
                     // Do not feed FPS motion into the tactical cursor, nor
                     // wait for the authoritative simulation or body facing.
                     if !state.platform.fps_relative_active(){
@@ -4824,7 +4836,7 @@ impl ApplicationHandler for App {
             && let Some(camera) = state.match_state.input.first_person.as_mut()
         {
             if state.platform.focus.window_active()
-                && (camera.actor.is_none()||(camera.fps_look()&&state.platform.fps_relative_active())) {
+                && (camera.actor.is_none()||(camera.relative_look()&&state.platform.fps_relative_active())) {
                 camera.look(delta.0 as f32, delta.1 as f32);
                 state.platform.window.request_redraw();
             }
@@ -4849,7 +4861,7 @@ impl ApplicationHandler for App {
         if Self::first_person_allowed(state)&&state.platform.fps_relative_active()
             && state.platform.focus.window_active()
             && let Some(camera)=state.match_state.input.first_person.as_mut()
-            && camera.fps_look(){
+            && camera.relative_look(){
             camera.look(delta.0 as f32,delta.1 as f32);
             state.platform.window.request_redraw();
             return;
@@ -4891,7 +4903,7 @@ impl ApplicationHandler for App {
         // For the performance panel's Ticks row.
         if let Some(state) = self.state.as_mut() {
             state.platform.frame_pacer.count_loop_turn();
-            if !state.match_state.input.first_person.is_some_and(|c|c.fps_look()){
+            if !state.match_state.input.first_person.is_some_and(|c|c.relative_look()){
                 state.platform.end_fps_relative();
             }
             if state.match_state.input.first_person.is_some() {

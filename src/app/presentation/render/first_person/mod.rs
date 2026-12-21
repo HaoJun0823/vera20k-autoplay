@@ -29,8 +29,26 @@ use math::{FAR, LEPTONS, NEAR};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
-// Transient geometry still has a safety ceiling; cached VXL has its own limit.
-const MAX_VERTICES: usize = 6_000_000;
+// V3's proven submission ceiling applies to ALL perspective draws,
+// including cached instances, native VXL, terrain and transient geometry.
+const MAX_VERTICES: usize = 600_000;
+const MAX_MODEL_VERTICES:usize=480_000;
+const MAX_SCENERY_VERTICES:usize=75_000;
+const DEFAULT_DRAW_DISTANCE:f32=24.;
+fn draw_distance(raw:Option<&str>)->f32{
+    raw.and_then(|s|s.parse::<f32>().ok()).filter(|f|f.is_finite())
+        .map_or(DEFAULT_DRAW_DISTANCE,|f|f.clamp(16.,FAR))
+}
+fn vertex_budget(raw:Option<&str>)->usize{
+    raw.and_then(|s|s.parse::<usize>().ok()).map_or(MAX_VERTICES,|n|n.clamp(200_000,MAX_VERTICES))
+}
+fn frame_available(limit:usize,transient:usize,cached:usize)->usize{
+    limit.saturating_sub(transient.saturating_add(cached))
+}
+fn model_share(available:usize,remaining:usize,controlled:bool)->usize{
+    if controlled{return available;}
+    available.saturating_sub(remaining.saturating_mul(3_000)).max(available/(remaining+1))
+}
 const MAX_TERRAIN_VERTICES:usize=300_000;
 const MAX_VOXEL_MODELS: usize = 96;
 const EFFECT_RESERVE:usize=6000;
@@ -73,12 +91,17 @@ impl CameraUniform {
             projection: [scale / aspect.max(0.01), scale, NEAR, FAR],
         }
     }
+    fn quad_visible(&self,points:[[f32;3];4])->bool{
+        let center=std::array::from_fn(|i|points.iter().map(|p|p[i]).sum::<f32>()*0.25);
+        let radius=points.iter().map(|p|(0..3).map(|i|(p[i]-center[i]).powi(2)).sum::<f32>()).fold(0.,f32::max).sqrt();
+        self.sphere_visible(center,radius+0.01)
+    }
     /// Conservative frustum rejection of a model sphere.
     /// Never changes the mesh or rejects geometry that intersects the view.
     fn sphere_visible(&self,center:[f32;3],radius:f32)->bool{
         let dot=|axis:[f32;4]|(0..3).map(|i|(center[i]-self.eye[i])*axis[i]).sum::<f32>();
         let z=dot(self.forward);
-        if z+radius<NEAR||z-radius>FAR{return false;}
+        if z+radius<NEAR||z-radius>self.projection[3]{return false;}
         let plane=|axis:[f32;4],scale:f32|
             dot(axis).abs()*scale-z<=radius*(1.+scale*scale).sqrt();
         plane(self.right,self.projection[0])&&plane(self.up,self.projection[1])
@@ -194,59 +217,36 @@ fn contact_shadow(
 }
 
 fn terrain_vertices(
-    out: &mut Vec<Vertex>,
-    terrain: &TerrainGrid,
-    grid: Option<&ResolvedTerrainGrid>,
-    atlas: &crate::render::tile_atlas::TileAtlas,
-    eye: [f32; 3],
-    revealed: impl Fn(u16,u16)->bool,
-) {
-    // Fill local sectors only. The game terrain remains a separate owner.
-    let local = |c: &&TerrainCell| {
-        (f32::from(c.rx) - eye[0]).abs() <= FAR + 1.0
-            && (f32::from(c.ry) - eye[1]).abs() <= FAR + 1.0
-            && visible_cell(grid, c)
-    };
-    let cells: HashMap<_, _> = terrain.cells.iter().filter(local)
-        .map(|c| ((i32::from(c.rx), i32::from(c.ry)), c)).collect();
-    // Iterate the grid in stable order; the map serves only as a point lookup.
-    for cell in terrain.cells.iter().filter(local) {
-        if out.len() + 36 > MAX_TERRAIN_VERTICES { break; }
-        let corners = tile_corners(cell, grid);
-        if !revealed(cell.rx,cell.ry) {
-            quad(out,corners.map(|mut p|{p[2]=0.;p}),[[0.;2];4],[0.;3],0,0);
+    out:&mut Vec<Vertex>,local_cells:&[&TerrainCell],
+    grid:Option<&ResolvedTerrainGrid>,atlas:&crate::render::tile_atlas::TileAtlas,
+    view:&CameraUniform,revealed:impl Fn(u16,u16)->bool,budget:usize,
+){
+    // One local lookup for terrain heights and fog, reused for cliff edges.
+    let cells:HashMap<_,_>=local_cells.iter().map(|&c|{
+        ((i32::from(c.rx),i32::from(c.ry)),(tile_corners(c,grid),revealed(c.rx,c.ry)))
+    }).collect();
+    for &cell in local_cells{
+        if out.len()+30>budget.min(MAX_TERRAIN_VERTICES){break;}
+        let x=i32::from(cell.rx);let y=i32::from(cell.ry);
+        let Some(&(corners,visible))=cells.get(&(x,y)) else{continue;};
+        if !visible{
+            let flat=corners.map(|mut p|{p[2]=0.;p});
+            if view.quad_visible(flat){quad(out,flat,[[0.;2];4],[0.;3],0,0);}
             continue;
         }
-        let solid = ground_color(cell);
-        // Rectified TMP samples are inside the opaque diamond. Draw exactly
-        // one surface, not a second almost-coplanar solid plane: the latter
-        // can reveal triangular depth seams at grazing camera angles.
-        if let Some(uv) = atlas.get_uv(TileKey {
-            tile_id: cell.tile_id, sub_tile: cell.sub_tile, variant: cell.variant,
-        }).and_then(tile_uv) {
-            quad(out, corners, uv, cell.tint, 1, 0);
-        } else {
-            quad(out, corners, [[0.0; 2]; 4], solid, 0, 0);
+        let solid=ground_color(cell);
+        if view.quad_visible(corners){
+            if let Some(uv)=atlas.get_uv(TileKey{tile_id:cell.tile_id,sub_tile:cell.sub_tile,variant:cell.variant}).and_then(tile_uv){
+                quad(out,corners,uv,cell.tint,1,0);
+            }else{quad(out,corners,[[0.;2];4],solid,0,0);}
         }
-        // Approximate vertical cliff faces using the adjacent cell's actual
-        // corner heights. Only the higher cell emits the shared side.
-        let x = i32::from(cell.rx);
-        let y = i32::from(cell.ry);
-        for (neighbor, a, b, na, nb) in [
-            ((x, y - 1), 0, 1, 3, 2),
-            ((x + 1, y), 1, 2, 0, 3),
-            ((x, y + 1), 2, 3, 1, 0),
-            ((x - 1, y), 3, 0, 2, 1),
-        ] {
-            let Some(other) = cells.get(&neighbor) else { continue };
-            if !revealed(other.rx,other.ry) { continue; }
-            let below = tile_corners(other, grid);
-            let (mut low_a, mut low_b) = (corners[a], corners[b]);
-            low_a[2] = low_a[2].min(below[na][2]);
-            low_b[2] = low_b[2].min(below[nb][2]);
-            if corners[a][2] - low_a[2] > 0.01 || corners[b][2] - low_b[2] > 0.01 {
-                quad(out, [corners[a], corners[b], low_b, low_a],
-                    [[0.0; 2]; 4], solid.map(|v| v * 0.65), 0, 0);
+        for (neighbor,a,b,na,nb) in [((x,y-1),0,1,3,2),((x+1,y),1,2,0,3),((x,y+1),2,3,1,0),((x-1,y),3,0,2,1)]{
+            let Some(&(below,true))=cells.get(&neighbor) else{continue;};
+            let mut low_a=corners[a];let mut low_b=corners[b];
+            low_a[2]=low_a[2].min(below[na][2]);low_b[2]=low_b[2].min(below[nb][2]);
+            if corners[a][2]-low_a[2]>0.01||corners[b][2]-low_b[2]>0.01{
+                let side=[corners[a],corners[b],low_b,low_a];
+                if view.quad_visible(side){quad(out,side,[[0.;2];4],solid.map(|v|v*0.65),0,0);}
             }
         }
     }
@@ -503,6 +503,9 @@ pub(crate) struct FirstPersonRenderer {
     building_profiles: HashMap<(String, u16, u32, u32), buildings::Profile>,
     unit_palette: Option<Palette>,
     lod_debug:HashMap<u64,u8>,
+    draw_distance:f32,
+    use_gpu_instances:bool,
+    vertex_budget:usize,
 }
 
 impl FirstPersonRenderer {
@@ -580,6 +583,11 @@ impl FirstPersonRenderer {
         Self {
             pipeline, shadow_pipeline, model_pipeline,gpu_models:Default::default(), camera_layout, depth: None,
             voxel_meshes: HashMap::new(), pack: assets::Pack::new(), building_profiles: HashMap::new(), unit_palette: palette,lod_debug:HashMap::new(),
+            draw_distance:draw_distance(std::env::var("VERA_FP_DRAW_DISTANCE").ok().as_deref()),
+            // Start with the V3-style single CPU batch; compare instanced GPU
+            // submission on the same budget without changing the scene/LOD.
+            use_gpu_instances:std::env::var_os("VERA_FP_GPU_INSTANCING").is_some_and(|v|v=="1"),
+            vertex_budget:vertex_budget(std::env::var("VERA_FP_VERTEX_BUDGET").ok().as_deref()),
         }
     }
 
@@ -610,51 +618,59 @@ impl FirstPersonRenderer {
                 let (sin,cos)=camera.yaw.sin_cos();
                 let distance=camera.tps_distance;
                 let actor_z=eye[2];
-                eye[0]-=cos*distance;eye[1]-=sin*distance;eye[2]+=distance*0.50;
                 let now=crate::util::time::Instant::now();
                 if let (Some(previous),Some(at))=(camera.follow_eye,camera.follow_at){
                     eye=math::follow(previous,eye,now.saturating_duration_since(at).as_secs_f32());
                 }
-                // Optical camera only: no locomotor changes.
-                eye[2]=eye[2].max(ground_at(grid,[eye[0],eye[1]],actor_z)+0.35);
                 camera.follow_eye=Some(eye);camera.follow_at=Some(now);
+                // Smooth the anchor only. Mouse yaw rotates the orbit instantly,
+                // independent from chassis and turret facing.
+                eye[0]-=cos*distance;eye[1]-=sin*distance;eye[2]+=distance*0.50;
+                eye[2]=eye[2].max(ground_at(grid,[eye[0],eye[1]],actor_z)+0.35);
             } else {eye[2]+=0.58;}
             eye
         } else {camera_eye(camera,terrain,grid,tactical_center)?};
         camera.pick=None;
-        let camera_uniform = CameraUniform::new(*camera, eye, size.0 as f32 / size.1.max(1) as f32);
+        let mut camera_uniform = CameraUniform::new(*camera, eye, size.0 as f32 / size.1.max(1) as f32);
+        let far=self.draw_distance;
+        camera_uniform.projection[3]=far;
+        let local_cells:Vec<_>=terrain.cells.iter().filter(|c|
+            (f32::from(c.rx)-eye[0]).abs()<=far+1.&&(f32::from(c.ry)-eye[1]).abs()<=far+1.&&visible_cell(grid,c)
+        ).collect();
 
         self.pack.begin_frame();
         self.gpu_models.begin_frame();
         let mut model_draws:Vec<(gpu_models::Key,gpu_models::Instance)>=Vec::new();
         let mut model_vertices=0usize;
         let device=renderer.gpu.device();
+        let max_vertices=self.vertex_budget.min((device.limits().max_buffer_size/std::mem::size_of::<Vertex>() as u64) as usize);
+        if max_vertices<=EFFECT_RESERVE+HUD_RESERVE+6{return None;}
+        let model_limit=(max_vertices*4/5).min(MAX_MODEL_VERTICES);
+        let geometry_budget=max_vertices.saturating_sub(EFFECT_RESERVE+HUD_RESERVE+6);
         let mut vertices = Vec::new();
-        terrain_vertices(&mut vertices, terrain, grid, atlas, eye, revealed);
-        let mut ray=PickRay{eye,dir:math::ray_direction(math::camera_basis(camera.yaw,camera.pitch),camera.aim_ndc,[camera_uniform.projection[0],camera_uniform.projection[1]]),depth:FAR,pick:None,bounds:None};
+        terrain_vertices(&mut vertices,&local_cells,grid,atlas,&camera_uniform,revealed,(max_vertices/2).min(geometry_budget));
+        let mut ray=PickRay{eye,dir:math::ray_direction(math::camera_basis(camera.yaw,camera.pitch),camera.aim_ndc,[camera_uniform.projection[0],camera_uniform.projection[1]]),depth:far,pick:None,bounds:None};
         ray.geometry(&vertices,None);
         let mut glb_draws: Vec<(String,Vec<Vertex>)>=Vec::new();
         let terrain_end = vertices.len() as u32;
         let mut shadows = Vec::new();
         let mut pages: Vec<Vec<Vertex>> = (0..sprites.map_or(0, |a| a.pages().len()))
             .map(|_| Vec::new()).collect();
-        let max_vertices=MAX_VERTICES.min(
-            (renderer.gpu.device().limits().max_buffer_size / std::mem::size_of::<Vertex>() as u64) as usize);
-        let geometry_budget=max_vertices.saturating_sub(EFFECT_RESERVE+HUD_RESERVE+6);
         let mut glb_count = 0usize;
         let mut sprite_count = 0usize;
         let mut scenery_vertices=Vec::new();
         if let Some(overlay_atlas)=state.match_presentation.atlases().overlay_atlas(){
-            let scenery_budget=geometry_budget.saturating_sub(vertices.len());
-            scenery::append(&mut scenery_vertices,overlay_atlas,terrain,grid,
+            let scenery_budget=geometry_budget.saturating_sub(vertices.len()).min(MAX_SCENERY_VERTICES).min(max_vertices/8);
+            scenery::append(&mut scenery_vertices,overlay_atlas,&local_cells,grid,
                 &mut self.pack,renderer,self.unit_palette.as_ref(),&mut vertices,&mut glb_draws,&mut glb_count,
                 &sim,rules,state.match_presentation.effective_house_color_map(),
                 state.match_presentation.house_color_map(),
                 state.match_presentation.effects().lighting().grid(),viewer,
                 eye,camera.yaw,&camera_uniform,size.1,revealed,&mut ray,
-                scenery_budget,&mut self.gpu_models,&mut model_draws,&mut model_vertices);
+                scenery_budget,self.use_gpu_instances,&mut self.gpu_models,&mut model_draws,&mut model_vertices);
             sprite_count+=scenery_vertices.len();
         }
+        let mut voxel_count=model_vertices+glb_count+vertices.len().saturating_sub(terrain_end as usize);
         // Developer A/B: keep corrected terrain while comparing the old
         // flat card against the new grounded building geometry.
         let flat_buildings = std::env::var_os("VERA_FP_FLAT_BUILDINGS")
@@ -666,7 +682,19 @@ impl FirstPersonRenderer {
                 ||actor.seen.translucent_fog_concealed||actor.seen.visual_character==5||actor.seen.disguised_to_observer
                 ||!revealed(actor.position.rx(),actor.position.ry())||(camera.actor==Some(actor.stable_id())&&!camera.third_person){return false;}
             let p=crate::sim::movement::ground_pose::position_world_coord(&actor.position);
-            (p.x as f32/LEPTONS-eye[0]).hypot(p.y as f32/LEPTONS-eye[1])<=FAR
+            let center=[p.x as f32/LEPTONS,p.y as f32/LEPTONS,p.z as f32/LEPTONS];
+            if camera.actor==Some(actor.stable_id()){return true;}
+            let distance=(center[0]-eye[0]).hypot(center[1]-eye[1]);
+            if distance>far+2.{return false;}
+            let structure=actor.category()==EntityCategory::Structure;
+            let radius=if structure{
+                let size=sim.interner().object_type(actor.type_ref(),rules)
+                    .map(|k|rules.building_dimensions(k)).unwrap_or([0;3]);
+                // Broad phase only: allow for the isometric foundation
+                // offset and model art taller than its logical height.
+                size.map(|v|v.max(0) as f32/LEPTONS).iter().sum::<f32>().max(10.)+2.
+            }else{4.};
+            camera_uniform.sphere_visible(center,radius)
         }).collect();
         actors.sort_by(|a,b|{
             let distance=|actor:&crate::app::presentation::frame::ObjectRecord|{
@@ -677,7 +705,8 @@ impl FirstPersonRenderer {
                 .then_with(||distance(a).total_cmp(&distance(b)))
         });
         let lod_debug=std::env::var_os("VERA_FP_LOD_DEBUG").is_some_and(|v|v=="1");
-        for actor in actors {
+        let actor_count=actors.len();
+        for (actor_index,actor) in actors.into_iter().enumerate() {
             if !actor.is_object_alive() || actor.in_limbo() || actor.inside_transport || actor.in_tube
                 || actor.seen.translucent_fog_concealed || actor.seen.visual_character==5 || actor.seen.disguised_to_observer
                 || !revealed(actor.position.rx(),actor.position.ry())
@@ -686,7 +715,7 @@ impl FirstPersonRenderer {
             }
             let coord = crate::sim::movement::ground_pose::position_world_coord(&actor.position);
             let mut center = [coord.x as f32 / LEPTONS, coord.y as f32 / LEPTONS, coord.z as f32 / LEPTONS];
-            if (center[0] - eye[0]).hypot(center[1] - eye[1]) > FAR {
+            if camera.actor!=Some(actor.stable_id())&&(center[0] - eye[0]).hypot(center[1] - eye[1]) > far+2. {
                 continue;
             }
             let type_id = sim.interner().resolve(actor.type_ref());
@@ -708,14 +737,30 @@ impl FirstPersonRenderer {
             }
             let remap=(house!=NO_REMAP).then(||rules.house_color_ramps.ramp(house));
             let yaw=if structure {0.}else{voxels::yaw(actor.pose.body)};
-            let available=geometry_budget.saturating_sub(vertices.len()+shadows.len()+sprite_count+glb_count);
+            let world_available=frame_available(geometry_budget,vertices.len()+shadows.len()+sprite_count+glb_count,model_vertices);
+            let available=world_available.min(model_limit.saturating_sub(voxel_count));
+            let controlled=camera.actor==Some(actor.stable_id());
+            let preferred=model_share(available,actor_count-actor_index-1,controlled);
+            if world_available<6{break;}
             let alias=kind.map(|k|k.image.as_str()).filter(|v|!v.is_empty()&&!v.eq_ignore_ascii_case(type_id));
             let deployed=(actor.category()==EntityCategory::Infantry&&actor.is_fully_deployed())
                 .then(||format!("{type_id}_DEPLOYED"));
+            // Only generate coarse grids for distant assets. A camera
+            // approach requests higher tiers subject to the per-frame load quota.
+            let footprint_radius=kind.filter(|_|structure).map(|k|{
+                let [w,d,_]=rules.building_dimensions(k);
+                (w as f32/LEPTONS).hypot(d as f32/LEPTONS)*0.5+1.
+            }).unwrap_or(1.5);
+            let gap=((model_center[0]-eye[0]).hypot(model_center[1]-eye[1])-footprint_radius).max(0.);
+            let requested=if controlled{0}else{voxels::distance_tier(gap,None)};
             let mut external=None;
             let mut deferred=false;
+            let mut offscreen=false;
             for id in [deployed.as_deref(),Some(type_id),alias].into_iter().flatten(){
-                if let Some((key,_))=self.pack.get(renderer,id){
+                if !controlled&&self.pack.radius_hint(id).is_some_and(|r|!camera_uniform.sphere_visible(model_center,r)){
+                    offscreen=true;break;
+                }
+                if let Some((key,_))=self.pack.get(renderer,id,requested){
                     external=Some(key.to_owned());break;
                 }
                 if self.pack.is_deferred(id){deferred=true;break;}
@@ -727,30 +772,31 @@ impl FirstPersonRenderer {
                     log::info!("Perspective LOD actor={} type={} tier={} available={}",actor.stable_id(),type_id,tier,available);
                 }
             };
+            if offscreen{continue;}
             if deferred{report(&mut self.lod_debug,11);continue;}
             if let Some(key)=external{
-                if let Some((_,model))=self.pack.get(renderer,&key){
+                if let Some((_,model))=self.pack.cached(&key){
                     if !camera_uniform.sphere_visible(model_center,model.radius()){continue;}
                     match model{
                         assets::Model::Vxl(lods)=>{
                             let previous=self.lod_debug.get(&actor.stable_id()).copied().filter(|v|*v<4).map(usize::from);
-                            let (tier,m)=lods.select(&camera_uniform,model_center,yaw,size.1,previous,camera.actor==Some(actor.stable_id()));
-                            // Do not force a coarse nearest model because a budget changed.
-                            // Cached meshes avoid rebuilding/reuploading the entire scene.
+                            let Some((tier,m))=lods.select(&camera_uniform,model_center,yaw,size.1,previous,controlled,preferred,available)
+                            else{report(&mut self.lod_debug,12);continue;};
+                            // GPU residency is not a draw budget exemption.
                             let count=m.vertices.len();
                             let key=gpu_models::Key{model:key.clone(),tier,house:house.0};
-                            let cached=model_vertices.saturating_add(count)<=MAX_VERTICES
-                                &&self.gpu_models.queue(device,&mut model_draws,key,m,
+                            let cached=self.use_gpu_instances&&self.gpu_models.queue(device,&mut model_draws,key,m,
                                     gpu_models::Instance::new(model_center,yaw),self.unit_palette.as_ref(),remap);
                             if cached {model_vertices+=count;}
                             else if full_model_fits(count,available){
                                 voxels::append_world(&mut vertices,m,model_center,yaw,self.unit_palette.as_ref(),remap);
                             }else{report(&mut self.lod_debug,12);continue;}
+                            voxel_count+=count;
                             report(&mut self.lod_debug,tier as u8);
                             if camera.actor!=Some(actor.stable_id())&&ray.sphere_intersects(model_center,m.radius){
                                 ray.voxel_geometry(m,model_center,yaw,Some(actor.stable_id()));
                             }
-                            if structure && available>=(if cached{6}else{count+6}) {
+                            if structure && world_available>=count+6 {
                                 let footprint=kind.map(|k|rules.building_dimensions(k)).map(|[w,d,_]|[w as f32/LEPTONS,d as f32/LEPTONS]);
                                 if let Some(f)=footprint{contact_shadow(&mut shadows,model_center,f,grid);}
                             }
@@ -762,9 +808,9 @@ impl FirstPersonRenderer {
                             if camera.actor!=Some(actor.stable_id())&&ray.sphere_intersects(model_center,model.radius()){
                                 ray.geometry(&data,Some(actor.stable_id()));
                             }
-                            glb_count+=data.len();
+                            glb_count+=data.len();voxel_count+=data.len();
                             glb_draws.push((key,data));
-                            if structure && available>=mesh.len()+6 {
+                            if structure && world_available>=mesh.len()+6 {
                                 if let Some(k)=kind{
                                     let [w,d,_]=rules.building_dimensions(k);
                                     contact_shadow(&mut shadows,model_center,[w as f32/LEPTONS,d as f32/LEPTONS],grid);
@@ -782,6 +828,7 @@ impl FirstPersonRenderer {
             // Original VXL body, independently posed turret and barrel.
             // HVA frame zero is provisional; no mutation of animation state.
             if actor.is_voxel() {
+                if available<6{continue;}
                 let gun=crate::rules::voxel_frame_catalog::object_voxel_turret_index(kind,actor.current_turret_index());
                 let draws_gun=crate::rules::voxel_frame_catalog::object_draws_turret_parts(kind,gun);
                 let catalog=rules.loaded_voxel_model(type_id);
@@ -789,6 +836,7 @@ impl FirstPersonRenderer {
                 let mut native_body_available=false;
                 let actor_start=vertices.len();
                 let mut gun_center=model_center;
+                let mut native_radius=0.0f32;
                 let (sin,cos)=yaw.sin_cos();
                 let offset=rules.art().get(type_id).map_or([0;3],|art|art.effective_turret_offset(rules.phobos()));
                 let [ox,oy,oz]=offset.map(|v|v as f32/LEPTONS);
@@ -814,17 +862,20 @@ impl FirstPersonRenderer {
                     let Some(mesh)=mesh else{continue;};
                     if ground{native_body_available=true;}
                     let count=mesh.vertices.len();
-                    if vertices.len()+shadows.len()+sprite_count+glb_count+count>geometry_budget{continue;}
+                    if count>frame_available(geometry_budget,vertices.len()+shadows.len()+sprite_count+glb_count,model_vertices)
+                        ||voxel_count.saturating_add(count)>model_limit{continue;}
+                    voxel_count+=count;
                     let pos=if ground{model_center}else{gun_center};
                     let pitch=if part==VxlLayer::Barrel{
                         let step=crate::render::vxl_raster::voxel_facing_step_u16(actor.pose.barrel) as i8-8;
                         f32::from(step)*std::f32::consts::PI/16.
                     } else {0.};
+                    native_radius=native_radius.max(mesh.radius+(0..3).map(|i|(pos[i]-model_center[i]).powi(2)).sum::<f32>().sqrt());
                     voxels::append_posed(&mut vertices,mesh,pos,part_yaw,pitch,self.unit_palette.as_ref(),remap);
                     if ground{rendered_body=true;gun_center[2]+=mesh.ground_shift;}
                 }
                 if rendered_body{
-                    if camera.actor!=Some(actor.stable_id()){ray.geometry(&vertices[actor_start..],Some(actor.stable_id()));}
+                    if camera.actor!=Some(actor.stable_id())&&ray.sphere_intersects(model_center,native_radius){ray.geometry(&vertices[actor_start..],Some(actor.stable_id()));}
                     continue;
                 }
                 if native_body_available{continue;}
@@ -868,7 +919,7 @@ impl FirstPersonRenderer {
                 center[0] += (foundation[0] - 1.0) * 0.5;
                 center[1] += (foundation[1] - 1.0) * 0.5;
                 if flat_buildings {
-                    if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > geometry_budget { continue; }
+                    if vertices.len() + shadows.len() + sprite_count + glb_count + model_vertices + 6 > geometry_budget { continue; }
                     let card = math::billboard(center, eye, camera.yaw,
                         math::billboard_size(entry.pixel_size, logical_height.max(0) as f32 / LEPTONS));
                     let [[u0, v0], [u1, v1]] = uv;
@@ -896,7 +947,7 @@ impl FirstPersonRenderer {
                     fallback = buildings::Profile::new(entry.pixel_size, foundation, None);
                     &fallback
                 };
-                if vertices.len() + shadows.len() + sprite_count + glb_count + profile.max_vertices() + 6 > geometry_budget {
+                if vertices.len() + shadows.len() + sprite_count + glb_count + model_vertices + profile.max_vertices() + 6 > geometry_budget {
                     continue;
                 }
                 let before = page.len();
@@ -907,7 +958,7 @@ impl FirstPersonRenderer {
                 sprite_count += page.len() - before;
                 contact_shadow(&mut shadows, center, foundation, grid);
             } else {
-                if vertices.len() + shadows.len() + sprite_count + glb_count + 6 > geometry_budget { continue; }
+                if vertices.len() + shadows.len() + sprite_count + glb_count + model_vertices + 6 > geometry_budget { continue; }
                 let card = math::billboard(center, eye, camera.yaw,
                     math::billboard_size(entry.pixel_size, 0.0));
                 let [[u0, v0], [u1, v1]] = uv;
@@ -923,7 +974,8 @@ impl FirstPersonRenderer {
         // owner-relative anim coordinates through the detached EntityStore.
         let world=sim.simulation();
         let effect_visible=|p:[f32;3]|p[0]>=0.&&p[1]>=0.&&p[0]<65536.&&p[1]<65536.
-            && (p[0]-eye[0]).hypot(p[1]-eye[1])<FAR
+            && (p[0]-eye[0]).hypot(p[1]-eye[1])<far
+            && camera_uniform.sphere_visible(p,2.)
             && revealed(p[0].floor() as u16,p[1].floor() as u16);
         let mut remaining=EFFECT_RESERVE;
         if let Some(atlas)=sprites {
@@ -1041,14 +1093,15 @@ impl FirstPersonRenderer {
             crosshair(&mut vertices,*camera,eye,&camera_uniform,decision);
         }
         let hud_end=vertices.len() as u32;
-        if lod_debug {self.gpu_models.report(model_draws.len(),model_vertices,vertices.len());}
+        if lod_debug {self.gpu_models.report(model_draws.len(),model_vertices,vertices.len(),voxel_count,far,self.pack.loads(),max_vertices);}
         let sky_start=hud_end;
-        let z=FAR*0.99;
+        let z=far*0.99;
         let point=|x:f32,y:f32|std::array::from_fn(|i|eye[i]+camera_uniform.forward[i]*z+
             camera_uniform.right[i]*x*z/camera_uniform.projection[0]+camera_uniform.up[i]*y*z/camera_uniform.projection[1]);
         quad(&mut vertices,[point(-1.01,-1.01),point(1.01,-1.01),point(1.01,1.01),point(-1.01,1.01)],
             [[-0.005,-0.005],[1.005,-0.005],[1.005,1.005],[-0.005,1.005]],[1.;3],5,0);
         let sky_end=vertices.len() as u32;
+        debug_assert!(vertices.len()+model_vertices<=max_vertices,"perspective frame geometry exceeded its shared limit");
         model_draws.sort_by(|a,b|a.0.cmp(&b.0));
         let instances:Vec<_>=model_draws.iter().map(|(_,v)|*v).collect();
         let instance_buffer=(!instances.is_empty()).then(||device.create_buffer_init(&wgpu::util::BufferInitDescriptor{
@@ -1199,6 +1252,36 @@ mod tests {
         assert_eq!(picked.target,Some(9));
         assert!((picked.point[1]-5.).abs()<1e-4);
         assert!(ray.bounds.is_some());
+    }
+
+    #[test]
+    fn v6_cached_instances_count_against_same_frame_limit(){
+        assert_eq!(frame_available(600_000,200_000,300_000),100_000);
+        assert_eq!(frame_available(600_000,200_000,500_000),0);
+        assert_eq!(model_share(90_000,30,false),2_903);
+        assert_eq!(model_share(90_000,30,true),90_000);
+        assert_eq!(draw_distance(None),24.);
+        assert_eq!(draw_distance(Some("NaN")),24.);
+        assert_eq!(draw_distance(Some("64")),FAR);
+        assert_eq!(vertex_budget(Some("1")),200_000);
+        assert_eq!(vertex_budget(Some("9000000")),600_000);
+        // Crowded city: same tier selection and total ceiling whether meshes
+        // are cached on GPU or appended to a CPU batch, including terrain.
+        for cached_path in [false,true]{
+            let (mut transient,mut cached,mut model_count)=(100_000usize,0usize,0usize);
+            let limit=MAX_VERTICES-EFFECT_RESERVE-HUD_RESERVE-6;
+            for remaining in (0..200).rev(){
+                let available=frame_available(limit,transient,cached).min(MAX_MODEL_VERTICES.saturating_sub(model_count));
+                let counts=[Some(96_000),Some(32_000),Some(10_000),Some(2_400)];
+                if let Some(tier)=voxels::budget_tier(counts,2,model_share(available,remaining,false),available){
+                    let n=counts[tier].unwrap();
+                    if cached_path{cached+=n;}else{transient+=n;}
+                    model_count+=n;
+                }
+                assert!(transient+cached<=limit);
+                assert!(model_count<=MAX_MODEL_VERTICES);
+            }
+        }
     }
 
     #[test]

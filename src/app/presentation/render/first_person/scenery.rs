@@ -1,7 +1,7 @@
 //! Read the retained CellClass overlay and TerrainClass picture, independently
 //! of ObjectRecord. Map-pack seed entries are not the live map after harvesting,
 //! wall placement/destruction or TerrainClass death.
-use super::{Vertex, PickRay, CameraUniform, quad, math, ground_at, visible_cell, assets, voxels, gpu_models};
+use super::{Vertex, PickRay, CameraUniform, quad, math, ground_at, assets, voxels, gpu_models};
 use crate::app::renderer_state::RendererState;
 use crate::assets::pal_file::Palette;
 use crate::sim::overlay_grid::OverlayGrid;
@@ -11,13 +11,13 @@ use crate::app::presentation::instances::{
     terrain_draw_frame_with_phobos, wall_remap_color,
 };
 use crate::map::{houses::HouseColorMap, lighting::CellLightGrid,
-    resolved_terrain::ResolvedTerrainGrid, terrain::TerrainGrid};
+    resolved_terrain::ResolvedTerrainGrid, terrain::TerrainCell};
 use crate::render::overlay_atlas::{OverlayAtlas, OverlaySpriteEntry};
 use crate::rules::ruleset::RuleSet;
 use crate::sim::{intern::InternedId, runtime::SimView};
 
-fn near(eye:[f32;3],x:u16,y:u16)->bool {
-    (f32::from(x)+0.5-eye[0]).hypot(f32::from(y)+0.5-eye[1])<=math::FAR+1.
+fn near(eye:[f32;3],x:u16,y:u16,far:f32)->bool {
+    (f32::from(x)+0.5-eye[0]).hypot(f32::from(y)+0.5-eye[1])<=far+1.
 }
 
 fn live_overlay(live:&OverlayGrid,x:u16,y:u16)->Option<(OverlayId,u8)>{
@@ -69,16 +69,17 @@ fn pick_cell(ray:&mut PickRay,verts:&[Vertex],cell:(u16,u16),z:f32){
 fn tree_model(pack:&mut assets::Pack,renderer:&RendererState,palette:Option<&Palette>,
     name:&str,center:[f32;3],cell:(u16,u16),ray:&mut PickRay,
     solid:&mut Vec<Vertex>,glb:&mut Vec<(String,Vec<Vertex>)>,glb_count:&mut usize,
-    available:usize,view:&CameraUniform,height:u32,
+    available:usize,view:&CameraUniform,height:u32,use_gpu_instances:bool,
     cache:&mut gpu_models::Cache,draws:&mut Vec<(gpu_models::Key,gpu_models::Instance)>,model_vertices:&mut usize)->bool{
-    if let Some((key,model))=pack.get(renderer,name){
+    if !view.sphere_visible(center,pack.radius_hint(name).unwrap_or(5.)){return true;}
+    let gap=((center[0]-view.eye[0]).hypot(center[1]-view.eye[1])-2.).max(0.);
+    if let Some((key,model))=pack.get(renderer,name,voxels::distance_tier(gap,None)){
         if !view.sphere_visible(center,model.radius()){return true;}
         match model{
             assets::Model::Vxl(lods)=>{
-                let (tier,m)=lods.select(view,center,0.,height,None,false);
+                let Some((tier,m))=lods.select(view,center,0.,height,None,false,available.min(3_000),available) else{return true;};
                 let count=m.vertices.len();
-                let cached=model_vertices.saturating_add(count)<=super::MAX_VERTICES/4
-                    &&cache.queue(renderer.gpu.device(),draws,gpu_models::Key{
+                let cached=use_gpu_instances&&cache.queue(renderer.gpu.device(),draws,gpu_models::Key{
                         model:key.to_owned(),tier,house:crate::rules::house_colors::NO_REMAP.0,
                     },m,gpu_models::Instance::new(center,0.),palette,None);
                 if cached{*model_vertices+=count;}
@@ -111,24 +112,28 @@ fn tree_model(pack:&mut assets::Pack,renderer:&RendererState,palette:Option<&Pal
 /// damage, ore density and tree life come from the same published picture.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append(
-    out:&mut Vec<Vertex>,atlas:&OverlayAtlas,terrain:&TerrainGrid,
+    out:&mut Vec<Vertex>,atlas:&OverlayAtlas,local_cells:&[&TerrainCell],
     grid:Option<&ResolvedTerrainGrid>,pack:&mut assets::Pack,renderer:&RendererState,
     palette:Option<&Palette>,solid:&mut Vec<Vertex>,glb:&mut Vec<(String,Vec<Vertex>)>,glb_count:&mut usize,
     sim:&SimView<'_>,rules:&RuleSet,
     colors:&HouseColorMap,fallback_colors:&HouseColorMap,lighting:&CellLightGrid,
     viewer:InternedId,eye:[f32;3],yaw:f32,view:&CameraUniform,height:u32,
-    revealed:impl Fn(u16,u16)->bool,ray:&mut PickRay,budget:usize,
+    revealed:impl Fn(u16,u16)->bool,ray:&mut PickRay,budget:usize,use_gpu_instances:bool,
     cache:&mut gpu_models::Cache,draws:&mut Vec<(gpu_models::Key,gpu_models::Instance)>,model_vertices:&mut usize,
 ){
     let registry=rules.overlay_registry();
     if let Some(live)=sim.overlay_grid(){
         // Scan local terrain cells, not the authored OverlayPack list. This
         // includes later placed walls and ore growth on formerly empty cells.
-        for c in &terrain.cells{
+        for &c in local_cells{
             if out.len()+6>budget{break;}
             let (rx,ry)=(c.rx,c.ry);
-            if !near(eye,rx,ry)||!visible_cell(grid,c)||!revealed(rx,ry){continue;}
+            if !near(eye,rx,ry,view.projection[3]){continue;}
             let Some((id,data))=live_overlay(live,rx,ry) else{continue;};
+            let xy=[f32::from(rx)+0.5,f32::from(ry)+0.5];
+            let z=ground_at(grid,xy,super::cell_height(grid,rx,ry,[128,128],c.z));
+            let center=[xy[0],xy[1],z];
+            if !view.sphere_visible(center,2.)||!revealed(rx,ry){continue;}
             let cell=live.cell(rx,ry);
             let Some(flags)=registry.flags(id) else{continue;};
             // Bridges/rubble/veinhole have dedicated native draw contracts;
@@ -145,9 +150,6 @@ pub(super) fn append(
             }else{None};
             let Some(sprite)=lookup_overlay_body_sprite(|key|atlas.get(key),name,frame,
                 Some(flags),remap(colors),remap(fallback_colors)) else{continue;};
-            let xy=[f32::from(rx)+0.5,f32::from(ry)+0.5];
-            let z=ground_at(grid,xy,super::cell_height(grid,rx,ry,[128,128],c.z));
-            let center=[xy[0],xy[1],z];
             let tint=lighting.overlay_tint_at((rx,ry));
             if flags.tiberium{
                 if let Some(uv)=sprite_uv(sprite){
@@ -161,13 +163,21 @@ pub(super) fn append(
     let store=sim.simulation().terrain_objects();
     let solid_start=solid.len();
     let glb_start=*glb_count;
-    for obj in store.objects().values(){
-        let used=out.len()+solid.len()-solid_start+*glb_count-glb_start;
+    let cached_start=*model_vertices;
+    let mut objects:Vec<_>=store.objects().values().filter(|obj|{
+        let (rx,ry)=obj.cell();
+        obj.is_live()&&near(eye,rx,ry,view.projection[3])&&revealed(rx,ry)
+            &&!grid.and_then(|g|g.cell(rx,ry)).is_some_and(|c|c.outside_playfield)
+            &&!obj.veinhole().is_some_and(|v|v.dead)
+    }).collect();
+    objects.sort_by(|a,b|{
+        let dist=|cell:(u16,u16)|(f32::from(cell.0)+0.5-eye[0]).hypot(f32::from(cell.1)+0.5-eye[1]);
+        dist(a.cell()).total_cmp(&dist(b.cell())).then_with(||a.stable_id().cmp(&b.stable_id()))
+    });
+    for obj in objects{
+        let used=out.len()+solid.len()-solid_start+*glb_count-glb_start+*model_vertices-cached_start;
         if used+6>budget{break;}
         let (rx,ry)=obj.cell();
-        if !obj.is_live()||!near(eye,rx,ry)||!revealed(rx,ry)
-            ||grid.and_then(|g|g.cell(rx,ry)).is_some_and(|c|c.outside_playfield)
-            ||obj.veinhole().is_some_and(|v|v.dead){continue;}
         let name=sim.interner().resolve(obj.type_ref());
         let ty=rules.terrain_object_type_case_insensitive(name);
         let animated=ty.is_some_and(|t|t.is_animated);
@@ -183,11 +193,12 @@ pub(super) fn append(
         };
         let p=obj.world_coord();
         let center=[p.x,p.y,p.z].map(|v|v as f32/math::LEPTONS);
+        if !view.sphere_visible(center,5.){continue;}
         if !animated&&frame==0&&obj.veinhole().is_none(){
             let art=ty.map(|t|t.image_file()).filter(|s|!s.is_empty()&&!s.eq_ignore_ascii_case(image));
             if [Some(image),art].into_iter().flatten().any(|name|
                 tree_model(pack,renderer,palette,name,center,(rx,ry),ray,
-                    solid,glb,glb_count,budget-used,view,height,cache,draws,model_vertices)){
+                    solid,glb,glb_count,budget-used,view,height,use_gpu_instances,cache,draws,model_vertices)){
                 continue;
             }
         }
