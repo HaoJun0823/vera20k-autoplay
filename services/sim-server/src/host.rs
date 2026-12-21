@@ -68,6 +68,7 @@ pub struct FrameSample {
     pub host_work: Duration,
     /// Strict-mode fence wall time; zero in all ordinary modes.
     pub sync_wait: Duration,
+    pub serial_wait: Duration,
     /// Strict owner diagnostics: begin includes pre-step phase waits.
     pub pre_work: Duration,
     pub phase_wait: Duration,
@@ -435,6 +436,7 @@ impl<D: Driver> Host<D> {
             }
             let strict_sample=gate.is_some()&&samples.is_some();
             let pre_work=if strict_sample{start.elapsed()}else{Duration::ZERO};
+            let serial_wait = if let Some(owner)=gate.as_ref(){owner.begin_native(next_frame)?}else{Duration::ZERO};
             let sim_start = samples.is_some().then(Instant::now);
             let committed = self.driver.step(config.tick_ms.get()).map_err(|error| {
                 if let Some(owner) = gate.as_ref() { owner.fail(&error) } else { error }
@@ -447,6 +449,7 @@ impl<D: Driver> Host<D> {
                 }
                 break StopReason::MatchEnded;
             }
+            if let Some(owner)=gate.as_ref(){owner.end_native(next_frame)?;}
             let mut post_work=Duration::ZERO;
             let mut commit_work=Duration::ZERO;
             let mut phase_wait=Duration::ZERO;
@@ -487,7 +490,7 @@ impl<D: Driver> Host<D> {
                     world_tick: self.projection.tick,
                     sim_work,
                     host_work: work,
-                    sync_wait,pre_work,phase_wait,post_work,commit_work,
+                    sync_wait,serial_wait,pre_work,phase_wait,post_work,commit_work,
                     commit_interval:gate.as_ref().map_or(Duration::ZERO,|owner|owner.commit_interval()),
                     objects: self.projection.objects,
                 });

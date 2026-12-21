@@ -46,13 +46,14 @@ def read_sync(path, count):
     return result
 
 
-def analyze(path, playable, ticks, warmup, workers):
-    n = 4 if playable else 1
+def analyze(path, playable, ticks, warmup, workers, seats_count=120, owners=4):
+    n = owners if playable else 1
+    per = seats_count // n
     run, = table(path / "run.csv")
     expected = dict(mode="Playable" if playable else "Parallel",
                     scope="strict_roster_identity" if playable else "ordinary",
-                    instances=str(n), shared_workers=str(workers), seats="120",
-                    computers="119", ticks=str(ticks), total_frames=str(ticks*n),
+                    instances=str(n), shared_workers=str(workers), seats=str(seats_count),
+                    computers=str(seats_count-1), ticks=str(ticks), total_frames=str(ticks*n),
                     all_completed="true", passive_local="false", diplomacy="fixed_ffa")
     if any(run.get(k) != v for k, v in expected.items()):
         raise ValueError("incomplete or wrong benchmark manifest")
@@ -60,11 +61,11 @@ def analyze(path, playable, ticks, warmup, workers):
     if elapsed <= 0:
         raise ValueError("zero elapsed")
     seats = table(path/"seats.csv")
-    expected_seats = [(i, i//30 if playable else 0,
-                       (i%30 + int(i>=30)) if playable else i,
-                       "Local" if i==0 else "Computer") for i in range(120)]
+    expected_seats = [(i, i//per if playable else 0,
+                       (i%per + int(i>=per)) if playable else i,
+                       "Local" if i==0 else "Computer") for i in range(seats_count)]
     if [(int(s["global_id"]),int(s["region"]),int(s["local_slot"]),s["kind"]) for s in seats] != expected_seats:
-        raise ValueError("wrong 1+119 roster or regional layout")
+        raise ValueError("wrong competitive roster or regional layout")
     reports = table(path/"regions.csv")
     if len(reports) != n:
         raise ValueError("missing region")
@@ -88,9 +89,9 @@ def analyze(path, playable, ticks, warmup, workers):
             raise ValueError("global watermark mismatch")
         if int(ledger["income_queued"]) != int(ledger["income_applied"])+int(ledger["income_pending"]):
             raise ValueError("income conservation failure")
-        if [(int(p["player"]),int(p["home"]),int(p["frame"])) for p in players] != [(i,i//30,ticks) for i in range(120)]:
+        if [(int(p["player"]),int(p["home"]),int(p["frame"])) for p in players] != [(i,i//per,ticks) for i in range(seats_count)]:
             raise ValueError("global ledger roster mismatch")
-        if int(ledger["alive"])+int(ledger["eliminated"])!=120 or sum(p["eliminated"]=="true" for p in players)!=int(ledger["eliminated"]):
+        if int(ledger["alive"])+int(ledger["eliminated"])!=seats_count or sum(p["eliminated"]=="true" for p in players)!=int(ledger["eliminated"]):
             raise ValueError("global elimination mismatch")
     # One synchronized frame corresponds to one sample per owner, not N frames.
     late=max(warmup,ticks//2)

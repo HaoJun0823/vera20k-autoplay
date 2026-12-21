@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 struct State {
     committed: u64,
+    native_next: usize,
     arrived: u32,
     phase: u8,
     phase_arrived: u32,
@@ -26,6 +27,7 @@ struct State {
 
 struct Shared {
     mask: u32,
+    serial_native: bool,
     limit: u64,
     state: Mutex<State>,
     stop_target:AtomicU64,
@@ -37,14 +39,19 @@ pub(crate) struct Controller(Arc<Shared>);
 
 impl Controller {
     pub(crate) fn new(owners: usize, limit: u64) -> Result<(Self, Vec<Owner>), String> {
+        Self::with_serial_native(owners, limit, false)
+    }
+
+    pub(crate) fn with_serial_native(owners: usize, limit: u64, serial_native: bool) -> Result<(Self, Vec<Owner>), String> {
         if !(1..=32).contains(&owners) || limit == 0 {
             return Err("strict gate requires 1..=32 owners and a nonzero limit".into());
         }
         let shared = Arc::new(Shared {
             mask: u32::MAX >> (32 - owners),
             limit,
+            serial_native,
             stop_target:AtomicU64::new(0),
-            state: Mutex::new(State { committed: 0, arrived: 0, phase: 0, phase_arrived: 0, failure: None, stop_at: None,last_commit:None,commit_interval:Duration::ZERO }),
+            state: Mutex::new(State { committed: 0, native_next: 0, arrived: 0, phase: 0, phase_arrived: 0, failure: None, stop_at: None,last_commit:None,commit_interval:Duration::ZERO }),
             changed: Condvar::new(),
         });
         let tickets = (0..owners).map(|region| Owner {
@@ -163,6 +170,36 @@ impl Owner {
         Ok(())
     }
 
+    /// Benchmark-only ordered native-step permit. No mutex is retained while
+    /// the simulation executes. Pre/post phases and the global commit are unchanged.
+    pub(crate) fn begin_native(&self, frame: u64) -> Result<Duration, String> {
+        if !self.shared.serial_native { return Ok(Duration::ZERO); }
+        let start = Instant::now();
+        let mut state = self.shared.lock();
+        loop {
+            if let Some(error) = &state.failure { return Err(error.clone()); }
+            if state.committed.checked_add(1) != Some(frame) || state.native_next > self.region {
+                drop(state);
+                return Err(self.fail("invalid serialized native permit"));
+            }
+            if state.native_next == self.region { return Ok(start.elapsed()); }
+            state = self.shared.changed.wait(state).unwrap_or_else(|e|e.into_inner());
+        }
+    }
+
+    pub(crate) fn end_native(&self, frame: u64) -> Result<(), String> {
+        if !self.shared.serial_native { return Ok(()); }
+        let mut state = self.shared.lock();
+        if let Some(error) = &state.failure { return Err(error.clone()); }
+        if state.committed.checked_add(1) != Some(frame) || state.native_next != self.region {
+            drop(state);
+            return Err(self.fail("invalid serialized native release"));
+        }
+        state.native_next += 1;
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
     /// Native step finished, and native tick has already been validated.
     /// Last arrival commits the frame; early arrivals park until commit or
     /// failure. A fast owner cannot start the next native step before this
@@ -185,6 +222,7 @@ impl Owner {
             || self.committed.checked_add(1) != Some(frame) || frame > self.shared.limit
             || self.phase!=state.phase || state.phase_arrived!=0
             || state.arrived & bit != 0
+            || (self.shared.serial_native && state.native_next <= self.region)
         {
             drop(state);
             return Err(self.fail(format!("invalid arrival {frame}")));
@@ -200,6 +238,7 @@ impl Owner {
             state.commit_interval=previous.map_or(Duration::ZERO,|previous|now.saturating_duration_since(previous));
             state.committed = frame;
             state.arrived = 0;
+            state.native_next = 0;
             state.phase = 0;
             self.shared.changed.notify_all();
         }
@@ -241,6 +280,34 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
+
+    #[test]
+    fn serialized_native_order_and_abort() {
+        let (_, owners) = Controller::with_serial_native(3, 2, true).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let tasks: Vec<_> = owners.into_iter().rev().map(|mut owner| {
+            let seen = seen.clone();
+            thread::spawn(move || {
+                for frame in 1..=2 {
+                    owner.check_next(frame).unwrap();
+                    owner.phase(frame, 1).unwrap();
+                    owner.begin_native(frame).unwrap();
+                    seen.lock().unwrap().push((frame, owner.region));
+                    owner.end_native(frame).unwrap();
+                    owner.arrive(frame).unwrap();
+                }
+                owner.finish().unwrap();
+            })
+        }).collect();
+        for t in tasks { t.join().unwrap(); }
+        assert_eq!(*seen.lock().unwrap(), vec![(1,0),(1,1),(1,2),(2,0),(2,1),(2,2)]);
+        let (control, mut owners) = Controller::with_serial_native(2, 1, true).unwrap();
+        let waiting = owners.pop().unwrap();
+        let task = thread::spawn(move || waiting.begin_native(1).unwrap_err());
+        drop(owners);
+        assert!(task.join().unwrap().contains("global frame 0"));
+        assert_eq!(control.committed(),0);
+    }
 
     #[test]
     fn stop_finishes_inflight_frame_for_every_owner() {

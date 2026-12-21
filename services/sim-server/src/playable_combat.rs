@@ -42,6 +42,7 @@ impl Combat {
         halos:(0..regions).map(|_|None).collect(),
         counts:Counts::default(),committed:Counts::default(),
     }}
+    pub(super) fn active_count(&self)->usize{self.pursuits.len()}
     pub(super) fn active(&self,id:GlobalId)->bool{self.pursuits.contains_key(&id)}
     pub(super) fn travelling(&self,id:GlobalId)->bool{
         self.pursuits.get(&id).is_some_and(|p|p.engaged.is_none())

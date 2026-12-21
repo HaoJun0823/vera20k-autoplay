@@ -71,6 +71,37 @@ pub struct Audit {
     pub impact_empty:u64,pub impact_records:u64,pub impact_excluded:u64,pub impact_retired:u64,
     pub impact_unattributed:u64,pub impact_pending:u64,pub impact_foreign_centers:u64,pub credit_queued:u64,pub credit_applied:u64,pub credit_skipped:u64,pub credit_pending:u64,pub combat_rendezvous:u64,pub combat_resumed:u64,pub strategic_raids:u64,
 }
+/// Non-stock, deterministic headless traffic driver. Only issues real native
+/// transfer orders to eligible AI tanks; never creates entities or fake work.
+#[derive(Clone,Copy,Debug)]
+pub struct Pressure { pub start:u64,pub end:u64,pub interval:u64,pub units:usize }
+impl Pressure {
+    fn due(self,frame:u64)->bool{
+        frame>=self.start && frame<=self.end && (frame-self.start)%self.interval==0
+    }
+}
+/// Strict committed traffic counters, only collected when explicitly requested.
+#[derive(Clone,Copy,Debug)]
+pub struct Activity {
+    pub frame:u64,
+    pub crossed:u64,
+    pub pursuit_started:u64,
+    pub pursuit_active:usize,
+    pub travel_active:usize,
+    pub combat_dispatched:u64,
+    pub impact_delivered:u64,
+    pub impact_unsupported:u64,
+    pub halo_partial:u64,
+    pub strategic_raids:u64,
+    pub income_applied:u64,
+    pub eliminated:usize,
+    pub pressure_candidates:u64,
+    pub pressure_queued:u64,
+    pub travel_rejected:u64,
+    pub travel_retried:u64,
+    pub impact_empty:u64,
+    pub impact_records:u64,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Actor { pub route:Route, pub type_name:String }
 #[derive(Clone, Debug)]
@@ -90,6 +121,8 @@ struct Staged { frame:u64, delta:Delta, receipts:Vec<Receipt> }
 
 pub(crate) struct Book {
     grid:Grid, players:Vec<Player>, directory:Directory,
+    activity:Option<Vec<Activity>>,
+    pressure:Option<Pressure>, pressure_rows:Vec<Vec<u64>>, pressure_candidates:u64, pressure_queued:u64,
     actors:BTreeMap<GlobalId,Actor>, by_region:Vec<BTreeSet<u64>>,
     committed:u64, limit:u64, sequence:u64,
     pending:BTreeMap<u64,Vec<Pending>>,
@@ -199,6 +232,11 @@ impl Client {
             credit_skipped:b.relay.committed.credit_skipped,credit_pending:b.relay.committed.credit_pending,
             combat_rendezvous:b.combat.committed.rendezvous,combat_resumed:b.combat.committed.resumed,strategic_raids:b.combat.committed.strategic_raids})
     }
+    pub fn take_activity(&self)->Result<Vec<Activity>>{
+        let mut b=lock(&self.shared)?;self.verify(&b)?;
+        if b.committed!=b.limit{return Err("activity requires completed run".into());}
+        b.activity.take().ok_or_else(||"activity collection not enabled".into())
+    }
     pub fn take_receipts(&self)->Result<Vec<Receipt>> {
         let mut b=lock(&self.shared)?;self.verify(&b)?;Ok(std::mem::take(&mut b.receipts))
     }
@@ -224,7 +262,7 @@ impl Book {
             || initial.len()!=grid.count() || limit==0 {return Err("invalid playable roster".into());}
         let bindings=HouseBindings::new(grid,&players,proxies).map_err(|e|format!("{e:?}"))?;
         let ledger=Ledger::new(&players,grid.count());
-        let mut book=Self{grid,players,directory:Directory::new(bindings,match_id,MAX_ACTORS).map_err(|e|format!("{e:?}"))?,
+        let mut book=Self{grid,players,activity:None,pressure:None,pressure_rows:vec![vec![];grid.count()],pressure_candidates:0,pressure_queued:0,directory:Directory::new(bindings,match_id,MAX_ACTORS).map_err(|e|format!("{e:?}"))?,
             actors:BTreeMap::new(),by_region:vec![BTreeSet::new();grid.count()],committed:0,limit,sequence:0,
             pending:BTreeMap::new(),staged:(0..grid.count()).map(|_|None).collect(),receipts:Vec::new(),admitted:0,refused:0,attached:None,ever_attached:false,failed:false,closing:false,travel,combat:Combat::new(grid.count()),relay:Relay::new(grid.count()),ledger,planned_frame:0,view:None,content:None,view_allowed:false,profiles:BTreeMap::new(),proxy_receipts:vec![],ai_journeys:BTreeMap::new(),
             sight_queries:vec![vec![];grid.count()],sight_expected:vec![vec![];grid.count()],
@@ -470,6 +508,28 @@ impl Book {
                 }
             }
         }
+        // Deterministic operator-driven stress only, after real lifecycle and
+        // standings are committed. Reuse existing native gated journeys.
+        if let Some(p)=b.pressure.filter(|p|p.due(frame)){
+            let rows=std::mem::take(&mut b.pressure_rows);
+            let cols=(b.grid.world().width/b.grid.pitch()) as usize;
+            for (region,ids) in rows.into_iter().enumerate(){
+                b.pressure_candidates+=ids.len() as u64;
+                if frame>=b.limit||b.ledger.ended()||cols<2{continue;}
+                let col=region%cols;
+                let peer=if col%2==1||col+1==cols{region-1}else{region+1};
+                let mut issued=0;
+                for id in ids{
+                    let Ok(Some(route))=b.directory.by_native(NativeKey{region,local_id:id})else{continue;};
+                    if b.ledger.eliminated(route.player)||b.combat.active(route.id)||b.travel.active(route.id){continue;}
+                    if b.travel.queue_region(route,peer,frame+1){
+                        b.pressure_queued+=1;issued+=1;
+                        if issued==p.units{break;}
+                    }
+                }
+            }
+            b.pressure_rows=vec![vec![];b.grid.count()];
+        }
         if frame<b.limit {
             let book=&mut *b;
             if let Err(e)=book.travel.ready(&mut book.directory,frame){book.failed=true;return Err(e);}
@@ -477,18 +537,32 @@ impl Book {
         if let Err(e)=b.commit_halos(frame){b.failed=true;return Err(e);}
         b.combat.commit();
         b.receipts.sort_by_key(|r|r.admission.sequence);
-        b.committed=frame;Ok(())
+        b.committed=frame;
+        if b.activity.is_some() {
+            let ledger=b.ledger.audit();
+            let sample=Activity{frame,crossed:b.travel.crossed,
+                pursuit_started:b.combat.committed.started,pursuit_active:b.combat.active_count(),
+                travel_active:b.travel.active_count(),combat_dispatched:b.combat.committed.dispatched,
+                impact_delivered:b.relay.committed.delivered,impact_unsupported:b.relay.committed.unsupported,
+                halo_partial:b.combat.committed.halo_partial,strategic_raids:b.combat.committed.strategic_raids,
+                income_applied:ledger.income_applied,eliminated:ledger.eliminated,
+                pressure_candidates:b.pressure_candidates,pressure_queued:b.pressure_queued,
+                travel_rejected:b.travel.rejected,travel_retried:b.travel.retried,
+                impact_empty:b.relay.committed.empty,impact_records:b.relay.committed.records};
+            b.activity.as_mut().expect("enabled activity").push(sample);
+        }
+        Ok(())
     }
 }
 
 /// Owner-local adapter: native IDs and interned type IDs never leave this boundary.
 pub(crate) struct Lane { pub region:usize,pub houses:Vec<(InternedId,usize)>,pub shared:Shared, receipts:Vec<Receipt>, approaches:Vec<(Approach,bool)>,
     grid:Grid,halo_cells:Vec<(u16,u16)>,attack_checks:Vec<(Route,Route,bool)>,impact_receipts:Vec<impact::Receipt>,credit_receipts:Vec<impact::CreditReceipt>,
-    income_receipts:Vec<global::Payment>,alliance_stamp:Option<(u64,usize)>,view_allowed:bool }
+    income_receipts:Vec<global::Payment>,alliance_stamp:Option<(u64,usize)>,view_allowed:bool,pressure:Option<Pressure> }
 impl Lane {
     pub(crate) fn new(region:usize,houses:Vec<(InternedId,usize)>,shared:Shared)->Result<Self>{
-        let (grid,gate_cells,view_allowed)={let b=lock(&shared)?;(b.grid,b.travel.gate_cells(region),b.view_allowed)};
-        Ok(Self{region,houses,shared,receipts:vec![],approaches:vec![],grid,halo_cells:combat::halo_cells(grid,region,&gate_cells),attack_checks:vec![],impact_receipts:vec![],credit_receipts:vec![],income_receipts:vec![],alliance_stamp:None,view_allowed})
+        let (grid,gate_cells,view_allowed,pressure)={let b=lock(&shared)?;(b.grid,b.travel.gate_cells(region),b.view_allowed,b.pressure)};
+        Ok(Self{region,houses,shared,receipts:vec![],approaches:vec![],grid,halo_cells:combat::halo_cells(grid,region,&gate_cells),attack_checks:vec![],impact_receipts:vec![],credit_receipts:vec![],income_receipts:vec![],alliance_stamp:None,view_allowed,pressure})
     }
     fn house(&self,player:usize)->Option<InternedId>{self.houses.iter().find(|(_,p)|*p==player).map(|(id,_)|*id)}
     fn ensure_proxy(&mut self,engine:&mut Engine,player:usize,profile:HomeProfile)->Result<InternedId>{
@@ -587,6 +661,15 @@ impl Lane {
                 ==Some(vera20k_core::sim::combat::TargetKind::Entity(t.native.local_id));
             (r,t,accepted,latched)
         }).collect();
+        let pressure_ids=self.pressure.filter(|p|p.due(frame)).map(|p|{
+            let sim=&engine.runtime().simulation;
+            sim.entities().iter_sorted().filter_map(|(id,actor)|{
+                let h=sim.houses().get(&actor.owner())?;
+                if h.is_human()||h.federation_foreign()||h.multiplay_passive()||h.is_defeated()
+                    ||!crate::native_probe::transfer::eligible(engine.runtime(),actor.owner(),id){return None;}
+                Some(id)
+            }).take(p.units*4).collect::<Vec<_>>()
+        });
         let halo=combat::observe(engine,self.grid,self.region,&self.houses,&self.halo_cells,frame);
         // One lock for read-only frame query and owner-local sight batch.
         let (checks_to_prove,query)={
@@ -622,6 +705,7 @@ impl Lane {
             for(id,status)in results{b.travel.record(id,status)?;}
             for(r,t,accepted,latched)in checks{b.combat.note(r,t,accepted,latched);}
             if let Some(halo)=halo{b.combat.publish(self.region,halo)?;}
+            if let Some(ids)=pressure_ids{b.pressure_rows[self.region]=ids;}
             b.stage_locked(self.region,frame,delta,std::mem::take(&mut self.receipts))?;
         }
         Ok(())
@@ -756,6 +840,11 @@ impl Drop for Prepared {
 /// In regions other than home, the native local seat is an observer, not
 /// counted as a competitor. No remote clients or arbitrary map profiles yet.
 pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,match_id:u64)->Result<(Prepared,Client)> {
+    prepare_benchmark(loads,config,grid,match_id,false,false,None)
+}
+
+/// Opt-in headless benchmark controls, not a production scheduler.
+pub fn prepare_benchmark(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,match_id:u64,serial_native:bool,activity:bool,pressure:Option<Pressure>)->Result<(Prepared,Client)> {
     use crate::federation::{prepare_with_ready,cancel,validate_grid,RegionReport};
     let limit=config.max_frames.ok_or("11K requires finite frames")?.get();
     if limit>1_000_000 || loads.len()!=grid.count()
@@ -766,7 +855,13 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
     if seats.len()>120 || loads.iter().any(|l|l.computers>30) || loads[0].computers>29 {
         return Err("11K supports at most 120 competitors and 30 AI per region".into());
     }
-    let(control,tickets)=crate::frame_gate::Controller::new(loads.len(),limit)?;
+    if pressure.is_some_and(|p|!activity || p.start==0 || p.end<p.start || p.end>=limit || p.interval==0 || !(1..=32).contains(&p.units) || grid.world().width/grid.pitch()<2) {
+        return Err("invalid benchmark pressure window (requires activity, horizontal neighbors and 1..32 units)".into());
+    }
+    if (activity || serial_native) && (config.paced || limit>100_000) {
+        return Err("benchmark controls require unpaced <=100000 frames".into());
+    }
+    let(control,tickets)=crate::frame_gate::Controller::with_serial_native(loads.len(),limit,serial_native)?;
     let shared=Arc::new(std::sync::OnceLock::<Shared>::new());
     let mut tasks=Vec::new();let mut players=Vec::new();let mut initial=Vec::new();
     let mut profile:Option<HomeProfile>=None;let mut profiles=BTreeMap::new();let mut proxies=Vec::new();let mut gate_boots=Vec::new();let mut player_boots=Vec::new();let mut contents=Vec::new();let mut home_focus=None;
@@ -844,6 +939,8 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
     };
     {
         let mut b=lock(&book)?;
+        if activity { b.activity=Some(Vec::with_capacity(limit as usize)); }
+        b.pressure=pressure;
         b.profiles=profiles;
         b.view_allowed=config.paced;
         b.content=Some(wire::Manifest{version:wire::VERSION,session:match_id,cols:grid.world().width/grid.pitch(),

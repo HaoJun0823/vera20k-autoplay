@@ -45,7 +45,10 @@ Requires a grid of at least two regions; use --ticks 60 for a short check.
 VERA20K_FEDERATION_PLAY_TOKEN opt into the paced local 11O view and order socket.
 --active-local enables an active but unattended home seat for ordinary runs.
 --fixed-ffa disables native competitive automatic alliances for the active one-owner reference;
-playable mode always uses this Battle-derived FFA profile.";
+playable mode always uses this Battle-derived FFA profile.
+--serial-native-steps orders owner native steps (benchmark control); --activity-frames records committed traffic.
+Both options require headless playable mode. --pressure-window START:END:INTERVAL:UNITS
+optionally issues native AI travel orders (non-stock stress, requires activity).";
 
 fn run() -> Result<(), String> {
     if std::env::args().skip(1).eq(["--migration-smoke-only".to_string()]) {
@@ -86,6 +89,9 @@ fn run() -> Result<(), String> {
     let mut native_view = false;
     let mut active_local = false;
     let mut fixed_ffa = false;
+    let mut serial_native = false;
+    let mut activity = false;
+    let mut pressure = None;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
     let mut viewport: Option<Viewport> = None;
@@ -101,6 +107,8 @@ fn run() -> Result<(), String> {
         if flag == "--joint-observe" {joint_observe=true;continue;}
         if flag == "--native-view" {native_view=true;continue;}
         if flag == "--active-local" {active_local=true;continue;}
+        if flag == "--serial-native-steps" {serial_native=true;continue;}
+        if flag == "--activity-frames" {activity=true;continue;}
         if flag == "--fixed-ffa" {fixed_ffa=true;continue;}
         if flag == "--control-smoke" {
             control_smoke = true;
@@ -124,6 +132,11 @@ fn run() -> Result<(), String> {
         }
         let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
         match flag.as_str() {
+            "--pressure-window" => {
+                let v:Vec<u64>=value.split(':').map(str::parse).collect::<Result<_,_>>().map_err(|_|"invalid pressure window")?;
+                if v.len()!=4||v[3]>32{return Err("pressure window: START:END:INTERVAL:UNITS".into());}
+                pressure=Some(vera20k_authority::playable::Pressure{start:v[0],end:v[1],interval:v[2],units:v[3] as usize});
+            }
             "--map" => maps.push(value),
             "--ra2-dir" => retail = Some(PathBuf::from(value)),
             "--out" => output = Some(PathBuf::from(value)),
@@ -209,6 +222,11 @@ fn run() -> Result<(), String> {
     }
     if mode==Mode::Playable && (grid.is_none() || computers>29 || n.checked_mul(computers+1).is_none_or(|count|count>120)) {
         return Err("11K playable identity mode requires grid, <=29 home AI and <=120 competitive seats".into());
+    }
+    if (serial_native || activity || pressure.is_some()) && (mode!=Mode::Playable || managed
+        || std::env::var_os("VERA20K_FEDERATION_PLAY_ADDR").is_some()
+        || joint_smoke || joint_local || joint_performance || joint_observe || native_probe || native_async || control_smoke) {
+        return Err("benchmark controls require exclusive headless playable mode".into());
     }
     if fixed_ffa && !(n == 1 && mode == Mode::Parallel && active_local
         && !joint_smoke && !joint_local && !joint_performance && !joint_observe
@@ -344,7 +362,7 @@ fn run() -> Result<(), String> {
             (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map_err(|e|e.to_string())?.as_nanos() as u64).max(1)
         }else{1};
-        let (prepared,client)=vera20k_authority::playable::prepare(loads,RunConfig{paced:interactive,..config},grid.ok_or("grid required")?,match_id)?;
+        let (prepared,client)=vera20k_authority::playable::prepare_benchmark(loads,RunConfig{paced:interactive,..config},grid.ok_or("grid required")?,match_id,serial_native,activity,pressure)?;
         let _socket=if let Some(address)=address{
             if let Some(path)=std::env::var_os("VERA20K_FEDERATION_PLAY_WORLD_MAP"){
                 let path=std::path::PathBuf::from(path);
@@ -408,6 +426,14 @@ fn run() -> Result<(), String> {
         }
         // Close the local socket before writing end-of-run diagnostics.
         drop(_socket);
+        if activity {
+            let mut rows=BufWriter::new(std::fs::File::create(output.join("strict-activity.csv")).map_err(|e|e.to_string())?);
+            writeln!(rows,"frame,crossed,pursuit_started,pursuit_active,travel_active,combat_dispatched,impact_delivered,impact_unsupported,halo_partial,strategic_raids,income_applied,eliminated,pressure_candidates,pressure_queued,travel_rejected,travel_retried,impact_empty,impact_records").map_err(|e|e.to_string())?;
+            for a in client.take_activity()? {
+                writeln!(rows,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",a.frame,a.crossed,a.pursuit_started,a.pursuit_active,a.travel_active,a.combat_dispatched,a.impact_delivered,a.impact_unsupported,a.halo_partial,a.strategic_raids,a.income_applied,a.eliminated,a.pressure_candidates,a.pressure_queued,a.travel_rejected,a.travel_retried,a.impact_empty,a.impact_records).map_err(|e|e.to_string())?;
+            }
+            rows.flush().map_err(|e|e.to_string())?;
+        }
         let audit=client.audit()?;
         let mut file=BufWriter::new(std::fs::File::create(output.join("playable-audit.csv")).map_err(|e|e.to_string())?);
         writeln!(file,"global_committed,actors,native_admitted,native_refused,crossed,travel_rejected,travel_retried,combat_started,combat_ai_started,combat_cancelled,combat_dispatched,combat_latched,combat_refused,halo_partial,impact_emitted,impact_unsupported,impact_routed,impact_delivered,impact_empty,impact_records,impact_excluded,impact_retired,impact_unattributed,impact_pending,travel_projectile_wait_frames,impact_foreign_centers,credit_queued,credit_applied,credit_skipped,credit_pending,combat_rendezvous,combat_resumed,strategic_raids").map_err(|e|e.to_string())?;
@@ -469,11 +495,11 @@ fn run() -> Result<(), String> {
             csv.flush()?;
             if matches!(mode, Mode::Strict | Mode::Playable) {
                 let mut sync = BufWriter::new(std::fs::File::create(output.join(format!("strict-sync-{}.csv", r.region)))?);
-                writeln!(sync, "tick,wait_ms,pre_ms,phase_ms,post_ms,commit_ms,interval_ms")?;
+                writeln!(sync, "tick,wait_ms,pre_ms,phase_ms,post_ms,commit_ms,interval_ms,serial_wait_ms")?;
                 for s in &r.samples {
-                    writeln!(sync, "{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}", s.frame, s.sync_wait.as_secs_f64()*1000.0,
+                    writeln!(sync, "{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}", s.frame, s.sync_wait.as_secs_f64()*1000.0,
                         s.pre_work.as_secs_f64()*1000.0,s.phase_wait.as_secs_f64()*1000.0,
-                        s.post_work.as_secs_f64()*1000.0,s.commit_work.as_secs_f64()*1000.0,s.commit_interval.as_secs_f64()*1000.0)?;
+                        s.post_work.as_secs_f64()*1000.0,s.commit_work.as_secs_f64()*1000.0,s.commit_interval.as_secs_f64()*1000.0,s.serial_wait.as_secs_f64()*1000.0)?;
                 }
                 sync.flush()?;
             }
@@ -522,10 +548,10 @@ fn run() -> Result<(), String> {
         }
         // Write the manifest last: a missing manifest denotes an incomplete run.
         let mut manifest = BufWriter::new(std::fs::File::create(output.join("run.csv"))?);
-        writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local,diplomacy")?;
-        writeln!(manifest, "{mode:?},{n},{workers},{},{},{ticks},{elapsed:.3},{total},{all_completed},{},{},{}",
+        writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local,diplomacy,native_schedule,activity_frames,pressure_window")?;
+        writeln!(manifest, "{mode:?},{n},{workers},{},{},{ticks},{elapsed:.3},{total},{all_completed},{},{},{},{},{},{}",
             report.seats.len(), report.seats.iter().filter(|s|s.kind==SeatKind::Computer).count(),
-            if joint_performance {"joint_idle"} else if mode == Mode::Strict {"strict_independent"} else if managed {"managed_local_play"} else if mode == Mode::Playable {"strict_roster_identity"} else {"ordinary"}, !(active_local || joint_performance || mode == Mode::Playable), if fixed_ffa {"fixed_ffa"} else {"native"})?;
+            if joint_performance {"joint_idle"} else if mode == Mode::Strict {"strict_independent"} else if managed {"managed_local_play"} else if mode == Mode::Playable {"strict_roster_identity"} else {"ordinary"}, !(active_local || joint_performance || mode == Mode::Playable), if fixed_ffa {"fixed_ffa"} else {"native"}, if serial_native {"serial_native"} else {"parallel_native"}, activity,pressure.map_or_else(||"none".to_string(),|p|format!("{}:{}:{}:{}",p.start,p.end,p.interval,p.units)))?;
         manifest.flush()
     };
     write().map_err(|e| format!("write benchmark output: {e}"))?;

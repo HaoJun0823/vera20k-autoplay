@@ -71,6 +71,7 @@ fn next_hop(gates:&Gates,from:usize,to:usize)->Option<usize>{
     None
 }
 impl Travel{
+    pub(super) fn active_count(&self)->usize{self.journeys.len()}
     pub(super) fn new(gates:Gates)->Self{
         // Boot terrain graph is immutable. Runtime occupancy still validated at each crossing.
         let regions:BTreeSet<_>=gates.keys().flat_map(|&(a,b)|[a,b]).collect();
