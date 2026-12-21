@@ -35,8 +35,10 @@ pub fn resolve_entity_references(directory: &Directory, source: Route, row: &Res
             return Err(format!("non-entity/unresolved native reference {}:{} -> {} ({:?})",
                 reference.role,reference.slot,reference.target,reference.target_kind));
         }
-        let target = directory.by_native(NativeKey {
-            region: source.native.region, local_id: reference.target,
+        let target = (if directory.uses_native_namespace() {
+            directory.by_global_native(reference.target)
+        } else {
+            directory.by_native(NativeKey { region: source.native.region, local_id: reference.target })
         }).map_err(|e| format!("reference target not routable: {e:?}"))?
             .ok_or_else(|| format!("native target {} has no global identity",reference.target))?;
         refs.push(GlobalReference { role: reference.role, slot: reference.slot, target: target.id });

@@ -505,6 +505,12 @@ impl GameSnapshot {
         save_timestamp: u64,
         presentation: SavedPresentationRef<'_>,
     ) -> Result<Vec<u8>, save_codec::Error> {
+        #[cfg(feature = "region-authority")]
+        if sim.federation_creation_lane_active() {
+            return Err(save_codec::Error::Custom(
+                "experimental federation world requires a dedicated authority checkpoint".into(),
+            ));
+        }
         // Retail provenance: Save_Game_To_File @ 0x0067CEF0 supplies a distinct
         // outer file identity; Write_Savegame_Metadata_To_Storage @ 0x006812E0
         // writes public Version=1, exact internal version, and Scenario

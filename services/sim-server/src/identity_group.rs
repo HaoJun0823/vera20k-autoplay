@@ -44,7 +44,7 @@ impl Directory {
             if self.route(route.player, route.id, route.epoch)? != *route {
                 return Err(Error::Conflict);
             }
-            if crate::border::strip(self.bindings.grid, source, destination).is_none() {
+            if !self.bindings.layout.permits_transfer(source,destination) {
                 return Err(Error::WrongRegion);
             }
             if self.bindings.house(destination, route.player).is_none() {
@@ -93,6 +93,7 @@ impl Directory {
             if r.destination.local_id == 0 || r.destination.region != p.tx.destination {
                 return Err(Error::WrongRegion);
             }
+            self.validate_destination_id(p.tx,r.destination)?;
             if !keys.insert(r.destination) || self.native.contains_key(&r.destination) {
                 return Err(Error::Conflict);
             }

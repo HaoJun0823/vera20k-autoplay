@@ -974,6 +974,13 @@ fn load_with_inputs(
             }
             _ => HeadlessLoadError::Runtime(format!("stage authored Simulation: {error}")),
         })?;
+    #[cfg(feature = "region-authority")]
+    if let Some(plan) = plugins.federation_namespace() {
+        if campaign.is_some() || game_mode.execution_topology().is_lockstep() {
+            return Err("federation namespace requires an offline staged stock session".to_owned().into());
+        }
+        sim.federation_install_namespace(plan)?;
+    }
     // CreateHouses687FCE..688092 gives WOL humans their node name; other
     // modes use "<human player>". The House owner hashes that native identity,
     // so restoring GameMode after construction cannot reconstruct a WOL start.
@@ -1243,6 +1250,14 @@ pub trait ScenarioPlugins {
 
     /// The drivers the loaded world runs with.
     fn drivers(&self) -> SimDrivers;
+
+    /// Authority-only namespace admission before terrain, authored objects and
+    /// starting forces. All existing plugins retain the ordinary constructor.
+    #[cfg(feature = "region-authority")]
+    fn federation_namespace(&self) -> Option<&crate::sim::world::native_namespace::NativeNamespacePlan> {
+        None
+    }
+
 
     /// Whether this load is a driverless test scene: its teams run without
     /// the scripts on purpose, reported and logged instead of stopping a

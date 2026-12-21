@@ -104,19 +104,30 @@ pub(crate) fn load_skirmish_with_hash(config: &LoadConfig) -> Result<(SimRuntime
 
 /// Observer is a native observer, not a competitive human or dummy AI.
 pub(crate) fn load_region(config: &LoadConfig, observer: bool, playable: bool) -> Result<(SimRuntime, u64), String> {
-    load_region_with_mode(config, observer, playable, None)
+    load_region_with_mode(config, observer, playable, None, None)
+        .map(|(runtime, hash, _)| (runtime, hash))
 }
 
 /// Opt-in native mode selection for the stock authority, never the experimental FFA override.
 pub(crate) fn load_stock_mode(config: &LoadConfig, mode: vera20k_core::skirmish_launch::SkirmishLaunchMode)
     -> Result<(SimRuntime, u64), String>
 {
-    load_region_with_mode(config, false, false, Some(mode))
+    load_region_with_mode(config, false, false, Some(mode), None)
+        .map(|(runtime, hash, _)| (runtime, hash))
+}
+
+pub(crate) fn load_namespace_mode(config: &LoadConfig,
+    mode: vera20k_core::skirmish_launch::SkirmishLaunchMode,
+    namespace: Option<&vera20k_core::sim::world::native_namespace::NativeNamespacePlan>)
+    -> Result<(SimRuntime, u64, vera20k_core::map::map_file::MapHeader), String>
+{
+    load_region_with_mode(config, false, false, Some(mode), namespace)
 }
 
 fn load_region_with_mode(config: &LoadConfig, observer: bool, playable: bool,
-    mode: Option<vera20k_core::skirmish_launch::SkirmishLaunchMode>)
-    -> Result<(SimRuntime, u64), String>
+    mode: Option<vera20k_core::skirmish_launch::SkirmishLaunchMode>,
+    namespace: Option<&vera20k_core::sim::world::native_namespace::NativeNamespacePlan>)
+    -> Result<(SimRuntime, u64, vera20k_core::map::map_file::MapHeader), String>
 {
     if config.computers == 0 || config.computers > MAX_COMPUTERS {
         return Err("computers must be 1..=119".into());
@@ -154,10 +165,13 @@ fn load_region_with_mode(config: &LoadConfig, observer: bool, playable: bool,
             ai.color_index = if index >= OBSERVER_PRIORITY { index + 1 } else { index };
         }
     }
-    let scene = headless_scenario::load_session(
-        &config.retail_dir, &config.map, config.seed, launch,
-    )?;
+    let scene = if let Some(plan)=namespace {
+        crate::namespace_probe::load_session(&config.retail_dir, &config.map, config.seed, launch, plan)?
+    }else{
+        headless_scenario::load_session(&config.retail_dir, &config.map, config.seed, launch)?
+    };
     let map_hash = scene.map.ini.content_hash();
+    let header = scene.map.header;
     let mut runtime = scene.runtime;
     // The playable loader binds the original art/rules content identity for
     // its read-only client, then enables the same server-side FFA profile.
@@ -205,7 +219,7 @@ fn load_region_with_mode(config: &LoadConfig, observer: bool, playable: bool,
     if config.passive_local && !observer {
         sim.make_house_multiplay_passive(local);
     }
-    Ok((runtime, map_hash))
+    Ok((runtime, map_hash, header))
 }
 
 /// A Battle launch can call Computer_Paranoid while establishing a base.

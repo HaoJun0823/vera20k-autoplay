@@ -132,10 +132,10 @@ def main() -> int:
             result=verify_residency(args.audit,args.control,args.frame)
             print("PASS native zero-turn roundtrip:",result)
         # Disallow implying safe attach from byte preservation and native
-        # reference enumeration alone; producer for world reconciliation
-        # and global namespace proof does not exist yet.
+        # reference enumeration alone. 12E.2 probes shared stable IDs, names
+        # and coordinates, but no native world publication/foreign execution.
         if args.require_cross_owner_ready:
-            raise ValueError("cross-Simulation attach CLOSED: unresolved field/reference and world publication contracts")
+            raise ValueError("cross-Simulation attach CLOSED: native numeric identity, unresolved field/reference and world publication contracts")
         return 0
     except (ValueError,OSError) as e:
         print(f"FAIL: {e}",file=sys.stderr)

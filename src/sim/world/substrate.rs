@@ -15,6 +15,8 @@
 use serde::{Deserialize, Serialize};
 use std::hash::Hash;
 pub use vera20k_sim_world::sim::world::substrate_state::StableIdCursor;
+#[cfg(feature = "region-authority")]
+pub use vera20k_sim_world::sim::world::substrate_state::StableIdLane;
 
 use super::LogicVector;
 use crate::sim::anim_class::AnimStore;
@@ -298,6 +300,9 @@ impl ObjectSubstrate {
         identities: &std::collections::BTreeMap<u64, &'static str>,
     ) -> Result<(), crate::sim::snapshot_restore::SnapshotRestoreError> {
         use crate::sim::snapshot_restore::SnapshotRestoreError;
+        if self.next_stable_object_id.has_federation_marker() {
+            return Err(SnapshotRestoreError::FederationCursorUnsupported);
+        }
         if self.next_stable_object_id.peek() <= highest_id {
             return Err(SnapshotRestoreError::ObjectIdCounterBehind {
                 next_id: self.next_stable_object_id.peek(),

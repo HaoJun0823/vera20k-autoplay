@@ -39,6 +39,7 @@ active unless --passive-local (headless benchmark-style).
 --stock-mode ID selects native Battle=1 (default) or FreeForAll=2.
 --stock-probe-stop reserves one native local Stop order at frame 2.
 --stock-roundtrip-at N audits all native entity rows at committed frontier N (before next frame).
+--stock-namespace-probe DIR compares two creation lanes with a stock control (1..900 ticks, no timing).
 Stock oracle defaults to Original Hard AI, requires a new directory and cannot use --csv.
 ";
 
@@ -48,6 +49,7 @@ struct Args {
     workers: usize,
     csv: Option<PathBuf>,
     stock_session: Option<PathBuf>,
+    stock_namespace_probe: Option<PathBuf>,
     oracle_interval: u64,
     stock_mode: i32,
     stock_probe_stop: bool,
@@ -67,6 +69,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut paced = false;
     let mut csv = None;
     let mut stock_session = None;
+    let mut stock_namespace_probe = None;
     let mut oracle_interval = None;
     let mut stock_mode = None;
     let mut stock_probe_stop = false;
@@ -93,6 +96,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         let mut value = || args.next().ok_or_else(|| format!("missing value for {flag}"));
         match flag.as_str() {
             "--stock-session" => stock_session = Some(PathBuf::from(value()?)),
+            "--stock-namespace-probe" => stock_namespace_probe = Some(PathBuf::from(value()?)),
             "--oracle-interval" => oracle_interval = Some(value()?.parse().map_err(|_| "invalid oracle interval")?),
             "--stock-mode" => stock_mode = Some(value()?.parse().map_err(|_| "invalid stock mode ID")?),
             "--stock-probe-stop" => stock_probe_stop = true,
@@ -145,8 +149,14 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     if !(1..=128).contains(&workers) {
         return Err("--workers must be 1..=128".into());
     }
-    if stock_session.is_some() && !difficulty_explicit { difficulty = Difficulty::Hard; }
-    if (stock_probe_stop || stock_roundtrip_at.is_some() || oracle_interval.is_some() || stock_mode.is_some()) && stock_session.is_none() {
+    if (stock_session.is_some() || stock_namespace_probe.is_some()) && !difficulty_explicit { difficulty = Difficulty::Hard; }
+    if stock_namespace_probe.is_some() && (stock_session.is_some() || csv.is_some() || paced
+        || stock_probe_stop || stock_roundtrip_at.is_some() || oracle_interval.is_some() || ticks.get()>900)
+    {
+        return Err("namespace probe requires separate unpaced correctness run with --ticks 1..900".into());
+    }
+    if (stock_probe_stop || stock_roundtrip_at.is_some() || oracle_interval.is_some()
+        || (stock_mode.is_some() && stock_namespace_probe.is_none())) && stock_session.is_none() {
         return Err("stock oracle flags require --stock-session".into());
     }
     if stock_session.is_some() && (csv.is_some() || oracle_interval == Some(0)) {
@@ -160,7 +170,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,
-        csv, stock_session, oracle_interval: oracle_interval.unwrap_or(15), stock_mode: stock_mode.unwrap_or(1), stock_probe_stop, stock_roundtrip_at,
+        csv, stock_session, stock_namespace_probe, oracle_interval: oracle_interval.unwrap_or(15), stock_mode: stock_mode.unwrap_or(1), stock_probe_stop, stock_roundtrip_at,
     })
 }
 
@@ -182,6 +192,10 @@ fn run(args: Args) -> Result<(), String> {
         .num_threads(args.workers)
         .build_global()
         .map_err(|e| format!("configure worker pool: {e}"))?;
+    if let Some(dir) = &args.stock_namespace_probe {
+        return vera20k_authority::namespace_probe::run(&args.load,dir,args.stock_mode,
+            args.run.max_frames.ok_or("namespace probe needs finite frame count")?.get(),args.run.tick_ms.get());
+    }
     if let Some(dir) = &args.stock_session {
         use vera20k_authority::session::{SessionAuthority, StockSession};
         use vera20k_core::sim::command::Command;
@@ -347,6 +361,18 @@ mod tests {
             .into_iter().map(str::to_owned)).is_err());
         assert!(parse(["--ra2-dir", "retail", "--map", "small.map", "--stock-session", "oracle", "--csv", "frames.csv"]
             .into_iter().map(str::to_owned)).is_err());
+    }
+
+    #[test]
+    fn namespace_probe_is_separate_and_bounded() {
+        let base=["--ra2-dir","retail","--map","small.map","--stock-namespace-probe","ns","--ticks","30"];
+        let args=parse(base.into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(args.stock_namespace_probe.as_deref(),Some(Path::new("ns")));
+        assert!(args.stock_session.is_none());
+        assert!(matches!(args.load.difficulty,Difficulty::Hard));
+        for extra in [["--csv","x.csv"],["--stock-session","oracle"],["--oracle-interval","1"],["--ticks","901"]] {
+            assert!(parse(base.into_iter().chain(extra).map(str::to_owned)).is_err());
+        }
     }
 
     #[test]

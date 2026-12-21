@@ -70,3 +70,5 @@ python -m tools.federation_12e audit --control control --frame 300
 同一 map 再选择 boot 与发展阶段的更复杂 frontier，先验证原版行为。真实跨 owner 以及 18k+ 帧/8T/16T 得分仍以 12O 集中测试为准。
 
 本次已通过 56 项无资产 Python regression（8 项新增 12E，包括丢失引用、错误状态、错误 frontier、未达完整对象数、RNG 改变、与自然对照不同）。Rust 新增原生四类构造、NativeRowLease fail/drop 复原、group 事务及引用解析测试待实际工具链运行。
+
+后续实现：见 [12E.2 命名空间与原生坐标 checkpoint](federation-12e2-checkpoint.md)。

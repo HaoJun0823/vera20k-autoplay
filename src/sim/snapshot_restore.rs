@@ -31,6 +31,20 @@ use crate::sim::world::{
 pub use vera20k_sim_world::sim::snapshot::saved_ids;
 pub use vera20k_sim_world::sim::snapshot::saved_ids::SavedIdError;
 
+#[cfg(feature = "region-authority")]
+impl Simulation {
+    /// The existing save admission inventory, before any restore-only mutations.
+    /// Reuse its registry/embedded-ID and duplicate validation for native lanes.
+    pub fn federation_identity_inventory(&self)
+        -> Result<std::collections::BTreeMap<u64, &'static str>, String>
+    {
+        object_references::RestoredObjectIndex::build(self)
+            .map(|(_, identities)| identities)
+            .map_err(|error| error.to_string())
+    }
+}
+
+
 /// Move historical records seeded by a fixture into their live stores.
 #[cfg(any(test, feature = "test-support"))]
 pub fn adopt_manager_caches_for_test(sim: &mut Simulation) {
@@ -193,6 +207,8 @@ pub enum SnapshotRestoreError {
         first_registry: &'static str,
         second_registry: &'static str,
     },
+    #[error("experimental federation creation lanes require a dedicated authority checkpoint")]
+    FederationCursorUnsupported,
     #[error("next object id {next_id} is not after the highest restored object id {highest_id}")]
     ObjectIdCounterBehind { next_id: u64, highest_id: u64 },
     #[error("LogicVector contains duplicate object id {object_id}")]

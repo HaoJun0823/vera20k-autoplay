@@ -38,3 +38,6 @@ pub mod session;
 pub mod stock_oracle;
 
 pub mod residency_contract;
+
+pub mod world_ownership;
+pub mod namespace_probe;

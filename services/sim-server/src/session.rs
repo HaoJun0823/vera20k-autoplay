@@ -182,6 +182,61 @@ pub struct StockSession {
     probe_actor: Option<u64>,
     residency_at: Option<u64>,
 }
+pub(crate) fn validate_stock_config(config:&LoadConfig,mode_id:i32)
+    ->Result<vera20k_core::skirmish_launch::SkirmishLaunchMode,String>
+{
+    use crate::Difficulty;
+    if !matches!(mode_id, 1 | 2) {
+        return Err("stock solo oracle supports Battle=1 and FreeForAll=2; other native mode rosters are not implemented".into());
+    }
+    let mode = vera20k_core::skirmish_launch::SkirmishLaunchMode::stock(mode_id)
+        .ok_or("unknown native stock mode ID")?;
+    if config.fixed_ffa || config.passive_local || !matches!(config.difficulty, Difficulty::Hard)
+        || [config.region_flights, config.region_anims, config.region_events,
+            config.region_receivers, config.region_damage, config.region_volley,
+            config.region_actors, config.region_active, config.region_joint_crossings,
+            config.region_joint_claims, config.region_buildings, config.region_planning,
+            config.region_post, config.region_fused, config.region_occupancy,
+            config.region_claims].into_iter().any(|x| x)
+    {
+        return Err("stock session requires active local seat, Original Hard AI and no experimental flags".into());
+    }
+    Ok(mode)
+}
+
+pub(crate) fn validate_stock_runtime(config:&LoadConfig,
+    runtime:&vera20k_core::sim::runtime::SimRuntime,
+    mode:&vera20k_core::skirmish_launch::SkirmishLaunchMode)->Result<(),String>
+{
+    let rules = &runtime.resources.rules;
+    // Effective per-game switches are separate from build capabilities.
+    if rules.ares() || rules.phobos() || rules.npatch() || rules.npatch_fixes()
+        || rules.fixes_original_bugs()
+        || vera20k_core::rules::compatibility::RulesCompatibility::default()
+            != vera20k_core::rules::compatibility::RulesCompatibility::Retail
+    {
+        return Err("stock session requires Retail build and all extension/fix switches off".into());
+    }
+    let sim = &runtime.simulation;
+    if sim.session().multiplayer_mode_class() != Some(mode.class) {
+        return Err("native launch did not retain requested stock mode class".into());
+    }
+    // Check the actual seated controllers, not only the CLI label.
+    for index in 0..config.computers {
+        let name = vera20k_core::skirmish_launch::computer_house_name(index);
+        let house = sim.houses().order().iter()
+            .find(|&&id| sim.resolve(id) == name)
+            .and_then(|id| sim.houses().get(id))
+            .ok_or_else(|| format!("stock AI seat missing: {name}"))?;
+        if house.is_human() || house.difficulty().table_index() != 0
+            || house.ai_profile() != vera20k_core::rules::vera_ai::AiProfile::Original
+        {
+            return Err(format!("stock AI seat {name} does not use Original Hard"));
+        }
+    }
+    Ok(())
+}
+
 impl StockSession {
     pub fn load(config: &LoadConfig, run: RunConfig, oracle_interval: Option<u64>)
         -> Result<(Self, StockClient), String>
@@ -194,49 +249,10 @@ impl StockSession {
     pub fn load_mode(config: &LoadConfig, run: RunConfig, mode_id: i32, oracle_interval: Option<u64>)
         -> Result<(Self, StockClient), String>
     {
-        use crate::Difficulty;
-        if !matches!(mode_id, 1 | 2) {
-            return Err("stock solo oracle supports Battle=1 and FreeForAll=2; other native mode rosters are not implemented".into());
-        }
-        let mode = vera20k_core::skirmish_launch::SkirmishLaunchMode::stock(mode_id)
-            .ok_or("unknown native stock mode ID")?;
-        if config.fixed_ffa || config.passive_local || !matches!(config.difficulty, Difficulty::Hard)
-            || [config.region_flights, config.region_anims, config.region_events,
-                config.region_receivers, config.region_damage, config.region_volley,
-                config.region_actors, config.region_active, config.region_joint_crossings,
-                config.region_joint_claims, config.region_buildings, config.region_planning,
-                config.region_post, config.region_fused, config.region_occupancy,
-                config.region_claims].into_iter().any(|x| x)
-        {
-            return Err("stock session requires active local seat, Original Hard AI and no experimental flags".into());
-        }
+        let mode = validate_stock_config(config,mode_id)?;
         let (runtime, map_hash) = engine::load_stock_mode(config, mode.clone())?;
-        let rules = &runtime.resources.rules;
-        // Effective per-game switches are separate from build capabilities.
-        if rules.ares() || rules.phobos() || rules.npatch() || rules.npatch_fixes()
-            || rules.fixes_original_bugs()
-            || vera20k_core::rules::compatibility::RulesCompatibility::default()
-                != vera20k_core::rules::compatibility::RulesCompatibility::Retail
-        {
-            return Err("stock session requires Retail build and all extension/fix switches off".into());
-        }
+        validate_stock_runtime(config,&runtime,&mode)?;
         let sim = &runtime.simulation;
-        if sim.session().multiplayer_mode_class() != Some(mode.class) {
-            return Err("native launch did not retain requested stock mode class".into());
-        }
-        // Check the actual seated controllers, not only the CLI label.
-        for index in 0..config.computers {
-            let name = vera20k_core::skirmish_launch::computer_house_name(index);
-            let house = sim.houses().order().iter()
-                .find(|&&id| sim.resolve(id) == name)
-                .and_then(|id| sim.houses().get(id))
-                .ok_or_else(|| format!("stock AI seat missing: {name}"))?;
-            if house.is_human() || house.difficulty().table_index() != 0
-                || house.ai_profile() != vera20k_core::rules::vera_ai::AiProfile::Original
-            {
-                return Err(format!("stock AI seat {name} does not use Original Hard"));
-            }
-        }
         let oracle = oracle_interval.map(|interval|
             Oracle::new(&runtime, config, run, map_hash, interval, &mode)).transpose()?;
         let probe_actor = sim.entities().iter_sorted().find(|(_, entity)|
