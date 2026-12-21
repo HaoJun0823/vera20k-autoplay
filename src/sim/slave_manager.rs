@@ -169,6 +169,13 @@ pub struct SlaveManagerStore {
 }
 
 impl SlaveManagerStore {
+    /// Raw storage lease for a zero-turn residency audit only. The caller
+    /// holds the entire Simulation exclusively and must restore the same row.
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn residency_records(&mut self) -> &mut BTreeMap<u64, SlaveManager> {
+        &mut self.records
+    }
+
     /// Restart only the managers this store owns. Their links are unchanged.
     pub(crate) fn restart_after_player_load(&mut self, frame: i32) {
         for manager in self.records.values_mut() {

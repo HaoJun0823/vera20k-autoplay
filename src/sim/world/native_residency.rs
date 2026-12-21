@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
+
+//! 12E native residency storage, feature-gated and not a gameplay lifecycle.
+//! A zero-turn lease moves actual native values, including rare state and
+//! manager pools, to a quarantine owner. The live Simulation cannot be
+//! accessed until the lease restores them. No constructor, expiry, Limbo,
+//! serialization, clock reset or ID allocation is involved. This is NOT an
+//! inter-Simulation attach: native ID/interner/coordinate namespaces and
+//! world-level memberships must be resolved before that can be enabled.
+
+use std::collections::BTreeMap;
+use crate::sim::bomb::Bomb;
+use crate::sim::entity_store::{HotRow, NativeRowLease};
+use crate::sim::game_entity::GameEntity;
+use crate::sim::miner::Miner;
+use crate::sim::slave_manager::SlaveManager;
+use crate::sim::spawn_manager::SpawnManagerState;
+use super::Simulation;
+
+/// Actual native external manager values, intentionally not Clone or Serialize.
+/// The NativeRowLease separately owns the complete cold record and HotRow.
+struct Payload {
+    miner: Option<Miner>,
+    bomb: Option<Bomb>,
+    spawn: Option<SpawnManagerState>,
+    slave: Option<SlaveManager>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeReference {
+    pub role: &'static str,
+    pub slot: usize,
+    pub target: u64,
+    /// Native type name for the resolved object kind, None if not resolved.
+    pub target_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidencyRow {
+    pub id: u64,
+    pub house: String,
+    pub type_name: String,
+    pub category: String,
+    pub miner: bool,
+    pub bomb: bool,
+    pub spawn: bool,
+    pub slave: bool,
+    pub capture: bool,
+    pub cloak: bool,
+    pub reaches_all_expiries: bool,
+    pub references: Vec<NativeReference>,
+}
+
+#[derive(Debug)]
+pub struct ResidencyReport {
+    pub tick: u64,
+    pub rows: Vec<ResidencyRow>,
+    pub staged: usize,
+    pub rolled_back: usize,
+    pub hash_before: u64,
+    pub hash_after: u64,
+    pub owners_equal: bool,
+    pub rng_equal: bool,
+    pub lifecycle_count: usize,
+}
+
+/// Takes four external stores with the actor. In particular BombList's
+/// carrier index is intentionally left reserved: the Simulation is exclusively
+/// borrowed, so no bomb observer can see the temporary absence. Drop restores
+/// every moved value even when staging/validation returns early.
+struct Lease<'a> {
+    id: u64,
+    row: NativeRowLease<'a>,
+    miners: &'a mut BTreeMap<u64, Miner>,
+    bombs: &'a mut BTreeMap<u64, Bomb>,
+    spawns: &'a mut BTreeMap<u64, SpawnManagerState>,
+    slaves: &'a mut BTreeMap<u64, SlaveManager>,
+    source: Option<Payload>,
+    quarantine: Option<Payload>,
+}
+impl<'a> Lease<'a> {
+    fn new(id: u64, row: NativeRowLease<'a>,
+        miners: &'a mut BTreeMap<u64, Miner>, bombs: &'a mut BTreeMap<u64, Bomb>,
+        spawns: &'a mut BTreeMap<u64, SpawnManagerState>,
+        slaves: &'a mut BTreeMap<u64, SlaveManager>) -> Self
+    {
+        let payload = Payload { miner: miners.remove(&id), bomb: bombs.remove(&id),
+            spawn: spawns.remove(&id), slave: slaves.remove(&id) };
+        Self { id, row, miners, bombs, spawns, slaves, source: Some(payload), quarantine: None }
+    }
+    fn stage(&mut self) -> Result<(&GameEntity, HotRow, &Payload), &'static str> {
+        if self.quarantine.is_some() { return Err("quarantine already holds actor"); }
+        self.quarantine = Some(self.source.take().ok_or("source payload unavailable")?);
+        let (actor, hot) = self.row.stage()?;
+        Ok((actor, hot, self.quarantine.as_ref().ok_or("quarantine missing staged payload")?))
+    }
+    fn rollback(&mut self) -> Result<(), &'static str> {
+        if self.source.is_some() { return Err("source already holds actor"); }
+        self.source = Some(self.quarantine.take().ok_or("quarantine payload absent")?);
+        self.row.rollback()
+    }
+}
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        // Both holders are private and move-only. No public path can discard
+        // either value or borrow a mutable native payload.
+        let payload = self.source.take().or_else(|| self.quarantine.take())
+            .expect("residency lease must own exactly one payload");
+        if let Some(v) = payload.miner { self.miners.insert(self.id, v); }
+        if let Some(v) = payload.bomb { self.bombs.insert(self.id, v); }
+        if let Some(v) = payload.spawn { self.spawns.insert(self.id, v); }
+        if let Some(v) = payload.slave { self.slaves.insert(self.id, v); }
+    }
+}
+
+impl Simulation {
+    /// The native pointer-expiry visitor is the source of the first reference
+    /// inventory, not an arbitrary scan of u64 fields. It is a superset for
+    /// expiry, not a complete role-aware relocation graph. Add known external
+    /// manager refs explicitly and retain unknown targets in the evidence.
+    fn residency_row_evidence(&self, id: u64) -> Result<ResidencyRow, String> {
+        let (actor, hot) = self.substrate.entities.get_with_hot(id)
+            .ok_or_else(|| format!("native row {id} missing"))?;
+        let miner = self.substrate.miners.get(id);
+        let bomb = self.bombs.record(id);
+        let spawn = self.substrate.spawn_managers.get(id);
+        let slave = self.substrate.slave_managers.get(id);
+        let stores = self.substrate.object_stores(&self.terrain_objects, &self.projectiles,
+            &self.waves, self.map.smudge_grid.as_ref());
+        let mut refs = Vec::new();
+        let mut add = |role: &'static str, slot: usize, target: u64| {
+            refs.push(NativeReference { role, slot, target,
+                target_kind: stores.kind_of(target).map(|kind| format!("{kind:?}")) });
+        };
+        let mut slot = 0;
+        let reaches_all = Self::entity_expiry_holds(actor, hot.attack_target(), id,
+            &self.substrate.spawn_managers, |target| {
+                add("native_expiry", slot, target);
+                slot += 1;
+            });
+        if let Some(target) = miner.and_then(Miner::reserved_refinery) {
+            add("miner_refinery", 0, target);
+        }
+        if let Some(target) = bomb.and_then(Bomb::planter) {
+            add("bomb_planter", 0, target);
+        }
+        if let Some(manager) = slave {
+            for (slot, node) in manager.nodes().iter().enumerate() {
+                if let Some(target) = node.slave() { add("slave_node", slot, target); }
+            }
+        }
+        Ok(ResidencyRow { id, house: self.resolve(actor.owner()).to_owned(),
+            type_name: self.resolve(actor.type_ref()).to_owned(),
+            category: format!("{:?}", actor.category()),
+            miner: miner.is_some(), bomb: bomb.is_some(), spawn: spawn.is_some(),
+            slave: slave.is_some(), capture: actor.capture_manager().is_some(),
+            cloak: actor.cloak().is_some(), reaches_all_expiries: reaches_all, references: refs })
+    }
+
+    /// Batch actual native storage detach/quarantine/restore at a committed
+    /// boundary. This audit never exposes a runnable destination or mutates
+    /// world membership. It is generic over every existing entity category,
+    /// including limbo and loaded manager-bearing actors.
+    pub fn federation_residency_roundtrip(&mut self, ids: &[u64]) -> Result<ResidencyReport, String> {
+        if self.frame_continuation.is_some() || self.object_placement_scope_active() {
+            return Err("residency audit requires a zero-turn boundary".into());
+        }
+        if ids.is_empty() || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("residency audit requires nonempty unique ascending native IDs".into());
+        }
+        // Preflight every requested row before touching anything.
+        let rows: Vec<_> = ids.iter().map(|&id| self.residency_row_evidence(id))
+            .collect::<Result<_, _>>()?;
+        let tick = self.session().tick();
+        let rng = self.rng_state();
+        let owners = self.state_hash_owners();
+        let hash_before = self.state_hash();
+        let lifecycle_count = self.lifecycle_outputs.len();
+        let slots = self.substrate.entities.slot_ids().to_vec();
+        let slot_version = self.substrate.entities.slot_layout_version();
+        let mut staged = 0;
+        let mut rolled_back = 0;
+        for evidence in &rows {
+            let id = evidence.id;
+            let hot = self.substrate.entities.get_with_hot(id).ok_or("native hot row missing")?.1;
+            let row = self.substrate.entities.residency_row(id)
+                .ok_or_else(|| format!("native source row {id} disappeared"))?;
+            {
+                let mut lease = Lease::new(id, row,
+                    self.substrate.miners.residency_records(), self.bombs.residency_records(),
+                    self.substrate.spawn_managers.residency_records(),
+                    self.substrate.slave_managers.residency_records());
+                let (actor, staged_hot, held) = lease.stage()?;
+                if actor.stable_id() != id || staged_hot != hot
+                    || held.miner.is_some() != evidence.miner
+                    || held.bomb.is_some() != evidence.bomb
+                    || held.spawn.is_some() != evidence.spawn
+                    || held.slave.is_some() != evidence.slave
+                    || actor.capture_manager().is_some() != evidence.capture
+                    || actor.cloak().is_some() != evidence.cloak
+                {
+                    return Err(format!("native staged payload mismatch: {id}"));
+                }
+                staged += 1;
+                // Explicit precommit negative receipt path, then exact restore
+                // by the lease. No native source retirement/death is called.
+                lease.rollback()?;
+                rolled_back += 1;
+            }
+            if self.substrate.entities.get_with_hot(id).is_none_or(|(_, restored)| restored != hot)
+                || self.residency_row_evidence(id)? != *evidence
+            {
+                return Err(format!("native same-owner restore mismatch: {id}"));
+            }
+        }
+        let hash_after = self.state_hash();
+        let owners_equal = self.state_hash_owners() == owners;
+        let rng_equal = self.rng_state() == rng;
+        if hash_before != hash_after || !owners_equal || !rng_equal
+            || self.session().tick() != tick || self.lifecycle_outputs.len() != lifecycle_count
+            || self.substrate.entities.slot_ids() != slots.as_slice()
+            || self.substrate.entities.slot_layout_version() != slot_version
+        {
+            return Err("zero-turn residency audit changed native authority".into());
+        }
+        Ok(ResidencyReport { tick, rows, staged, rolled_back, hash_before, hash_after,
+            owners_equal, rng_equal, lifecycle_count })
+    }
+}

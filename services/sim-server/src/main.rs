@@ -38,6 +38,7 @@ active unless --passive-local (headless benchmark-style).
 --oracle-interval N selects native owner hash samples (default 15).
 --stock-mode ID selects native Battle=1 (default) or FreeForAll=2.
 --stock-probe-stop reserves one native local Stop order at frame 2.
+--stock-roundtrip-at N audits all native entity rows at committed frontier N (before next frame).
 Stock oracle defaults to Original Hard AI, requires a new directory and cannot use --csv.
 ";
 
@@ -50,6 +51,7 @@ struct Args {
     oracle_interval: u64,
     stock_mode: i32,
     stock_probe_stop: bool,
+    stock_roundtrip_at: Option<u64>,
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -68,6 +70,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut oracle_interval = None;
     let mut stock_mode = None;
     let mut stock_probe_stop = false;
+    let mut stock_roundtrip_at = None;
     let mut passive_local = false;
     let mut region_flights = false;
     let mut region_anims = false;
@@ -93,6 +96,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--oracle-interval" => oracle_interval = Some(value()?.parse().map_err(|_| "invalid oracle interval")?),
             "--stock-mode" => stock_mode = Some(value()?.parse().map_err(|_| "invalid stock mode ID")?),
             "--stock-probe-stop" => stock_probe_stop = true,
+            "--stock-roundtrip-at" => stock_roundtrip_at = Some(value()?.parse().map_err(|_| "invalid roundtrip frontier")?),
             "--map" => map = Some(value()?),
             "--ra2-dir" => retail = Some(PathBuf::from(value()?)),
             "--computers" => computers = value()?.parse().map_err(|_| "invalid computers")?,
@@ -142,7 +146,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         return Err("--workers must be 1..=128".into());
     }
     if stock_session.is_some() && !difficulty_explicit { difficulty = Difficulty::Hard; }
-    if (stock_probe_stop || oracle_interval.is_some() || stock_mode.is_some()) && stock_session.is_none() {
+    if (stock_probe_stop || stock_roundtrip_at.is_some() || oracle_interval.is_some() || stock_mode.is_some()) && stock_session.is_none() {
         return Err("stock oracle flags require --stock-session".into());
     }
     if stock_session.is_some() && (csv.is_some() || oracle_interval == Some(0)) {
@@ -156,7 +160,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,
-        csv, stock_session, oracle_interval: oracle_interval.unwrap_or(15), stock_mode: stock_mode.unwrap_or(1), stock_probe_stop,
+        csv, stock_session, oracle_interval: oracle_interval.unwrap_or(15), stock_mode: stock_mode.unwrap_or(1), stock_probe_stop, stock_roundtrip_at,
     })
 }
 
@@ -182,7 +186,8 @@ fn run(args: Args) -> Result<(), String> {
         use vera20k_authority::session::{SessionAuthority, StockSession};
         use vera20k_core::sim::command::Command;
         if dir.exists() { return Err("stock oracle output directory already exists".into()); }
-        let (session, client) = StockSession::load_mode(&args.load, args.run, args.stock_mode, Some(args.oracle_interval))?;
+        let (mut session, client) = StockSession::load_mode(&args.load, args.run, args.stock_mode, Some(args.oracle_interval))?;
+        if let Some(frame) = args.stock_roundtrip_at { session.set_residency_audit(frame)?; }
         let probe_actor = if args.stock_probe_stop {
             let entity_id = session.probe_actor().ok_or("stock probe needs a local mobile actor")?;
             let ticket = client.admit(1, Command::Stop { entity_id })?;

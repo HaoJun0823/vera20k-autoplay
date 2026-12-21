@@ -204,10 +204,11 @@ impl AuthorityHost {
 
     /// Opt-in stock session. Existing local and regional run paths are unchanged.
     pub(crate) fn run_stock_session(mut self, config: RunConfig, owner: &crate::session::Owner,
-        mut oracle: Option<crate::stock_oracle::Oracle>)
+        mut oracle: Option<crate::stock_oracle::Oracle>, residency_at: Option<u64>)
         -> Result<(RunReport, Option<crate::stock_oracle::OracleReport>), String>
     {
         let failure = std::cell::RefCell::new(None::<String>);
+        let mut residency = None;
         let report = self.inner.run_inner_with_boundary(config, None,
             Some(&mut |engine, projection| {
                 if let Err(error) = owner.commit(projection.committed_frames) {
@@ -220,10 +221,18 @@ impl AuthorityHost {
             }),
             Some(&mut |engine, projection| {
                 if let Some(error) = failure.borrow().as_ref() { return Err(error.clone()); }
+                if residency_at == Some(projection.committed_frames) {
+                    let sim = &mut engine.runtime_mut().simulation;
+                    let ids: Vec<_> = sim.entities().iter_sorted().map(|(id, _)| id).collect();
+                    residency = Some(sim.federation_residency_roundtrip(&ids)?);
+                }
                 owner.begin(engine, projection.committed_frames + 1)
             }))?;
         if let Some(error) = failure.into_inner() { return Err(error); }
-        let trace = oracle.map(|trace| trace.finish(self.inner.driver.runtime(), &report));
+        if residency_at.is_some() && residency.is_none() {
+            return Err("requested residency audit frontier was not reached".into());
+        }
+        let trace = oracle.map(|trace| trace.finish(self.inner.driver.runtime(), &report, residency));
         Ok((report, trace))
     }
 

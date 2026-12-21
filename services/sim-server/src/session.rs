@@ -180,6 +180,7 @@ pub struct StockSession {
     run: RunConfig,
     oracle: Option<Oracle>,
     probe_actor: Option<u64>,
+    residency_at: Option<u64>,
 }
 impl StockSession {
     pub fn load(config: &LoadConfig, run: RunConfig, oracle_interval: Option<u64>)
@@ -244,14 +245,24 @@ impl StockSession {
         let (host, control) = AuthorityHost::new(runtime)?;
         let owner = Owner(Arc::new(Mutex::new(Book::new(run.max_frames.map(|n| n.get())))));
         let client = StockClient { owner: owner.clone(), control };
-        Ok((Self { host: Some(host), owner, run, oracle, probe_actor }, client))
+        Ok((Self { host: Some(host), owner, run, oracle, probe_actor, residency_at: None }, client))
     }
     /// Deterministic native-ID smoke fixture only; no global-ID assumption.
     pub fn probe_actor(&self) -> Option<u64> { self.probe_actor }
 
+    /// Run a separate zero-turn native residency diagnostic at this committed
+    /// frontier, before the next native frame. No timing/equivalence claim.
+    pub fn set_residency_audit(&mut self, frame: u64) -> Result<(), String> {
+        if self.oracle.is_none() || self.run.max_frames.is_none_or(|n| frame >= n.get()) {
+            return Err("residency audit requires oracle and frontier below finite frame limit".into());
+        }
+        self.residency_at = Some(frame);
+        Ok(())
+    }
+
     pub fn run(mut self) -> Result<(RunReport, Option<OracleReport>), String> {
         let host = self.host.take().ok_or("stock session already consumed")?;
-        let result = host.run_stock_session(self.run, &self.owner, self.oracle.take());
+        let result = host.run_stock_session(self.run, &self.owner, self.oracle.take(), self.residency_at);
         // Cancel reservations even after native failure or an early outcome.
         self.owner.finish()?;
         result

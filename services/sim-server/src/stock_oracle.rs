@@ -11,6 +11,7 @@ use std::path::Path;
 use vera20k_core::sim::runtime::SimRuntime;
 use crate::{LoadConfig, RunConfig, RunReport, StopReason};
 use crate::session::Receipt;
+use vera20k_core::sim::world::native_residency::ResidencyReport;
 
 fn field(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
@@ -127,7 +128,7 @@ impl Oracle {
         self.last_frame = Some(frame);
     }
 
-    pub(crate) fn finish(mut self, runtime: &SimRuntime, report: &RunReport) -> OracleReport {
+    pub(crate) fn finish(mut self, runtime: &SimRuntime, report: &RunReport, residency: Option<ResidencyReport>) -> OracleReport {
         let frame = report.final_projection.committed_frames;
         let sim = &runtime.simulation;
         // A native MatchEnded can be reported by an uncommitted advance. Do
@@ -150,7 +151,7 @@ impl Oracle {
         }
         OracleReport { manifest: self.manifest, catalog: self.catalog, houses: self.houses,
             initial: self.initial, final_ids: identities(runtime), hashes: self.hashes,
-            deltas: self.deltas, terminal }
+            deltas: self.deltas, terminal, residency }
     }
 }
 
@@ -159,6 +160,7 @@ impl Oracle {
 pub struct OracleReport {
     manifest: String, catalog: String, houses: String, initial: String,
     final_ids: String, hashes: String, deltas: String, terminal: String,
+    residency: Option<ResidencyReport>,
 }
 impl OracleReport {
     pub fn write(self, dir: &Path, workers: usize, probe_actor: Option<u64>, receipts: &[Receipt]) -> std::io::Result<()> {
@@ -176,6 +178,27 @@ impl OracleReport {
             ("receipts.csv", commands),
         ] {
             std::fs::write(dir.join(name), content)?;
+        }
+        if let Some(report) = self.residency {
+            let mut summary = String::from("tick,actors,staged,rolled_back,hash_before,hash_after,owners_equal,rng_equal,lifecycle_count\n");
+            writeln!(summary, "{},{},{},{},{:016x},{:016x},{},{},{}", report.tick,
+                report.rows.len(), report.staged, report.rolled_back, report.hash_before,
+                report.hash_after, report.owners_equal, report.rng_equal, report.lifecycle_count).unwrap();
+            let mut actors = String::from("id,house,type,category,miner,bomb,spawn,slave,capture,cloak,reaches_all_expiries,reference_count\n");
+            let mut refs = String::from("source,role,slot,target,target_kind\n");
+            for row in report.rows {
+                writeln!(actors, "{},{},{},{},{},{},{},{},{},{},{},{}", row.id,
+                    field(&row.house), field(&row.type_name), field(&row.category),
+                    row.miner,row.bomb,row.spawn,row.slave,row.capture,row.cloak,
+                    row.reaches_all_expiries,row.references.len()).unwrap();
+                for reference in row.references {
+                    writeln!(refs,"{},{},{},{},{}",row.id,reference.role,reference.slot,
+                        reference.target,field(reference.target_kind.as_deref().unwrap_or("unresolved"))).unwrap();
+                }
+            }
+            std::fs::write(dir.join("residency-summary.csv"), summary)?;
+            std::fs::write(dir.join("residency-actors.csv"), actors)?;
+            std::fs::write(dir.join("residency-refs.csv"), refs)?;
         }
         // Manifest last: readers must check all evidence files and the marker.
         std::fs::write(dir.join("manifest.csv"), format!("{}workers,{}\nprobe_actor,{}\n", self.manifest, workers,

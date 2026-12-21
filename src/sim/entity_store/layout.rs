@@ -42,7 +42,69 @@ impl Columns {
     }
 }
 
+/// Exclusive, move-only native row lease. No mutable actor reference escapes.
+#[cfg(feature = "region-authority")]
+pub struct NativeRowLease<'a> {
+    cell: &'a mut Option<GameEntity>,
+    hot: HotRow,
+    source: Option<GameEntity>,
+    // A real, isolated native EntityStore, never attached to a Simulation.
+    quarantine: Option<EntityStore>,
+}
+
+#[cfg(feature = "region-authority")]
+impl NativeRowLease<'_> {
+    pub fn stage(&mut self) -> Result<(&GameEntity, HotRow), &'static str> {
+        if self.quarantine.is_some() { return Err("native row already staged"); }
+        let actor = self.source.take().ok_or("native row unavailable")?;
+        let id = actor.stable_id();
+        let mut dest = EntityStore::new();
+        // Native column/index insertion without constructor/name/lifecycle
+        // writers. Keep the quarantine store under this guard for rollback.
+        dest.cols.put(id, actor, self.hot);
+        self.quarantine = Some(dest);
+        self.quarantine.as_ref().and_then(|s| s.get_with_hot(id))
+            .ok_or("quarantine native row missing")
+    }
+    pub fn rollback(&mut self) -> Result<(), &'static str> {
+        if self.source.is_some() { return Err("native row already restored"); }
+        self.source = Some(self.take_quarantine()?);
+        Ok(())
+    }
+
+    fn take_quarantine(&mut self) -> Result<GameEntity, &'static str> {
+        let mut dest = self.quarantine.take().ok_or("native row not staged")?;
+        // The isolated store contains exactly one row and is discarded: no
+        // game-layer removal or pointer-expiry side effects run.
+        dest.cols.entities.first_mut().and_then(Option::take)
+            .ok_or("quarantine cold row absent")
+    }
+}
+#[cfg(feature = "region-authority")]
+impl Drop for NativeRowLease<'_> {
+    fn drop(&mut self) {
+        let actor = match self.source.take() {
+            Some(actor) => actor,
+            None => self.take_quarantine().expect("native row lease retains exactly one actor"),
+        };
+        *self.cell = Some(actor);
+    }
+}
+
 impl EntityStore {
+    /// Exclusive zero-turn residency lease. No slot map, native order,
+    /// indexes, dirty logs, rest marks or hot columns are changed. The
+    /// move-only guard always restores the exact cold value on Drop.
+    #[cfg(feature = "region-authority")]
+    pub fn residency_row(&mut self, id: u64) -> Option<NativeRowLease<'_>> {
+        let index = self.slot(id)?;
+        let hot = self.cols.hot.row(index);
+        let cell = self.cols.entities.get_mut(index)?;
+        if cell.as_ref()?.stable_id() != id { return None; }
+        let actor = cell.take()?;
+        Some(NativeRowLease { cell, hot, source: Some(actor), quarantine: None })
+    }
+
     /// Insert or replace a constructed actor. The pointer-expiry index reads
     /// all its names, including any written before it entered this store.
     pub fn insert_with_hot(&mut self, mut entity: GameEntity, hot: HotRow) -> u64 {
@@ -131,5 +193,28 @@ impl<'de> serde::Deserialize<'de> for EntityStore {
             store.cols.put(id, entity, hot);
         }
         Ok(store)
+    }
+}
+
+#[cfg(all(test, feature = "region-authority"))]
+mod residency_tests {
+    use super::*;
+
+    #[test]
+    fn staged_native_row_is_restored_by_drop() {
+        let mut store = EntityStore::new();
+        let entity = GameEntity::test_default(7, "MTNK", "Local", 10, 10);
+        store.insert_with_hot(entity, HotRow::constructed_with_facing(9, 313, 32));
+        let version = store.slot_layout_version();
+        let hot = store.get_with_hot(7).unwrap().1;
+        {
+            let mut lease = store.residency_row(7).unwrap();
+            let (actor, staged) = lease.stage().unwrap();
+            assert_eq!(actor.stable_id(), 7);
+            assert_eq!(staged, hot);
+            // Intentionally no explicit rollback; guard owns restoration.
+        }
+        assert_eq!(store.get_with_hot(7).unwrap().1, hot);
+        assert_eq!(store.slot_layout_version(), version);
     }
 }

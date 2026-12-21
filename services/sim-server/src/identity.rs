@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::live::Player;
 use crate::topology::{Grid, LocalCell, WorldCell};
 
+#[path = "identity_group.rs"]
+mod group;
+pub use group::{GroupTicket, GroupStage, GroupRollback};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidBinding, MissingBinding, WrongMatch, Unknown, WrongPlayer, WrongEpoch,
@@ -106,7 +110,7 @@ pub struct Transaction {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Phase { Preparing, Staged(NativeKey), ActivationRequested(NativeKey), Activated(NativeKey) }
 #[derive(Clone,Copy,Debug)]
-struct Pending { tx:Transaction, phase:Phase }
+struct Pending { tx:Transaction, phase:Phase, group:Option<u64> }
 #[derive(Clone,Copy,Debug)]
 struct Record { route:Route, pending:Option<Pending> }
 
@@ -211,17 +215,17 @@ impl Directory {
         let sequence=self.next_tx.checked_add(1).ok_or(Error::Exhausted)?;
         let tx=Transaction{id,sequence,epoch,from:r.native,destination};
         self.next_tx=sequence;
-        self.actors.get_mut(&id).ok_or(Error::Unknown)?.pending=Some(Pending{tx,phase:Phase::Preparing});
+        self.actors.get_mut(&id).ok_or(Error::Unknown)?.pending=Some(Pending{tx,phase:Phase::Preparing,group:None});
         Ok(tx)
     }
     fn pending(&self,tx:Transaction)->Result<Pending,Error> {
         let p=self.record(tx.id)?.pending.ok_or(Error::WrongTransaction)?;
-        if p.tx!=tx {return Err(Error::WrongTransaction);}
+        if p.tx!=tx || p.group.is_some() {return Err(Error::WrongTransaction);}
         Ok(p)
     }
     fn phase(&mut self,tx:Transaction,phase:Phase)->Result<(),Error> {
         self.pending(tx)?;
-        self.actors.get_mut(&tx.id).ok_or(Error::Unknown)?.pending=Some(Pending{tx,phase});
+        self.actors.get_mut(&tx.id).ok_or(Error::Unknown)?.pending=Some(Pending{tx,phase,group:None});
         Ok(())
     }
     /// Trusted receipt after native destination staging. Reserve its ID,

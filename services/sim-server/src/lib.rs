@@ -36,3 +36,5 @@ pub mod playable_socket;
 
 pub mod session;
 pub mod stock_oracle;
+
+pub mod residency_contract;

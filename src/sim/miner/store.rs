@@ -18,6 +18,13 @@ pub struct MinerStore {
 }
 
 impl MinerStore {
+    /// Raw storage lease for a zero-turn residency audit only. The caller
+    /// holds the entire Simulation exclusively and must restore the same row.
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn residency_records(&mut self) -> &mut BTreeMap<u64, Miner> {
+        &mut self.records
+    }
+
     pub(crate) fn records(&self) -> &BTreeMap<u64, Miner> {
         &self.records
     }

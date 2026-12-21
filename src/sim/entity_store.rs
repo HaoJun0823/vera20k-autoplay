@@ -69,6 +69,8 @@ use components::HotComponents;
 pub use components::HotCore;
 pub use components::HotMut;
 pub use components::HotRow;
+#[cfg(feature = "region-authority")]
+pub use layout::NativeRowLease;
 pub use components::MovementHotMut;
 pub use ground_motion::{GroundPoseMut, GroundSteps};
 pub use hot_status::HotStatus;
