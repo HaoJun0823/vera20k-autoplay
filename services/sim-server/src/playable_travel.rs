@@ -244,18 +244,29 @@ pub(super) fn perform(shared:&Shared,region:usize,engine:&mut Engine,houses:&[(I
     if plans.is_empty(){return Ok(());}
     for h in plans.iter().filter(|h|h.tx.from.region==region){
         let owner=owner_for(h.player).ok_or("missing source player binding")?;
-        let out=transfer::freeze(engine.runtime_mut(),owner,h.tx.from.local_id,h.pair.source)?;
-        let mut b=lock(shared)?;let live=b.travel.handoffs.get_mut(&h.tx.id).ok_or("missing freeze plan")?;
-        if live.frozen.replace(out).is_some(){return Err("duplicate freeze".into());}
+        let out=transfer::freeze(engine.runtime_mut(),owner,h.tx.from.local_id,h.pair.source)
+            .map_err(|e|format!("frame {frame} owner {region} source {}: {e}",h.tx.from.local_id))?;
+        let status=match &out{Ok(_)=>"frozen",Err(reason)=>*reason};
+        let mut b=lock(shared)?;
+        if let Some(fixture)=b.fixture.as_mut(){fixture.handoff_status(h.tx.id,status);}
+        let live=b.travel.handoffs.get_mut(&h.tx.id).ok_or("missing freeze plan")?;
+        if live.frozen.replace(out.ok()).is_some(){return Err("duplicate freeze".into());}
     }
     gate.phase(frame,1)?;
     for h in plans.iter().filter(|h|h.tx.destination==region){
         let frozen=lock(shared)?.travel.handoffs.get(&h.tx.id).ok_or("missing destination plan")?.frozen.ok_or("missing freeze receipt")?;
         let admitted=match frozen{
-            Some(payload)=>transfer::admit(engine.runtime_mut(),owner_for(h.player).ok_or("missing destination proxy")?,h.pair.destination,payload)?,
+            Some(payload)=>transfer::admit(engine.runtime_mut(),owner_for(h.player).ok_or("missing destination proxy")?,h.pair.destination,payload)
+                .map_err(|e|format!("frame {frame} owner {region} destination for source {}: {e}",h.tx.from.local_id))?,
             None=>None
         };
-        let mut b=lock(shared)?;let live=b.travel.handoffs.get_mut(&h.tx.id).ok_or("missing admit plan")?;
+        let mut b=lock(shared)?;
+        if frozen.is_some(){
+            if let Some(fixture)=b.fixture.as_mut(){
+                fixture.handoff_status(h.tx.id,if admitted.is_some(){"admitted"}else{"destination_blocked"});
+            }
+        }
+        let live=b.travel.handoffs.get_mut(&h.tx.id).ok_or("missing admit plan")?;
         if live.admitted.replace(admitted).is_some(){return Err("duplicate admission".into());}
     }
     gate.phase(frame,2)?;

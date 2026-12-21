@@ -55,6 +55,7 @@ def main():
     p.add_argument("--tier",choices=("smoke","full"),default="smoke")
     p.add_argument("--scenario",choices=tuple(SCENARIOS),action="append")
     p.add_argument("--dry-run",action="store_true")
+    p.add_argument("--fail-fast",action="store_true",help="stop after the first failed case; retain all completed evidence")
     a=p.parse_args()
     try:
         for field in ("exe","ra2_dir","source_map","layout","out"):
@@ -74,7 +75,7 @@ def main():
             print(json.dumps(commands,indent=2));return 0
         a.out.mkdir()
         root=Path(__file__).resolve().parent.parent
-        summary=dict(tier=a.tier,commands=commands,results={})
+        summary=dict(tier=a.tier,commands=commands,results={},fail_fast=a.fail_fast,skipped=[])
         failed=False
         try:
             for name,cmd in commands.items():
@@ -87,6 +88,9 @@ def main():
                         "seed":t["seed"],"repeat":t["repeat"],"status":t["status"],
                         "comparison":t["comparison"]} for t in raw["trials"]]
                 failed|=bool(rc)
+                if rc and a.fail_fast:
+                    summary["skipped"]=[n for n in commands if n not in summary["results"]]
+                    break
                 write_json(a.out/"suite-summary.json",summary)
         finally:
             write_json(a.out/"suite-summary.json",summary)

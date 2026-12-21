@@ -77,6 +77,21 @@ class BenchmarkTests(unittest.TestCase):
             history[2]["fixture_crossed"]=2
             save()
             self.assertEqual(len(fixture_attempts(path,"handoff:x:2:2:1:1",5,1,4,history)),2)
+            # New diagnostic columns must agree with the existing receipts.
+            for row in rows:
+                row.update(source_diagnostics="reject=;rule_ammo=-1;initial_ammo=-1;current=-1;max=-1;pristine=true;dock=false;reload_start=-1;reload_duration=0",handoff_status="committed")
+            save()
+            self.assertEqual(len(fixture_attempts(path,"handoff:x:2:2:1:1",5,1,4,history)),2)
+            rows[0]["handoff_status"]="destination_blocked"
+            save()
+            with self.assertRaisesRegex(ValueError,"stage/receipt mismatch"):
+                fixture_attempts(path,"handoff:x:2:2:1:1",5,1,4,history)
+            rows[0]["handoff_status"]="committed"
+            rows[0]["source_diagnostics"]="reject=ineligible_ammo_state"
+            save()
+            with self.assertRaisesRegex(ValueError,"ready fixture has eligibility rejection"):
+                fixture_attempts(path,"handoff:x:2:2:1:1",5,1,4,history)
+            rows[0]["source_diagnostics"]=rows[1]["source_diagnostics"]
             rows[0]["crossed_frame"]=4
             save()
             with self.assertRaisesRegex(ValueError,"receipt/frame mismatch"):

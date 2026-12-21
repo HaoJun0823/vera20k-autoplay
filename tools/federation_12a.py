@@ -144,6 +144,21 @@ def fixture_attempts(path, text, ticks, warmup, owners, activity):
             by_frame[cf-1]["fixture_crossed"]+=1
         elif row["dest_id"]:
             raise ValueError("destination identity without completed crossing")
+        # 12A.2 adds optional adapter diagnostics. Old evidence remains
+        # readable, but a claimed commit in the new schema must agree with
+        # the independently checked crossing receipt.
+        if "handoff_status" in row:
+            stage=row["handoff_status"]
+            if (stage=="committed")!=(cf is not None) or (stage=="not_queued")==queued:
+                raise ValueError("fixture handoff stage/receipt mismatch")
+            if not stage:
+                raise ValueError("empty fixture handoff stage")
+        if "source_diagnostics" in row:
+            detail=row["source_diagnostics"]
+            if spawned and not detail.startswith("reject="):
+                raise ValueError("missing fixture eligibility diagnostics")
+            if eligible and detail.split(";",1)[0]!="reject=":
+                raise ValueError("ready fixture has eligibility rejection")
         accepted,latched=int(row["attack_accepted"]),int(row["attack_latched"])
         if not 0<=latched<=accepted or accepted and (kind!="pursuit" or cf is None):
             raise ValueError("invalid fixture attack receipt")
@@ -268,6 +283,8 @@ def compare(results, minimum):
                 result["fixture_receipts"] = {k: totals[k] for k in FIXTURE_COUNTERS}
                 result["fixture_source_statuses"] = dict(Counter(r["source_status"] for r in b["fixture_attempts"]))
                 result["fixture_destination_statuses"] = dict(Counter(r["dest_status"] for r in b["fixture_attempts"]))
+                if all("handoff_status" in r for r in b["fixture_attempts"]):
+                    result["fixture_handoff_statuses"] = dict(Counter(r["handoff_status"] for r in b["fixture_attempts"]))
                 result["fixture_conversion"] = totals["fixture_crossed"]/totals["fixture_attempted"] if totals["fixture_attempted"] else 0
                 result["fixture_is_controlled_non_stock"] = True
                 result["fixture_qualified"] = result["minimum_traffic_met"]

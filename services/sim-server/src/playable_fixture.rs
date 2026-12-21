@@ -55,6 +55,7 @@ pub struct Attempt {
     pub source_x:u16,pub source_y:u16,pub dest_x:u16,pub dest_y:u16,
     pub source_arrived:bool,
     pub source_status:&'static str,pub dest_status:&'static str,
+    pub source_diagnostics:String,pub handoff_status:&'static str,
     pub source_id:Option<u64>,pub target_id:Option<u64>,
     pub global:Option<GlobalId>,pub target_global:Option<GlobalId>,pub queued:bool,
     pub crossed_frame:Option<u64>,pub dest_id:Option<u64>,
@@ -65,9 +66,9 @@ pub(super) struct Counts {
     pub attempted:u64,pub spawned:u64,pub eligible:u64,pub target_spawned:u64,pub queued:u64,
     pub crossed:u64,pub attack_accepted:u64,pub attack_latched:u64,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Observation {
-    index:usize, region:usize, status:&'static str, id:Option<u64>, arrived:bool,
+    index:usize, region:usize, status:&'static str, id:Option<u64>, arrived:bool, diagnostics:String,
 }
 pub(super) struct State {
     pub spec:Spec, pub pairs:Vec<GatePair>, rows:Vec<Observation>,
@@ -80,11 +81,17 @@ impl State {
     }
     pub(super) fn record(&mut self,rows:Vec<Observation>){self.rows.extend(rows);}
     pub(super) fn finish(self)->Vec<Attempt>{self.attempts}
+    pub(super) fn handoff_status(&mut self,id:GlobalId,status:&'static str){
+        if let Some(&i)=self.tracked.get(&id){
+            let a=&mut self.attempts[i];
+            if a.crossed_frame.is_none(){a.handoff_status=status;}
+        }
+    }
     pub(super) fn crossed(&mut self,id:GlobalId,region:usize,local_id:u64,frame:u64){
         if let Some(&i)=self.tracked.get(&id){
             let a=&mut self.attempts[i];
             if a.destination==region&&a.crossed_frame.is_none(){
-                a.crossed_frame=Some(frame);a.dest_id=Some(local_id);self.counts.crossed+=1;
+                a.handoff_status="committed";a.crossed_frame=Some(frame);a.dest_id=Some(local_id);self.counts.crossed+=1;
             }
         }
     }
@@ -113,7 +120,7 @@ impl State {
             let dst=rows.remove(&(index,pair.destination.region)).ok_or("missing fixture destination receipt")?;
             let mut a=Attempt{frame,source:src.region,destination:dst.region,gate:index,
                 source_x:pair.source.local.x,source_y:pair.source.local.y,dest_x:pair.destination.local.x,dest_y:pair.destination.local.y,
-                source_arrived:src.arrived,source_status:src.status,dest_status:dst.status,source_id:src.id,target_id:dst.id,
+                source_arrived:src.arrived,source_status:src.status,dest_status:dst.status,source_id:src.id,target_id:dst.id,source_diagnostics:src.diagnostics,handoff_status:"not_queued",
                 global:None,target_global:None,queued:false,crossed_frame:None,dest_id:None,accepted:0,latched:0,first_accepted_frame:None,first_latched_frame:None};
             self.counts.attempted+=1;
             self.counts.spawned+=src.id.is_some() as u64;
@@ -138,6 +145,7 @@ impl State {
                     a.queued=b.travel.queue(r,target,frame+1);
                 }
                 if a.queued{
+                    a.handoff_status="queued";
                     // For handoff/pursuit, a verified resting source may
                     // be fenced immediately. Otherwise normal native
                     // approach/arrival must complete first, as in march.
@@ -194,7 +202,7 @@ pub(super) fn observe(lane:&Lane,engine:&mut Engine,frame:u64)->Result<Vec<Obser
     let(spec,pairs,ended)=plans;
     let mut out=Vec::new();
     for(index,pair,available)in pairs{
-        let mut o=Observation{index,region:lane.region,status:if ended{"match_ended"}else{"reserved"},id:None,arrived:false};
+        let mut o=Observation{index,region:lane.region,status:if ended{"match_ended"}else{"reserved"},id:None,arrived:false,diagnostics:String::new()};
         if available&&!ended{
             if pair.source.region==lane.region{
                 let owner=lane.house(0).ok_or("fixture missing player zero binding")?;
@@ -205,7 +213,9 @@ pub(super) fn observe(lane:&Lane,engine:&mut Engine,frame:u64)->Result<Vec<Obser
                 if native_probe::accepts(engine.runtime(),cell){
                     o.id=spawn(engine,owner,cell)?;
                     o.status=if let Some(id)=o.id{
-                        if let Some(reason)=transfer::eligibility_rejection(engine.runtime(),owner,id){reason}
+                        let (rejection,detail)=transfer::eligibility_diagnostics(engine.runtime(),owner,id);
+                        o.diagnostics=detail;
+                        if let Some(reason)=rejection{reason}
                         else if engine.runtime_mut().simulation.federation_has_projectile_reference(id){"projectile_reference"}
                         else{
                             let sim=&engine.runtime().simulation;

@@ -52,6 +52,13 @@ impl TechnoAmmo {
         self.max
     }
 
+    /// True only for the construction-default unlimited ammo state.
+    /// Negative counts other than -1, pending release and a remembered dock
+    /// are real native state, not interchangeable with infinite ammo.
+    pub const fn is_pristine_unlimited(&self) -> bool {
+        self.current == -1 && self.max == -1 && !self.pending_release && self.dock.is_none()
+    }
+
     /// Whether the count is exactly zero, which
     /// [`Self::refill_empty_from_type`] refills.
     pub const fn is_empty(&self) -> bool {
@@ -218,5 +225,32 @@ impl TechnoAmmo {
         if std::mem::take(&mut self.pending_release) && (!positive_only || self.current > 0) {
             self.current = self.current.wrapping_sub(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod federation_ammo_tests {
+    use super::TechnoAmmo;
+
+    #[test]
+    fn only_exact_unlimited_state_can_be_reconstructed() {
+        let mut a = TechnoAmmo::new(-1);
+        assert!(a.is_pristine_unlimited());
+        a.decrease_by(1);
+        assert!(a.is_pristine_unlimited());
+        a.add(-1);
+        assert!(!a.is_pristine_unlimited());
+        a.refill();
+        a.begin_release();
+        assert!(!a.is_pristine_unlimited());
+        a.consume_release(true);
+        assert!(a.is_pristine_unlimited());
+        a.dock = Some(42);
+        assert!(!a.is_pristine_unlimited());
+        assert!(!TechnoAmmo::new(0).is_pristine_unlimited());
+        assert!(!TechnoAmmo::new(5).is_pristine_unlimited());
+        let mut capacity = TechnoAmmo::new(5);
+        capacity.current = -1;
+        assert!(!capacity.is_pristine_unlimited());
     }
 }

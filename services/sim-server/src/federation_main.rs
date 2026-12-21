@@ -440,7 +440,7 @@ fn run() -> Result<(), String> {
         }
         if fixture.is_some(){
             let mut file=BufWriter::new(std::fs::File::create(output.join("strict-fixture.csv")).map_err(|e|e.to_string())?);
-            writeln!(file,"frame,source,destination,gate,source_x,source_y,dest_x,dest_y,source_arrived,source_status,dest_status,source_id,target_id,global_origin,global_serial,target_origin,target_serial,queued,crossed_frame,dest_id,attack_accepted,attack_latched,first_accepted_frame,first_latched_frame").map_err(|e|e.to_string())?;
+            writeln!(file,"frame,source,destination,gate,source_x,source_y,dest_x,dest_y,source_arrived,source_status,dest_status,source_id,target_id,global_origin,global_serial,target_origin,target_serial,queued,crossed_frame,dest_id,attack_accepted,attack_latched,first_accepted_frame,first_latched_frame,source_diagnostics,handoff_status").map_err(|e|e.to_string())?;
             let fmt=|v:Option<u64>|v.map(|x|x.to_string()).unwrap_or_default();
             for a in client.take_fixture_attempts()?{
                 let fields=vec![a.frame.to_string(),a.source.to_string(),a.destination.to_string(),a.gate.to_string(),
@@ -449,7 +449,7 @@ fn run() -> Result<(), String> {
                     fmt(a.global.map(|id|id.origin as u64)),fmt(a.global.map(|id|id.serial)),
                     fmt(a.target_global.map(|id|id.origin as u64)),fmt(a.target_global.map(|id|id.serial)),
                     a.queued.to_string(),fmt(a.crossed_frame),fmt(a.dest_id),a.accepted.to_string(),a.latched.to_string(),
-                    fmt(a.first_accepted_frame),fmt(a.first_latched_frame)];
+                    fmt(a.first_accepted_frame),fmt(a.first_latched_frame),a.source_diagnostics,a.handoff_status.into()];
                 writeln!(file,"{}",fields.join(",")).map_err(|e|e.to_string())?;
             }
             file.flush().map_err(|e|e.to_string())?;
