@@ -72,6 +72,40 @@ impl NativeRowLease<'_> {
         Ok(())
     }
 
+    /// Temporarily install the actual row into a separately borrowed empty
+    /// receiver store. Rollback restores the original receiver store (including
+    /// slot/index epochs) on success, validation error, or unwinding.
+    pub fn inspect_in_receiver<R>(&mut self, receiver: &mut EntityStore,
+        inspect: impl FnOnce(&GameEntity, HotRow) -> Result<R, &'static str>)
+        -> Result<R, &'static str>
+    {
+        if self.quarantine.is_some() || !receiver.is_empty() {
+            return Err("receiver row store must be empty and unstaged");
+        }
+        let actor = self.source.take().ok_or("native source unavailable")?;
+        let id = actor.stable_id();
+        struct ReturnRow<'a> {
+            source: &'a mut Option<GameEntity>,
+            receiver: &'a mut EntityStore,
+            original: Option<EntityStore>,
+        }
+        impl Drop for ReturnRow<'_> {
+            fn drop(&mut self) {
+                *self.source = Some(self.receiver.cols.entities.first_mut().and_then(Option::take)
+                    .expect("receiver must retain staged native row"));
+                *self.receiver = self.original.take().expect("receiver original store retained");
+            }
+        }
+        // Allocate/index the quarantined row before replacing the actual
+        // receiver store. No ordinary placement or pointer expiry runs.
+        let mut staged = EntityStore::new();
+        staged.cols.put(id, actor, self.hot);
+        let original = std::mem::replace(receiver, staged);
+        let guard = ReturnRow { source: &mut self.source, receiver, original: Some(original) };
+        let (actor, hot) = guard.receiver.get_with_hot(id).ok_or("receiver native row missing")?;
+        inspect(actor, hot)
+    }
+
     fn take_quarantine(&mut self) -> Result<GameEntity, &'static str> {
         let mut dest = self.quarantine.take().ok_or("native row not staged")?;
         // The isolated store contains exactly one row and is discarded: no

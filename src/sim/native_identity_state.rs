@@ -10,6 +10,51 @@ pub enum NativeFreshIdPhase {
     PrefixSaved,
     MapReadReserved,
     BuildingPrefix,
+    #[cfg(feature = "region-authority")]
+    Federation(NativeNumericGrant),
+}
+
+/// Exclusive positive i32 interval (start, end]. Gaps are retired, not reused.
+/// This is a fiscal range for native constructors, not a stable object ID.
+#[cfg(feature = "region-authority")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct NativeNumericGrant {
+    pub session: u64,
+    pub lane: u16,
+    pub sequence: u64,
+    pub start: u32,
+    pub end: u32,
+}
+
+#[cfg(feature = "region-authority")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeNumericReceipt {
+    pub grant: NativeNumericGrant,
+    pub consumed_through: u32,
+}
+
+#[cfg(feature = "region-authority")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeNumericBootstrap {
+    pub session: u64,
+    pub lanes: u16,
+    pub saved_prefix: u32,
+    pub reserved_through: u32,
+}
+
+#[cfg(feature = "region-authority")]
+impl NativeNumericBootstrap {
+    pub fn fence(self, lane: u16) -> NativeNumericGrant {
+        NativeNumericGrant { session: self.session, lane, sequence: 0,
+            start: self.reserved_through, end: self.reserved_through }
+    }
+    pub fn validate(self) -> Result<(), &'static str> {
+        if self.session == 0 || !(1..=1024).contains(&self.lanes)
+            || self.saved_prefix > self.reserved_through
+            || self.reserved_through >= i32::MAX as u32
+        { return Err("invalid native numeric bootstrap fence"); }
+        Ok(())
+    }
 }
 
 /// One Scenario's wrapping numeric-ID cursor. Original689310/689470 save/load
@@ -100,8 +145,74 @@ impl NativeUniqueIdCursor {
     /// Assign the next native ID. Addition deliberately wraps and the returned
     /// i32 preserves the resulting bit pattern.
     pub fn next_id(&mut self) -> i32 {
+        #[cfg(feature = "region-authority")]
+        if let NativeFreshIdPhase::Federation(grant) = self.phase {
+            // Existing constructors are infallible and may already have side
+            // effects. An exhausted lease is a fatal authority session error,
+            // NEVER a wrapping ID, retry of a half-turn, or silent fallback.
+            assert!(self.value < grant.end, "native numeric grant exhausted; abort authority session");
+            self.value += 1;
+            return self.value as i32;
+        }
         self.value = self.value.wrapping_add(1);
         self.value as i32
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn seal_federation_bootstrap(&mut self, session: u64, lanes: u16)
+        -> Result<NativeNumericBootstrap, &'static str>
+    {
+        if self.phase != NativeFreshIdPhase::MapReadReserved {
+            return Err("numeric bootstrap requires completed stock map read");
+        }
+        let boot = NativeNumericBootstrap { session, lanes,
+            saved_prefix: self.saved_after_fresh_prefix, reserved_through: self.value };
+        boot.validate()?;
+        self.phase = NativeFreshIdPhase::Federation(boot.fence(0));
+        Ok(boot)
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn federation_receiver(boot: NativeNumericBootstrap, lane: u16)
+        -> Result<Self, &'static str>
+    {
+        boot.validate()?;
+        if lane == 0 || lane >= boot.lanes { return Err("invalid receiver lane"); }
+        Ok(Self { value: boot.reserved_through, saved_after_fresh_prefix: boot.saved_prefix,
+            phase: NativeFreshIdPhase::Federation(boot.fence(lane)) })
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn federation_receipt(&self) -> Option<NativeNumericReceipt> {
+        match self.phase {
+            NativeFreshIdPhase::Federation(grant) => Some(NativeNumericReceipt {
+                grant, consumed_through: self.value,
+            }),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn validate_federation_grant(&self, expected: NativeNumericReceipt, next: NativeNumericGrant)
+        -> Result<(), &'static str>
+    {
+        if self.federation_receipt() != Some(expected) { return Err("stale numeric receipt"); }
+        let old = expected.grant;
+        if next.session != old.session || next.lane != old.lane
+            || old.sequence.checked_add(1) != Some(next.sequence)
+            || next.start < old.end || next.end <= next.start || next.end > i32::MAX as u32
+        { return Err("invalid native numeric grant"); }
+        Ok(())
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn admit_federation_grant(&mut self, expected: NativeNumericReceipt, next: NativeNumericGrant)
+        -> Result<(), &'static str>
+    {
+        self.validate_federation_grant(expected, next)?;
+        self.value = next.start;
+        self.phase = NativeFreshIdPhase::Federation(next);
+        Ok(())
     }
 
     /// Enter the map reader by setting from the saved Full_Init snapshot.
@@ -162,4 +273,31 @@ pub fn resize_constructor_count(map_width: u32, map_height: u32) -> u32 {
 
 pub fn advance(value: u32, count: usize) -> u32 {
     value.wrapping_add(count as u32)
+}
+
+#[cfg(all(test, feature = "region-authority"))]
+mod numeric_grant_tests {
+    use super::*;
+    #[test]
+    fn grant_fences_stock_wrap_stale_receipts_and_exhaustion() {
+        let mut stock=NativeUniqueIdCursor::test_at_current_value(u32::MAX);
+        assert_eq!(stock.next_id(),0); // ordinary constructor remains wrapping
+        let mut a=NativeUniqueIdCursor::test_at_current_value(20_000);
+        let boot=a.seal_federation_bootstrap(9,2).unwrap();
+        let mut b=NativeUniqueIdCursor::federation_receiver(boot,1).unwrap();
+        let old=a.federation_receipt().unwrap();
+        let grant=NativeNumericGrant {session:9,lane:0,sequence:1,start:20_000,end:20_002};
+        a.admit_federation_grant(old,grant).unwrap();
+        assert_eq!(a.next_id(),20_001);
+        let second=NativeNumericGrant {session:9,lane:1,sequence:1,start:20_002,end:20_003};
+        b.admit_federation_grant(b.federation_receipt().unwrap(),second).unwrap();
+        assert_eq!(b.next_id(),20_003);
+        assert!(a.admit_federation_grant(old,grant).is_err());
+        assert_eq!(a.next_id(),20_002);
+        let exhausted=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.next_id()));
+        assert!(exhausted.is_err());
+        assert_eq!(a.value(),20_002);
+        let invalid=NativeNumericGrant {session:9,lane:0,sequence:2,start:i32::MAX as u32,end:i32::MAX as u32+1};
+        assert!(a.admit_federation_grant(a.federation_receipt().unwrap(),invalid).is_err());
+    }
 }

@@ -228,3 +228,185 @@ impl Simulation {
             owners_equal, rng_equal, lifecycle_count })
     }
 }
+
+/// Observed source memberships, not a complete placement graph. Occupancy
+/// here is the anchor cell only; multi-cell buildings, air, hidden occupancy,
+/// passenger and House registrations still require a native attach contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceMembership {
+    pub id: u64,
+    pub numeric_id: i32,
+    pub live: bool,
+    pub limbo: bool,
+    pub logic: bool,
+    pub display_entries: usize,
+    pub anchor_occupied: bool,
+    pub pending_delete: bool,
+    pub miner: bool,
+    pub bomb: bool,
+    pub spawn: bool,
+    pub slave: bool,
+    pub native_references: usize,
+}
+
+#[derive(Debug)]
+pub struct ReceiverRoundtrip {
+    pub rows: Vec<SourceMembership>,
+    pub source_hash_before: u64,
+    pub source_hash_after: u64,
+    pub receiver_hash_before: u64,
+    pub receiver_hash_after: u64,
+    pub accepted: usize,
+    pub rejected: usize,
+}
+
+/// Move the manager records into the receiver's actual manager maps, not
+/// independent clones or wire DTOs. Carrier indexes and world memberships
+/// deliberately remain unpublished, so no receiver frame may run.
+struct ReceiverManagers<'a> {
+    id: u64,
+    source: &'a mut Option<Payload>,
+    miners: &'a mut BTreeMap<u64, Miner>,
+    bombs: &'a mut BTreeMap<u64, Bomb>,
+    spawns: &'a mut BTreeMap<u64, SpawnManagerState>,
+    slaves: &'a mut BTreeMap<u64, SlaveManager>,
+}
+impl Drop for ReceiverManagers<'_> {
+    fn drop(&mut self) {
+        *self.source = Some(Payload {miner:self.miners.remove(&self.id),
+            bomb:self.bombs.remove(&self.id),spawn:self.spawns.remove(&self.id),
+            slave:self.slaves.remove(&self.id)});
+    }
+}
+
+impl Lease<'_> {
+    fn inspect_receiver(&mut self, receiver: &mut Simulation, evidence: &ResidencyRow,
+        numeric_id: i32, hot: HotRow, reject: bool) -> Result<(), &'static str>
+    {
+        let id = self.id;
+        let miners = receiver.substrate.miners.residency_records();
+        let bombs = receiver.bombs.residency_records();
+        let spawns = receiver.substrate.spawn_managers.residency_records();
+        let slaves = receiver.substrate.slave_managers.residency_records();
+        if miners.contains_key(&id) || bombs.contains_key(&id) || spawns.contains_key(&id)
+            || slaves.contains_key(&id) || self.quarantine.is_some()
+        { return Err("receiver manager conflict"); }
+        let payload = self.source.take().ok_or("source manager payload absent")?;
+        let guard = ReceiverManagers { id, source: &mut self.source, miners, bombs, spawns, slaves };
+        if let Some(v) = payload.miner { guard.miners.insert(id, v); }
+        if let Some(v) = payload.bomb { guard.bombs.insert(id, v); }
+        if let Some(v) = payload.spawn { guard.spawns.insert(id, v); }
+        if let Some(v) = payload.slave { guard.slaves.insert(id, v); }
+        self.row.inspect_in_receiver(&mut receiver.substrate.entities, |actor, receiver_hot| {
+            if actor.stable_id() != id || actor.native_unique_id() != numeric_id || receiver_hot != hot
+                || guard.miners.contains_key(&id) != evidence.miner
+                || guard.bombs.contains_key(&id) != evidence.bomb
+                || guard.spawns.contains_key(&id) != evidence.spawn
+                || guard.slaves.contains_key(&id) != evidence.slave
+                || actor.capture_manager().is_some() != evidence.capture
+                || actor.cloak().is_some() != evidence.cloak
+            { return Err("receiver payload validation mismatch"); }
+            if reject { return Err("injected receiver rejection"); }
+            Ok(())
+        })
+        // ReturnRow first restores cold actor and original receiver store;
+        // ReceiverManagers then returns the four moved manager records.
+    }
+}
+
+impl Simulation {
+    fn source_membership(&self, id:u64, evidence:&ResidencyRow) -> Result<SourceMembership,String> {
+        let actor=self.substrate.entities.get(id).ok_or("missing source membership actor")?;
+        Ok(SourceMembership {
+            id, numeric_id:actor.native_unique_id(),
+            live:self.substrate.entities.is_live_on_map(id), limbo:self.substrate.entities.in_limbo(id),
+            logic:self.in_logic_vector(id),
+            display_entries:self.substrate.display.members_in_order().filter(|(_,object)| *object==id).count(),
+            anchor_occupied:self.substrate.occupancy.contains_entity(actor.position.rx(),actor.position.ry(),id),
+            pending_delete:self.substrate.pending_delete.contains_object(&id),
+            miner:evidence.miner,bomb:evidence.bomb,spawn:evidence.spawn,slave:evidence.slave,
+            native_references:evidence.references.len(),
+        })
+    }
+
+    /// Two actual Simulations at the same zero-turn boundary. The receiver
+    /// must still be empty, have the same exact dictionary and a different
+    /// authority lane. This is an acceptance/rejection storage transaction
+    /// probe, NOT published residency, an executed worker turn or a migration.
+    pub fn federation_receiver_roundtrip(&mut self, receiver:&mut Simulation, ids:&[u64])
+        -> Result<ReceiverRoundtrip,String>
+    {
+        use super::native_namespace::NativeDictionary;
+        let a=self.federation_numeric_receipt()?;
+        let b=receiver.federation_numeric_receipt()?;
+        let source_lane=self.substrate.next_stable_object_id.federation_lane().ok_or("missing source lane")?;
+        let receiver_lane=receiver.substrate.next_stable_object_id.federation_lane().ok_or("missing receiver lane")?;
+        if a.grant.session!=b.grant.session || a.grant.lane==b.grant.lane
+            || source_lane.count()!=receiver_lane.count()
+            || receiver.substrate.next_stable_object_id.federation_next_ordinal()!=Some(1)
+            || !receiver.substrate.miners.residency_records().is_empty()
+            || !receiver.bombs.residency_records().is_empty()
+            || !receiver.substrate.spawn_managers.residency_records().is_empty()
+            || !receiver.substrate.slave_managers.residency_records().is_empty()
+            || self.session().tick()!=0 || receiver.session().tick()!=0
+            || !receiver.houses.is_empty() || !receiver.federation_identity_inventory()?.is_empty()
+            || ids.is_empty() || ids.windows(2).any(|p|p[0]>=p[1])
+        {return Err("cross-owner roundtrip requires one source and pristine distinct receiver".into());}
+        let dictionary=NativeDictionary::from_interner(&self.interner)?;
+        dictionary.validate_exact(&receiver.interner)?;
+        let evidence=ids.iter().map(|&id|self.residency_row_evidence(id)).collect::<Result<Vec<_>,_>>()?;
+        let rows=evidence.iter().map(|e|self.source_membership(e.id,e)).collect::<Result<Vec<_>,_>>()?;
+        let source_hash_before=self.state_hash();
+        let receiver_hash_before=receiver.state_hash();
+        let source_owners=self.state_hash_owners();
+        let receiver_owners=receiver.state_hash_owners();
+        let source_rng=self.rng_state();
+        let receiver_rng=receiver.rng_state();
+        let source_lifecycle=self.lifecycle_outputs.len();
+        let receiver_lifecycle=receiver.lifecycle_outputs.len();
+        let source_slots=self.substrate.entities.slot_ids().to_vec();
+        let receiver_slots=receiver.substrate.entities.slot_ids().to_vec();
+        let source_version=self.substrate.entities.slot_layout_version();
+        let receiver_version=receiver.substrate.entities.slot_layout_version();
+        let mut accepted=0;
+        let mut rejected=0;
+        for (e,m) in evidence.iter().zip(&rows) {
+            let id=e.id;
+            let hot=self.substrate.entities.get_with_hot(id).ok_or("missing source hot")?.1;
+            for reject in [false,true] {
+                let result={
+                    let row=self.substrate.entities.residency_row(id).ok_or("missing source row")?;
+                    let mut lease=Lease::new(id,row,self.substrate.miners.residency_records(),
+                        self.bombs.residency_records(),self.substrate.spawn_managers.residency_records(),
+                        self.substrate.slave_managers.residency_records());
+                    lease.inspect_receiver(receiver,e,m.numeric_id,hot,reject)
+                };
+                match (reject,result) {
+                    (false,Ok(()))=>accepted+=1,
+                    (true,Err("injected receiver rejection"))=>rejected+=1,
+                    (_,Err(error))=>return Err(format!("receiver row {id}: {error}")),
+                    (true,Ok(()))=>return Err("injected rejection was ignored".into()),
+                }
+                if self.substrate.entities.get_with_hot(id).is_none_or(|(_,h)|h!=hot)
+                    || self.residency_row_evidence(id)?!=*e || self.source_membership(id,e)?!=*m
+                    || !receiver.substrate.entities.is_empty()
+                {return Err(format!("receiver rollback changed native row {id}"));}
+            }
+        }
+        let source_hash_after=self.state_hash();
+        let receiver_hash_after=receiver.state_hash();
+        if source_hash_before!=source_hash_after || receiver_hash_before!=receiver_hash_after
+            || source_owners!=self.state_hash_owners() || receiver_owners!=receiver.state_hash_owners()
+            || source_rng!=self.rng_state() || receiver_rng!=receiver.rng_state()
+            || source_lifecycle!=self.lifecycle_outputs.len() || receiver_lifecycle!=receiver.lifecycle_outputs.len()
+            || self.substrate.entities.slot_ids()!=source_slots.as_slice()
+            || receiver.substrate.entities.slot_ids()!=receiver_slots.as_slice()
+            || self.substrate.entities.slot_layout_version()!=source_version
+            || receiver.substrate.entities.slot_layout_version()!=receiver_version
+            || self.federation_numeric_receipt()?!=a || receiver.federation_numeric_receipt()?!=b
+            || !receiver.federation_identity_inventory()?.is_empty()
+        {return Err("receiver roundtrip changed native authority".into());}
+        Ok(ReceiverRoundtrip { rows,source_hash_before,source_hash_after,
+            receiver_hash_before,receiver_hash_after,accepted,rejected })
+    }
+}

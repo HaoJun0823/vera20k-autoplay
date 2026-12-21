@@ -980,6 +980,12 @@ fn load_with_inputs(
             return Err("federation namespace requires an offline staged stock session".to_owned().into());
         }
         sim.federation_install_namespace(plan)?;
+    } else if let Some(lane) = plugins.federation_bootstrap_lane() {
+        if campaign.is_some() || game_mode.execution_topology().is_lockstep() {
+            return Err("federation bootstrap requires an offline staged stock session".to_owned().into());
+        }
+        let dictionary = crate::sim::world::native_namespace::NativeDictionary::from_interner(sim.interner())?;
+        sim.federation_install_namespace(&crate::sim::world::native_namespace::NativeNamespacePlan {lane, dictionary})?;
     }
     // CreateHouses687FCE..688092 gives WOL humans their node name; other
     // modes use "<human player>". The House owner hashes that native identity,
@@ -1255,6 +1261,12 @@ pub trait ScenarioPlugins {
     /// starting forces. All existing plugins retain the ordinary constructor.
     #[cfg(feature = "region-authority")]
     fn federation_namespace(&self) -> Option<&crate::sim::world::native_namespace::NativeNamespacePlan> {
+        None
+    }
+
+    /// Single stock bootstrap discovers names in their ordinary order.
+    #[cfg(feature = "region-authority")]
+    fn federation_bootstrap_lane(&self) -> Option<crate::sim::world::StableIdLane> {
         None
     }
 

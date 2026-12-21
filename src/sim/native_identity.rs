@@ -75,6 +75,10 @@ pub fn native_identity_prefix_checkpoint(
     native_unique_ids: Option<&crate::sim::native_identity::NativeUniqueIdCursor>,
 ) -> Option<u32> {
     native_unique_ids.and_then(|cursor| {
+        #[cfg(feature = "region-authority")]
+        if cursor.federation_receipt().is_some() {
+            return Some(cursor.saved_after_fresh_prefix());
+        }
         (cursor.phase() == NativeFreshIdPhase::MapReadReserved)
             .then_some(cursor.saved_after_fresh_prefix())
     })

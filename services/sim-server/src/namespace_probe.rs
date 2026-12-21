@@ -22,7 +22,12 @@ use vera20k_core::{
 };
 use crate::{LoadConfig, engine::{self, Engine}, host::Driver, session, world_ownership::WorldOwnership};
 
-struct NamespacePlugins<'a>(&'a NativeNamespacePlan);
+#[derive(Clone, Copy)]
+pub(crate) enum NamespaceLoad<'a> {
+    Planned(&'a NativeNamespacePlan),
+    Bootstrap(StableIdLane),
+}
+struct NamespacePlugins<'a>(NamespaceLoad<'a>);
 
 impl ScenarioPlugins for NamespacePlugins<'_> {
     fn prepare_modules(&self, assets:&AssetManager, mod_module:Option<&[u8]>,
@@ -32,13 +37,18 @@ impl ScenarioPlugins for NamespacePlugins<'_> {
         HeadlessPlugins.prepare_modules(assets,mod_module,mod_rules,map,player_budget,mod_ai_seats,automation_allowed)
     }
     fn drivers(&self)->SimDrivers { HeadlessPlugins.drivers() }
-    fn federation_namespace(&self)->Option<&NativeNamespacePlan> {Some(self.0)}
+    fn federation_namespace(&self)->Option<&NativeNamespacePlan> {
+        match self.0 { NamespaceLoad::Planned(p)=>Some(p), NamespaceLoad::Bootstrap(_)=>None }
+    }
+    fn federation_bootstrap_lane(&self)->Option<StableIdLane> {
+        match self.0 { NamespaceLoad::Bootstrap(lane)=>Some(lane), NamespaceLoad::Planned(_)=>None }
+    }
 }
 
 pub(crate) fn load_session(retail:&Path,map:&str,seed:u32,launch:SkirmishLaunchSession,
-    plan:&NativeNamespacePlan)->Result<HeadlessScenario,String>
+    load:NamespaceLoad<'_>)->Result<HeadlessScenario,String>
 {
-    loader::load_session(&NamespacePlugins(plan),retail,map,seed,launch)
+    loader::load_session(&NamespacePlugins(load),retail,map,seed,launch)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

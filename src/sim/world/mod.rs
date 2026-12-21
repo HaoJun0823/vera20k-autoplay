@@ -321,6 +321,8 @@ pub use substrate::{EnterOrderCounter, StableIdCursor};
 pub use substrate::StableIdLane;
 #[cfg(feature = "region-authority")]
 pub mod native_namespace;
+#[cfg(feature = "region-authority")]
+pub mod native_numeric;
 pub(crate) use vera20k_sim_order::sim::logic_vector::LogicVector;
 pub use world_map::WorldMap;
 pub(crate) use world_spawn::MoverFacts;

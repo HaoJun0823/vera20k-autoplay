@@ -67,6 +67,8 @@ impl Spotlight {
     pub(crate) fn coord(&self) -> [i32; 3] {
         self.coord
     }
+    #[cfg(feature = "region-authority")]
+    pub(super) fn numeric_id(&self) -> i32 { self.native_id }
     pub(crate) fn stable_id(&self) -> u64 {
         self.stable_id
     }

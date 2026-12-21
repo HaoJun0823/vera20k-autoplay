@@ -121,12 +121,19 @@ pub(crate) fn load_namespace_mode(config: &LoadConfig,
     namespace: Option<&vera20k_core::sim::world::native_namespace::NativeNamespacePlan>)
     -> Result<(SimRuntime, u64, vera20k_core::map::map_file::MapHeader), String>
 {
-    load_region_with_mode(config, false, false, Some(mode), namespace)
+    load_region_with_mode(config, false, false, Some(mode), namespace.map(crate::namespace_probe::NamespaceLoad::Planned))
+}
+
+pub(crate) fn load_bootstrap_mode(config: &LoadConfig,
+    mode: vera20k_core::skirmish_launch::SkirmishLaunchMode, lane: vera20k_core::sim::world::StableIdLane)
+    -> Result<(SimRuntime, u64, vera20k_core::map::map_file::MapHeader), String>
+{
+    load_region_with_mode(config, false, false, Some(mode), Some(crate::namespace_probe::NamespaceLoad::Bootstrap(lane)))
 }
 
 fn load_region_with_mode(config: &LoadConfig, observer: bool, playable: bool,
     mode: Option<vera20k_core::skirmish_launch::SkirmishLaunchMode>,
-    namespace: Option<&vera20k_core::sim::world::native_namespace::NativeNamespacePlan>)
+    namespace: Option<crate::namespace_probe::NamespaceLoad<'_>>)
     -> Result<(SimRuntime, u64, vera20k_core::map::map_file::MapHeader), String>
 {
     if config.computers == 0 || config.computers > MAX_COMPUTERS {

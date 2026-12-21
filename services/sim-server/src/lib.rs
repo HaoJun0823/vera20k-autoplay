@@ -41,3 +41,6 @@ pub mod residency_contract;
 
 pub mod world_ownership;
 pub mod namespace_probe;
+
+pub mod numeric_authority;
+pub mod handoff_probe;

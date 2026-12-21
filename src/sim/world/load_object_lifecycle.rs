@@ -339,6 +339,11 @@ impl LoadObjectLifecycle {
         })
     }
 
+    #[cfg(feature = "region-authority")]
+    pub(super) fn numeric_ids(&self) -> impl Iterator<Item = Option<i32>> + '_ {
+        self.objects.values().map(|o| o.native_id)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn object_count(&self) -> usize {
         self.objects.len()
