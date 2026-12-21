@@ -175,8 +175,11 @@ pub struct Readiness{
     pub mobility_gap:bool,
 }
 pub fn readiness(r:Readiness)->Option<u32>{
-    if !r.working_income||!r.measured_income||r.unit_cost==0
-        ||r.sites==0&&r.threats==0{return None;}
+    if !r.working_income||r.unit_cost==0||r.sites==0&&r.threats==0{return None;}
+    // A stable witnessed economy with a substantial free cash balance may
+    // deploy part of that balance even while its rate sample is unavailable.
+    // Do not invent a future income rate, and keep the larger cash cushion.
+    if !r.measured_income&&r.funding.free<r.unit_cost.saturating_mul(6){return None;}
     // Retain funds for at least one more ordinary response rather than
     // consuming all currently available liquidity on a general reserve.
     if r.funding.free<r.unit_cost.saturating_mul(2){return None;}
@@ -189,12 +192,13 @@ pub fn readiness(r:Readiness)->Option<u32>{
     // income into a mobile field force even when enemy intelligence is sparse.
     // Keep three representative units worth of capital outside the
     // investment calculation. The exact portfolio still protects economy.
-    let surplus=r.funding.free.saturating_sub(r.unit_cost.saturating_mul(3))/2;
-    let replenishment=r.funding.income_per_900.unwrap_or(0).min(r.funding.free/4);
+    let retained=if r.measured_income{3}else{5};
+    let surplus=r.funding.free.saturating_sub(r.unit_cost.saturating_mul(retained))/2;
+    let replenishment=if r.measured_income{r.funding.income_per_900.unwrap_or(0).min(r.funding.free/4)}else{0};
     let investment=surplus.saturating_add(replenishment)/r.unit_cost;
     let gap=if r.mobility_gap{r.existing.saturating_add(1)}else{0};
     let desired=local_need.max(gap).max(u32::try_from(investment).unwrap_or(u32::MAX)).clamp(1,16);
-    let affordable=(r.funding.free/r.unit_cost).saturating_sub(1);
+    let affordable=(r.funding.free/r.unit_cost).saturating_sub(if r.measured_income{1}else{5});
     let need=desired.min(r.existing.saturating_add(u32::try_from(affordable).unwrap_or(u32::MAX)));
     (need>r.existing).then_some(need)
 }
@@ -289,4 +293,22 @@ fn ap060_real_mobility_gap_is_not_raw_headcount(){
         funding:Funding{free:8500,income_per_900:Some(800)}};
     assert_eq!(readiness(r),Some(13));
     assert_eq!(readiness(Readiness{mobility_gap:false,..r}),None);
+}
+
+
+#[cfg(test)]
+mod ap079_tests{
+    use super::*;
+    #[test]
+    fn unmeasured_income_can_spend_only_large_witnessed_cash_surplus(){
+        let r=Readiness{sites:1,threats:0,existing:0,unit_cost:500,
+            working_income:true,measured_income:false,mobility_gap:false,
+            funding:Funding{free:5000,income_per_900:None}};
+        assert_eq!(readiness(r),Some(2));
+        assert_eq!(readiness(Readiness{funding:Funding{free:2999,..r.funding},..r}),None);
+        assert_eq!(readiness(Readiness{funding:Funding{free:3000,..r.funding},..r}),Some(1));
+        assert_eq!(readiness(Readiness{working_income:false,..r}),None);
+        assert_eq!(readiness(Readiness{existing:2,..r}),None);
+        assert_eq!(readiness(Readiness{funding:Funding{income_per_900:Some(90000),..r.funding},..r}),Some(2));
+    }
 }

@@ -45,6 +45,28 @@ pub fn field_response_value(base:u64,foot:u32,mobile:u32,qualifies:bool)->u64{
     }else{base}
 }
 
+/// Pick representative ranked product indices without letting a single
+/// production line monopolize a bounded portfolio input. Rows are already
+/// ranked by caller's task-specific utility. Busy lines remain informational
+/// fallbacks only after currently available lines.
+pub fn line_diverse_indices<L:Copy+Ord>(rows:&[(L,bool)],limit:usize)->Vec<usize>{
+    let mut selected=Vec::new();
+    let mut lines=std::collections::BTreeSet::new();
+    for (i,&(line,available)) in rows.iter().enumerate(){
+        if selected.len()>=limit{break;}
+        if available&&lines.insert(line){selected.push(i);}
+    }
+    for (i,&(_,available)) in rows.iter().enumerate(){
+        if selected.len()>=limit{break;}
+        if available&&!selected.contains(&i){selected.push(i);}
+    }
+    for i in 0..rows.len(){
+        if selected.len()>=limit{break;}
+        if !selected.contains(&i){selected.push(i);}
+    }
+    selected
+}
+
 /// L3 movement of a physically assembled field cohort. The host provides
 /// real arrival, distances and safety; neither a receipt nor elapsed time
 /// counts as completed reconnaissance.
@@ -105,5 +127,17 @@ mod tests{
         assert_eq!(startup_hold(true,true,true,6900,2000),None);
         assert_eq!(startup_hold(false,true,false,6900,2000),None);
         assert_eq!(retry_at(100),280);
+    }
+}
+
+#[cfg(test)]
+mod ap080_tests{
+    use super::*;
+    #[test]
+    fn shortlist_retains_available_lines_before_cheaper_busy_rows(){
+        let rows=[(0,false),(0,false),(1,true),(1,true),(2,true),(2,true)];
+        assert_eq!(line_diverse_indices(&rows,3),vec![2,4,3]);
+        assert_eq!(line_diverse_indices(&rows,0),Vec::<usize>::new());
+        assert_eq!(line_diverse_indices(&rows[..2],4),vec![0,1]);
     }
 }

@@ -778,3 +778,14 @@ fn ap071_quiet_garrison_purchases_require_exact_native_shortage_witness(){
     assert!(choose(Facts{scope:Scope{forces:true,..Scope::default()},..f},&[]).iter()
         .any(|n|n.goal==Goal::Garrison(33)&&n.max_new==0));
 }
+
+#[test]
+fn ap082_preparing_front_and_independent_field_gap_have_separate_authorities(){
+    let f=Facts{offensive_target:Some(943),offensive_preparation:true,offensive_size:6,
+        existing_line:1,readiness_size:Some(3),..base()};
+    let rows=choose(f,&[]);
+    assert!(rows.iter().any(|r|r.goal==Goal::Attack(943)&&r.max_new==1));
+    assert!(rows.iter().any(|r|r.goal==Goal::Muster&&r.threshold==3&&r.max_new==1));
+    assert!(!choose(Facts{readiness_size:None,..f},&[]).iter()
+        .any(|r|r.goal==Goal::Muster&&r.max_new>0));
+}

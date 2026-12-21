@@ -28,6 +28,7 @@ struct Draft{
     opponents:Vec<host::Opponent>,
     rows:Vec<support::Candidate>,
     scouts:Vec<u64>,
+    quiet:Vec<u64>,
     joining:Vec<u64>,
     residual:BTreeMap<u64,u64>,
 }
@@ -148,7 +149,12 @@ pub(super) fn review_all(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         if matches!(parent,Goal::Attack(_))&&a.members.len()<2
             &&brain.director.l1.front.as_ref().is_some_and(|f|f.required>1){continue;}
         let opponents=host::opponents(brain,rules,obs,&a,site,visible);
-        if opponents.is_empty(){continue;}
+        // Quiet capture escort is an independently justified stock-only
+        // tether to an existing engineer, never a fictional threat row.
+        let quiet_capture=opponents.is_empty()&&matches!(parent,Goal::Capture(_))
+            &&brain.census.base_cell.or(brain.census.rally).is_some_and(|base|
+                obs.observed_object_cell(site).is_some_and(|at|cell_distance(base,at)>12));
+        if opponents.is_empty()&&!quiet_capture{continue;}
         let stake=if matches!(parent,Goal::Capture(_)){
             assets.iter().find(|a|a.target==site).map_or(0,|a|{
                 let own=a.own_net.map_or(0,|v|v.low().max(0) as u64);
@@ -179,8 +185,15 @@ pub(super) fn review_all(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                     &&!brain.joint_ops.reserves(u.entity_id)&&obs.attack_target(u.entity_id).is_none())).collect();
         units.sort_by_key(|u|(!old.is_some_and(|p|p.stock.contains(&u.entity_id)),
             cell_distance(u.cell,a.cell),u.entity_id));units.truncate(32);
-        let mut rows=Vec::new();let mut scouts=Vec::new();
+        let mut rows=Vec::new();let mut scouts=Vec::new();let mut quiet=Vec::new();
         for u in units{
+            let idle_scout=u.traits.scout&&brain.tasking.goal(u.entity_id)==Some(Goal::Survey)
+                &&!brain.recon.sweeping(u.entity_id)&&obs.attack_target(u.entity_id).is_none()
+                &&u.health_permille>=700&&cell_distance(u.cell,a.cell)<=host::FOLLOW_RADIUS+2;
+            if quiet_capture&&(available(brain,rules,obs,u,site,&primary)||idle_scout)
+                &&host::quiet_capture_guard(brain,rules,obs,u,&a,visible,until.saturating_sub(now)){
+                quiet.push(u.entity_id);
+            }
             for &e in &opponents{
                 if let Some((c,_))=host::candidate(brain,rules,obs,u,&a,e,field,visible){rows.push(c);}
             }
@@ -196,7 +209,7 @@ pub(super) fn review_all(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             primary,anchor:a,threats:opponents.iter().map(|t|t.quote.target).collect(),required:0,
             stock:BTreeSet::new(),product:pending,paid:pending.is_some(),arrival:None,utility:0,
             purchase_target:old.and_then(|p|p.purchase_target).filter(|_|pending.is_some())};
-        drafts.push(Draft{plan,opponents,rows,scouts,joining,residual:BTreeMap::new()});
+        drafts.push(Draft{plan,opponents,rows,scouts,quiet,joining,residual:BTreeMap::new()});
     }
     let mut duties=Vec::new();let mut threats=Vec::new();let mut offers=Vec::new();
     for d in &drafts{
@@ -264,6 +277,57 @@ pub(super) fn review_all(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             p.stock.insert(id);used.insert(id);allocated+=1;
         }
         p.required=count(p.stock.len())+u32::from(p.paid);
+    }
+    // Only after every witnessed threat has competed for stock may a
+    // quiet engineering trip borrow a guard. Maintain a shared floor of
+    // two uncommitted conventional bodies; no escort purchase, no duplicate
+    // actor, no extension of the parent deadline.
+    let free_line_ids:BTreeSet<_>=brain.census.units.iter().filter(|u|!used.contains(&u.entity_id)
+        &&regional_advantage::usable(brain,obs,u)&&u.health_permille>=650
+        &&brain.tracked.tasks.get(u.entity_id).is_none()&&!brain.joint_ops.reserves(u.entity_id)
+        &&obs.attack_target(u.entity_id).is_none()
+        &&brain.tasking.goal(u.entity_id).is_none_or(|g|
+            matches!(g,Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Rebuild))
+        &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat)))
+        .map(|u|u.entity_id).collect();
+    let mut spare=free_line_ids.len();
+    for d in &mut drafts{
+        let p=&mut d.plan;
+        if allocated>=cap||p.required>0||d.quiet.is_empty(){continue;}
+        // Quiet escorts may reuse their own previous physical lease even
+        // with exactly two free line bodies, but a new conventional escort
+        // must leave both in the pool. Scouts are not counted as line stock.
+        let incumbent=brain.director.l1.support.get(&p.front).filter(|old|
+            old.parent_demand==p.parent_demand&&old.started==p.started);
+        let Some((id,consumes_line,scout_only))=d.quiet.iter().filter(|id|!used.contains(*id)).filter_map(|&id|{
+            let occupies_free_line=free_line_ids.contains(&id);
+            let u=brain.census.unit(id)?;
+            // An idle scout is not a conventional line body. Keep an exact
+            // active survey or other native task untouched; a nearby idle
+            // scout or existing escort may help even before two tanks exist.
+            let scout_only=u.traits.scout&&!occupies_free_line&&!brain.recon.sweeping(id)
+                &&brain.tasking.goal(id).is_none_or(|g|g==Goal::SupportFront(p.front)
+                    ||matches!(g,Goal::Survey|Goal::MobileStandby|Goal::Muster|Goal::Reserve))
+                &&u.health_permille>=700&&p.until.saturating_sub(now)>60
+                &&cell_distance(u.cell,p.anchor.cell)<=host::FOLLOW_RADIUS+2;
+            (scout_only||support::quiet_escort_allowed(spare,occupies_free_line,p.until.saturating_sub(now)))
+                .then_some((id,occupies_free_line,scout_only))
+        }).min_by_key(|&(id,_,scout_only)|(!incumbent.is_some_and(|old|old.stock.contains(&id)),!scout_only,
+            brain.census.unit(id).map_or(i32::MAX,|u|cell_distance(u.cell,p.anchor.cell)),id))else{continue;};
+        p.stock.insert(id);p.required=1;used.insert(id);allocated+=1;
+        spare=spare.saturating_sub(usize::from(consumes_line));
+        if scout_only&&spare<2{
+            log::info!("auto play: ap083_scout_escort {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"site":p.front,"actor":id,
+                "protected":p.anchor.members,"started":p.started,"free_line_after":spare,
+                "consumes_line":false}));
+        }else{
+        log::info!("auto play: ap080_quiet_escort {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"site":p.front,
+            "actor":id,"protected":p.anchor.members,"anchor":p.anchor.cell,
+            "started":p.started,"remaining":p.until.saturating_sub(now),"free_line_after":spare,
+            "incumbent":incumbent.is_some_and(|old|old.stock.contains(&id))}));
+        }
     }
     // AP048's one optional ordinary-front paid tranche stays separate.
     // No buying for engineering/siege escorts or for another already-covered contact.

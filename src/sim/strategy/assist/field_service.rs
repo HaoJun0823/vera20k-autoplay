@@ -2,7 +2,7 @@
 //! authorization lives here. L1 may choose a single stock-only cover duty.
 use crate::{rules::{ruleset::RuleSet,object_type::{ObjectType,ObjectCategory}},
     sim::{control::observation::{EnemyEntity,Observation},production::CanBuild}};
-use vera20k_skylyn_core::{decision::Goal, combat_value::Verdict, integration::garrison_additions_for_value};
+use vera20k_skylyn_core::{decision::Goal, combat_value::Verdict, integration::garrison_control_additions};
 use super::{AssistBrain,advance::cell_distance,census::Unit,orders,safety};
 
 pub(super) fn can_stage(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
@@ -66,7 +66,8 @@ pub(super) fn opportunity(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let mobile=mobile_before(brain,rules,obs,&ready);
         let contacts=contacts(rules,obs,&ready,b.cell,visible);
         let mut cover=quiet_value(brain,rules,obs,&ready,b.cell,visible);
-        let mut need=garrison_additions_for_value(installed,b.room as usize,ready.len(),mobile,contacts,cover.is_some());
+        let mut need=garrison_control_additions(installed,b.room as usize,ready.len(),mobile,contacts,
+            cover.is_some_and(|q|q.mineral.meaningful()),cover.map_or(0,|q|q.protected_assets));
         if need==0&&allow_buy&&contacts==0&&installed<3
             &&b.room as usize>=3-installed&&ready.len()<3-installed
             &&mobile.saturating_sub(ready.len())>=2{
@@ -77,7 +78,7 @@ pub(super) fn opportunity(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             let prospective=super::build::all_class_types(rules,obs,ObjectCategory::Infantry)
                 .filter(|(ty,_)|ty.occupier)
                 .filter_map(|(ty,_)|purchase_cover(brain,rules,obs,ty,id,b.cell,visible))
-                .max_by_key(|q|(q.known_weight,q.density,q.cells));
+                .max_by_key(|q|(q.score(),q.mineral.known_weight,q.mineral.cells));
             if let Some(q)=prospective{cover=Some(q);need=wanted;}
         }
         if need==0{continue;}
@@ -85,14 +86,14 @@ pub(super) fn opportunity(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let shortage=need.saturating_sub(ready.len());
         let distance=ready.into_iter().take(need).map(|u|cell_distance(u.cell,b.cell)).sum::<i32>();
         let rank=(std::cmp::Reverse(contacts>0),std::cmp::Reverse(installed),
-            std::cmp::Reverse(cover.map_or(0,|c|c.known_weight)),
-            std::cmp::Reverse(cover.map_or(0,|c|c.density)),shortage,distance,id);
+            std::cmp::Reverse(cover.map_or(0,|c|c.score())),
+            std::cmp::Reverse(cover.map_or(0,|c|c.mineral.density)),shortage,distance,id);
         if best.as_ref().is_none_or(|(old,_,_)|rank<*old){
             best=Some((rank,(id,need as u32,shortage>0&&allow_buy),serde_json::json!({
                 "tick":obs.tick(),"house":obs.house().index(),"site":id,"installed":installed,
                 "required":need,"shortage":shortage,"contacts":contacts,
-                "quiet_control":cover.is_some(),"quiet_cells":cover.map(|q|q.cells),
-                "ore_weight":cover.map(|q|q.known_weight),"free_mobile":free_mobile,
+                "quiet_control":cover.is_some(),"quiet_cells":cover.map(|q|q.mineral.cells),
+                "ore_weight":cover.map(|q|q.mineral.known_weight),"protected_assets":cover.map(|q|q.protected_assets),"free_mobile":free_mobile,
                 "purchase_considered":shortage>0&&allow_buy
             })));
         }
@@ -115,10 +116,11 @@ pub(super) fn mobile_before(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'
 
 pub(super) fn purchase_cover(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     ty:&ObjectType,site:u64,at:(u16,u16),visible:&[EnemyEntity])
-    ->Option<vera20k_skylyn_core::knowledge::map_advantage::MineralCover>{
+    ->Option<super::map_value::QuietCover>{
     if !ty.occupier||!super::build::house_owns(rules,obs,ty)
         ||obs.can_build(rules,ty,true)!=CanBuild::Yes{return None;}
     let cover=super::map_value::quiet_cover(brain,rules,obs,at,ty,visible)?;
+    if !cover.mineral.meaningful(){return None;}
     let producer=obs.current_producer(rules,ty)?;
     if !obs.owns_object(producer)||obs.owned_by_hand(producer){return None;}
     let reachable=orders::building_perimeter(rules,obs,producer).into_iter().any(|from|
@@ -130,10 +132,10 @@ pub(super) fn purchase_cover(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
 }
 
 pub(super) fn quiet_value(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,units:&[&Unit],
-    at:(u16,u16),visible:&[EnemyEntity])->Option<vera20k_skylyn_core::knowledge::map_advantage::MineralCover>{
+    at:(u16,u16),visible:&[EnemyEntity])->Option<super::map_value::QuietCover>{
     units.iter().filter_map(|u|obs.object_type(rules,u.type_id))
         .filter_map(|ty|super::map_value::quiet_cover(brain,rules,obs,at,ty,visible))
-        .max_by_key(|c|(c.known_weight,c.density,c.cells))
+        .max_by_key(|c|(c.score(),c.mineral.known_weight,c.mineral.cells))
 }
 
 pub(super) fn contacts(rules:&RuleSet,obs:&Observation<'_>,units:&[&Unit],at:(u16,u16),

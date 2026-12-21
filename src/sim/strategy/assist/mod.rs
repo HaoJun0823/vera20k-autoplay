@@ -1577,6 +1577,9 @@ impl Brain for AssistBrain {
         // actual inventory allocations and correlates exact native effects.
         tasking::observe_conclusions(self,rules,obs);
         tasking::flush_reviews(self,obs);
+        // AP082: the legacy build loop is not a live procurement owner.
+        // Sample its read-only capacity evidence before L1, not inside it.
+        investment::observe(self,rules,obs,&budget);
         mandates::observe(self,rules,obs,signals,&sightings,budget.free);
         // One line every forty seconds (600 frames at 15 a second), the same
         // cadence the board and the yard deploy log on: "the AI builds nothing"
@@ -2125,7 +2128,7 @@ impl Brain for AssistBrain {
             // Report actual runtime configuration, not v2.0 certification.
             log::info!("auto play: ap072_host_profile {}",serde_json::json!({
                 "tick":obs.tick(),"house":obs.house().index(),"adapter":"Vera20kNative",
-                "baseline":"AP-073","interaction":"in_process_borrowed",
+                "baseline":"AP-091","interaction":"in_process_borrowed",
                 "rule_source_hash":rules.source_ini_hash(),"census_honest":self.honest,
                 "production":obs.production_enabled(),"forces":obs.forces_enabled(),
                 "abilities":obs.abilities_enabled(),"decision_profile":obs.decision_profile_enabled(),

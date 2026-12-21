@@ -27,7 +27,18 @@ struct Switch {
     demand:DemandRef,product:Provider,producer:u64,at:u64,
 }
 #[derive(Debug,Clone,Copy)]
-struct Arrival{key:NeedKey,product:Provider,at:u64,origin:DemandRef,beneficiary:DemandRef,proposed:u64}
+struct Arrival{key:NeedKey,product:Provider,at:u64,origin:DemandRef,beneficiary:DemandRef,proposed:u64,
+    purchase:PurchaseId,last_handoff:Option<u64>,field_ready:Option<u64>,bound:Option<vera20k_skylyn_core::contracts::TaskId>}
+// AP090: verify the exact live owned object before using an arrival as
+// organizational evidence. The raw identity query is only used for own
+// property; a historical actor ID is not proof of current type or scope.
+fn present_product(obs:&Observation<'_>,actor:u64,product:Provider)->bool{
+    obs.owns_object(actor)&&obs.observed_object_cell(actor).is_some()
+        &&obs.object_cell_and_type(actor).is_some_and(|(_,id)|id==product.type_id)
+}
+fn controlled_product(obs:&Observation<'_>,actor:u64,product:Provider)->bool{
+    present_product(obs,actor,product)&&!obs.owned_by_hand(actor)
+}
 #[derive(Debug,Default)]
 pub(super) struct State{
     ledger:Ledger,
@@ -84,7 +95,7 @@ impl State{
             ||l1.ferry_handoff(now).is_some_and(|(site,id)|actor==id&&goal!=Goal::Capture(site)){
             return false;
         }
-        let arrival=self.arrivals.get(&actor);
+        let arrival=self.arrivals.get(&actor).filter(|a|controlled_product(obs,actor,a.product));
         match goal{
             Goal::ProtectIncome(site)=>l1.income_stock(site,actor),
             Goal::SupportFront(front)=>!l1.income_reserved(actor)&&l1.support_plan(front,now).is_some_and(|p|
@@ -127,8 +138,8 @@ impl State{
             &&obs.health(l.actor).is_some()&&!obs.owned_by_hand(l.actor))
             ||self.ledger.tickets().any(|t|t.attempt.is_some()
                 &&self.ledger.book().purchase(t.id).is_some_and(|p|p.beneficiary==demand))
-            ||self.arrivals.iter().any(|(&actor,a)|a.key==key&&obs.owns_object(actor)
-                &&!obs.owned_by_hand(actor)&&obs.tick().saturating_sub(a.at)<240)
+            ||self.arrivals.iter().any(|(&actor,a)|a.key==key&&controlled_product(obs,actor,a.product)
+                &&obs.tick().saturating_sub(a.at)<240)
     }
 
     /// Evidence of exact native execution, not submission or same-type
@@ -142,7 +153,7 @@ impl State{
                 let held=obs.factory_line(t.quote.line).is_some_and(|f|f.product_entity==Some(actor)
                     &&f.product==Some(product.type_id));
                 in_flight|=held&&obs.owns_object(actor)&&!obs.owned_by_hand(actor);
-                delivered|=!held&&obs.owns_object(actor)&&!obs.owned_by_hand(actor)&&obs.observed_object_cell(actor).is_some();
+                delivered|=!held&&controlled_product(obs,actor,product);
             }
         }
         delivered|=self.recent_delivery.get(&(demand,product)).is_some_and(|&(proposed,_)|proposed>=since);
@@ -153,17 +164,19 @@ impl State{
     /// arrival is not yet a usable guard and its pressure remains zero.
     pub(super) fn arrivals_for(&self,demand:DemandRef,product:Provider,since:u64,obs:&Observation<'_>)->BTreeSet<u64>{
         self.arrivals.iter().filter(|(actor,a)|a.product==product&&a.proposed>=since
-            &&(a.origin==demand||a.beneficiary==demand)&&obs.owns_object(**actor)&&!obs.owned_by_hand(**actor))
+            &&(a.origin==demand||a.beneficiary==demand)&&controlled_product(obs,**actor,a.product))
             .map(|(&id,_)|id).collect()
     }
     /// Actual delivery identity for an exact demand even after its earlier
     /// product authorization was consumed. Does not claim usable stock.
     pub(super) fn pressure_arrivals(&self,demand:DemandRef,key:NeedKey,obs:&Observation<'_>)->BTreeSet<u64>{
         self.arrivals.iter().filter(|(actor,a)|a.key==key&&(a.origin==demand||a.beneficiary==demand)
-            &&obs.owns_object(**actor)&&!obs.owned_by_hand(**actor)&&obs.tick().saturating_sub(a.at)<240)
+            &&controlled_product(obs,**actor,a.product)&&obs.tick().saturating_sub(a.at)<240)
             .map(|(&id,_)|id).collect()
     }
     pub(super) fn release_actor(&mut self,now:u64,actor:u64){
+        // Player or native team handoff must not revive old delivery selection.
+        if self.arrivals.remove(&actor).is_some(){self.dirty=true;}
         if let Some(lease)=self.ledger.book().stock_lease(actor){
             self.ledger.release_stock(now,lease,StockRelease::ScopeReleased);
             self.dirty=true;
@@ -174,8 +187,49 @@ impl State{
         for lease in leases{self.ledger.release_stock(now,lease,StockRelease::ScopeReleased);}
         self.primary_pending.clear();self.primary_next.clear();self.recent_delivery.clear();
         self.reports.clear();self.outcomes.clear();self.refused_until.clear();self.dirty=true;
+        for a in self.arrivals.values_mut(){a.bound=None;}
         // Keep a submitted maintenance token for exact late feedback.
         // Accepted native production is not a cancellable L2 reservation.
+    }
+    fn field_ready(&mut self,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>){
+        if !obs.forces_enabled(){return;}
+        let now=obs.tick();
+        for (&actor,a) in &mut self.arrivals{
+            if a.field_ready.is_some()||obs.own_factory_handoff(rules,actor).is_some(){continue;}
+            let Some(u)=brain.census.unit(actor)else{continue;};
+            if !controlled_product(obs,actor,a.product)||u.type_id!=a.product.type_id||u.health_permille<650
+                ||!obs.owns_object(actor)||!super::regional_advantage::usable(brain,obs,u)
+                ||obs.observed_object_cell(actor).is_none()
+                ||!obs.object_type(rules,u.type_id).is_some_and(|ty|ty.category==a.product.category
+                    &&super::mandates::fits(rules,ty,u.traits,decision::Capability::LineCombat)){continue;}
+            a.field_ready=Some(now);
+            self.dirty=true;
+            log::info!("auto play: ap088_activation {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"actor":actor,"purchase":a.purchase.0,
+                "type_id":a.product.type_id.index(),"delivered":a.at,"event":"ready"
+            }));
+        }
+    }
+    pub(super) fn recent_field_activation(&self,actor:u64,obs:&Observation<'_>)->bool{
+        self.arrivals.get(&actor).filter(|a|controlled_product(obs,actor,a.product)).and_then(|a|a.field_ready)
+            .is_some_and(|at|obs.tick().saturating_sub(at)<vera20k_skylyn_core::knowledge::activation::READY_EVIDENCE)
+    }
+    /// Called on the authoritative L3 book after sync. No action is issued
+    /// and historical delivery never authorizes the task.
+    pub(super) fn trace_field_binding(&mut self,rules:&RuleSet,obs:&Observation<'_>,lease:demand::StockLease,
+        task:vera20k_skylyn_core::contracts::TaskId,goal:Goal){
+        if self.stock_lease(lease.actor)!=Some(lease)||!obs.forces_enabled()
+            ||obs.own_factory_handoff(rules,lease.actor).is_some(){return;}
+        let Some(a)=self.arrivals.get_mut(&lease.actor)else{return;};
+        let Some(ready)=a.field_ready else{return;};
+        if a.bound==Some(task)||!controlled_product(obs,lease.actor,a.product)
+            ||obs.tick().saturating_sub(ready)>=vera20k_skylyn_core::knowledge::activation::READY_EVIDENCE{return;}
+        a.bound=Some(task);
+        log::info!("auto play: ap088_activation {}",serde_json::json!({
+            "tick":obs.tick(),"house":obs.house().index(),"actor":lease.actor,"purchase":a.purchase.0,
+            "type_id":a.product.type_id.index(),"delivered":a.at,"ready":ready,"event":"bound",
+            "task":task.0,"lease":lease.id,"goal":format!("{goal:?}")
+        }));
     }
     fn proposal_for(&self,now:u64,type_id:InternedId)->Option<PurchaseId>{
         let mut matching=self.ledger.tickets().filter(|t|t.proposed_at==now
@@ -243,10 +297,18 @@ impl State{
         }
         self.owner=Some(obs.house());
         self.refused_until.retain(|_,until|now<*until);
-        self.arrivals.retain(|actor,a|obs.owns_object(*actor)&&!obs.owned_by_hand(*actor)
-            &&obs.observed_object_cell(*actor).is_some()
-            &&(now.saturating_sub(a.at)<(if a.key.capability==decision::Capability::CombatSupport{360}else{EXIT_GRACE})
-                ||obs.own_factory_handoff(rules,*actor).is_some()));
+        let arrivals_before=self.arrivals.len();
+        self.arrivals.retain(|actor,a|{
+            if !controlled_product(obs,*actor,a.product){return false;}
+            let handoff=obs.own_factory_handoff(rules,*actor).is_some();
+            // The last actual door witness, not the purchase age, starts
+            // the exit grace. Never interpret a door actor as ready stock.
+            if handoff{a.last_handoff=Some(now);}
+            let grace=if a.key.capability==decision::Capability::CombatSupport{360}else{EXIT_GRACE};
+            handoff||vera20k_skylyn_core::knowledge::activation::retained(
+                now,a.at,a.last_handoff,a.field_ready,grace)
+        });
+        if self.arrivals.len()!=arrivals_before{self.dirty=true;}
         self.recent_delivery.retain(|_,(_,at)|now.saturating_sub(*at)<360);
         let before=self.ledger.tickets().count();
         self.ledger.expire_receipts(now,PERIOD,ADMISSION_TIMEOUT);
@@ -257,10 +319,8 @@ impl State{
             let still_held=LINES.iter().any(|&line|obs.factory_line(line)
                 .is_some_and(|f|f.product_entity==Some(actor)&&f.product==Some(t.quote.product.type_id)));
             let delivery=if still_held&&obs.owns_object(actor){Delivery::Held}
-                else if obs.owns_object(actor)&&obs.observed_object_cell(actor).is_some()
-                    &&obs.entity_type(rules,actor).is_some_and(|ty|
-                        ty.category==t.quote.product.category
-                        &&obs.own_entities().any(|e|e.entity_id==actor&&e.type_id==t.quote.product.type_id)){
+                else if present_product(obs,actor,t.quote.product)
+                    &&obs.entity_type(rules,actor).is_some_and(|ty|ty.category==t.quote.product.category){
                     Delivery::Present
                 }else{Delivery::Unknown};
             let prior=self.ledger.book().purchase(t.id);
@@ -273,10 +333,17 @@ impl State{
                     if delivery==Delivery::Present&&t.quote.product.category!=ObjectCategory::Building
                         &&let Some(p)=prior{
                         self.arrivals.insert(actor,Arrival{key:p.key,product:t.quote.product,at:now,
-                            origin:p.origin,beneficiary:p.beneficiary,proposed:p.proposed_at});
+                            origin:p.origin,beneficiary:p.beneficiary,proposed:p.proposed_at,
+                            purchase:t.id,last_handoff:obs.own_factory_handoff(rules,actor).map(|_|now),
+                            field_ready:None,bound:None});
                     }
                     self.dirty=true;
                     log::info!("auto play: ap032_purchase_terminal tick={now} purchase={} actor={actor} effect={delivery:?}",t.id.0);
+                    log::info!("auto play: ap082_delivery {}",serde_json::json!({
+                        "tick":now,"house":obs.house().index(),"purchase":t.id.0,
+                        "actor":actor,"type_id":t.quote.product.type_id.index(),"line":format!("{:?}",t.quote.line),
+                        "present":delivery==Delivery::Present
+                    }));
                 }
                 Ok(false)=>{},
                 Err(err)=>log::warn!("auto play: ap032_delivery_mismatch tick={now} purchase={} error={err:?}",t.id.0),
@@ -355,7 +422,7 @@ fn external_pending(state:&State,brain:&AssistBrain,rules:&RuleSet,obs:&Observat
     // handoff. They aren't usable stock yet; avoid buying a second one
     // simply because the existing factory must finish its exit.
     for (&actor,a) in &state.arrivals{
-        if state.ledger.book().stock_owner(actor).is_some()||!assigned.insert(actor){continue;}
+        if !controlled_product(obs,actor,a.product)||a.field_ready.is_some()||state.ledger.book().stock_owner(actor).is_some()||!assigned.insert(actor){continue;}
         let Some(at)=obs.observed_object_cell(actor)else{continue;};
         let Some(ty)=supply::exact_type(rules,obs,a.product)else{continue;};
         for row in rows.iter_mut(){
@@ -430,7 +497,7 @@ fn request(state:&mut State,brain:&mut AssistBrain,now:u64,row:&Row,progress:dem
 
 /// One ranking of an already qualified row. It produces no reservation.
 fn rank_stock(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity],row:&Row,
-    preferred:&BTreeMap<Goal,BTreeSet<u64>>,defense_contacts:&[(u16,u16)])->(Vec<u64>,BTreeSet<u64>){
+    preferred:&BTreeMap<Goal,BTreeSet<u64>>,defense_contacts:&[EnemyEntity])->(Vec<u64>,BTreeSet<u64>){
     let now=obs.tick();
     let mut available:Vec<_>=row.usable.iter().copied().collect();
     let incumbents=preferred.get(&row.goal());
@@ -438,11 +505,18 @@ fn rank_stock(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[E
     if matches!(row.goal(),Goal::Defense|Goal::AirDefense){
         // Allocate actual nearby responders before remote stock, without
         // stealing a live exact operation or bypassing row qualification.
+        let risks:BTreeMap<_,_>=defense_contacts.iter().filter_map(|&e|
+            super::tasking::capture_risk(brain,rules,obs,e).map(|r|(e.entity_id,r.urgency))).collect();
         available.sort_by_cached_key(|&id|{
-            let distance=obs.observed_object_cell(id).map_or(i32::MAX,|at|
-                defense_contacts.iter().map(|&p|super::advance::cell_distance(at,p))
-                    .min().unwrap_or(i32::MAX));
-            (!incumbents.is_some_and(|ids|ids.contains(&id)),distance,id)
+            let best=obs.observed_object_cell(id).and_then(|at|defense_contacts.iter()
+                .filter(|e|obs.can_contribute_attack(rules,id,e.entity_id)
+                    &&(row.goal()!=Goal::AirDefense||obs.object_type(rules,e.type_id).is_some_and(|ty|
+                        ty.category==ObjectCategory::Aircraft||ty.balloon_hover||ty.jumpjet&&!obs.is_deployed(e.entity_id))))
+                .map(|e|(Reverse(risks.get(&e.entity_id).copied().unwrap_or(0)),
+                    obs.engage(rules,id,e.entity_id)!=crate::sim::control::observation::Engage::Ready,
+                    super::advance::cell_distance(at,e.cell))).min());
+            (best.is_none(),best.unwrap_or((Reverse(0),true,i32::MAX)),
+                !incumbents.is_some_and(|ids|ids.contains(&id)),id)
         });
     }else if let Some(ids)=incumbents{
         available.sort_by_key(|id|(!ids.contains(id),*id));
@@ -454,13 +528,13 @@ fn rank_stock(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[E
     }
     if let Goal::Capture(target)|Goal::BridgeRepair(target)=row.goal(){
         // Two separately legal engineers need not trade their sites.
-        // Prefer a currently executing compatible capture; otherwise
-        // use observed distance, never an inferred hidden target cell.
+        // Preserve a currently authorized compatible capture even during its
+        // approach; otherwise use observed distance, not a hidden cell.
         let at=obs.observed_object_cell(target);
         let continuing=|id:u64|brain.tasking.duty_snapshot(id).is_some_and(|(_,spec,phase)|
             spec.goal==row.goal()&&phase!=vera20k_skylyn_core::assignment::Phase::AwaitReview
-            &&brain.director.l1.council().mandates().stock_continues(now,spec.lease.demand,row.demand))
-            &&brain.census.unit(id).is_some_and(|u|super::safety::native_capture_target(obs,u)==Some(target));
+            &&(spec.lease.demand==row.demand
+                ||brain.director.l1.council().mandates().stock_continues(now,spec.lease.demand,row.demand)));
         fixed.extend(available.iter().copied().filter(|&id|continuing(id)));
         available.sort_by_cached_key(|&id|(!continuing(id),
             at.zip(obs.observed_object_cell(id)).map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),id));
@@ -521,7 +595,7 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
     }else{BTreeMap::new()};
     let defense_contacts:Vec<_>=visible.iter().take(512).copied()
         .filter(|e|super::tasking::home_threat(brain,rules,obs,*e))
-        .map(|e|e.cell).take(32).collect();
+        .take(32).collect();
     state.ledger.reconcile_mandates(now,council.mandates());
     let released:Vec<_>=state.ledger.book().stock_leases().filter(|&lease|
         brain.tasking.release_authorized(lease)).collect();
@@ -916,7 +990,7 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
                         "decision":[row.demand.decision.id.0,u64::from(row.demand.decision.revision)],
                         "slot":row.demand.slot,"goal":format!("{:?}",row.goal()),"type_id":sub.product.type_id.index(),
                         "category":format!("{:?}",sub.product.category),"line":format!("{line:?}"),
-                        "producer":producer,"cost":price}));
+                        "producer":producer,"cost":price,"threshold":row.record.need.threshold}));
                     if let Goal::SupportFront(front)=row.goal(){
                         log::info!("auto play: ap048_support_queue {}",serde_json::json!({
                             "tick":now,"house":obs.house().index(),"front":front,"purchase":id.0,
@@ -1035,6 +1109,7 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         }
     }
     state.observe(rules,obs);
+    state.field_ready(brain,rules,obs);
     let ids:Vec<_>=brain.director.l1.council().records().filter_map(|r|
         brain.director.l1.council().demand(now,r.need.goal)).collect();
     let changed=ids!=state.decisions;
@@ -1143,6 +1218,26 @@ mod tests {
         command_feedback::{Attempt as NativeAttempt,AttemptId}};
     use vera20k_skylyn_core::decision::{Area,Capability};
     use vera20k_skylyn_core::demand::{DecisionCause,Mandates,PurchaseAllowance,Purpose,Requirement};
+
+    #[test]
+    fn ap090_arrival_requires_exact_live_controlled_product() {
+        let rules=RuleSet::from_ini(&clear_ground_ini(
+            "[VehicleTypes]\n0=TANK\n1=OTHER\n[TANK]\nStrength=300\nSpeed=5\n[OTHER]\nStrength=300\nSpeed=5\n"
+        )).expect("synthetic rules");
+        let mut sim=rival_arena(&rules,0xA90);
+        sim.intern_rule_type_ids(&rules);sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        let product=Provider{category:ObjectCategory::Vehicle,type_id:sim.interner.intern("TANK")};
+        let other=Provider{type_id:sim.interner.intern("OTHER"),..product};
+        let actor=sim.spawn_object("TANK","Americans",6,20,255,&rules).expect("own tank");
+        let obs=Observation::new(&sim,owner);
+        assert!(controlled_product(&obs,actor,product));
+        assert!(!controlled_product(&obs,actor,other));
+        let manual=BTreeSet::from([actor]);
+        let obs=Observation::new(&sim,owner).with_manual_scope(&manual);
+        assert!(present_product(&obs,actor,product));
+        assert!(!controlled_product(&obs,actor,product));
+    }
 
     #[test]
     fn ap032_native_queue_receipts_do_not_imply_delivery() {

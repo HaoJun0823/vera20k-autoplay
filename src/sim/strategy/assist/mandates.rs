@@ -29,10 +29,12 @@ const MAX_RISK_CONTACTS:usize=512;
 pub(super) struct State {
     council:Council<Provider>,
     last:Option<u64>,
-    signal:Option<(Scope,Objective,bool,bool,usize,usize,usize)>,
+    signal:Option<(Scope,Objective,bool,bool,usize,usize,usize,usize)>,
     seen_public:BTreeSet<u64>,
     income_threats:BTreeSet<(u64,u64)>,
     pressure_contacts:BTreeSet<u64>,
+    home_contact_signal:BTreeSet<u64>,
+    capture_risk_signal:BTreeSet<(u64,u64,u8)>,
     owned_income_sites:Option<BTreeSet<u64>>,
     // L2 may submit facts about an exact blocked mandate, but cannot supply
     // a new product, priority, purpose, quantity or purchasing authorization.
@@ -268,7 +270,7 @@ fn stock_hint(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,need:Need,v
         return u32::from(brain.director.l1.ferry().and_then(|p|
             super::ferry_work::actor_for(p,need.goal).map(|id|super::ferry_work::stock(obs,p,need.goal,id))).unwrap_or(false));
     }
-    if matches!(need.goal,Goal::Capture(_)|Goal::Breach(_)|Goal::Garrison(_)){
+    if matches!(need.goal,Goal::Capture(_)|Goal::Breach(_)|Goal::Garrison(_)|Goal::Defense|Goal::AirDefense){
         return count(brain.census.units.iter().filter(|u|{
             // One explicitly leased engineer may not satisfy two capture
             // stock hints at once. The L2 allocator independently enforces
@@ -396,8 +398,65 @@ fn mobile_response(rules:&RuleSet,ty:&ObjectType,soft:u64,hard:u64)->bool{
         &&hard.saturating_mul(2)>=soft
         &&!ty.spawns.as_deref().is_some_and(|s|rules.missile_spawn.family_of(s).is_some())
 }
-fn products(rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,
-    catalog:&[Catalog<'_>],primary:Option<u64>,air:Option<u64>)->Vec<Product<Provider>>{
+// A bounded local coverage sample. It neither leases a defender nor
+// assumes that local compatible output will actually be fired.
+#[derive(Clone,Copy)]
+struct FieldGap{target:EnemyEntity,gap:vera20k_skylyn_core::knowledge::front_supply::Gap}
+fn field_gaps(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity])->Vec<FieldGap>{
+    use vera20k_skylyn_core::knowledge::front_supply::Gap;
+    if !obs.forces_enabled()||brain.census.home_cells.is_empty(){return Vec::new();}
+    let stock:Vec<_>=brain.census.units.iter()
+        .filter(|u|super::regional_advantage::usable(brain,obs,u)
+            &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat)))
+        .filter_map(|u|obs.observed_object_cell(u.entity_id).map(|at|(u.entity_id,at))).collect();
+    let mut contacts:Vec<_>=visible.iter().copied().filter(|e|
+        obs.visible_enemy_contains(e.entity_id)&&obs.is_hostile(e.entity_id)
+        &&!obs.visible_enemy_invulnerable(e.entity_id)
+        &&obs.object_type(rules,e.type_id).is_some_and(|ty|
+            matches!(ty.category,ObjectCategory::Infantry|ObjectCategory::Vehicle)
+            &&!ty.naval&&!flying(ty)&&super::orders::is_combat_unit(rules,ty))
+        &&brain.census.home_cells.iter().all(|&at|cell_distance(at,e.cell)>36)
+        &&stock.iter().any(|&(_,at)|cell_distance(at,e.cell)<=14)).collect();
+    contacts.sort_by_key(|e|e.entity_id);
+    contacts.dedup_by_key(|e|e.entity_id);
+    contacts.into_iter().take(8).filter_map(|target|{
+        let current=obs.current_contact(rules,target.entity_id)?;
+        if current.own||current.health<=0||current.cell!=target.cell||current.type_id!=target.type_id{return None;}
+        let nearby:Vec<_>=stock.iter().filter(|&&(_,at)|cell_distance(at,target.cell)<=14).collect();
+        // A densely occupied or incomplete sample is not evidence of a gap.
+        if nearby.len()>24{return None;}
+        let output=nearby.into_iter().filter_map(|&(id,at)|{
+            let ty=obs.entity_type(rules,id)?;
+            let victim=obs.object_type(rules,target.type_id)?;
+            let d=cell_distance(at,target.cell);
+            if ty.open_topped||ty.gunner||ty.bunker||ty.spawns.is_some()||ty.c4||ty.explodes{return None;}
+            use crate::rules::combat_capability::WeaponMatch;
+            (0..ty.weapon_record_count()).filter_map(|slot|obs.observed_actor_weapon(rules,id,slot))
+                .filter_map(|w|match obs.cached_weapon_match(rules,w,victim,false){
+                    WeaponMatch::Direct(f) if d<=f.range_cells().saturating_add(3)
+                        &&d>=f.minimum_range_leptons.max(0).saturating_add(255)/256=>Some(f.output90_milli),
+                    _=>None
+                }).max()
+        }).fold(0u64,u64::saturating_add);
+        Gap::observed(current.health as u64*1000,output).map(|gap|FieldGap{target,gap})
+    }).collect()
+}
+fn field_bonus(rules:&RuleSet,obs:&Observation<'_>,ty:&ObjectType,gaps:&[FieldGap])->Option<(u64,u64,u64)>{
+    use crate::rules::combat_capability::WeaponMatch;
+    if ty.gunner||ty.open_topped||ty.bunker||ty.spawns.is_some()||ty.c4||ty.explodes{return None;}
+    gaps.iter().filter_map(|row|{
+        let target=obs.object_type(rules,row.target.type_id)?;
+        let slots=if ty.deploy_fire||ty.can_occupy_fire{1}else{ty.weapon_record_count()};
+        let output=(0..slots).filter_map(|i|rules.weapon(ty.weapon_at(i)?))
+            .filter_map(|w|match obs.cached_weapon_match(rules,w,target,false){
+                WeaponMatch::Direct(f)=>Some(f.output90_milli),_=>None
+            }).max().unwrap_or(0);
+        let bonus=row.gap.bonus(output);
+        (bonus>0).then_some((bonus,row.target.entity_id,row.gap.missing()))
+    }).max_by_key(|&(bonus,id,_)|(bonus,Reverse(id)))
+}
+fn products(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,free:i32,
+    catalog:&[Catalog<'_>],primary:Option<u64>,air:Option<u64>,gaps:&[FieldGap])->Vec<Product<Provider>>{
     let target=target_for(need,primary,air);
     let mut rows:Vec<_>=catalog.iter().copied()
         .filter(|r|fits(rules,r.ty,r.traits,need.key.capability)).collect();
@@ -409,9 +468,19 @@ fn products(rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,
         r.price,r.key));
     let foundation=matches!(need.goal,Goal::Foundation(_)|Goal::Infrastructure{..});
     let readiness=matches!(need.goal,Goal::Muster|Goal::Reserve);
+    let line=|ty:&ObjectType|crate::sim::production::category_for_object(ty);
+    let available=|ty:&ObjectType|super::procurement::line_available(&brain.procurement,obs,line(ty));
+    // Preserve distinct available-line candidates before spending the
+    // target-specific query budget on several cheap products of one line.
+    if !foundation&&!readiness&&matches!(need.key.capability,C::LineCombat|C::Screen|C::AntiAir){
+        let ranked:Vec<_>=rows.iter().map(|r|(line(r.ty),available(r.ty)
+            &&obs.can_build(rules,r.ty,true)==CanBuild::Yes)).collect();
+        let shortlist=vera20k_skylyn_core::knowledge::continuity::line_diverse_indices(&ranked,MAX_PRODUCTS);
+        rows=shortlist.into_iter().map(|i|rows[i]).collect();
+    }
     let (held_soft,held_hard,foot,mobile)=if readiness{
-        obs.own_entities().filter_map(|e|{
-            if e.health<=0||obs.owned_by_hand(e.entity_id){return None;}
+        brain.census.units.iter().filter_map(|e|{
+            if !super::regional_advantage::usable(brain,obs,e)||obs.observed_object_cell(e.entity_id).is_none(){return None;}
             let ty=obs.object_type(rules,e.type_id)?;
             fits(rules,ty,Traits::of(rules,ty),C::LineCombat).then(||{
                 let (s,h,_)=response_profile(rules,ty);
@@ -423,6 +492,7 @@ fn products(rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,
     let mut query=Query::new(obs,rules,QueryBudget::new(if foundation{512}else{256}));
     let mut result=Vec::new();
     let mut graph_queries=0;
+    let mut field_evidence=BTreeMap::new();
     let scan=if foundation||readiness{rows.len()}else{MAX_PRODUCTS};
     for row in rows.into_iter().take(scan){
         if readiness{
@@ -441,6 +511,13 @@ fn products(rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,
                 row.ty.speed.max(0) as u64,held_soft,held_hard);
             product.suitability=vera20k_skylyn_core::knowledge::continuity::field_response_value(
                 product.suitability,foot,mobile,mobile_response(rules,row.ty,soft,hard));
+            if !gaps.is_empty()&&matches!(need.goal,Goal::Muster){
+                let evidence=field_bonus(rules,obs,row.ty,gaps)
+                    .filter(|_|available(row.ty)&&row.price.saturating_mul(2)<=free.max(0) as u64);
+                product.suitability=vera20k_skylyn_core::knowledge::front_supply::quality(
+                    product.suitability,evidence.map_or(0,|e|e.0));
+                if let Some(e)=evidence{field_evidence.insert(row.key,e);}
+            }
             result.push(product);continue;
         }
         let cost=row.price.max(1);
@@ -517,15 +594,58 @@ fn products(rules:&RuleSet,obs:&Observation<'_>,need:Need,opening:bool,
             p.readiness,q.build.eligibility,q.ordinary.condition(),q.ordinary.providers_complete(),p.base_ticks));
         result.push(p);
     }
+    if readiness&&foot>=3&&mobile.saturating_mul(2)<foot{
+        let is_mobile=|p:&Product<Provider>|catalog.iter().find(|r|r.key==p.key).is_some_and(|r|{
+            if !available(r.ty){return false;}
+            let (soft,hard,_)=response_profile(rules,r.ty);
+            mobile_response(rules,r.ty,soft,hard)
+        });
+        let mobile_available=result.iter().any(|p|p.price.saturating_mul(3)<=free.max(0) as u64&&is_mobile(p));
+        if mobile_available{
+            for p in &mut result{
+                if !is_mobile(p)&&!field_evidence.contains_key(&p.key){p.suitability=(p.suitability/4).max(1);}
+            }
+        }
+    }
     result.sort_by_key(|p|(if foundation{match p.readiness{
-            Readiness::Ready=>0,Readiness::Prerequisites=>1,_=>2}}else{0},
+        Readiness::Ready=>0,Readiness::Prerequisites=>1,_=>2}}else{0},
         Reverse(p.suitability),p.price,p.key));
-    if readiness&&result.len()>4{
-        // Preserve one cheap fallback; the other candidates are the best
-        // broad-response quotes. The portfolio can still refuse any of them.
-        let cheap=*result.iter().min_by_key(|p|(p.price,Reverse(p.suitability),p.key)).expect("nonempty");
-        result.truncate(3);
-        if !result.iter().any(|p|p.key==cheap.key){result.push(cheap);}
+    if readiness{
+        // Keep a viable alternative for each available native production
+        // line instead of discarding infantry while the vehicle line is busy.
+        let ranked:Vec<_>=result.iter().map(|p|catalog.iter().find(|r|r.key==p.key)
+            .map_or((ProductionCategory::Infantry,false),|r|(line(r.ty),available(r.ty)
+                &&p.price.saturating_mul(2)<=free.max(0) as u64))).collect();
+        let mut picks=vera20k_skylyn_core::knowledge::continuity::line_diverse_indices(&ranked,4);
+        // Keep an affordable low-cost quote on any available line as well
+        // as the highest capability choice. Replace only a redundant line.
+        if let Some(cheap)=(0..result.len()).filter(|&i|ranked[i].1)
+            .min_by_key(|&i|(result[i].price,Reverse(result[i].suitability),result[i].key)){
+            if !picks.contains(&cheap){
+                if let Some(j)=(0..picks.len()).rev().find(|&j|
+                    !ranked[picks[j]].1||picks.iter().filter(|&&i|ranked[i].0==ranked[picks[j]].0).count()>1){
+                    picks[j]=cheap;
+                }
+            }
+        }
+        result=picks.into_iter().map(|i|result[i]).collect();
+        for p in &result{
+            if let Some(&(bonus,target,missing))=field_evidence.get(&p.key){
+                log::info!("auto play: ap087_front_product {}",serde_json::json!({
+                    "tick":obs.tick(),"house":obs.house().index(),"goal":format!("{:?}",need.goal),
+                    "type_id":p.key.type_id.index(),"target":target,"missing_milli":missing,
+                    "line":catalog.iter().find(|r|r.key==p.key).map(|r|format!("{:?}",line(r.ty))),
+                    "bonus":bonus,"score":p.suitability
+                }));
+            }
+        }
+        log::info!("auto play: ap080_product_lines {}",serde_json::json!({
+            "tick":obs.tick(),"house":obs.house().index(),"goal":format!("{:?}",need.goal),
+            "foot":foot,"mobile":mobile,"free":free,"candidates":result.iter().map(|p|{
+                let ty=catalog.iter().find(|r|r.key==p.key).map(|r|r.ty);
+                serde_json::json!({"type":p.key.type_id.index(),"line":ty.map(|ty|format!("{:?}",line(ty))),
+                    "line_available":ty.is_some_and(|t|available(t)),"price":p.price,"score":p.suitability})
+            }).collect::<Vec<_>>()}));
     }
     // Keep a representative bounded sample of BOTH ready and conditional
     // foundation paths; an expensive ready alternative must never erase
@@ -817,6 +937,113 @@ fn support(rules:&RuleSet,obs:&Observation<'_>,p:&Proposal<Provider>,funds:u64)-
     best
 }
 
+/// AP082: consume only the exact factory increments witnessed by the
+/// live read-only workload meter. Never turn a nominal capacity number
+/// into speculative buildings or accept a stale alternate plant quote.
+fn capacity_proposals(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,
+    visible:&[EnemyEntity])->Vec<Proposal<Provider>>{
+    use vera20k_skylyn_core::{demand::Purpose,knowledge::economic_advantage::capacity_threshold};
+    if !facts.scope.production||!facts.economy_stable||facts.emergency||facts.recovery
+        ||facts.field_only||facts.power_short||obs.power_blackout_active()||rules.general.per_factory_queues{
+        return Vec::new();
+    }
+    let survey=brain.census.investment;
+    [(C::InfantryFactory,survey.barracks_quote,survey.barracks_observed),
+        (C::VehicleFactory,survey.weapons_quote,survey.weapons_observed)]
+        .into_iter().filter_map(|(capability,id,observed)|{
+            let id=id?;
+            let ty=obs.object_type(rules,id)?;
+            if !fits(rules,ty,Traits::of(rules,ty),capability)
+                ||!build::available_structure(brain,rules,obs,ty,id)
+                ||obs.power_balance().saturating_add(ty.power)<0{return None;}
+            let key=Provider{category:ty.category,type_id:id};
+            let product=native_ready(rules,obs,key,1)?;
+            let mut need=Need{goal:Goal::Foundation(capability),key:decision::NeedKey{capability,area:Area::Home},
+                purpose:Purpose::Economy,threshold:1,max_new:1,priority:83,window:None,requires_forces:false};
+            let have=stock_hint(brain,rules,obs,need,visible);
+            need.threshold=capacity_threshold(have,have==observed,true)?;
+            log::info!("auto play: ap082_capacity_offer {}",serde_json::json!({
+                "tick":obs.tick(),"house":obs.house().index(),"goal":format!("{:?}",need.goal),
+                "product":id.index(),"have":have,"threshold":need.threshold,"price":product.price
+            }));
+            Some(Proposal{need,stock_hint:have,products:vec![product]})
+        }).collect()
+}
+
+/// Optional technology has an exact purchase root, independently of the
+/// current infantry/vehicle line. Only a complete, single missing building
+/// witness is allowed; multi-step uncertain routes remain unselected.
+fn development(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,signals:Signals,
+    catalog:&[Catalog<'_>],funds:u64,total:u32)->Option<Chain>{
+    use vera20k_skylyn_core::{demand::Purpose,knowledge::economic_advantage::development_gain};
+    if !facts.scope.production||!facts.economy_stable||facts.emergency||facts.recovery
+        ||facts.field_only||facts.power_short||obs.power_blackout_active()||rules.general.per_factory_queues
+        ||facts.home_raiders>0||total<3||!facts.vehicle_factory
+        ||(facts.readiness_size.is_none()&&facts.offensive_target.is_none()&&facts.breach_target.is_none())
+        ||!initiative_adapter::witnessed_income(brain,rules,obs,signals)
+        ||!signals.income_per_minute.is_some_and(|v|v>0){return None;}
+    let quality=|r:&Catalog<'_>|{
+        let (soft,hard,structure)=response_profile(rules,r.ty);
+        vera20k_skylyn_core::knowledge::continuity::response_value(soft,hard,structure,
+            r.ty.strength.max(0) as u64,r.reach.max(0) as u64,r.ty.speed.max(0) as u64,0,0)
+    };
+    let usable=|r:&&Catalog<'_>| r.ty.category==ObjectCategory::Vehicle&&r.price>0
+        &&fits(rules,r.ty,r.traits,C::LineCombat)
+        &&!r.ty.spawns.as_deref().is_some_and(|name|rules.missile_spawn.family_of(name).is_some());
+    let (mut reference,mut candidates)=(None,Vec::new());
+    for r in catalog.iter().filter(usable){
+        let score=quality(r);
+        if native_ready(rules,obs,r.key,score).is_some(){
+            let row=(score,Reverse(r.price),Reverse(r.key));
+            if reference.is_none_or(|old|row>old){reference=Some(row);}
+        }else{candidates.push((r,score));}
+    }
+    let (base,Reverse(ordinary),_)=reference?;
+    candidates.retain(|(_,score)|*score>=base.saturating_add(base.div_ceil(2)));
+    candidates.sort_by_key(|(r,score)|(Reverse(*score),r.price,r.key));
+    let mut query=Query::new(obs,rules,QueryBudget::new(192));
+    let mut best:Option<(u64,u64,Provider,Chain)>=None;
+    for (r,score) in candidates.into_iter().take(8){
+        let Some(q)=query.prerequisites_for(r.key).value else{continue;};
+        if q.negatives.iter().any(|c|c.observed!=Condition::Missing)
+            ||!q.ordinary.providers_complete(){continue;}
+        let root=read_product(r.key,score,&q);
+        if root.readiness!=Readiness::Prerequisites||root.price!=r.price{continue;}
+        let Some(root_ticks)=root.base_ticks.filter(|&n|n>0)else{continue;};
+        let steps:BTreeSet<_>=q.ordinary.witnessed_missing_branches().iter()
+            .flat_map(|branch|vera20k_skylyn_core::knowledge::bootstrap::common_provider(branch)).collect();
+        for step in steps{
+            let Some(ty)=super::supply::exact_type(rules,obs,step)else{continue;};
+            if ty.category!=ObjectCategory::Building||obs.power_balance().saturating_add(ty.power)<0
+                ||obs.own_entities().any(|e|e.health>0&&e.type_id==step.type_id)
+                ||!build::available_structure(brain,rules,obs,ty,step.type_id){continue;}
+            let Some(product)=native_ready(rules,obs,step,1)else{continue;};
+            let Some(gain)=development_gain(funds,product.price,root.price,ordinary,base,score)else{continue;};
+            let Some(cost)=product.price.checked_add(root.price)else{continue;};
+            let Some(ticks)=product.base_ticks.and_then(|t|t.checked_add(root_ticks))else{continue;};
+            let step_id=super::supply::provider_step(step);
+            let goal=Goal::Infrastructure{capability:C::LineCombat,step:step_id};
+            let need=Need{goal,key:decision::NeedKey{capability:C::Technology,
+                area:Area::Infrastructure{capability:C::LineCombat,step:step_id}},
+                purpose:Purpose::Economy,threshold:1,max_new:1,priority:84,window:None,requires_forces:false};
+            let density=gain.saturating_mul(4096)/ticks.saturating_add(cost/4).max(1);
+            let chain=Chain{first:Proposal{need,stock_hint:0,products:vec![product]},
+                parent:goal,root:Product{suitability:gain,..root},cost,ticks};
+            let rank=(density,gain,step);
+            if best.as_ref().is_none_or(|(d,g,k,_)|rank.0> *d||rank.0==*d&&(rank.1,Reverse(rank.2))>(*g,Reverse(*k))){
+                best=Some((density,gain,step,chain));
+            }
+        }
+    }
+    let (_,gain,step,chain)=best?;
+    log::info!("auto play: ap082_development_offer {}",serde_json::json!({
+        "tick":obs.tick(),"house":obs.house().index(),"step":step.type_id.index(),
+        "root":chain.root.key.type_id.index(),"current_quality":base,"gain":gain,
+        "chain_cost":chain.cost,"ticks":chain.ticks,"free":funds,"conditional":true
+    }));
+    Some(chain)
+}
+
 // Maintenance has its own exact L1 permission: one potentially costly
 // native wrench per review epoch, never a phantom purchased actor. Actual
 // remaining repair debt is included by native plan::budget next think.
@@ -853,21 +1080,22 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let now=obs.tick();
     let scope=scope(obs);
     let objective=brain.director.objective();
-    // The legacy director also counts an unarmed rival engineer as a raid.
-    // L1 separates an interception opportunity from a genuinely damaging
-    // home threat; the native tactical/safety owners keep their own alarms.
+    // Capture-capable intruders threaten asset ownership even without a
+    // conventional weapon. Rank them as home security demands, not only
+    // discretionary interception opportunities.
     let harmful={
-        visible.iter().filter(|e|(near_home(brain,e.cell)||super::convergence::near_income(&brain.census,e.cell))
+        visible.iter().filter(|e|obs.is_hostile(e.entity_id)&&(near_home(brain,e.cell)||super::convergence::near_income(&brain.census,e.cell)
+                ||super::tasking::capture_risk(brain,rules,obs,**e).is_some())
             &&obs.object_type(rules,e.type_id).is_some_and(|ty|{
                 let armed=super::advance::weapon_range_cells(rules,ty,obs.is_deployed(e.entity_id))>0
-                    ||super::tactics::mind_control_reach(rules,ty).is_some()||ty.c4||ty.agent||ty.explodes;
+                    ||super::tactics::mind_control_reach(rules,ty).is_some()||ty.c4||ty.agent||ty.explodes||ty.engineer;
                 armed&&(ty.category!=ObjectCategory::Building||obs.visible_enemy_building_operational(rules,e.entity_id))
             })).count()
     };
     let emergency=signals.core_at_risk;
     let recovery=!signals.field_without_builder&&(brain.director.recovering_income()||objective==Objective::RecoverYard
         ||brain.director.rebuilding_force());
-    if brain.director.l1.council.scope()!=scope {brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.field_stock_signal.clear();brain.director.l1.owned_income_sites=None;
+    if brain.director.l1.council.scope()!=scope {brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.home_contact_signal.clear();brain.director.l1.capture_risk_signal.clear();brain.director.l1.field_stock_signal.clear();brain.director.l1.owned_income_sites=None;
         brain.director.l1.front=None;brain.director.l1.exhausted_front=None;
         brain.director.l1.support.clear();brain.director.l1.income_guards.clear();brain.director.l1.pressure_plans.clear();brain.director.l1.support_purchase_window=None;}
     let lines=[ProductionCategory::Building,ProductionCategory::Defense,ProductionCategory::Infantry,
@@ -882,7 +1110,11 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let field_stock_gained=if scope.forces&&(now%15==0||brain.director.l1.last.is_none()){
         let current:BTreeSet<_>=brain.census.units.iter().filter(|u|
             super::regional_advantage::usable(brain,obs,u)&&u.health_permille>=650
-            &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat)))
+            &&obs.own_factory_handoff(rules,u.entity_id).is_none()
+            &&obs.observed_object_cell(u.entity_id).is_some()
+            &&obs.object_type(rules,u.type_id).is_some_and(|ty|
+                [C::LineCombat,C::CombatSupport,C::Engineer,C::Scout].into_iter()
+                    .any(|c|fits(rules,ty,u.traits,c))))
             .map(|u|u.entity_id).collect();
         let gained=current.difference(&brain.director.l1.field_stock_signal).copied().collect::<Vec<_>>();
         brain.director.l1.field_stock_signal=current;
@@ -892,7 +1124,9 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         }
         !gained.is_empty()
     }else{false};
-    let stamp=(scope,objective,emergency,recovery,brain.census.counts[0],signals.refineries,signals.harvesters);
+    // Changing local threat count must wake L1 even while the strategic
+    // objective and factory census stay unchanged.
+    let stamp=(scope,objective,emergency,recovery,brain.census.counts[0],signals.refineries,signals.harvesters,harmful);
     // A brief dog sighting or a completed foundation should wake L1 without
     // requiring the next full periodic strategic review. Disappearing
     // visibility does NOT create a new mandate by itself.
@@ -915,6 +1149,26 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let changed=signal.iter().any(|id|!brain.director.l1.pressure_contacts.contains(id));
         brain.director.l1.pressure_contacts=signal;changed
     }else{false};
+    // Different intruders with an unchanged total count still require a
+    // fresh L1 defensive review. Do not wake for each moving cell.
+    let home_contact_changed=if scope.forces&&(now%15==0||brain.director.l1.last.is_none()){
+        let signal:BTreeSet<_>=visible.iter().copied().filter(|e|super::tasking::home_threat(brain,rules,obs,*e))
+            .map(|e|e.entity_id).take(128).collect();
+        let risks:BTreeSet<_>=visible.iter().take(512).filter_map(|&e|
+            super::tasking::capture_risk(brain,rules,obs,e).map(|r|(e.entity_id,r.asset,r.urgency))).collect();
+        let changed=signal!=brain.director.l1.home_contact_signal||risks!=brain.director.l1.capture_risk_signal;
+        if risks!=brain.director.l1.capture_risk_signal{
+            let lost:BTreeSet<_>=brain.director.l1.capture_risk_signal.iter()
+                .filter_map(|&(_,asset,_)|(!obs.owns_object(asset)).then_some(asset)).collect();
+            log::info!("auto play: ap089_asset_risk {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"risks":risks,"ownership_lost":lost
+            }));
+        }
+        brain.director.l1.capture_risk_signal=risks;
+        if changed{log::info!("auto play: ap081_home_contacts {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"contacts":signal}));}
+        brain.director.l1.home_contact_signal=signal;changed
+    }else{false};
     let asset_satisfied=brain.director.l1.council.records().any(|r|match r.need.goal{
         Goal::Capture(id)|Goal::Contest(id)|Goal::SurveyAsset(id)=>obs.owns_object(id),
         Goal::ProtectIncome(id)=>!obs.owns_object(id)||obs.observed_object_cell(id).is_none(),_=>false});
@@ -935,7 +1189,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let region_due=brain.director.l1.regional_focus.is_some_and(|(id,until)|now>=until
         ||obs.initial_map_intel().is_some_and(|m|m.buildings.iter().any(|b|b.site.entity_id==id
             &&obs.is_cell_visible(b.site.cell.0,b.site.cell.1))));
-    if !region_due&&!front_expired&&front_changed.is_none()&&!new_asset&&!income_threat_changed&&!pressure_changed&&!asset_satisfied&&!line_released&&!field_stock_gained&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
+    if !region_due&&!front_expired&&front_changed.is_none()&&!new_asset&&!income_threat_changed&&!pressure_changed&&!home_contact_changed&&!asset_satisfied&&!line_released&&!field_stock_gained&&!brain.director.l1.task_review_dirty&&brain.director.l1.signal==Some(stamp)&&brain.director.l1.last
         .is_some_and(|at|now>=at&&now-at<REVIEW_TICKS){return;}
     brain.director.l1.last=Some(now);brain.director.l1.signal=Some(stamp);brain.director.l1.task_review_dirty=false;
     let complete:Vec<_>=brain.director.l1.council.records().filter_map(|r|{
@@ -964,14 +1218,20 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         }
     }
     let catalog=if scope.production||scope.forces{catalog(rules,obs)}else{Vec::new()};
-    let mut primary=None;let mut air=None;let mut air_count=0u32;
+    let mut primary=None;let mut primary_rank=None;let mut air=None;let mut air_count=0u32;
     let base=home(brain);
     for e in visible {
         let Some(ty)=obs.object_type(rules,e.type_id)else{continue;};
         let d=base.map_or(i32::MAX,|at|cell_distance(at,e.cell));
-        if near_home(brain,e.cell)&&super::orders::is_combat_unit(rules,ty){
-            let pick=if flying(ty){air_count=air_count.saturating_add(1);&mut air}else{&mut primary};
-            if pick.is_none_or(|old:(i32,u64)|(d,e.entity_id)<old){*pick=Some((d,e.entity_id));}
+        if super::tasking::home_threat(brain,rules,obs,*e)&&(ty.engineer||super::orders::is_combat_unit(rules,ty)){
+            if flying(ty){
+                air_count=air_count.saturating_add(1);
+                if air.is_none_or(|old:(i32,u64)|(d,e.entity_id)<old){air=Some((d,e.entity_id));}
+            }else{
+                let risk=super::tasking::capture_risk(brain,rules,obs,*e);
+                let rank=(Reverse(risk.map_or(0,|r|r.urgency)),risk.map_or(u32::MAX,|r|r.distance),d,e.entity_id);
+                if primary_rank.is_none_or(|old|rank<old){primary_rank=Some(rank);primary=Some((d,e.entity_id));}
+            }
         }
     }
     // L1 chooses an actual exchange, a bounded mixed acquisition,
@@ -1161,14 +1421,38 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         ||brain.tasking.goal(u.entity_id).is_some_and(|g|matches!(g,Goal::Defense|Goal::AirDefense|Goal::ProtectIncome(_)|Goal::SupportFront(_)|Goal::Breach(_)|Goal::Attack(_)|Goal::Garrison(_)|Goal::Contest(_)|Goal::Raid(_)|Goal::Intercept(_)))).count());
     let existing_line=existing_total.saturating_sub(reserved_line);
     let existing_support=count(brain.census.units.iter().filter(|u|u.controllable()
+        &&obs.owns_object(u.entity_id)&&!obs.owned_by_hand(u.entity_id)
+        &&obs.observed_object_cell(u.entity_id).is_some()
+        &&!brain.census.factory_handoffs.contains_key(&u.entity_id)
         &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::CombatSupport)
             ||super::advantage::parasite_stock(rules,ty,u.traits))).count());
     let reserve_allowed=scope.production&&economy_stable&&!recovery&&!emergency
         &&!brain.director.rebuilding_force()&&!signals.field_without_builder;
+    // The exact assault quote owns its remaining investment. A different
+    // idle ordinary line may fill an independent regional response gap
+    // from the remainder; do not make the front compete against itself.
+    let preparing=brain.director.l1.front.as_ref().filter(|p|p.preparing());
+    let parallel=preparing.and_then(|p|{
+        let quote=p.quote?;
+        let key=p.provider?;
+        let ty=super::supply::exact_type(rules,obs,key)?;
+        if !p.buy()||p.paid==0{return None;}
+        let line=crate::sim::production::category_for_object(ty);
+        if super::procurement::line_available(&brain.procurement,obs,line){return None;}
+        let remainder=free.saturating_sub(i32::try_from(quote.new_cost).unwrap_or(i32::MAX));
+        let other=catalog.iter().any(|r|fits(rules,r.ty,r.traits,C::LineCombat)
+            &&crate::sim::production::category_for_object(r.ty)!=line
+            &&super::procurement::line_available(&brain.procurement,obs,crate::sim::production::category_for_object(r.ty))
+            &&r.price.saturating_mul(3)<=remainder.max(0) as u64
+            &&native_ready(rules,obs,r.key,1).is_some());
+        other.then_some((line,remainder))
+    });
+    let gaps=if reserve_allowed{field_gaps(brain,rules,obs,visible)}else{Vec::new()};
     let readiness_size=if reserve_allowed
-        &&brain.director.l1.front.as_ref().is_none_or(|p|!p.preparing())
-        &&raid.is_none_or(|p|p.product.is_none()){
-        initiative_adapter::readiness(brain,rules,obs,signals,visible,&catalog,free,existing_line)
+        &&(preparing.is_none()||parallel.is_some())&&raid.is_none_or(|p|p.product.is_none()){
+        initiative_adapter::readiness(brain,rules,obs,signals,visible,&catalog,
+            parallel.map_or(free,|(_,remainder)|remainder),existing_line,
+            vera20k_skylyn_core::knowledge::front_supply::extra_pressure(existing_line,count(gaps.len())))
     }else{None};
     let garrison_quote=if scope.forces&&!emergency&&!recovery{
         super::field_service::opportunity(brain,rules,obs,visible,
@@ -1298,7 +1582,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             need.threshold=stock.min(3);
             need.max_new=0;
         }else if need.max_new>0{
-            siege_products=products(rules,obs,*need,facts.opening,&catalog,primary.map(|t|t.1),air.map(|t|t.1));
+            siege_products=products(brain,rules,obs,*need,facts.opening,free,&catalog,primary.map(|t|t.1),air.map(|t|t.1),&gaps);
         }
         // No actual stock, safe producer geometry, or existing commitment:
         // do not monopolize strategic initiative with an impossible siege.
@@ -1442,7 +1726,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 if let Some(at)=obs.observed_object_cell(site){
                     for r in catalog.iter().filter(|r|fits(rules,r.ty,r.traits,C::Occupier)&&r.price<=funds){
                         let Some(q)=super::field_service::purchase_cover(brain,rules,obs,r.ty,site,at,visible)else{continue;};
-                        if let Some(p)=native_ready(rules,obs,r.key,q.known_weight.saturating_add(q.density).max(1)){
+                        if let Some(p)=native_ready(rules,obs,r.key,q.score().max(1)){
                             products.push(p);
                         }
                     }
@@ -1457,10 +1741,24 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             Proposal{need,stock_hint:assets.iter().find(|a|a.target==site).map_or(0,|a|a.control_stock),products:Vec::new()}
         }else{
             Proposal{need,stock_hint:stock_hint(brain,rules,obs,need,visible),products:if scope.production&&need.max_new>0{
-                products(rules,obs,need,facts.opening,&catalog,primary.map(|t|t.1),air.map(|t|t.1))}
+                products(brain,rules,obs,need,facts.opening,free,&catalog,primary.map(|t|t.1),air.map(|t|t.1),&gaps)}
                 else{Vec::new()}}
         };
-        if p.need.goal==Goal::Muster{p.stock_hint=facts.existing_line;}
+        if p.need.goal==Goal::Muster{
+            p.stock_hint=facts.existing_line;
+            if let Some((front_line,remainder))=parallel{
+                p.products.retain(|q|super::supply::exact_type(rules,obs,q.key).is_some_and(|ty|
+                    crate::sim::production::category_for_object(ty)!=front_line
+                    &&super::procurement::line_available(&brain.procurement,obs,crate::sim::production::category_for_object(ty))
+                    &&q.price.saturating_mul(3)<=remainder.max(0) as u64));
+                if p.need.max_new>0&&!p.products.is_empty(){
+                    log::info!("auto play: ap082_parallel_ready {}",serde_json::json!({
+                        "tick":now,"house":obs.house().index(),"front_line":format!("{front_line:?}"),
+                        "after_front":remainder,"threshold":p.need.threshold,"stock":p.stock_hint,
+                        "candidates":p.products.iter().map(|c|c.key.type_id.index()).collect::<Vec<_>>() }));
+                }
+            }
+        }
         if matches!(p.need.goal,Goal::Defense|Goal::AirDefense|Goal::Muster|Goal::Rebuild|Goal::Reserve){
             if let Some(report)=brain.director.l1.council.demand(now,p.need.goal)
                 .and_then(|d|brain.procurement.supply_report(p.need.goal)
@@ -1476,6 +1774,33 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         }
         proposals.push(p);
     }
+    for capacity in capacity_proposals(brain,rules,obs,&facts,visible){
+        if !proposals.iter().any(|p|p.need.goal==capacity.need.goal){
+            proposals.push(capacity);
+        }
+    }
+    // Keep the exact paid prerequisite visible while its native product
+    // occupies the building line. No new approval and no duplicate lab.
+    let mut expanding_technology=false;
+    for (&goal,plan) in &brain.director.l1.plans{
+        let technology=matches!(goal,Goal::Infrastructure{capability:C::LineCombat,..});
+        if !scope.production||(!technology&&!matches!(goal,Goal::Foundation(C::InfantryFactory|C::VehicleFactory))){continue;}
+        let (flight,delivered)=plan.demand.map_or((false,false),|d|
+            brain.procurement.purchase_progress(d,plan.first.1,plan.since,obs));
+        if !flight||delivered{continue;}
+        expanding_technology|=technology;
+        if proposals.iter().any(|p|p.need.goal==goal){continue;}
+        if let Some(r)=brain.director.l1.council.records().find(|r|r.need.goal==goal){
+            let products=r.candidates.iter().map(|p|Product{readiness:Readiness::Unavailable,..*p}).collect();
+            let have=if technology{0}else{stock_hint(brain,rules,obs,r.need,visible)};
+            proposals.push(Proposal{need:r.need,stock_hint:have,products});
+        }
+    }
+    if !expanding_technology{
+        if let Some(chain)=development(brain,rules,obs,&facts,signals,&catalog,funds,existing_total){
+            support_steps.push(chain);
+        }
+    }
     // A prerequisite already demanded as foundation infrastructure is not
     // a second purchase project. Deduplicate exact steps across objectives
     // before allocating budget / AP029 exclusive stock.
@@ -1490,7 +1815,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         if obs.in_production(rules,product.type_id)||obs.own_entities().any(|e|
             e.type_id==product.type_id&&e.health>0&&obs.object_type(rules,e.type_id)
                 .is_some_and(|ty|ty.category==product.category)){continue;}
-        let first=if let Some(p)=proposals.iter().find(|p|p.stock_hint<p.need.threshold&&p.need.max_new>0
+        let standalone=chain.parent==step.need.goal;
+        let first=if let Some(p)=proposals.iter().find(|p|!standalone&&p.stock_hint<p.need.threshold&&p.need.max_new>0
             &&p.products.iter().any(|c|c.key==product&&c.readiness==Readiness::Ready)){
             p.need.goal
         }else{
@@ -1727,7 +2053,7 @@ mod tests {
                 .expect("first refinery need");
             let catalog=catalog(&rules,&obs);
             let p=Proposal{need,stock_hint:0,
-                products:products(&rules,&obs,need,true,&catalog,None,None)};
+                products:products(&AssistBrain::new(0xA51),&rules,&obs,need,true,10000,&catalog,None,None,&[])};
             let chain=support(&rules,&obs,&p,10000).expect("funded conditional refinery route");
             assert_eq!(chain.parent,need.goal);
             assert!(chain.cost<=10000&&chain.ticks>0);

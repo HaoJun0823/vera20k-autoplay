@@ -18,6 +18,10 @@ pub(super) struct Demand {
     pub(super) weapons:usize,
     pub(super) repair:usize,
     pub(super) aircraft:usize,
+    pub(super) barracks_quote:Option<InternedId>,
+    pub(super) weapons_quote:Option<InternedId>,
+    pub(super) barracks_observed:u32,
+    pub(super) weapons_observed:u32,
     pub(super) infantry_floor:usize,
     pub(super) infantry_ceiling:usize,
 }
@@ -175,6 +179,11 @@ pub(super) fn air_capacity(rules:&RuleSet,obs:&Observation<'_>)->(usize,usize) {
 
 pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,budget:&Budget) {
     let now=obs.tick();
+    if !obs.production_enabled(){
+        brain.investment=Survey::default();
+        brain.census.investment=Demand::default();
+        return;
+    }
     if brain.investment.last.is_some_and(|at|now.saturating_sub(at)<SAMPLE){return;}
     let mut s=std::mem::take(&mut brain.investment);
     if s.last.is_some_and(|at|now.saturating_sub(at)>SAMPLE*2){s=Survey::default();}
@@ -193,7 +202,14 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let vehicles=build::count_in(obs,rules,census,&rules.build_weapons_types);
     let repairs=census.repair_sites.len();
     let airports=count_live(census,rules,obs,|ty|ty.factory_type()==Some(FactoryType::AircraftType));
-    let mut d=Demand{refineries:bays.max(1),barracks:infantry.max(1),
+    let footprints=|capability|obs.own_entities().filter(|e|e.health>0
+        &&obs.observed_object_cell(e.entity_id).is_some()
+        &&obs.object_type(rules,e.type_id).is_some_and(|ty|
+            super::mandates::fits(rules,ty,super::census::Traits::of(rules,ty),capability)))
+        .count().min(u32::MAX as usize) as u32;
+    use vera20k_skylyn_core::decision::Capability as C;
+    let mut d=Demand{barracks_observed:footprints(C::InfantryFactory),
+        weapons_observed:footprints(C::VehicleFactory),refineries:bays.max(1),barracks:infantry.max(1),
         weapons:vehicles.max(1),repair:repairs.max(1),aircraft:airports.max(1),
         ..Demand::default()};
     super::composition::refresh_matchup(&mut s.matchup,brain,rules,obs,budget.income);
@@ -224,13 +240,21 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let line_price=super::economy::line_vehicle_floor(rules,obs).unwrap_or(0);
         let funds=budget.reserving(brain.quality_reserve)
             .reserving(profile.capacity_reserve(line_price));
-        if productive_factory(&s.infantry,rules,obs,&funds,burn,
-            build::first_buildable(rules,obs,&rules.build_barracks_types)){
-            d.barracks=infantry.saturating_add(1);
+        let plant_for=|capability|build::class_types(rules,obs,ObjectCategory::Building)
+            .filter(|(ty,id)|super::mandates::fits(rules,ty,super::census::Traits::of(rules,ty),capability)
+                &&legal(rules,obs,ty,*id)&&obs.power_balance().saturating_add(ty.power)>=0)
+            .min_by_key(|(ty,id)|(obs.cost_of(rules,ty),*id));
+        if let Some(plant)=plant_for(C::InfantryFactory){
+            if productive_factory(&s.infantry,rules,obs,&funds,burn,Some(plant)){
+                d.barracks=infantry.saturating_add(1);
+                d.barracks_quote=Some(plant.1);
+            }
         }
-        if productive_factory(&s.vehicle,rules,obs,&funds,burn,
-            build::first_buildable(rules,obs,&rules.build_weapons_types)){
-            d.weapons=vehicles.saturating_add(1);
+        if let Some(plant)=plant_for(C::VehicleFactory){
+            if productive_factory(&s.vehicle,rules,obs,&funds,burn,Some(plant)){
+                d.weapons=vehicles.saturating_add(1);
+                d.weapons_quote=Some(plant.1);
+            }
         }
         let ore=census.ore_targets.is_some_and(|t|t.refineries>bays);
         // A rich ore survey is only the potential demand. Require a
@@ -272,6 +296,18 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 d.aircraft=airports.saturating_add(1);
             }
         }
+    }
+    if now%600<SAMPLE {
+        let (inf_elapsed,inf_busy,inf_progress)=s.infantry.workload();
+        let (veh_elapsed,veh_busy,veh_progress)=s.vehicle.workload();
+        log::info!("auto play: ap082_capacity_sample {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"free":budget.free,"burn":burn,"income":budget.income,
+            "infantry":[inf_elapsed,inf_busy,u64::from(inf_progress)],
+            "vehicle":[veh_elapsed,veh_busy,u64::from(veh_progress)],
+            "infantry_observed":d.barracks_observed,"vehicle_observed":d.weapons_observed,
+            "infantry_quote":d.barracks_quote.map(|id|id.index()),
+            "vehicle_quote":d.weapons_quote.map(|id|id.index())
+        }));
     }
     if now%600==0 {
         log::info!("auto play: stable_u12_capacity tick={now} infantry={:?} vehicle={:?} bay_wait={queued} wounded={damaged} pads={pads} planes={planes} burn={burn} demand={d:?}",

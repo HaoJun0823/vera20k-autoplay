@@ -61,16 +61,113 @@ pub(super) fn field_nodes(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         .map(|(v,_,_,post)|(post,v.0)).collect()
 }
 
-/// Before contact, a resource-cover outpost can be a real objective. This
-/// does not pretend there is a target already in the building's gun range.
-/// Current visible hostile contacts near the site require the old stricter
-/// combat exchange evaluation instead; unseen threats remain unknown.
+/// Read-only guidance for open field work. Authored points are observation
+/// destinations, not claims of hostile ownership. Never inspect a hidden
+/// current unit or send an object-target command using a map prior.
+pub(super) fn field_guides(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    u:&super::census::Unit,visible:&[EnemyEntity])->Vec<Cell>{
+    let Some(ty)=obs.object_type(rules,u.type_id)else{return Vec::new();};
+    let from=u.cell;
+    let base=brain.census.base_cell.or(brain.census.rally);
+    let mut rows=Vec::new();
+    let mut contacts:Vec<_>=visible.iter().filter(|e|obs.is_hostile(e.entity_id)
+        &&cell_distance(from,e.cell)>12
+        &&obs.object_type(rules,e.type_id).is_some_and(|t|
+            t.factory_type().is_some()||t.resource_gatherer||t.resource_destination||t.produce_cash_amount>0
+                ||t.engineer||(u.traits.scout&&t.category==ObjectCategory::Infantry))).collect();
+    contacts.sort_by_key(|e|(cell_distance(from,e.cell),e.entity_id));
+    for e in contacts.into_iter().take(12).filter(|e|
+        obs.can_contribute_attack(rules,u.entity_id,e.entity_id)){
+        rows.push((0,cell_distance(from,e.cell),e.cell));
+    }
+    // Already witnessed nearby conventional threats can guide a bounded
+    // safe field transit even after the last economic contact is gone.
+    // No native pursuit is authorized by a guide.
+    let mut pressure:Vec<_>=visible.iter().filter(|e|obs.is_hostile(e.entity_id)
+        &&(13..=24).contains(&cell_distance(from,e.cell))
+        &&!super::orders::active_capture_prize(brain,rules,obs,**e)
+        &&obs.object_type(rules,e.type_id).is_some_and(|t|super::orders::is_combat_unit(rules,t)
+            ||t.category==ObjectCategory::Building&&obs.visible_enemy_building_operational(rules,e.entity_id)))
+        .collect();
+    pressure.sort_by_key(|e|(cell_distance(from,e.cell),e.entity_id));
+    for e in pressure.into_iter().take(8).filter(|e|obs.can_contribute_attack(rules,u.entity_id,e.entity_id)){
+        rows.push((1,cell_distance(from,e.cell),e.cell));
+    }
+    if let Some(map)=obs.initial_map_intel(){
+        let mut sites:Vec<_>=map.buildings.iter().filter(|b|b.initially_passive
+            &&!obs.is_cell_revealed(b.site.cell.0,b.site.cell.1)
+            &&obs.object_type(rules,b.site.type_id).is_some_and(|t|
+                super::orders::strategic_public_asset(t)||t.can_be_occupied)).collect();
+        sites.sort_by_key(|b|(cell_distance(from,b.site.cell),b.site.entity_id));
+        for b in sites.into_iter().take(12){
+            if let Some(at)=obs.authored_perimeter_for(rules,b.site,ty.movement_zone).into_iter()
+                .filter(|&at|obs.authored_reachable(ty.movement_zone,from,at))
+                .min_by_key(|&at|(cell_distance(from,at),at)){
+                rows.push((1,cell_distance(from,at),at));
+            }
+        }
+        // On a duel map, inspect possible starts rather than guessing the
+        // opponent's actual spawn. Never guide back to an own launch marker.
+        if brain.census.enemy_houses==1{
+            for &at in &map.launch_markers{
+                if base.is_some_and(|b|cell_distance(b,at)<=12)
+                    ||obs.is_cell_revealed(at.0,at.1)
+                    ||!obs.authored_reachable(ty.movement_zone,from,at){continue;}
+                rows.push((2,cell_distance(from,at),at));
+            }
+        }
+    }
+    rows.sort_unstable();
+    let mut seen=std::collections::BTreeSet::new();
+    rows.into_iter().filter(|r|seen.insert(r.2)).take(4).map(|(_,_,at)|at).collect()
+}
+
+/// Observed outlying structures that justify conventional local control
+/// even without ore. No hidden ownership or remembered structure is used.
+pub(super) fn control_anchors(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,from:Cell)->Vec<Cell>{
+    let home=brain.census.base_cell.or(brain.census.rally);
+    let mut rows:Vec<_>=obs.visible_map_structures().filter(|e|
+        cell_distance(from,e.cell)<=24&&home.is_some_and(|at|cell_distance(at,e.cell)>12)
+        &&obs.is_cell_visible(e.cell.0,e.cell.1)&&obs.object_type(rules,e.type_id).is_some_and(|ty|
+            if obs.owns_object(e.entity_id){
+                ty.resource_destination||ty.produce_cash_amount>0||orders::strategic_public_asset(ty)
+            }else{obs.visible_passive_structure(e.entity_id)&&orders::strategic_public_asset(ty)}))
+        .map(|e|e.cell).collect();
+    rows.sort_unstable_by_key(|&at|(cell_distance(from,at),at));
+    rows.dedup();rows.truncate(12);rows
+}
+
+/// Distinguish ore density from witnessed protected assets; assets are
+/// control utility, not ore cells or a predicted cash receipt.
+#[derive(Debug,Clone,Copy)]
+pub(super) struct QuietCover{
+    pub mineral:MineralCover,
+    pub protected_assets:usize,
+}
+impl QuietCover{
+    pub(super) fn score(self)->u64{
+        self.mineral.control_value(0).saturating_add((self.protected_assets.min(4) as u64)*160)
+    }
+}
+/// Before contact, a resource/asset-cover outpost can be a real objective.
+/// No enemy position is inferred, and the occupied weapon's range must
+/// actually cover a currently witnessed friendly or passive asset.
 pub(super) fn quiet_cover(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
-    at:Cell,ty:&ObjectType,visible:&[EnemyEntity])->Option<MineralCover>{
+    at:Cell,ty:&ObjectType,visible:&[EnemyEntity])->Option<QuietCover>{
     if !obs.is_cell_visible(at.0,at.1)||visible.len()>512
         ||visible.iter().any(|e|cell_distance(e.cell,at)<=18){return None;}
-    let cover=live_cover(brain,rules,obs,at,ty);
-    cover.meaningful().then_some(cover)
+    let range=orders::occupier_range(rules,ty);
+    if range<=0{return None;}
+    let mineral=live_cover(brain,rules,obs,at,ty);
+    let assets=obs.visible_map_structures().filter(|e|e.cell!=at
+        &&obs.is_cell_visible(e.cell.0,e.cell.1)&&cell_distance(e.cell,at)<=range
+        &&obs.object_type(rules,e.type_id).is_some_and(|t|
+            if obs.owns_object(e.entity_id){
+                t.resource_destination||t.construction_yard||t.factory_type().is_some()
+                    ||t.produce_cash_amount>0||orders::strategic_public_asset(t)
+            }else{obs.visible_passive_structure(e.entity_id)&&orders::strategic_public_asset(t)}))
+        .take(4).count();
+    (mineral.meaningful()||assets>0).then_some(QuietCover{mineral,protected_assets:assets})
 }
 
 pub(super) fn opening_review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>){

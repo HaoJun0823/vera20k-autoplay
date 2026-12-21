@@ -2052,7 +2052,12 @@ pub(super) fn review_garrison_release(brain:&mut AssistBrain,rules:&RuleSet,obs:
     brain.garrison_managed.retain(|actor,(id,at,installed)| {
         if !obs.owns_object(*actor)||obs.health(*actor).is_none(){return false;}
         if occupants.get(id).is_some_and(|members|members.contains(actor)) {
-            if !*installed{*installed=true;*at=now;}
+            if !*installed{
+                *installed=true;*at=now;
+                log::info!("auto play: ap081_garrison_installed {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"site":*id,"actor":*actor,
+                    "native_occupant":true}));
+            }
             true
         }else{!*installed&&now.saturating_sub(*at)<1200}
     });

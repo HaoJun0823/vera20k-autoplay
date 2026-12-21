@@ -380,3 +380,30 @@ fn local_fire_receipt_is_not_the_field_objective(){
     assert!(b.receipt(3,r,Receipt::Queued));
     assert_eq!(b.get(1).unwrap().phase,Phase::Working);
 }
+
+#[test]
+fn ap078_open_standby_moves_without_new_attack_or_capture_authority(){
+    let mut b=Book::default();let s=spec(1,11,1,Goal::MobileStandby);
+    b.sync(1,[s],true);
+    let d=b.get(1).unwrap();
+    assert!(d.allows(10,s.lease,true,step(Action::Move,Local::Standby)));
+    assert!(d.allows(10,s.lease,true,step(Action::Attack,Local::LocalFire)));
+    assert!(!d.allows(10,s.lease,true,step(Action::Move,Local::Rally)));
+    assert!(!d.allows(10,s.lease,true,step(Action::Capture,Local::Garrison(8))));
+    assert!(!d.allows(10,StockLease{id:12,..s.lease},true,step(Action::Move,Local::Standby)));
+}
+
+
+#[test]
+fn ap091_watch_is_a_local_method_not_a_new_capture_or_attack_mandate(){
+    let mut b=Book::default();
+    let s=spec(1,11,1,Goal::Defense);
+    b.sync(1,[s],true);
+    let watch=Step{method:Method::Local,..step(Action::Move,Local::Defense)};
+    let d=b.get(1).unwrap();
+    assert!(d.allows(2,s.lease,true,watch));
+    assert!(!d.allows(2,s.lease,true,step(Action::Move,Local::Rally)));
+    assert!(!d.allows(2,s.lease,true,step(Action::Capture,Local::Capture(8))));
+    assert!(!d.allows(2,s.lease,false,watch));
+    assert!(!d.allows(2,StockLease{id:12,..s.lease},true,watch));
+}

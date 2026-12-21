@@ -71,3 +71,16 @@ pub mod map_advantage;
 
 /// AP071 independent field deployment and observed leg progress.
 pub mod deployment;
+pub mod scouting;
+
+pub mod pressure;
+
+pub mod reinforcement;
+
+pub mod maneuver;
+
+pub mod front_supply;
+
+pub mod activation;
+
+pub mod security;

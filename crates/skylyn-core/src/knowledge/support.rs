@@ -15,6 +15,11 @@ pub fn tether_step(from:super::formation::Cell,post:super::formation::Cell,ancho
     post!=from&&d(from,post)<=MAX_LEG&&(after<=FOLLOW_RADIUS||before>FOLLOW_RADIUS&&after<before)
 }
 
+/// Quiet escort stock must never consume the last two free line bodies.
+pub fn quiet_escort_allowed(free_line:usize,consumes_line:bool,remaining:u64)->bool{
+    remaining>60&&free_line>=2+usize::from(consumes_line)
+}
+
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Threat{
     pub target:ActorId,pub hp:u64,
@@ -275,5 +280,18 @@ mod joint_tests{
         assert_eq!(super::super::time::conditional_leg(0,0,0).unwrap().latest(),0);
         assert!(super::super::time::conditional_leg(256,512,15).unwrap().latest()>super::super::time::conditional_leg(256,512,30).unwrap().latest());
         assert_eq!(exposure_window(100_000,100_000,90_000),Some(0));
+    }
+}
+
+#[cfg(test)]
+mod ap080_tests{
+    use super::*;
+    #[test]
+    fn quiet_escort_never_spends_the_defense_floor(){
+        assert!(!quiet_escort_allowed(1,false,300));
+        assert!(!quiet_escort_allowed(2,true,300));
+        assert!(quiet_escort_allowed(3,true,300));
+        assert!(quiet_escort_allowed(2,false,300));
+        assert!(!quiet_escort_allowed(10,true,60));
     }
 }

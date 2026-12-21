@@ -129,3 +129,36 @@ mod tests{
         assert!(capture_density(600,4)>capture_density(800,30));
     }
 }
+
+
+// AP082: an investment must leave enough present cash to operate it.
+// Neither a prospective unlock nor measured income is spendable money.
+pub fn development_gain(free:u64,step:u64,unit:u64,ordinary:u64,base:u64,unlocked:u64)->Option<u64>{
+    if step==0||unit==0||ordinary==0||base==0{return None;}
+    let gain=unlocked.checked_sub(base)?;
+    if gain<base.div_ceil(2)||free<step.saturating_add(unit).saturating_add(ordinary.saturating_mul(3)){return None;}
+    Some(gain)
+}
+
+/// The capacity sample identifies an exact legal plant; the host counts
+/// existing qualifying buildings independently, including captured stock.
+pub fn capacity_threshold(have:u32,workload:bool,legal:bool)->Option<u32>{
+    (have>0&&workload&&legal).then(||have.saturating_add(1))
+}
+
+#[cfg(test)]
+mod ap082_tests{
+    use super::*;
+    #[test] fn tech_must_pay_for_a_meaningful_increment_and_leave_operating_cash(){
+        assert_eq!(development_gain(5000,2000,1000,500,1000,1600),Some(600));
+        assert_eq!(development_gain(4499,2000,1000,500,1000,1600),None);
+        assert_eq!(development_gain(5000,2000,1000,500,1000,1499),None);
+        assert_eq!(development_gain(5000,2000,1000,500,0,1600),None);
+    }
+    #[test] fn production_capacity_is_an_increment_not_a_cash_target(){
+        assert_eq!(capacity_threshold(2,true,true),Some(3));
+        assert_eq!(capacity_threshold(2,false,true),None);
+        assert_eq!(capacity_threshold(2,true,false),None);
+        assert_eq!(capacity_threshold(0,true,true),None);
+    }
+}

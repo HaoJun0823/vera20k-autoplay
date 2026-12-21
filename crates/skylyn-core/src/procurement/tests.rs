@@ -94,3 +94,38 @@ fn exact_actor_cannot_back_two_tickets(){
     b.execute(2,a(2,1),Effect::Applied(Some(9))).unwrap();
     assert!(b.ticket(x).is_some());assert!(b.ticket(y).is_none());
 }
+
+
+#[test]
+fn ap090_delivery_scope_and_late_task_receipt_stay_distinct(){
+    use crate::assignment::{Book,Spec,Action,Local,Method,Receipt};
+    use crate::autonomy::{Step,Risk};
+    use crate::decision::Goal;
+    use crate::demand::StockRelease;
+    let (m,d,mut broker)=setup();
+    let mut w=wallet();
+    let id=broker.propose(10,&m,d,&BTreeSet::new(),1,q(1,1),true,0,&mut w).unwrap();
+    broker.admit(10,id,a(1,10)).unwrap();
+    broker.execute(11,a(1,10),Effect::Applied(Some(7))).unwrap();
+    assert_eq!(broker.observe_delivery(12,id,7,Delivery::Held),Ok(false));
+    assert!(broker.book().stock_lease(7).is_none());
+    assert_eq!(broker.observe_delivery(13,id,7,Delivery::Present),Ok(true));
+    assert!(broker.book().stock_lease(7).is_none());
+    let lease=broker.reserve_stock(14,&m,d,7,1,true).unwrap();
+    let spec=Spec{lease,goal:Goal::MobileStandby,deadline:None,threshold:1};
+    let mut duties=Book::default();
+    duties.sync(14,[spec],true);
+    let step=Step{action:Action::Move,local_goal:Local::Standby,method:Method::Native,
+        extra_cost:0,risk:Risk::Low};
+    let old=duties.propose(14,7,lease,true,step).unwrap();
+    assert!(broker.release_stock(15,lease,StockRelease::ScopeReleased));
+    duties.sync(15,[spec],false);
+    assert!(duties.get(7).is_none());
+    assert!(!duties.receipt(16,old,Receipt::Queued));
+    let next=broker.reserve_stock(17,&m,d,7,1,true).unwrap();
+    assert_ne!(lease,next);
+    duties.sync(17,[Spec{lease:next,..spec}],true);
+    assert!(!duties.receipt(18,old,Receipt::Queued));
+    assert!(duties.propose(18,7,next,true,step).is_some());
+    assert_eq!(w.free,500);
+}

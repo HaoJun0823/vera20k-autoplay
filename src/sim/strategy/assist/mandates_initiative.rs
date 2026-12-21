@@ -337,7 +337,7 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
 /// No viable exact front: allow a deliberate response reserve if there is
 /// an exposed income commitment and enough real measured cash/funding.
 pub(super) fn readiness(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals,
-    visible:&[EnemyEntity],catalog:&[Catalog<'_>],free:i32,existing:u32)->Option<u32>{
+    visible:&[EnemyEntity],catalog:&[Catalog<'_>],free:i32,existing:u32,front_threats:u32)->Option<u32>{
     let f=funding(brain,rules,obs,signals,free);
     let sites=count(obs.own_entities().filter(|e|e.health>0&&obs.observed_object_cell(e.entity_id).is_some()
         &&obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category==ObjectCategory::Building
@@ -365,6 +365,6 @@ pub(super) fn readiness(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,s
             &&fits(rules,r.ty,r.traits,C::LineCombat)&&obs.can_build(rules,r.ty,true)==CanBuild::Yes
             &&obs.current_producer(rules,r.ty).is_some()
     });
-    model::readiness(model::Readiness{sites,threats,existing,unit_cost:price,
+    model::readiness(model::Readiness{sites,threats:threats.saturating_add(if f.income_per_900.is_some(){front_threats}else{0}).min(6),existing,unit_cost:price,
         working_income:witnessed_income(brain,rules,obs,signals),measured_income:f.income_per_900.is_some(),funding:f,mobility_gap})
 }

@@ -28,6 +28,8 @@ const MOBILE_REPORT_AGE:u64=COVERAGE_AGE.saturating_mul(3);
 const ASSIGN_WORK: usize = 4;
 const FAILED_CELL_COOLDOWN: u64 = 900;
 const DUPLICATE_RADIUS: i32 = 18;
+const WATCH_FRAMES: u64 = 360;
+const WATCH_COOLDOWN: u64 = 600;
 // Work is budgeted per planning pass, not by a total number of objectives
 // or concurrent journeys. Known sites survive darkness until contradicted.
 
@@ -84,6 +86,8 @@ enum Purpose {
     /// Reach a safe staging cell near a witnessed infantry contact.
     Pressure(u64),
     GuardSite(u64),
+    /// Observe an already witnessed neutral asset from a safe approach.
+    WatchSite(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +98,7 @@ struct Assignment {
     last_progress: u64,
     began: u64,
     borrowed: bool,
+    arrived_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +151,31 @@ fn eligible(obs: &Observation<'_>, zone: MovementZone, from: (u16,u16),
         && separated(cell, occupied)
 }
 
+/// Same observed short interception tool for Survey and exact Intercept.
+pub(super) fn interception_valid(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
+    e:EnemyEntity,at:(u16,u16),visible:&[EnemyEntity])->bool{
+    let id=u.entity_id;
+    u.traits.scout&&visible.len()<=512&&obs.is_hostile(e.entity_id)
+        &&obs.visible_enemy_contains(e.entity_id)&&!obs.visible_enemy_invulnerable(e.entity_id)
+        &&obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category==ObjectCategory::Infantry)
+        &&obs.can_hurt(rules,id,e.entity_id)&&obs.can_engage(rules,id,e.entity_id)
+        &&super::tactics::danger_reach_against(rules,obs,e.entity_id,id)==0
+        &&vera20k_skylyn_core::knowledge::scouting::interception_step(u.cell,at,e.cell)
+        &&obs.has_zone_grid()&&obs.is_cell_visible(at.0,at.1)&&obs.is_ground_walkable(at.0,at.1)
+        &&super::orders::reachable(rules,obs,id,at)
+        &&super::safety::safe_attack_leg(rules,obs,u,at,visible)
+}
+
+pub(super) fn interception_post(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,
+    e:EnemyEntity,visible:&[EnemyEntity],accept:impl Fn((u16,u16))->bool)->Option<(u16,u16)>{
+    if cell_distance(u.cell,e.cell)>10{return None;}
+    [1i32,2].into_iter().flat_map(|r|[(r,0),(-r,0),(0,r),(0,-r),(r,r),(-r,r),(r,-r),(-r,-r)])
+        .filter_map(|(dx,dy)|Some((u16::try_from(i32::from(e.cell.0)+dx).ok()?,
+            u16::try_from(i32::from(e.cell.1)+dy).ok()?)))
+        .filter(|&at|accept(at)&&interception_valid(rules,obs,u,e,at,visible))
+        .min_by_key(|&at|(cell_distance(at,e.cell),cell_distance(u.cell,at),at))
+}
+
 /// Shared, observation-only objective board. Static sites are last-known
 /// coordinates, not live hidden entities. There is one travel lease per
 /// actor, for both dedicated scouts and spare conventional combatants.
@@ -157,6 +187,8 @@ pub(super) struct Director {
     // conventional army or a second independent attack planner.
     raids:BTreeMap<u64,(u64,u64)>,
     raid_retry:BTreeMap<u64,u64>,
+    stage_next:BTreeMap<u64,u64>,
+    watch_retry:BTreeMap<u64,u64>,
     blocked: BTreeMap<(u16,u16),u64>,
     observed_at: Option<u64>,
     next_assign: u64,
@@ -185,10 +217,26 @@ fn keep_site(owned:bool,visible:bool,present:bool)->bool {
 fn covers_target(purpose:Purpose,wanted:u64)->bool{
     matches!(purpose,Purpose::Revisit(id)|Purpose::AuthoredSite(id,_) if id==wanted)
 }
+fn watch_key(purpose:Purpose)->Option<u64>{
+    match purpose{
+        Purpose::Pressure(id)|Purpose::GuardSite(id)|Purpose::WatchSite(id)=>Some(id),
+        _=>None,
+    }
+}
+/// Arrival starts a finite watch window, not another survey conclusion.
+/// Losing position resets the window; the existing travel-stall bound
+/// still applies when away from the assigned post.
+fn watch_elapsed(a:&mut Assignment,now:u64,arrived:bool)->bool{
+    if watch_key(a.purpose).is_none(){return false;}
+    if !arrived{a.arrived_at=None;return false;}
+    let since=*a.arrived_at.get_or_insert(now);
+    now.saturating_sub(since)>=WATCH_FRAMES
+}
 fn observation_complete(obs:&Observation<'_>,sites:&BTreeMap<u64,Site>,a:Assignment)->bool {
     match a.purpose {
         Purpose::Pressure(id)=>obs.observed_object_cell(id).is_none(),
         Purpose::GuardSite(id)=>!obs.owns_object(id),
+        Purpose::WatchSite(id)=>obs.owns_object(id)||sites.get(&id).is_none_or(|site|site.hostile),
         Purpose::Frontier=>obs.is_cell_visible(a.destination.0,a.destination.1),
         Purpose::MapAsset(cell)=>obs.is_cell_visible(cell.0,cell.1)
             ||sites.values().any(|s|!s.hostile&&cell_distance(s.cell,cell)<=2
@@ -258,6 +306,9 @@ impl Director {
             tracked.forget_primary(id);
             tracked.void(id,TrackedKind::Move);
         }
+        if let Some(key)=watch_key(a.purpose){
+            self.watch_retry.insert(key,now.saturating_add(WATCH_COOLDOWN));
+        }
         if failed {
             self.blocked.insert(a.destination,now.saturating_add(FAILED_CELL_COOLDOWN));
             self.retired.insert(id,a.destination);
@@ -303,6 +354,7 @@ impl Director {
     pub(super) fn retire_duty(&mut self,id:u64,tracked:&mut Tracker,now:u64){
         self.release(id,tracked,false,now);
         self.retired.remove(&id);
+        self.stage_next.remove(&id);
     }
     fn sample_sectors(&mut self,obs:&Observation<'_>) {
         let now=obs.tick();
@@ -380,6 +432,7 @@ impl Director {
                 &&(s.interest!=Interest::Mobile||now.saturating_sub(s.last_seen)<MOBILE_REPORT_AGE
                     ||revisiting.contains(id)));
             brain.recon.blocked.retain(|_,end|now<*end);
+            brain.recon.watch_retry.retain(|_,end|now<*end);
             brain.recon.sample_sectors(obs);
         }
         // Mission ownership is independent of a periodically rebuilt Scout
@@ -401,14 +454,35 @@ impl Director {
                     None=>m.borrowed&&!brain.tasking.owns(id),
                 };
             let seen=observation_complete(obs,&brain.recon.sites,m);
+            let superseded=matches!(m.purpose,Purpose::Pressure(target)
+                if brain.recon.raids.iter().any(|(&other,&(t,end))|other!=id&&t==target&&now<end)
+                    ||visible.iter().any(|e|e.entity_id==target&&cell_distance(e.cell,m.destination)>12));
             let contact=unit.is_some_and(|u|visible.iter().any(|e|
                 cell_distance(u.cell,e.cell)<=12
                     && ((obs.can_hurt(rules,e.entity_id,id)
                         &&(m.borrowed||obs.engage(rules,e.entity_id,id)==crate::sim::control::observation::Engage::Ready))
                         || m.borrowed && obs.can_hurt(rules,id,e.entity_id))));
             if let Some(u)=unit {progress(&mut m,now,u.cell);}
-            let stalled=now.saturating_sub(m.last_progress)>=PROGRESS_FRAMES;
             let arrived=unit.is_some_and(|u|cell_distance(u.cell,m.destination)<=1);
+            let watching=watch_key(m.purpose).is_some()&&!m.borrowed;
+            let first_arrival=watching&&valid&&arrived&&m.arrived_at.is_none();
+            let expired=watch_elapsed(&mut m,now,arrived);
+            if watching&&valid&&now%15==id%15{
+                if let Purpose::Pressure(target)=m.purpose{
+                    if let Some(u)=unit{
+                        log::info!("auto play: ap083_scout_stage {}",serde_json::json!({
+                            "tick":now,"house":obs.house().index(),"actor":id,"target":target,
+                            "post":m.destination,"from":u.cell,"native_match":obs.destination(id)==Some(m.destination),
+                            "arrived":arrived,"started":m.began}));
+                    }
+                }
+            }
+            if first_arrival {
+                log::info!("auto play: ap079_watch {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"actor":id,"event":"arrived",
+                    "purpose":format!("{:?}",m.purpose),"post":m.destination,"started":m.began}));
+            }
+            let stalled=!(watching&&arrived)&&now.saturating_sub(m.last_progress)>=PROGRESS_FRAMES;
             // Evaluate expensive route risk on staggered reviews and also
             // immediately before dispatch. A local encounter returns a
             // borrowed combatant to its real combat owner.
@@ -417,12 +491,26 @@ impl Director {
                 || !super::safety::safe_attack_leg(rules,obs,&u,m.destination,visible));
             // A completed observation is immediately published. The
             // engineer owns its independent approach; a dog is not its latch.
-            if seen || !valid || contact || stalled || arrived || unsafe_leg {
-                let failed=valid && !seen && (stalled || unsafe_leg || contact || arrived&&!matches!(m.purpose,Purpose::Pressure(_)|Purpose::GuardSite(_)));
+            // A watch may retain safe contact for the native dog raid
+            // reviewer; a dangerous current position never earns a hold.
+            let exposed=watching&&unit.is_some_and(|u|
+                !super::safety::safe_attack_leg(rules,obs,&u,u.cell,visible));
+            let interrupted=exposed||contact&&!watching;
+            if seen || superseded || !valid || interrupted || stalled || arrived&&!watching || expired || unsafe_leg {
+                let failed=valid && !seen && (stalled || unsafe_leg || interrupted || arrived&&!watching);
                 // A successful scout leg may be superseded immediately by
                 // the next survey instead of waiting for legacy orphan recall.
+                if watching{
+                    log::info!("auto play: ap079_watch {}",serde_json::json!({
+                        "tick":now,"house":obs.house().index(),"actor":id,"event":"released",
+                        "purpose":format!("{:?}",m.purpose),"post":m.destination,"started":m.began,
+                        "residence":m.arrived_at.map(|at|now.saturating_sub(at)),
+                        "expired":expired,"failed":failed,"valid":valid,"seen":seen,"exposed":exposed}));
+                }
                 brain.recon.release(id,&mut brain.tracked,failed,now);
-                if failed{super::tasking::survey_method_failed(brain,now,id);}
+                // Local pressure/watch loss is not evidence that the exact
+                // strategic survey failed. A safe specialist can replan.
+                if failed&&(!watching||stalled){super::tasking::survey_method_failed(brain,now,id);}
                 if valid{
                     brain.recon.retired.insert(id,m.destination);
                     // Arrival without seeing the footprint is a failed
@@ -447,7 +535,7 @@ impl Director {
         match a.purpose {
             Purpose::Revisit(id)=>self.sites.get(&id).map_or(a.destination,|s|s.cell),
             Purpose::MapAsset(cell)|Purpose::AuthoredSite(_,cell)=>cell,
-            Purpose::Frontier|Purpose::Pressure(_)|Purpose::GuardSite(_)=>a.destination,
+            Purpose::Frontier|Purpose::Pressure(_)|Purpose::GuardSite(_)|Purpose::WatchSite(_)=>a.destination,
         }
     }
 
@@ -505,7 +593,9 @@ impl Director {
             for e in visible.iter().filter(|e|obs.object_type(rules,e.type_id)
                 .is_some_and(|t|t.category==ObjectCategory::Infantry)
                 &&obs.can_hurt(rules,u.entity_id,e.entity_id)
-                &&cell_distance(u.cell,e.cell)<=30&&separated(e.cell,occupied)).take(16){
+                &&cell_distance(u.cell,e.cell)<=30&&separated(e.cell,occupied)
+                &&self.watch_retry.get(&e.entity_id).is_none_or(|until|now>=*until)
+                &&!self.missions.values().any(|m|m.purpose==Purpose::Pressure(e.entity_id))).take(16){
                 let engineer=obs.object_type(rules,e.type_id).is_some_and(|t|t.engineer);
                 for r in [3i32,5,8]{
                     for (dx,dy) in [(r,0),(-r,0),(0,r),(0,-r)]{
@@ -572,10 +662,43 @@ impl Director {
                     - cell_distance(u.cell,cell)*2;
                 best=better(Candidate{destination:cell,purpose:Purpose::Frontier,utility},best);
         }
+        // A visible neutral asset is a plausible interception objective,
+        // not a prediction of a hidden engineer or a fabricated target.
+        // Unrevealed sites still use the higher-priority survey workload.
+        if preferred.is_none()&&u.traits.scout{
+            let mut watch:Vec<_>=self.sites.iter().filter(|(id,s)|!s.hostile
+                &&obs.is_cell_visible(s.cell.0,s.cell.1)
+                &&self.watch_retry.get(*id).is_none_or(|until|now>=*until)
+                &&!self.missions.values().any(|m|watch_key(m.purpose)==Some(**id))
+                &&cell_distance(u.cell,s.cell)<=28)
+                .map(|(&id,s)|(cell_distance(u.cell,s.cell),id,s.cell)).collect();
+            watch.sort_unstable();
+            for (_,id,at) in watch.into_iter().take(6){
+                // A known competing infantry approach makes this side of
+                // the prize more useful to observe. No assumed hidden path.
+                let approach=visible.iter().filter(|e|obs.is_hostile(e.entity_id)
+                    &&cell_distance(at,e.cell)<=22&&obs.object_type(rules,e.type_id)
+                        .is_some_and(|ty|ty.category==ObjectCategory::Infantry))
+                    .min_by_key(|e|(!obs.object_type(rules,e.type_id).is_some_and(|ty|ty.engineer),
+                        cell_distance(at,e.cell),e.entity_id)).map(|e|e.cell);
+                for (dx,dy) in [(4,0),(-4,0),(0,4),(0,-4),(4,4),(-4,4),(4,-4),(-4,-4)]{
+                    let (Ok(x),Ok(y))=(u16::try_from(i32::from(at.0)+dx),u16::try_from(i32::from(at.1)+dy))else{continue;};
+                    let post=(x,y);
+                    if cell_distance(u.cell,post)>1&&safe(post){
+                        let direction=approach.map_or(0,|contact|
+                            i32::from(vera20k_skylyn_core::knowledge::scouting::watch_approach(at,post,contact)));
+                        best=better(Candidate{destination:post,purpose:Purpose::WatchSite(id),
+                            utility:1450+direction*120-cell_distance(u.cell,post)*4},best);
+                    }
+                }
+            }
+        }
         if best.is_none()&&preferred.is_none()&&u.traits.scout{
             let mut own:Vec<_>=obs.own_entities().filter_map(|e|{
                 let ty=obs.object_type(rules,e.type_id)?;
                 if !ty.resource_destination&&ty.produce_cash_amount<=0&&ty.factory_type().is_none(){return None;}
+                if self.watch_retry.get(&e.entity_id).is_some_and(|until|now<*until)
+                    ||self.missions.values().any(|m|watch_key(m.purpose)==Some(e.entity_id)){return None;}
                 Some((e.entity_id,obs.observed_object_cell(e.entity_id)?))
             }).collect();
             own.sort_by_key(|&(id,at)|(cell_distance(u.cell,at),id));
@@ -607,12 +730,22 @@ impl Director {
         use crate::sim::control::observation::Engage;
         let now=obs.tick();
         brain.recon.raid_retry.retain(|_,end|now<*end);
+        brain.recon.stage_next.retain(|&id,end|now<*end&&obs.owns_object(id));
         let dogs:Vec<_>=brain.census.units.iter().copied().filter(|u|
             u.traits.scout&&brain.tasking.survey(u.entity_id)&&u.controllable()&&!u.in_service()
             &&!obs.is_deployed(u.entity_id)).collect();
         let live:BTreeSet<_>=dogs.iter().map(|u|u.entity_id).collect();
         let revoked:Vec<_>=brain.recon.raids.keys().filter(|id|!live.contains(id)).copied().collect();
         for id in revoked{brain.recon.release(id,&mut brain.tracked,false,now);}
+        let all_visible:Vec<_>=obs.visible_enemy_entities().collect();
+        let exact_targets:BTreeSet<_>=brain.census.units.iter().filter_map(|u|{
+            let (_,spec,phase)=brain.tasking.duty_snapshot(u.entity_id)?;
+            if phase==vera20k_skylyn_core::assignment::Phase::AwaitReview{return None;}
+            match spec.goal{
+                vera20k_skylyn_core::decision::Goal::Intercept(target)=>Some(target),
+                _=>None
+            }
+        }).collect();
         for u in dogs {
             let id=u.entity_id;
             let previous=brain.recon.raids.get(&id).copied();
@@ -622,22 +755,25 @@ impl Director {
                 ||(!brain.census.available(&u)&&!brain.recon.sweeping(id)){continue;}
             let visible=obs.visible_enemies_in_box(u.cell,12);
             let eligible=|e:&EnemyEntity|{
-                if !obs.object_type(rules,e.type_id).is_some_and(|t|t.category==ObjectCategory::Infantry)
+                if all_visible.len()>512||!obs.is_hostile(e.entity_id)||!obs.object_type(rules,e.type_id).is_some_and(|t|t.category==ObjectCategory::Infantry)
                     ||!obs.can_engage(rules,id,e.entity_id)||!obs.can_hurt(rules,id,e.entity_id)
                     ||obs.visible_enemy_invulnerable(e.entity_id){return false;}
-                let reach=super::tactics::actor_reach(rules,obs,id).max(1);
-                let ready=obs.engage(rules,id,e.entity_id)==Engage::Ready;
-                if cell_distance(u.cell,e.cell)>reach+7
-                    ||!ready&&(!super::orders::reachable(rules,obs,id,e.cell)
-                        ||obs.attack_target(e.entity_id)==Some(id)&&cell_distance(u.cell,e.cell)>reach+2)
-                {return false;}
-                let others:Vec<_>=visible.iter().copied().filter(|other|other.entity_id!=e.entity_id).collect();
+                // Native target pursuit can run past the last safe position.
+                // Bite only on current readiness, never a remote Attack.
+                if obs.engage(rules,id,e.entity_id)!=Engage::Ready{return false;}
+                let others:Vec<_>=all_visible.iter().copied().filter(|other|other.entity_id!=e.entity_id).collect();
                 let guns=super::safety::envelopes(rules,obs,id,&others,true);
-                super::safety::safe_leg(&guns,u.cell,if ready{u.cell}else{e.cell},false)
+                super::safety::safe_leg(&guns,u.cell,u.cell,false)
             };
             if let Some((target,end))=previous {
-                if now<end&&u.health_permille>=500&&visible.iter().any(|e|e.entity_id==target&&eligible(e)){
-                    if obs.attack_target(id)==Some(target){continue;}
+                if now<end&&!exact_targets.contains(&target)&&u.health_permille>=500
+                    &&visible.iter().any(|e|e.entity_id==target&&eligible(e)){
+                    if obs.attack_target(id)==Some(target){
+                        if now%60==0{log::info!("auto play: ap079_intercept {}",serde_json::json!({
+                            "tick":now,"house":obs.house().index(),"actor":id,"target":target,
+                            "native_match":true}));}
+                        continue;
+                    }
                     if super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
                         TrackedKind::Attack,Some(target),None,Goal::Attack{target}){continue;}
                 }
@@ -659,13 +795,80 @@ impl Director {
                 log::info!("auto play: ap028_dog_release tick={now} actor={id} target={target}");
                 continue;
             }
-            if u.health_permille<700||brain.recon.raid_retry.contains_key(&id){continue;}
-            let target=visible.iter().filter(|e|eligible(e)).min_by_key(|e|(
+            let can_start=u.health_permille>=700&&!brain.recon.raid_retry.contains_key(&id);
+            let attacking=|target|exact_targets.contains(&target)
+                ||brain.recon.raids.iter().any(|(&other,&(t,end))|other!=id&&t==target&&now<end);
+            let claimed=|target|attacking(target)
+                ||brain.recon.missions.iter().any(|(&other,m)|other!=id&&m.purpose==Purpose::Pressure(target));
+            // A native-ready scout may answer before another distant watch,
+            // but not duplicate another actual attack or exact L1 intercept.
+            let target=visible.iter().filter(|e|can_start&&eligible(e)&&!attacking(e.entity_id)).min_by_key(|e|(
                 !obs.entity_type(rules,e.entity_id).is_some_and(|t|t.engineer),
                 obs.engage(rules,id,e.entity_id)!=Engage::Ready,
                 cell_distance(u.cell,e.cell),e.entity_id));
-            let Some(e)=target else{continue;};
+            let Some(e)=target else{
+                if !super::safety::safe_attack_leg(rules,obs,&u,u.cell,&all_visible){
+                    // A crush-capable vehicle is dangerous even if its
+                    // weapon cannot hit infantry. Withdraw rather than
+                    // waiting for a generic attack contact.
+                    if obs.destination(id).is_some_and(|at|super::safety::withdrawal_leg_safe(rules,obs,&u,at,&all_visible)){
+                        continue;
+                    }
+                    let post=super::safety::local_reset_post(rules,obs,&u,&all_visible,
+                        brain.census.rally.or(brain.census.base_cell).unwrap_or(u.cell))
+                        .filter(|&at|super::safety::withdrawal_leg_safe(rules,obs,&u,at,&all_visible));
+                    if let Some(at)=post{
+                        brain.recon.release(id,&mut brain.tracked,false,now);
+                        if super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+                            TrackedKind::Avoid,None,Some(at),Goal::Move{cell:at}){
+                            brain.recon.raid_retry.insert(id,now.saturating_add(90));
+                            log::info!("auto play: ap083_scout_withdraw {}",serde_json::json!({
+                                "tick":now,"house":obs.house().index(),"actor":id,"post":at,"from":u.cell}));
+                        }
+                    }
+                    continue;
+                }
+                if !can_start||brain.recon.stage_next.contains_key(&id)||all_visible.len()>512
+                    ||brain.tasking.recon_target(id).is_none_or(|wanted|wanted.is_some()){continue;}
+                let mut candidates:Vec<_>=visible.iter().filter(|e|!claimed(e.entity_id)
+                    &&obs.is_hostile(e.entity_id)
+                    &&obs.object_type(rules,e.type_id).is_some_and(|t|t.category==ObjectCategory::Infantry)
+                    &&obs.can_hurt(rules,id,e.entity_id)&&!obs.visible_enemy_invulnerable(e.entity_id)
+                    &&super::tactics::danger_reach_against(rules,obs,e.entity_id,id)==0
+                    &&cell_distance(u.cell,e.cell)<=10).collect();
+                candidates.sort_by_key(|e|(!obs.entity_type(rules,e.entity_id).is_some_and(|t|t.engineer),
+                    cell_distance(u.cell,e.cell),e.entity_id));
+                let current=brain.recon.missions.get(&id).copied();
+                let selected=candidates.into_iter().take(4).find_map(|e|{
+                    if current.is_some_and(|m|m.purpose==Purpose::Pressure(e.entity_id)
+                        &&cell_distance(u.cell,m.destination)>1
+                        &&obs.destination(id)==Some(m.destination)
+                        &&cell_distance(m.destination,e.cell)<=2){return None;}
+                    interception_post(rules,obs,&u,*e,&all_visible,|at|
+                        brain.recon.blocked.get(&at).is_none_or(|&end|now>=end)
+                        &&!brain.recon.missions.iter().any(|(&other,m)|other!=id&&cell_distance(m.destination,at)<=2))
+                        .map(|at|(e.entity_id,at))
+                });
+                if let Some((target,at))=selected{
+                    // Use the existing recon lease and sole movement owner.
+                    // Preserve the previous method if native submission fails.
+                    let distance=cell_distance(u.cell,at);
+                    if super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+                        TrackedKind::Move,None,Some(at),Goal::Move{cell:at}){
+                        brain.recon.missions.insert(id,Assignment{destination:at,purpose:Purpose::Pressure(target),
+                            best_distance:distance,last_progress:now,began:now,borrowed:false,arrived_at:None});
+                        brain.recon.retired.remove(&id);
+                        brain.recon.stage_next.insert(id,now.saturating_add(60));
+                        brain.census.unavailable.insert(id);brain.census.exclusive.insert(id);
+                        log::info!("auto play: ap083_scout_stage {}",serde_json::json!({
+                            "tick":now,"house":obs.house().index(),"actor":id,"target":target,
+                            "post":at,"from":u.cell,"native_match":false,"started":now}));
+                    }
+                }
+                continue;
+            };
             let target=e.entity_id;
+            let watched=brain.recon.missions.get(&id).is_some_and(|m|m.arrived_at.is_some());
             brain.recon.release(id,&mut brain.tracked,false,now);
             if super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
                 TrackedKind::Attack,Some(target),Some(e.cell),Goal::Attack{target}){
@@ -673,6 +876,9 @@ impl Director {
                 brain.census.unavailable.insert(id);
                 brain.census.exclusive.insert(id);
                 log::info!("auto play: ap028_dog_contact tick={now} actor={id} target={target}");
+                log::info!("auto play: ap079_intercept {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"actor":id,"target":target,
+                    "from_watch":watched,"native_match":false}));
             }
         }
     }
@@ -694,6 +900,15 @@ impl Director {
             if (u.traits.scout||brain.tasking.owns(id))
                 &&brain.tasking.recon_target(id).is_none_or(|target|
                     target.is_some_and(|wanted|!covers_target(m.purpose,wanted))){continue;}
+            if watch_key(m.purpose).is_some()&&!m.borrowed&&cell_distance(u.cell,m.destination)<=1{
+                if !out.ordered_this_frame(id)&&!fighting(id)&&obs.destination(id)==Some(m.destination)
+                    &&super::mission::owner_ready(brain,obs,id,u.cell)
+                    &&super::safety::safe_attack_leg(rules,obs,&u,u.cell,&visible){
+                    let _=super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,
+                        id,TrackedKind::Guard,None,None,Goal::Stop);
+                }
+                continue;
+            }
             if out.ordered_this_frame(id) || obs.destination(id)==Some(m.destination)
                 || cell_distance(u.cell,m.destination)<=1
                 || fighting(id)
@@ -781,11 +996,14 @@ impl Director {
                         }
                         continue;
                     };
+                // The chosen coarse waypoint is not a native route receipt.
+                if !super::orders::reachable(rules,obs,id,c.destination)
+                    ||!super::safety::safe_attack_leg(rules,obs,&u,c.destination,&visible){continue;}
                 if super::orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,
                     id,TrackedKind::Move,None,Some(c.destination),Goal::Move{cell:c.destination}) {
                     let m=Assignment{destination:c.destination,purpose:c.purpose,
                         best_distance:cell_distance(u.cell,c.destination),last_progress:now,
-                        began:now,borrowed:!u.traits.scout};
+                        began:now,borrowed:!u.traits.scout,arrived_at:None};
                     occupied.insert(brain.recon.purpose_cell(m));
                     occupied.insert(c.destination);
                     brain.recon.missions.insert(id,m);
@@ -886,7 +1104,7 @@ mod tests {
     #[test]
     fn walking_away_and_back_is_not_observation_progress() {
         let mut a=Assignment{destination:(20,20),purpose:Purpose::Frontier,
-            best_distance:10,last_progress:10,began:10,borrowed:true};
+            best_distance:10,last_progress:10,began:10,borrowed:true,arrived_at:None};
         progress(&mut a,20,(9,20));
         progress(&mut a,30,(10,20));
         assert_eq!(a.last_progress,10);
@@ -901,7 +1119,7 @@ mod tests {
         // API that returns a target entity id to the combat order layer.
         let assignment = Assignment {
             destination:(55,60),purpose:Purpose::Revisit(42),
-            best_distance:50,last_progress:0,began:0,borrowed:true,
+            best_distance:50,last_progress:0,began:0,borrowed:true,arrived_at:None,
         };
         assert_eq!(assignment.destination,(55,60));
     }
@@ -916,5 +1134,25 @@ mod ap062_tests{
         assert!(!covers_target(p,12));
         assert!(!covers_target(Purpose::MapAsset((4,5)),11));
         assert!(covers_target(Purpose::Revisit(11),11));
+    }
+}
+
+
+#[cfg(test)]
+mod ap079_tests{
+    use super::*;
+    #[test]
+    fn watch_starts_at_arrival_and_expires(){
+        let mut a=Assignment{destination:(10,10),purpose:Purpose::WatchSite(8),
+            best_distance:5,last_progress:0,began:0,borrowed:false,arrived_at:None};
+        assert!(!watch_elapsed(&mut a,900,false));
+        assert!(!watch_elapsed(&mut a,901,true));
+        assert!(!watch_elapsed(&mut a,901+WATCH_FRAMES-1,true));
+        assert!(watch_elapsed(&mut a,901+WATCH_FRAMES,true));
+        assert!(!watch_elapsed(&mut a,1400,false));
+        assert!(!watch_elapsed(&mut a,1401,true));
+        assert!(!covers_target(a.purpose,8));
+        a.purpose=Purpose::Frontier;
+        assert!(!watch_elapsed(&mut a,2000,true));
     }
 }

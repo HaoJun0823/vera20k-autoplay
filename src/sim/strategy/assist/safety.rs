@@ -359,6 +359,7 @@ pub(super) fn envelopes(rules: &RuleSet, obs: &Observation<'_>, actor: u64,
     visible: &[EnemyEntity], all_weapons: bool) -> Vec<Envelope> {
     let Some(victim) = obs.entity_type(rules, actor) else { return Vec::new(); };
     let immune=!victim.agent&&tactics::psychic_immune(rules,obs,actor);
+    let fragile_scout=victim.category==ObjectCategory::Infantry&&victim.not_human&&victim.natural;
     visible.iter().filter_map(|enemy| {
         let ty = obs.object_type(rules, enemy.type_id)?;
         // Spies must use the same actor-specific disguise policy here
@@ -380,7 +381,9 @@ pub(super) fn envelopes(rules: &RuleSet, obs: &Observation<'_>, actor: u64,
             .max(control);
         // Preserve the avoidance pass's one-cell-outside corners for healthy
         // raiders. Fragile specialists/casualties use an extra cell.
-        let margin=if all_weapons && victim.engineer && ty.category!=ObjectCategory::Building {3}
+        let margin=if all_weapons&&fragile_scout&&obs.crushes(rules,enemy.entity_id,actor){3}
+            else if all_weapons && victim.engineer && ty.category!=ObjectCategory::Building {3}
+            else if all_weapons&&fragile_scout&&ty.category==ObjectCategory::Vehicle{2}
             else if all_weapons {1} else {0};
         (reach > 0).then_some(Envelope { at: enemy.cell, reach: reach.saturating_add(margin) })
     }).collect()

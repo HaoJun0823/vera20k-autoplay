@@ -202,7 +202,36 @@ pub(super) fn follow_post(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,a:&Anchor,
     posts(center).filter(|&at|Some(at)!=excluded&&vera20k_skylyn_core::knowledge::support::tether_step(u.cell,at,a.cell)
         &&valid(obs,ty,u.cell,at)
         &&safety::safe_attack_leg(rules,obs,u,at,visible))
-        .min_by_key(|&at|(cell_distance(at,a.cell),cell_distance(u.cell,at),at))
+        .min_by_key(|&at|(cell_distance(at,a.cell)<2,cell_distance(at,a.cell),cell_distance(u.cell,at),at))
+}
+
+/// A small forward screen around the observed parent, not a capture
+/// prerequisite. The engineer keeps its independent route and safety veto.
+pub(super) fn screen_post(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,a:&Anchor,site:Cell,
+    visible:&[EnemyEntity],excluded:Option<Cell>)->Option<Cell>{
+    let ty=obs.object_type(rules,u.type_id)?;
+    posts(a.cell).filter_map(|at|{
+        let gain=vera20k_skylyn_core::knowledge::scouting::escort_screen_gain(u.cell,at,a.cell,site)?;
+        (Some(at)!=excluded&&valid(obs,ty,u.cell,at)
+            &&safety::safe_attack_leg(rules,obs,u,at,visible)).then_some((Reverse(gain),cell_distance(u.cell,at),at))
+    }).min().map(|(_,_,at)|at)
+}
+
+/// Stock-only escort readiness. This is a safe physical tether, not
+/// prospective damage credit or a requirement for the engineer to wait.
+pub(super) fn quiet_capture_guard(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    u:&Unit,a:&Anchor,visible:&[EnemyEntity],remaining:u64)->bool{
+    if remaining<=60||a.members.contains(&u.entity_id)||u.health_permille<650
+        ||!regional_advantage::usable(brain,obs,u)||obs.is_deployed(u.entity_id)
+        ||cell_distance(u.cell,a.cell)>24||visible.len()>512{return false;}
+    let Some(ty)=obs.object_type(rules,u.type_id)else{return false;};
+    if !super::mandates::fits(rules,ty,u.traits,vera20k_skylyn_core::decision::Capability::CombatSupport)
+        ||!super::census::ground_combatant(rules,obs,u)
+        ||!safety::safe_attack_leg(rules,obs,u,u.cell,visible){return false;}
+    let d=cell_distance(u.cell,a.cell);
+    if d<=FOLLOW_RADIUS+2{return route(obs,ty,u.cell,a.cell);}
+    super::action_tools::travel_time(ty,u.cell,a.cell).is_some_and(|eta|eta.latest()<remaining)
+        &&follow_post(rules,obs,u,a,visible,None).is_some()
 }
 
 /// The native adapter's L1 quote. Only its exact published mandate can

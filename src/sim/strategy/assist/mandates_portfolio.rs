@@ -90,6 +90,12 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
             (Intent::EnableProduction,if useful{800}else{400})
         }
         Goal::Foundation(C::VehicleFactory)=>(Intent::EnableProduction,if facts.offensive_target.is_some()||facts.breach_target.is_some(){1000}else{650}),
+        // Explicitly modeled AP082 follow-up technology: the first quote
+        // is the building, product is the conditional improved field unit.
+        Goal::Infrastructure{capability:C::LineCombat,..}=>{
+            conditional=true;
+            (Intent::EnableProduction,1400u64.saturating_add(product.suitability.saturating_mul(3)).min(4000))
+        },
         Goal::Defense|Goal::AirDefense=>(Intent::Protect,if facts.emergency{2500}else{950}),
         Goal::Survey|Goal::SurveyAsset(_)=>{
             if matches!(root,Goal::Survey)&&facts.existing_scouts>=facts.mobile_control.max(u32::from(facts.survey_needed))
@@ -197,7 +203,10 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
         // A different candidate on an occupied infantry line must not
         // suppress a viable vehicle/structure alternative. Exact per-line
         // ownership and one-root batch admission remain below.
-        for product in p.products.iter().filter(|c|c.readiness==Readiness::Ready).take(4){
+        let mut line_quotes:BTreeMap<ProductionCategory,usize>=BTreeMap::new();
+        let multi_line=matches!(p.need.goal,Goal::Muster|Goal::Reserve|Goal::Rebuild|Goal::Defense|Goal::AirDefense);
+        for product in p.products.iter().filter(|c|c.readiness==Readiness::Ready)
+            .take(if multi_line{MAX_PRODUCTS}else{4}){
             if obs.in_production(rules,product.key.type_id){continue;}
             let Some(ty)=super::super::supply::exact_type(rules,obs,product.key)else{
                 bootstrap_trace(obs,p.need,Some(product.key),"Portfolio","ExactTypeUnavailable");continue;
@@ -223,10 +232,15 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
             if p.need.window.is_some_and(|w|ticks>=w){
                 bootstrap_trace(obs,p.need,Some(product.key),"Portfolio","WindowTooShort");continue;
             }
+            // Limit expensive project construction per viable line, not
+            // per original candidate order. Preserve alternate active lines.
             let first=(p.need.goal,product.key);
             let incremental_readiness=matches!(p.need.goal,Goal::Muster|Goal::Reserve)
                 &&facts.readiness_size.is_some();
-            if incremental_readiness&&product.price.saturating_mul(2)>funds{continue;}
+            if product.price>funds||incremental_readiness&&product.price.saturating_mul(2)>funds{continue;}
+            let n=line_quotes.entry(line).or_default();
+            if multi_line&&*n>=2{continue;}
+            *n+=1;
             let quantity=if incremental_readiness||matches!(p.need.goal,Goal::Survey|Goal::SurveyAsset(_))||facts.emergency&&matches!(p.need.goal,Goal::Defense|Goal::AirDefense){1}
                 else{u64::from(p.need.threshold.saturating_sub(p.stock_hint).max(1))};
             // Pure support rows cannot become stand-alone speculation.

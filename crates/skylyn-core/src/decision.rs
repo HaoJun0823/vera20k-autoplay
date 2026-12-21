@@ -379,7 +379,7 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
             // authorize one incremental acquisition from uncommitted stock;
             // the native portfolio still compares it against defense,
             // income recovery and exact siege investment.
-            if (stock_front.is_some()||f.breach_target.is_some())
+            if (stock_front.is_some()||f.breach_target.is_some()||f.offensive_preparation&&f.offensive_target.is_some())
                 &&let Some(n)=f.readiness_size.filter(|&n|n>f.existing_line){
                 goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
                     Purpose::ImmediateTask,n.clamp(1,16),u32::from(f.scope.production),87,None,true));
@@ -417,7 +417,7 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
         // fighter is not an excuse to produce another one.
         if f.existing_line>0||f.existing_support>0 {
             goals.push(need(Goal::MobileStandby,C::CombatSupport,Area::Field,
-                Purpose::Recovery,32,0,30,None,true));
+                Purpose::Recovery,crate::knowledge::activation::standby_capacity(f.existing_line,f.existing_support),0,30,None,true));
         }
         if !f.emergency&&!f.recovery {
             if let Some((site,count))=f.garrison.filter(|(_,n)|*n>0){
@@ -477,7 +477,7 @@ pub fn recall_allowed(from:Need,to:Need)->bool{
     if from.priority>=to.priority||from.goal==to.goal{return false;}
     match from.goal{
         Goal::EngineerStandby=>matches!(to.goal,Goal::Capture(_)|Goal::BridgeRepair(_)|Goal::FerryPassenger(_)),
-        Goal::Survey=>matches!(to.goal,Goal::Intercept(_)|Goal::SurveyAsset(_)|Goal::SupportFront(_)),
+        Goal::Survey=>matches!(to.goal,Goal::Intercept(_)|Goal::SurveyAsset(_)|Goal::SupportFront(_)|Goal::Defense),
         Goal::MobileStandby|Goal::Reserve=>matches!(to.goal,Goal::Defense|Goal::AirDefense|
             Goal::Attack(_)|Goal::Breach(_)|Goal::Contest(_)|Goal::Muster|Goal::Rebuild|
             Goal::Garrison(_)|Goal::Raid(_)|Goal::Intercept(_)|Goal::ScreenBreach(_)|Goal::SupportFront(_)|Goal::ProtectIncome(_)|Goal::FerryCarrier(_)),

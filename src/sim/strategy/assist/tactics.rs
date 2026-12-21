@@ -350,7 +350,10 @@ pub(super) fn effective_reach_against(
 pub(super) fn danger_reach_against(rules:&RuleSet,obs:&Observation<'_>,attacker:u64,victim:u64)->i32 {
     if !obs.visible_enemy_contains(attacker) || !obs.owns_object(victim) {return 0;}
     let estimate=obs.fire_estimate(rules,attacker,victim);
-    effective_reach_against(rules,obs,attacker,victim).max(estimate.special_reach_cells)
+    // Native crushing is a local movement hazard independent of weapon DPS.
+    // A two-cell caution distance is a safety estimate, not weapon range.
+    let crush=if obs.crushes(rules,attacker,victim){2}else{0};
+    effective_reach_against(rules,obs,attacker,victim).max(estimate.special_reach_cells).max(crush)
 }
 
 /// A ranking estimate, not a damage receiver or a guaranteed kill. It

@@ -205,7 +205,17 @@ pub(super) fn stock_qualified_with_owner(brain:&AssistBrain,rules:&RuleSet,obs:&
     if let Goal::Raid(id)|Goal::Intercept(id)=need.goal{
         return obs.forces_enabled()&&super::advantage::raid_actor_eligible_with_stock(brain,rules,obs,u,id,owner.is_some());
     }
-    if !(super::mandates::fits(rules,ty,u.traits,need.key.capability)
+    // A present armed scout can cover a visible engineer near an owned
+    // vulnerable structure. This exception applies to physical stock only;
+    // it does not change the Screen production catalog or specialist jobs.
+    let capture_scout=need.goal==Goal::Defense&&u.traits.scout&&u.traits.armed
+        &&!u.traits.irreplaceable&&!u.traits.suicide&&!u.traits.carries
+        &&super::regional_advantage::usable(brain,obs,u)&&u.health_permille>=650
+        &&visible.len()<=512&&visible.iter().copied().any(|e|
+            cell_distance(u.cell,e.cell)<=18&&super::tasking::capture_risk(brain,rules,obs,e).is_some()
+            &&obs.can_contribute_attack(rules,u.entity_id,e.entity_id)
+            &&super::advance::ordinary::route_ok(brain,rules,obs,u,e));
+    if !(super::mandates::fits(rules,ty,u.traits,need.key.capability)||capture_scout
         ||need.goal==Goal::MobileStandby&&super::advantage::parasite_stock(rules,ty,u.traits)){
         return false;
     }
@@ -230,7 +240,12 @@ pub(super) fn stock_qualified_with_owner(brain:&AssistBrain,rules:&RuleSet,obs:&
         if !plan.stock_or_product(u.entity_id,Provider{category:ty.category,type_id:u.type_id}){return false;}
         // A current target-specific compatible gun, not merely the class
         // name or an old paid production receipt.
-        if !visible.iter().any(|&e|plan.threats.contains(&e.entity_id)
+        if plan.threats.is_empty()&&matches!(plan.parent,Goal::Capture(_))&&plan.stock.contains(&u.entity_id)
+            &&plan.product.is_none()&&need.max_new==0{
+            let Some(a)=super::front_support::anchor_for(brain,rules,obs,&plan.primary,plan.parent,front)else{return false;};
+            if !super::front_support::quiet_capture_guard(brain,rules,obs,u,&a,visible,
+                plan.until.saturating_sub(obs.tick())){return false;}
+        }else if !visible.iter().any(|&e|plan.threats.contains(&e.entity_id)
             &&obs.visible_enemy_contains(e.entity_id)&&obs.is_hostile(e.entity_id)
             &&super::front_support::compatible_guard(rules,obs,u,e,plan.parent)){return false;}
     }
@@ -269,7 +284,16 @@ pub(super) fn stock_qualified_with_owner(brain:&AssistBrain,rules:&RuleSet,obs:&
             &&!matches!(need.key.area,Area::Target(id) if id==current)
             &&!recallable{return false;}
     }
-    if matches!(need.goal,Goal::Defense|Goal::AirDefense)
+    // A responder on a disconnected outpost or at an active refinery
+    // can defend a currently witnessed contact without walking to the
+    // primary base. This qualifies existing stock, not a remote purchase.
+    let local_defense=matches!(need.goal,Goal::Defense|Goal::AirDefense)&&visible.len()<=512
+        &&visible.iter().copied().any(|e|cell_distance(u.cell,e.cell)<=18
+            &&super::tasking::home_threat(brain,rules,obs,e)
+            &&obs.can_contribute_attack(rules,u.entity_id,e.entity_id)
+            &&(obs.engage(rules,u.entity_id,e.entity_id)==crate::sim::control::observation::Engage::Ready
+                ||obs.has_zone_grid()&&obs.can_reach(ty.movement_zone,u.cell,e.cell)));
+    if matches!(need.goal,Goal::Defense|Goal::AirDefense)&&!local_defense
         &&!brain.census.home_cells.iter().any(|&at|cell_distance(at,u.cell)<=18){return false;}
     // A last-seen asset can hold or allocate EXISTING engineer stock
     // for a safe bounded approach. Native purchase/capture gates below
@@ -298,9 +322,9 @@ pub(super) fn stock_qualified_with_owner(brain:&AssistBrain,rules:&RuleSet,obs:&
         &&need.max_new==0&&super::tasking::safe_standby_position(brain,rules,obs,u,visible);
     let local_survey=need.goal==Goal::Survey&&u.traits.scout
         &&super::tasking::safe_standby_position(brain,rules,obs,u,visible);
-    let local_field=need.goal==Goal::Muster&&super::regional_advantage::usable(brain,obs,u)
+    let local_field=matches!(need.goal,Goal::Muster|Goal::MobileStandby)&&super::regional_advantage::usable(brain,obs,u)
         &&obs.has_zone_grid()&&obs.is_ground_walkable(u.cell.0,u.cell.1);
-    if !(native_mining||survey||local_standby||local_survey||local_field||route_from(brain,rules,obs,ty,need,u.cell))
+    if !(native_mining||survey||local_standby||local_survey||local_field||local_defense||route_from(brain,rules,obs,ty,need,u.cell))
         ||!target_combat_compatible(rules,obs,need,u){return false;}
     if let Goal::BridgeRepair(id)=need.goal{
         if !obs.can_take_building(rules,u.entity_id,id)
