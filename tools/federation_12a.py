@@ -377,6 +377,7 @@ def main():
     p.add_argument("--timeout",type=int,default=7200)
     p.add_argument("--dry-run",action="store_true")
     p.add_argument("--no-archive",action="store_true",help="parent suite owns the evidence archive")
+    p.add_argument("--allow-oversubscribe",action="store_true",help="allow shared pool to exceed the CPU budget (mobile/heterogeneous topology emulation); the run is flagged in the manifest")
     a=p.parse_args()
     try:
         for k in ("exe","ra2_dir","source_map","layout","out"):
@@ -391,7 +392,11 @@ def main():
             raise ValueError("invalid benchmark parameters")
         if not 2<=info["seats"]//n<=30:
             raise ValueError("playable requires 2..30 seats per owner")
-        if ("monolith" in a.cases and not 1<=a.mono_workers<len(cpus)) or (any(x!="monolith" for x in a.cases) and not 1<=a.workers<=len(cpus)-n):
+        if a.allow_oversubscribe:
+            ok = all(1<=a.workers for x in a.cases if x!="monolith") and all(1<=a.mono_workers for x in a.cases if x=="monolith")
+        else:
+            ok = ("monolith" not in a.cases or 1<=a.mono_workers<len(cpus)) and (not any(x!="monolith" for x in a.cases) or 1<=a.workers<=len(cpus)-n)
+        if not ok:
             raise ValueError("CPU budget exceeded: regional owners + shared pool; monolith owner + pool")
         if a.pressure:
             lo,hi,interval,units=map(int,a.pressure.split(":"))
