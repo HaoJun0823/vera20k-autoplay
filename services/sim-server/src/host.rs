@@ -202,6 +202,31 @@ impl AuthorityHost {
         self.inner.run(config)
     }
 
+    /// Opt-in stock session. Existing local and regional run paths are unchanged.
+    pub(crate) fn run_stock_session(mut self, config: RunConfig, owner: &crate::session::Owner,
+        mut oracle: Option<crate::stock_oracle::Oracle>)
+        -> Result<(RunReport, Option<crate::stock_oracle::OracleReport>), String>
+    {
+        let failure = std::cell::RefCell::new(None::<String>);
+        let report = self.inner.run_inner_with_boundary(config, None,
+            Some(&mut |engine, projection| {
+                if let Err(error) = owner.commit(projection.committed_frames) {
+                    *failure.borrow_mut() = Some(error);
+                    return;
+                }
+                if let Some(trace) = oracle.as_mut() {
+                    trace.capture(engine.runtime(), projection.committed_frames, false);
+                }
+            }),
+            Some(&mut |engine, projection| {
+                if let Some(error) = failure.borrow().as_ref() { return Err(error.clone()); }
+                owner.begin(engine, projection.committed_frames + 1)
+            }))?;
+        if let Some(error) = failure.into_inner() { return Err(error); }
+        let trace = oracle.map(|trace| trace.finish(self.inner.driver.runtime(), &report));
+        Ok((report, trace))
+    }
+
     /// Collect only committed frames, bounded and without file I/O in the loop.
     pub fn run_sampled(self, config: RunConfig) -> Result<(RunReport, Vec<FrameSample>), String> {
         self.inner.run_sampled(config)

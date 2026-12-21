@@ -34,6 +34,11 @@ active unless --passive-local (headless benchmark-style).
 --region-fused combines pure motion/post writes where no sound edge intervenes (implies --region-post).
 --region-occupancy enables region-owned ordered cell lists and crossing mailboxes.
 --region-claims enables raw occupation pages and atomic regional claim groups.
+--stock-session DIR runs the original solo authority and writes oracle evidence.
+--oracle-interval N selects native owner hash samples (default 15).
+--stock-mode ID selects native Battle=1 (default) or FreeForAll=2.
+--stock-probe-stop reserves one native local Stop order at frame 2.
+Stock oracle defaults to Original Hard AI, requires a new directory and cannot use --csv.
 ";
 
 struct Args {
@@ -41,6 +46,10 @@ struct Args {
     run: RunConfig,
     workers: usize,
     csv: Option<PathBuf>,
+    stock_session: Option<PathBuf>,
+    oracle_interval: u64,
+    stock_mode: i32,
+    stock_probe_stop: bool,
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -48,12 +57,17 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut retail = std::env::var_os("RA2_DIR").map(PathBuf::from);
     let mut computers = 1;
     let mut difficulty = Difficulty::Mixed;
+    let mut difficulty_explicit = false;
     let mut seed = 0x5eed;
     let mut workers = 6;
     let mut ticks = NonZeroU64::new(3000).unwrap();
     let mut tick_ms = NonZeroU32::new(SIM_TICK_MS).ok_or("invalid native default tick")?;
     let mut paced = false;
     let mut csv = None;
+    let mut stock_session = None;
+    let mut oracle_interval = None;
+    let mut stock_mode = None;
+    let mut stock_probe_stop = false;
     let mut passive_local = false;
     let mut region_flights = false;
     let mut region_anims = false;
@@ -75,6 +89,10 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("missing value for {flag}"));
         match flag.as_str() {
+            "--stock-session" => stock_session = Some(PathBuf::from(value()?)),
+            "--oracle-interval" => oracle_interval = Some(value()?.parse().map_err(|_| "invalid oracle interval")?),
+            "--stock-mode" => stock_mode = Some(value()?.parse().map_err(|_| "invalid stock mode ID")?),
+            "--stock-probe-stop" => stock_probe_stop = true,
             "--map" => map = Some(value()?),
             "--ra2-dir" => retail = Some(PathBuf::from(value()?)),
             "--computers" => computers = value()?.parse().map_err(|_| "invalid computers")?,
@@ -87,14 +105,14 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     u32::from_str_radix(hex, 16)
                 } else { raw.parse() }.map_err(|_| "invalid seed")?;
             }
-            "--difficulty" => difficulty = match value()?.as_str() {
+            "--difficulty" => { difficulty_explicit = true; difficulty = match value()?.as_str() {
                 "mixed" => Difficulty::Mixed,
                 "easy" => Difficulty::Easy,
                 "normal" => Difficulty::Normal,
                 "hard" => Difficulty::Hard,
                 "vera" => Difficulty::Vera,
                 _ => return Err("invalid difficulty".into()),
-            },
+            }; },
             "--paced" => paced = true,
             "--csv" => csv = Some(PathBuf::from(value()?)),
             "--passive-local" => passive_local = true,
@@ -123,6 +141,13 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     if !(1..=128).contains(&workers) {
         return Err("--workers must be 1..=128".into());
     }
+    if stock_session.is_some() && !difficulty_explicit { difficulty = Difficulty::Hard; }
+    if (stock_probe_stop || oracle_interval.is_some() || stock_mode.is_some()) && stock_session.is_none() {
+        return Err("stock oracle flags require --stock-session".into());
+    }
+    if stock_session.is_some() && (csv.is_some() || oracle_interval == Some(0)) {
+        return Err("stock oracle requires positive interval; use a separate timing run for --csv".into());
+    }
     Ok(Args {
         load: LoadConfig {
             retail_dir: retail.ok_or("set --ra2-dir or RA2_DIR")?,
@@ -131,7 +156,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,
-        csv,
+        csv, stock_session, oracle_interval: oracle_interval.unwrap_or(15), stock_mode: stock_mode.unwrap_or(1), stock_probe_stop,
     })
 }
 
@@ -153,6 +178,25 @@ fn run(args: Args) -> Result<(), String> {
         .num_threads(args.workers)
         .build_global()
         .map_err(|e| format!("configure worker pool: {e}"))?;
+    if let Some(dir) = &args.stock_session {
+        use vera20k_authority::session::{SessionAuthority, StockSession};
+        use vera20k_core::sim::command::Command;
+        if dir.exists() { return Err("stock oracle output directory already exists".into()); }
+        let (session, client) = StockSession::load_mode(&args.load, args.run, args.stock_mode, Some(args.oracle_interval))?;
+        let probe_actor = if args.stock_probe_stop {
+            let entity_id = session.probe_actor().ok_or("stock probe needs a local mobile actor")?;
+            let ticket = client.admit(1, Command::Stop { entity_id })?;
+            println!("stock_probe actor={entity_id} sequence={} frame={}", ticket.sequence, ticket.frame);
+            Some(entity_id)
+        } else { None };
+        let (report, trace) = session.run()?;
+        let receipts = client.take_receipts()?;
+        trace.ok_or("stock oracle missing")?.write(dir, args.workers, probe_actor, &receipts)
+            .map_err(|e| format!("write stock oracle: {e}"))?;
+        println!("stock_session_end committed={} native_hash={:016x} reason={:?} receipts={}",
+            report.final_projection.committed_frames, report.final_hash, report.reason, receipts.len());
+        return Ok(());
+    }
     let runtime = load_skirmish(&args.load)?;
     println!("authority_start houses={} objects={}",
         runtime.simulation.houses().order().len(), runtime.simulation.entities().len());
@@ -281,6 +325,24 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_session_is_opt_in_and_uses_original_hard() {
+        let args = parse(["--ra2-dir", "retail", "--map", "small.map", "--stock-session", "oracle"]
+            .into_iter().map(str::to_owned)).unwrap();
+        assert!(matches!(args.load.difficulty, Difficulty::Hard));
+        assert!(!args.load.fixed_ffa);
+        assert_eq!(args.stock_mode, 1);
+        assert_eq!(args.oracle_interval, 15);
+        let ffa = parse(["--ra2-dir", "retail", "--map", "small.map", "--stock-session", "oracle", "--stock-mode", "2"]
+            .into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(ffa.stock_mode, 2);
+        assert!(!ffa.load.fixed_ffa);
+        assert!(parse(["--ra2-dir", "retail", "--map", "small.map", "--oracle-interval", "15"]
+            .into_iter().map(str::to_owned)).is_err());
+        assert!(parse(["--ra2-dir", "retail", "--map", "small.map", "--stock-session", "oracle", "--csv", "frames.csv"]
+            .into_iter().map(str::to_owned)).is_err());
+    }
 
     #[test]
     fn regional_animation_clocks_are_opt_in() {

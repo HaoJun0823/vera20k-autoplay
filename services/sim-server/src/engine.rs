@@ -104,6 +104,20 @@ pub(crate) fn load_skirmish_with_hash(config: &LoadConfig) -> Result<(SimRuntime
 
 /// Observer is a native observer, not a competitive human or dummy AI.
 pub(crate) fn load_region(config: &LoadConfig, observer: bool, playable: bool) -> Result<(SimRuntime, u64), String> {
+    load_region_with_mode(config, observer, playable, None)
+}
+
+/// Opt-in native mode selection for the stock authority, never the experimental FFA override.
+pub(crate) fn load_stock_mode(config: &LoadConfig, mode: vera20k_core::skirmish_launch::SkirmishLaunchMode)
+    -> Result<(SimRuntime, u64), String>
+{
+    load_region_with_mode(config, false, false, Some(mode))
+}
+
+fn load_region_with_mode(config: &LoadConfig, observer: bool, playable: bool,
+    mode: Option<vera20k_core::skirmish_launch::SkirmishLaunchMode>)
+    -> Result<(SimRuntime, u64), String>
+{
     if config.computers == 0 || config.computers > MAX_COMPUTERS {
         return Err("computers must be 1..=119".into());
     }
@@ -126,6 +140,7 @@ pub(crate) fn load_region(config: &LoadConfig, observer: bool, playable: bool) -
         ));
     }
     let mut launch = battle_session(&config.map, &roster(config.computers, config.difficulty));
+    if let Some(mode) = mode { launch.mode = mode; }
     if observer {
         use vera20k_core::rules::skirmish_colors::OBSERVER_PRIORITY;
         launch.humans[0].set_observer(true);

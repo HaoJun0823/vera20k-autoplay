@@ -60,8 +60,7 @@ pub enum Intent {
     PlaceBuilding { type_name:String, cell:WorldCell },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Admission { pub sequence:u64, pub frame:u64 }
+pub use crate::session::Admission;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Receipt { pub admission:Admission, pub admitted:bool }
 #[derive(Clone,Copy,Debug)]
@@ -178,8 +177,7 @@ impl Client {
         if b.closing{return Err("session is stopping".into());}
         // The next frame may already be executing. Always select C+2 while
         // holding the same lock used by commit; scheduling cannot alter it.
-        let frame=b.committed.checked_add(2).filter(|f|*f<=b.limit)
-            .ok_or("no future command frame")?;
+        let frame=crate::session::target_frame(b.committed,Some(b.limit))?;
         if b.sequence.checked_add(1)!=Some(client_sequence) {return Err("duplicate or out-of-order client sequence".into());}
         b.resolve(&intent)?;
         if b.pending.get(&frame).is_some_and(|v|v.len()>=MAX_BATCH) {
@@ -1206,4 +1204,11 @@ mod tests{
         Book::stage(&book,0,1,delta(false,&[]),vec![]).unwrap();
         assert!(Book::commit(&book,1).is_err());assert!(client.committed().is_err());
     }
+}
+
+impl crate::session::SessionAuthority for Client {
+    type Order = Intent;
+    fn backend(&self) -> crate::session::Backend { crate::session::Backend::RegionalExperimental }
+    fn committed(&self) -> Result<u64> { Client::committed(self) }
+    fn admit(&self, sequence:u64, order:Intent) -> Result<Admission> { self.submit(sequence,order) }
 }
