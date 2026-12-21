@@ -4,6 +4,8 @@ use super::*;
 use vera20k_skylyn_core::{demand::Purpose,knowledge::{formation,region,initiative::{self as model,Funding,Preparation,Quote as PreparationQuote,Stock,Value,Window}}};
 
 const TARGET_LIMIT:usize=8;
+const FIGHTER_SCAN:usize=24;
+const FIGHTER_QUOTE:usize=16;
 const PREP_LIMIT:usize=4;
 const PREP_HORIZON:u64=5400;
 const EXCHANGE_WINDOW:u64=2700;
@@ -185,7 +187,7 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
         &&!visible.iter().find(|e|e.entity_id==p.target).is_some_and(|e|
             super::super::orders::active_capture_prize(brain,rules,obs,*e)));
     let f=funding(brain,rules,obs,signals,free);
-    let mut candidates:Vec<_>=visible.iter().take(4096).copied().filter(|e|!blocked(e.entity_id)
+    let candidates:Vec<_>=visible.iter().take(4096).copied().filter(|e|!blocked(e.entity_id)
         &&obs.visible_enemy_contains(e.entity_id)&&obs.is_hostile(e.entity_id)
         &&!obs.visible_enemy_invulnerable(e.entity_id)
         &&!super::super::orders::active_capture_prize(brain,rules,obs,*e)
@@ -197,14 +199,19 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
         &&brain.tasking.goal(u.entity_id).is_none_or(|g|matches!(g,Goal::Muster|Goal::Reserve|Goal::MobileStandby|Goal::Attack(_)))
         &&obs.object_type(rules,u.type_id).is_some_and(|ty|fits(rules,ty,u.traits,C::LineCombat)))
         .map(|u|u.cell).take(64).collect();
-    candidates.sort_by_cached_key(|e|{
+    let mut ranked:Vec<_>=candidates.into_iter().map(|e|{
         let distance=mobile.iter().map(|&at|cell_distance(at,e.cell)).min().unwrap_or_else(||
-            base.map_or(i32::MAX,|at|cell_distance(at,e.cell))).max(0) as u64;
-        (held.is_none_or(|p|p.target!=e.entity_id),
-            Reverse(value(rules,obs,*e).useful().saturating_mul(64)/(32+distance)),
-            distance,e.entity_id)
-    });
-    candidates.truncate(TARGET_LIMIT);
+            base.map_or(i32::MAX,|at|cell_distance(at,e.cell))).max(0) as u32;
+        let rank=value(rules,obs,e).useful().saturating_mul(64)/(32+u64::from(distance));
+        (e,distance,rank)
+    }).collect();
+    ranked.sort_by_key(|&(e,distance,rank)|(held.is_none_or(|p|p.target!=e.entity_id),
+        Reverse(rank),distance,e.entity_id));
+    let distances:Vec<_>=ranked.iter().map(|&(_,d,_)|d).collect();
+    let shortlist=model::local_target_indices(&distances,TARGET_LIMIT,
+        if held.is_some()||mobile.is_empty(){0}else{3},18);
+    let local_added=shortlist.iter().filter(|&&i|i>=TARGET_LIMIT).count();
+    let candidates:Vec<_>=shortlist.iter().map(|&i|ranked[i].0).collect();
     let mut stock_options=Vec::new();
     let mut physical_rows=BTreeMap::new();
     let mut best:Option<Front>=None;
@@ -212,13 +219,23 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
         if held.is_some_and(|p|p.target!=e.entity_id){continue;}
         let mut fighters:Vec<_>=brain.census.units.iter().filter(|u|available(brain,rules,obs,u,e.entity_id))
             .copied().collect();
-        fighters.sort_by_key(|u|(cell_distance(u.cell,e.cell),u.entity_id));fighters.truncate(16);
-        let val=value(rules,obs,e);
-        let rows=super::super::regional_advantage::actor_rows(brain,rules,obs,e,&fighters,region,|u|
+        fighters.sort_by_key(|u|(cell_distance(u.cell,e.cell),u.entity_id));
+        // Nearest bodies are not necessarily usable guns. Check a bounded
+        // extra tail only until the original 16 qualified actors are found.
+        // A gun already in native firing range does not need a route to the
+        // target's perimeter (a wall, cliff or river can separate them).
+        let considered=fighters.len().min(FIGHTER_SCAN);
+        let mut checked=0usize;
+        fighters=fighters.into_iter().take(FIGHTER_SCAN).filter(|u|{
+            checked+=1;
             super::super::advance::ordinary::route_ok(brain,rules,obs,u,e)
                 &&obs.can_hurt(rules,u.entity_id,e.entity_id)
-                &&obs.object_type(rules,u.type_id).is_some_and(|ty|
-                    super::super::supply::route_from(brain,rules,obs,ty,exact_need(e.entity_id),u.cell)));
+                &&(obs.engage(rules,u.entity_id,e.entity_id)==crate::sim::control::observation::Engage::Ready
+                    ||obs.object_type(rules,u.type_id).is_some_and(|ty|
+                        super::super::supply::route_from(brain,rules,obs,ty,exact_need(e.entity_id),u.cell)))
+        }).take(FIGHTER_QUOTE).collect();
+        let val=value(rules,obs,e);
+        let rows=super::super::regional_advantage::actor_rows(brain,rules,obs,e,&fighters,region,|_|true);
         let hp=obs.health(e.entity_id).unwrap_or(0).max(0) as u64*1000;
         let recovery=brain.tasking.observed_recovery(e.entity_id,now);
         let evaluate=|roster:&[region::Actor]|{
@@ -273,8 +290,13 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
                 }));
             }
         }
+        let entry_count=rows.iter().filter(|a|a.entry.is_some()).count();
+        let known_entries=rows.iter().filter(|a|a.entry.is_some_and(|v|!v.pressure.unknown)
+            &&a.current.is_some_and(|v|!v.unknown)&&!a.outgoing.unknown&&a.outgoing.per90>0).count();
         physical_rows.insert(e.entity_id,rows);
         stock_options.push(serde_json::json!({"target":e.entity_id,"verdict":format!("{:?}",q.verdict),
+            "fighter_scan_limit":considered,"fighters_checked":checked,"route_qualified":fighters.len(),
+            "entry_count":entry_count,"known_entries":known_entries,
             "eligible":q.admitted,"ready":ready,"rate":q.modeled_rate,"repair":q.repair_rate,
             "ticks":q.useful_ticks,"risk_value":q.value_at_risk,"score":score,
             "travel_upper":cohort_travel(brain,rules,obs,physical_rows.get(&e.entity_id)
@@ -302,7 +324,17 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
     }
     log::info!("auto play: ap043_offensive_review {}",serde_json::json!({
         "tick":now,"house":obs.house().index(),"options":stock_options,
-        "selected":best.as_ref().map(|p|(p.target,p.required)),"committed":held.map(|p|(p.target,p.required))}));
+        "selected":best.as_ref().map(|p|(p.target,p.required)),"committed":held.map(|p|(p.target,p.required)),
+        "visible_target_candidates":ranked.len(),"local_slots_outside_old_shortlist":local_added}));
+    if local_added>0{
+        log::info!("auto play: ap105_target_review {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"ranked":ranked.len(),
+            "local_replacements":local_added,"assessed":candidates.len(),
+            "selected":best.as_ref().map(|p|p.target),
+            "selected_from_local_tail":best.as_ref().is_some_and(|p|shortlist.iter().any(|&i|
+                i>=TARGET_LIMIT&&ranked[i].0.entity_id==p.target))
+        }));
+    }
     if best.is_some(){return best;}
     // An already committed, released front is reviewed by L3, not converted
     // into speculative replacement purchases because the local quote fell.

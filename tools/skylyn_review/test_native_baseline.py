@@ -152,10 +152,10 @@ class NativeBaselineTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         module=(root/"src/sim/strategy/assist/mod.rs").read_text()
         integration=(root/"src/sim/strategy/assist/integration_review.rs").read_text()
-        self.assertIn('const SKYLYN_REVISION: &str = "AP-104";',module)
+        self.assertIn('const SKYLYN_REVISION: &str = "AP-105";',module)
         self.assertIn('"baseline":SKYLYN_REVISION',module)
         self.assertIn('"version":super::SKYLYN_REVISION',integration)
-        self.assertEqual(ap090_gate.current_revision(root),"AP-104")
+        self.assertEqual(ap090_gate.current_revision(root),"AP-105")
         self.assertNotIn("candidate=AP-073 parent=AP-072",module)
 
     def test_ap103_forecast_identity_and_receipts(self):
@@ -190,3 +190,10 @@ class NativeBaselineTests(unittest.TestCase):
         summary=nb.event_summary('auto play: ap104_incremental_quote {"products":[{"selected":true}]}')
         self.assertEqual(summary["ap104_incremental_quote"],1)
         self.assertIsNone(nb.event_summary("")["ap104_incremental_quote"])
+
+    def test_ap105_identity_and_local_target_review(self):
+        self.assertTrue(nb.assess(log("AP-105","AP-105"),CASE,V["AP-105"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-104","AP-104"),CASE,V["AP-105"],0)["eligible"])
+        summary=nb.event_summary('auto play: ap105_target_review {"local_replacements":2,"selected":null}')
+        self.assertEqual(summary["ap105_target_review"],1)
+        self.assertIsNone(nb.event_summary("")["ap105_target_review"])

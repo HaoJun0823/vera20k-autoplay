@@ -172,6 +172,17 @@ pub fn single_response_affordable(free:u64,price:u64,working_income:bool,measure
     price<=free&&(working_income&&measured_income||price.saturating_mul(2)<=free)
 }
 
+/// AP105: retain the original value-ranked order while reserving some
+/// of the bounded assessment budget for genuinely nearby contacts.
+/// Selection here means assessment only, not a target or attack decision.
+pub fn local_target_indices(distances:&[u32],limit:usize,local_limit:usize,radius:u32)->Vec<usize>{
+    let mut nearby:Vec<_>=distances.iter().enumerate().filter(|&(_,d)|*d<=radius).map(|(i,&d)|(d,i)).collect();
+    nearby.sort_unstable();
+    let mut picks:std::collections::BTreeSet<_>=nearby.into_iter().take(local_limit.min(limit)).map(|(_,i)|i).collect();
+    for i in 0..distances.len(){if picks.len()>=limit{break;}picks.insert(i);}
+    picks.into_iter().collect()
+}
+
 /// Demand-driven readiness if no worthwhile exact front exists. Use actual
 /// protected income sites and observed threats, not elapsed opening time.
 /// Unit cost is a feasible ordinary ground product proxy. One bounded
@@ -330,4 +341,14 @@ fn ap104_one_action_does_not_require_two_prices_when_income_is_observed(){
     assert!(!single_response_affordable(1340,900,false,true));
     assert!(!single_response_affordable(1340,900,true,false));
     assert!(single_response_affordable(1800,900,true,false));
+}
+
+#[cfg(test)]
+#[test]
+fn ap105_target_budget_preserves_value_order_and_nearby_chances(){
+    let d=[40,39,38,37,36,35,34,33,5,12,3];
+    assert_eq!(local_target_indices(&d,8,3,18),vec![0,1,2,3,4,8,9,10]);
+    assert_eq!(local_target_indices(&d,8,0,18),(0..8).collect::<Vec<_>>());
+    assert_eq!(local_target_indices(&d,8,3,2),(0..8).collect::<Vec<_>>());
+    assert_eq!(local_target_indices(&d[..2],8,3,18),vec![0,1]);
 }

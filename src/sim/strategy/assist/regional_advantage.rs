@@ -17,10 +17,10 @@ fn fire(estimate:crate::rules::combat_capability::FireEstimate)->Fire{
 struct Threat{
     contact:EnemyEntity,margin:i32,broad:i32,control:Option<i32>,occupied:Option<i32>,special:bool,
 }
-pub(super) struct Field{threats:Vec<Threat>,incomplete:bool}
+pub(super) struct Field{threats:Vec<Threat>,contacts:Vec<EnemyEntity>,incomplete:bool}
 impl Field{
     pub(super) fn read(rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity])->Self{
-        let mut out=Self{threats:Vec::new(),incomplete:visible.len()>4096};
+        let mut out=Self{threats:Vec::new(),contacts:visible.iter().take(4096).copied().collect(),incomplete:visible.len()>4096};
         let mut seen=std::collections::BTreeSet::new();
         for &e in visible.iter().take(4096){
             if !seen.insert(e.entity_id)||!obs.visible_enemy_contains(e.entity_id)||!obs.is_hostile(e.entity_id){continue;}
@@ -89,6 +89,45 @@ pub(super) fn usable(brain:&AssistBrain,obs:&Observation<'_>,u:&Unit)->bool{
         &&!brain.census.factory_handoffs.contains_key(&u.entity_id)&&!obs.out_of_ammo(u.entity_id)
 }
 
+/// Alternate cells around the first firing position, bounded to the actual
+/// selected weapon's Euclidean firing annulus. Geometry is not admission.
+/// Keep the original straight witness when it works; never invent a route
+/// across an unseen/blocked cell or treat a hypothetical post as ready fire.
+fn alternate_posts(from:Cell,target:Cell,range:i32,minimum:i32)->Vec<Cell>{
+    if range<=0||minimum>range{return Vec::new();}
+    let center=safety::approach_post(from,target,range.saturating_add(255)/256);
+    let squared=|a:Cell,b:Cell|{
+        let dx=(i64::from(a.0)-i64::from(b.0))*256;
+        let dy=(i64::from(a.1)-i64::from(b.1))*256;
+        dx*dx+dy*dy
+    };
+    let outer=i64::from(range).pow(2);
+    let inner=i64::from(minimum.max(0)).pow(2);
+    let mut cells:Vec<_>=[(1i32,0i32),(-1,0),(0,1),(0,-1),(2,2),(-2,2),(2,-2),(-2,-2)]
+        .into_iter().filter_map(|(dx,dy)|Some((
+            u16::try_from(i32::from(center.0)+dx).ok()?,
+            u16::try_from(i32::from(center.1)+dy).ok()?)))
+        .filter(|&at|at!=from&&at!=target&&squared(at,target)<=outer&&squared(at,target)>=inner).collect();
+    cells.sort_by_key(|&at|(cell_distance(from,at),squared(at,target),at));
+    cells.dedup();cells
+}
+fn alternate_entry(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,target:EnemyEntity,
+    gun:crate::rules::combat_capability::DirectFire,field:&Field)->Option<Entry>{
+    if field.incomplete||obs.is_deployed(u.entity_id)||!obs.has_zone_grid(){return None;}
+    let cells=alternate_posts(u.cell,target.cell,gun.range_leptons,gun.minimum_range_leptons);
+    if cells.is_empty(){return None;}
+    // Compute actor-specific hazard envelopes only on a failed straight
+    // quote. Each alternative must pass the existing safe-leg rules.
+    let guns=safety::envelopes(rules,obs,u.entity_id,&field.contacts,true);
+    cells.into_iter().filter(|&at|obs.is_cell_visible(at.0,at.1)&&obs.is_ground_walkable(at.0,at.1)
+        &&orders::reachable(rules,obs,u.entity_id,at)&&safety::safe_leg(&guns,u.cell,at,false))
+        .find_map(|post|{
+            let pressure=field.pressure(rules,obs,u.entity_id,post).filter(|p|!p.unknown)?;
+            let distance=cell_distance(u.cell,post).max(0) as u32;
+            Some(Entry{pressure,approach:u64::from(distance).saturating_mul(8).clamp(15,60),distance})
+        })
+}
+
 pub(super) fn actor_rows(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,target:EnemyEntity,
     units:&[Unit],field:&Field,allowed:impl Fn(&Unit)->bool)->Vec<Actor>{
     let mut roster:Vec<_>=units.iter().filter(|u|usable(brain,obs,u)).collect();
@@ -108,9 +147,14 @@ pub(super) fn actor_rows(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         let reach=selected.map_or_else(||tactics::actual_threat_reach(rules,obs,id,target.entity_id),|f|f.range_cells()).max(1);
         let post=if ready{u.cell}else{safety::approach_post(u.cell,target.cell,reach)};
         let distance=cell_distance(u.cell,post).max(0) as u32;
-        let entry=if allowed(u)&&can&&(ready||obs.is_ground_walkable(post.0,post.1)&&orders::reachable(rules,obs,id,post)){
-            (if ready{current}else{field.pressure(rules,obs,id,post)}).map(|pressure|
-                Entry{pressure,approach:if ready{0}else{u64::from(distance).saturating_mul(8).clamp(15,60)},distance})
+        let entry=if can&&allowed(u){
+            let straight=if ready||obs.is_ground_walkable(post.0,post.1)&&orders::reachable(rules,obs,id,post){
+                (if ready{current}else{field.pressure(rules,obs,id,post)}).map(|pressure|
+                    Entry{pressure,approach:if ready{0}else{u64::from(distance).saturating_mul(8).clamp(15,60)},distance})
+            }else{None};
+            if !ready&&straight.is_none_or(|e|e.pressure.unknown)&&current.is_some_and(|p|!p.unknown){
+                selected.and_then(|gun|alternate_entry(rules,obs,u,target,gun,field)).or(straight)
+            }else{straight}
         }else{None};
         rows.push(Actor{id,health,replacement:cost,ready,outgoing,entry,current});
     }
@@ -201,4 +245,30 @@ pub(super) fn prospective_rows(rules:&RuleSet,obs:&Observation<'_>,ty:&crate::ru
     }).collect();
     rows.sort_by_key(|a|a.entry.map(|e|(e.pressure.per90,e.pressure.volley,e.distance)));
     rows.truncate(2);rows
+}
+
+#[cfg(test)]
+mod ap105_tests{
+    use super::*;
+    #[test]
+    fn alternate_firing_posts_do_not_cross_minimum_range_or_maximum_range(){
+        let target=(10,10);let from=(2,10);
+        let posts=alternate_posts(from,target,5*256,2*256);
+        assert!(!posts.is_empty());
+        for (x,y) in posts{
+            let dx=i32::from(x)-10;let dy=i32::from(y)-10;
+            let d=dx*dx+dy*dy;
+            assert!((4..=25).contains(&d));
+            assert_ne!((x,y),target);assert_ne!((x,y),from);
+        }
+        assert!(alternate_posts(from,target,0,0).is_empty());
+        assert!(alternate_posts(from,target,256,512).is_empty());
+    }
+    #[test]
+    fn alternate_firing_posts_at_map_edge_remain_valid_and_stably_ranked(){
+        let a=alternate_posts((0,8),(0,0),4*256,0);
+        assert!(!a.is_empty());
+        assert_eq!(a,alternate_posts((0,8),(0,0),4*256,0));
+        assert!(a.iter().all(|&(x,y)|x<=4&&y<=4));
+    }
 }
