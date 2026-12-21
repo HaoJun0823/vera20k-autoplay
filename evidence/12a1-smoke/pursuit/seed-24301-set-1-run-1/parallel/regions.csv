@@ -1,0 +1,5 @@
+region,reason,frames,world_tick,objects,hash,elapsed_ms
+0,Limit,1000,1000,508,0b0af2db9b8602ac,905.977
+1,Limit,1000,1000,515,a3c0f64621c58410,892.528
+2,Limit,1000,1000,515,68293e2106fba0bf,904.529
+3,Limit,1000,1000,515,3309a73d72bdebdb,907.540

@@ -1,0 +1,2 @@
+mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local,diplomacy,native_schedule,activity_frames,pressure_window,fixture_window
+Playable,4,3,120,119,600,623.845,2400,true,strict_roster_identity,false,fixed_ffa,parallel_native,true,none,handoff:x:80:80:1:1
