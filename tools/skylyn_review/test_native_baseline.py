@@ -48,6 +48,17 @@ class NativeBaselineTests(unittest.TestCase):
                     log("AP-100","AP-100")+'auto play: ap072_host_profile {\n'):
             self.assertEqual(nb.assess(bad,CASE,V["AP-100"],0)["status"],"protocol_error")
 
+    def test_ap101_identity_and_access_wait_receipts(self):
+        self.assertTrue(nb.assess(log("AP-101","AP-101"),CASE,V["AP-101"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-100","AP-100"),CASE,V["AP-101"],0)["eligible"])
+        events=nb.event_summary(
+            'auto play: ap072_capture_veto {"native_check":"PerimeterUnknown","disposition":"AccessWait"}\n'
+            'auto play: ap072_capture_veto {"native_check":"RouteUnsafe","disposition":"NativeOrExposure"}\n'
+            'auto play: ap101_capture_access_wait tick=60 actor=7 target=8\n')
+        self.assertEqual(events["capture_veto_dispositions"],{"AccessWait":1,"NativeOrExposure":1})
+        self.assertEqual(events["ap101_capture_access_wait"],1)
+        self.assertIsNone(nb.event_summary("")["ap101_capture_access_wait"])
+
     def test_nonterminal_and_failures_preserved(self):
         correct=log("AP-100","AP-100")
         self.assertEqual(nb.assess(correct,CASE,V["AP-100"],0)["status"],"probe_limit")
@@ -123,8 +134,8 @@ class NativeBaselineTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         module=(root/"src/sim/strategy/assist/mod.rs").read_text()
         integration=(root/"src/sim/strategy/assist/integration_review.rs").read_text()
-        self.assertIn('const SKYLYN_REVISION: &str = "AP-100";',module)
+        self.assertIn('const SKYLYN_REVISION: &str = "AP-101";',module)
         self.assertIn('"baseline":SKYLYN_REVISION',module)
         self.assertIn('"version":super::SKYLYN_REVISION',integration)
-        self.assertEqual(ap090_gate.current_revision(root),"AP-100")
+        self.assertEqual(ap090_gate.current_revision(root),"AP-101")
         self.assertNotIn("candidate=AP-073 parent=AP-072",module)

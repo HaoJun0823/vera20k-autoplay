@@ -399,8 +399,8 @@ pub(super) mod unstuck;
 pub(super) mod walls;
 
 // One candidate identity for all current native diagnostic receipts.
-const SKYLYN_REVISION: &str = "AP-100";
-const SKYLYN_PARENT: &str = "AP-099";
+const SKYLYN_REVISION: &str = "AP-101";
+const SKYLYN_PARENT: &str = "AP-100";
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1240,6 +1240,22 @@ impl AssistBrain {
     /// frame, which is the storm this whole change is meant to end. Their own
     /// 300-frame term is the throttle, and `orders_refused` already drops the
     /// ones the click refuses.
+    /// Physical access interruption, not a safety or objective failure.
+    /// Native Stop remains a proposal through the final control funnel.
+    fn suspend_engineer_access(&mut self,now:u64,actor:u64,target:u64){
+        self.tracked.retire_primary(actor,Goal::Capture{target});
+        if let Some(job)=self.tracked.tasks.get(actor).filter(|j|
+            j.kind==tasks::JobKind::Engineer&&j.target==Some(target)){
+            self.tracked.tasks.release_with_reason(actor,tasks::EndReason::Unconfirmed);
+            self.tracked.retire_ended_job(actor,job);
+            if let Some(house)=self.task_trace_house{
+                task_receipt::ended(house,now,tasks::JobEnd{actor,job,reason:tasks::EndReason::Unconfirmed});
+            }
+        }
+        self.asset_ops.access_interrupted(now,actor,target);
+        self.tasking.pause_capture_access(now,actor,target);
+    }
+
     /// Consume the ledger's terminal feedback in its existing coordination
     /// owner. A refusal is not a dangerous route and does not order retreat.
     fn finish_specialist_job(&mut self,now:u64,end:tasks::JobEnd){
@@ -1283,9 +1299,9 @@ impl AssistBrain {
                 }
             }
         }
-        // No-progress retains the previous specialist extraction policy.
-        // Repeated admission failure alone is not evidence of physical danger.
-        if reason==EndReason::NoProgress{
+        // A capture stall uses bounded method recovery, not an automatic
+        // retreat. Actual damage/exposure and other specialists are unchanged.
+        if reason==EndReason::NoProgress&&job.kind!=JobKind::Engineer{
             self.tracked.cancel_for_safety(actor);
             self.safety.abandon(actor);
             self.tracked.hold(actor,now.saturating_add(90));

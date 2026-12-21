@@ -521,14 +521,17 @@ pub(super) fn native_capture_target(obs:&Observation<'_>,unit:&Unit)->Option<u64
 /// First failed predicate of the existing capture approach. This is a
 /// diagnostic, not a new admission policy; unchecked predicates stay unknown.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-enum CaptureCheck {
+pub(super) enum CaptureCheck {
     Allowed, NotCapture, UnsupportedActor, ActorUnobserved, ActorTypeUnknown,
     TargetUnobserved, RememberedCellVisible, LearnedRoute, NativeIneligible,
-    SiteUnsafe, PerimeterUnreachable, DirectSiteUnsafe, GarrisonIneligible,
+    SiteUnsafe, PerimeterUnreachable, PerimeterUnknown, DirectSiteUnsafe, GarrisonIneligible,
     RouteUnsafe, SpyRouteUnsafe,
 }
 impl CaptureCheck {
-    fn allowed(self)->bool {self==Self::Allowed}
+    pub(super) fn allowed(self)->bool {self==Self::Allowed}
+    pub(super) fn access_wait(self)->bool{
+        matches!(self,Self::PerimeterUnreachable|Self::PerimeterUnknown)
+    }
     fn from_route(clear:bool)->Self {
         if clear {Self::Allowed} else {Self::RouteUnsafe}
     }
@@ -538,7 +541,7 @@ fn capture_approach_check(rules:&RuleSet,obs:&Observation<'_>,actor:u64,target:u
     engineer:bool,visible:&[EnemyEntity],remembered:Option<Cell>,risk:Option<&CaptureRisk>)->CaptureCheck {
     use CaptureCheck::*;
     let Some(from)=obs.observed_object_cell(actor) else{return ActorUnobserved;};
-    let Some(ty)=obs.entity_type(rules,actor) else{return ActorTypeUnknown;};
+    if obs.entity_type(rules,actor).is_none(){return ActorTypeUnknown;}
     let route_ok=|to|risk.map_or_else(||capture_leg_safe(rules,obs,actor,from,to,visible),
         |known|known.route(from,to));
     let Some(to)=obs.observed_object_cell(target) else {
@@ -548,12 +551,14 @@ fn capture_approach_check(rules:&RuleSet,obs:&Observation<'_>,actor:u64,target:u
         return CaptureCheck::from_route(route_ok(to));
     };
     if engineer {
-        if !orders::building_perimeter_reachable(rules,obs,ty.movement_zone,from,target){
-            return PerimeterUnreachable;
-        }
+        // An access failure must never mask an independently unsafe leg.
         if !super::site_risk::capture_direct_safe(rules,obs,target,to,visible){
             return DirectSiteUnsafe;
         }
+        if !route_ok(to){return RouteUnsafe;}
+        return match orders::engineer_perimeter_access(rules,obs,actor,target){
+            Some(true)=>Allowed,Some(false)=>PerimeterUnreachable,None=>PerimeterUnknown,
+        };
     } else if !obs.can_garrison(rules,actor,target) {
         return GarrisonIneligible;
     }
@@ -575,11 +580,15 @@ pub(super) fn specialist_approach_safe(rules:&RuleSet,obs:&Observation<'_>,
 /// Current native eligibility and site safety remain separate witnesses.
 pub(super) fn engineer_current_approach(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     actor:u64,target:u64,visible:&[EnemyEntity])->bool{
-    let Some(from)=obs.observed_object_cell(actor)else{return false;};
-    let Some(to)=obs.observed_object_cell(target)else{return false;};
-    if !brain.safety.specialist_route(false,from,to){return false;}
+    engineer_current_check(brain,rules,obs,actor,target,visible).allowed()
+}
+pub(super) fn engineer_current_check(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    actor:u64,target:u64,visible:&[EnemyEntity])->CaptureCheck{
+    let Some(from)=obs.observed_object_cell(actor)else{return CaptureCheck::ActorUnobserved;};
+    let Some(to)=obs.observed_object_cell(target)else{return CaptureCheck::TargetUnobserved;};
+    if !brain.safety.specialist_route(false,from,to){return CaptureCheck::LearnedRoute;}
     let risk=CaptureRisk::with_control(&brain.safety,rules,obs,actor,from,visible);
-    capture_approach_check(rules,obs,actor,target,true,visible,None,Some(&risk)).allowed()
+    capture_approach_check(rules,obs,actor,target,true,visible,None,Some(&risk))
 }
 /// Shared specialist waypoint geometry (including learned control guns).
 pub(super) fn engineer_leg_safe(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,actor:u64,
@@ -1415,10 +1424,13 @@ pub(super) fn recall_orphans(brain:&mut AssistBrain,rules:&RuleSet,
         // combatant on a safe field should remain available for the next
         // local/front assignment, not acquire a compulsory trip home.
         // Explicitly failed jobs and already started returns keep recovery.
-        if returning.is_none()&&!abandoned&&unit.traits.combat
-            &&!unit.traits.engineer&&!unit.traits.spy
-            &&dest.is_none()&&intent.is_none()&&actual.is_none()
-            &&!covered(&guns,unit.cell){
+        let safe_idle_engineer=unit.traits.engineer&&returning.is_none()&&!abandoned
+            &&dest.is_none_or(|at|distance(unit.cell,at)<=1)&&intent.is_none()&&actual.is_none()
+            &&obs.own_destination_object(id).is_none()
+            &&super::tasking::safe_standby_position(brain,rules,obs,&unit,&visible);
+        if safe_idle_engineer||(returning.is_none()&&!abandoned
+            &&unit.traits.combat&&!unit.traits.engineer&&!unit.traits.spy
+            &&dest.is_none()&&intent.is_none()&&actual.is_none()&&!covered(&guns,unit.cell)){
             brain.safety.orphan_progress.remove(&id);
             continue;
         }
@@ -3114,6 +3126,33 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                 Goal::Attack {..} | Goal::Capture {..} | Goal::Enter {..} | Goal::Stop => true,
                 _ => false,
             });
+            // A safe alternative still wins; otherwise stop only the
+            // inaccessible native capture, not the exact strategic duty.
+            let access_wait=unit.traits.engineer&&!agent&&native_check.access_wait()
+                &&!route_bad&&!exposed&&!brain.safety.specialist_returning(id)
+                &&!job.is_some_and(|j|j.kind==super::tasks::JobKind::Bridge)
+                &&!matches!(brain.tasking.goal(id),Some(vera20k_skylyn_core::decision::Goal::BridgeRepair(_)));
+            if access_wait&&!safe_exit&&(!overrides||next==Some(Goal::Stop)){
+                if let Some(Goal::Capture{target})=native{
+                    // Reject the staged journal before retiring the exact
+                    // native job, so rejection cannot restore that old job.
+                    if let Some(g)=next{
+                        brain.tracked.discard_unsubmitted(tick,id,g);
+                        if let Goal::Capture{target}=g{
+                            brain.asset_ops.settle_proposal(tick,id,target,false);
+                        }
+                    }
+                    brain.suspend_engineer_access(tick,id,target);
+                    let replacement=Some(Goal::Stop).filter(|goal|
+                        safety_request_due(brain.safety.requested.get(&id),*goal,tick));
+                    if let Some(goal)=replacement{
+                        brain.safety.requested.insert(id,(goal,tick));
+                        trace_capture_veto("AccessWait",Some(goal));
+                    }
+                    replacements.insert(id,replacement);
+                    continue;
+                }
+            }
             if safe_exit || overrides || (!next_bad && !native_bad && (!exposed || native_exit)) { continue; }
             let rear = brain.census.rally.or(brain.census.base_cell).unwrap_or(unit.cell);
             let idle_exposed=exposed && !native_bad
@@ -3661,6 +3700,86 @@ mod tests {
         assert_eq!(result,CaptureCheck::TargetUnobserved);
         assert!(!result.allowed());
         assert!(!specialist_approach_safe(&rules,&obs,actor,u64::MAX));
+    }
+
+    #[test]
+    fn ap101_native_access_unknown_stops_locally_without_abandoning(){
+        use super::super::tasks::JobKind;
+        let (mut sim,rules)=scene();
+        let owner=sim.interner.intern("Americans");
+        let actor=sim.spawn_object("ENG","Americans",8,20,255,&rules).unwrap();
+        let target=sim.spawn_object("PRIZE","Russians",22,20,255,&rules).unwrap();
+        assert!(sim.apply_command("Americans",&Goal::Capture{target}.command(actor),Some(&rules)));
+        let grid=sim.zone_grid_mut_for_test().take();
+        let mut brain=AssistBrain::new(0xA436);
+        {
+            let obs=Observation::new(&sim,owner);
+            let visible:Vec<_>=obs.visible_enemy_entities().collect();
+            brain.rebuild_census(&rules,&obs);
+            assert_eq!(engineer_current_check(&brain,&rules,&obs,actor,target,&visible),
+                CaptureCheck::PerimeterUnknown);
+            brain.tracked.tasks.claim(0,actor,JobKind::Engineer,Some(target),Some((22,20)),(8,20));
+            let mut out=Outbox::default();
+            review(&mut brain,&rules,&obs,&mut out);
+            assert!(out.orders.iter().any(|o|o.actor==actor&&o.goal==Goal::Stop));
+            assert!(brain.tracked.tasks.get(actor).is_none());
+            assert!(!brain.safety.specialist_returning(actor));
+            assert!(!brain.specialist_risk_after.contains_key(&(actor,target)));
+            // Same native click has not yet received a Stop receipt.
+            let mut repeated=Outbox::default();
+            review(&mut brain,&rules,&obs,&mut repeated);
+            assert!(!repeated.orders.iter().any(|o|o.actor==actor));
+            assert!(!brain.safety.specialist_returning(actor));
+        }
+        *sim.zone_grid_mut_for_test()=grid;
+        let obs=Observation::new(&sim,owner);
+        let visible:Vec<_>=obs.visible_enemy_entities().collect();
+        assert_eq!(engineer_current_check(&brain,&rules,&obs,actor,target,&visible),CaptureCheck::Allowed);
+    }
+
+    #[test]
+    fn ap101_proven_disconnected_perimeter_is_not_a_threat(){
+        use crate::sim::pathfinding::{PathGrid,zone_map::ZoneGrid};
+        let (mut sim,rules)=scene();
+        let owner=sim.interner.intern("Americans");
+        let actor=sim.spawn_object("ENG","Americans",8,20,255,&rules).unwrap();
+        let target=sim.spawn_object("PRIZE","Russians",22,20,255,&rules).unwrap();
+        assert!(sim.apply_command("Americans",&Goal::Capture{target}.command(actor),Some(&rules)));
+        // Synthetic connected sides with a complete impassable divider.
+        let mut grid=PathGrid::new(40,40);
+        for y in 0..40{grid.set_blocked(15,y,true);}
+        *sim.zone_grid_mut_for_test()=Some(ZoneGrid::following_path_grid(&grid));
+        let obs=Observation::new(&sim,owner);
+        let visible:Vec<_>=obs.visible_enemy_entities().collect();
+        let mut brain=AssistBrain::new(0xA436);
+        brain.rebuild_census(&rules,&obs);
+        assert_eq!(engineer_current_check(&brain,&rules,&obs,actor,target,&visible),
+            CaptureCheck::PerimeterUnreachable);
+        let mut out=Outbox::default();
+        review(&mut brain,&rules,&obs,&mut out);
+        assert!(out.orders.iter().any(|o|o.actor==actor&&o.goal==Goal::Stop));
+        assert!(!brain.safety.specialist_returning(actor));
+    }
+
+    #[test]
+    fn ap101_access_unknown_does_not_mask_real_danger(){
+        let (mut sim,rules)=scene();
+        let owner=sim.interner.intern("Americans");
+        let actor=sim.spawn_object("ENG","Americans",8,20,255,&rules).unwrap();
+        let target=sim.spawn_object("PRIZE","Russians",22,20,255,&rules).unwrap();
+        assert!(sim.apply_command("Americans",&Goal::Capture{target}.command(actor),Some(&rules)));
+        sim.spawn_object("TOWER","Russians",21,18,255,&rules).unwrap();
+        *sim.zone_grid_mut_for_test()=None;
+        let obs=Observation::new(&sim,owner);
+        let visible:Vec<_>=obs.visible_enemy_entities().collect();
+        let mut brain=AssistBrain::new(0xA436);
+        brain.rebuild_census(&rules,&obs);
+        let check=engineer_current_check(&brain,&rules,&obs,actor,target,&visible);
+        assert!(!check.allowed()&&!check.access_wait());
+        let mut out=Outbox::default();
+        review(&mut brain,&rules,&obs,&mut out);
+        assert!(out.orders.iter().any(|o|o.actor==actor&&o.goal==Goal::Stop));
+        assert!(brain.safety.specialist_returning(actor));
     }
 
     #[test]

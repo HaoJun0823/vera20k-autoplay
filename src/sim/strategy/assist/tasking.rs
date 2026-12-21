@@ -230,6 +230,25 @@ impl State{
         if new_wait{log::info!("auto play: ap076_raid_suspend tick={now} actor={actor} task={} until={until} reason={reason:?}",task.0);}
         true
     }
+    /// Pure access failures share the existing bounded L3 recovery owner.
+    /// Repeated final reviews of the same native click do not consume
+    /// another attempt or extend the original recovery window.
+    pub(super) fn pause_capture_access(&mut self,now:u64,actor:u64,target:u64){
+        let Some(task)=self.book.get(actor).filter(|d|d.spec.goal==Strategic::Capture(target)
+            &&d.phase!=Phase::AwaitReview&&now>=d.retry_at).map(|d|d.id)else{return;};
+        let r=self.recovery.entry(actor).or_insert_with(||
+            vera20k_skylyn_core::execution::Recovery::new(task,now));
+        if r.task!=task{*r=vera20k_skylyn_core::execution::Recovery::new(task,now);}
+        if r.exhausted(now){
+            self.book.conclude(now,actor,task,EndReason::Unconfirmed,ReviewScope::Actor);
+            // L1 may retain this exact duty. Only after its retry_at does
+            // a new bounded observation window begin.
+            self.recovery.remove(&actor);
+        }else{
+            self.book.suspend(now,actor,task);
+        }
+    }
+
     pub(super) fn outcome(&mut self,now:u64,end:JobEnd){
         let Some(id)=end.job.duty else{return;};
         if let Some(d)=self.book.get(end.actor).filter(|d|d.id==id){
@@ -680,12 +699,24 @@ fn shelter(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut O
 pub(super) fn safe_standby_position(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     u:&Unit,visible:&[EnemyEntity])->bool{
     obs.forces_enabled()&&u.health_permille>=650&&super::regional_advantage::usable(brain,obs,u)
-        &&obs.is_cell_visible(u.cell.0,u.cell.1)&&safety::safe_attack_leg(rules,obs,u,u.cell,visible)
+        &&obs.is_cell_visible(u.cell.0,u.cell.1)
+        &&if u.traits.engineer{
+            !brain.safety.specialist_returning(u.entity_id)
+                &&safety::engineer_leg_safe(brain,rules,obs,u.entity_id,u.cell,u.cell,visible)
+        }else{safety::safe_attack_leg(rules,obs,u,u.cell,visible)}
 }
 fn safe_field_hold(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
     u:&Unit,visible:&[EnemyEntity],bound:bool,obsolete:Option<u64>)->bool{
     let id=u.entity_id;
-    if !safe_standby_position(brain,rules,obs,u,visible){return false;}
+    // Capture itself counts as a service, but an explicitly retired
+    // capture may need a local Stop. Never interrupt another service.
+    let safe_retired_capture=u.traits.engineer&&safety::native_capture_target(obs,u).is_some()
+        &&obs.forces_enabled()&&u.controllable()&&!obs.owned_by_hand(id)&&u.health_permille>=650
+        &&!brain.census.factory_handoffs.contains_key(&id)&&obs.inside_transport(id).is_none()
+        &&!brain.tasking.rotating(id)&&!brain.safety.specialist_returning(id)
+        &&obs.is_cell_visible(u.cell.0,u.cell.1)
+        &&safety::engineer_leg_safe(brain,rules,obs,id,u.cell,u.cell,visible);
+    if !safe_retired_capture&&!safe_standby_position(brain,rules,obs,u,visible){return false;}
     if out.ordered_this_frame(id){return true;}
     if obs.attack_target(id).is_some_and(|t|Some(t)!=obsolete&&local_fire(rules,obs,id,t)
         &&obs.can_hurt(rules,t,id)&&obs.engage(rules,t,id)==Engage::Ready){return true;}
@@ -700,7 +731,8 @@ fn safe_field_hold(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,ou
                 TrackedKind::Guard,None,None,Goal::Stop)
         };
         // The order remains a proposal, not observed completion.
-        if !sent{return false;}
+        // A refused local Stop grants no authority for a homeward move.
+        if !sent{return u.traits.engineer;}
         brain.tasking.shelter_stops.insert(id,obs.tick().saturating_add(90));
     }
     if obs.tick()%60==0{
@@ -825,7 +857,14 @@ fn capture_wait(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&
         brain.tasking.book.suspend(now,id,task);
         if now%60==0{log::info!("auto play: ap041_method_wait tick={now} actor={id} task={} reason={reason:?}",task.0);}
     }
-    if brain.safety.specialist_returning(id)||!safety::capture_leg_safe(rules,obs,id,u.cell,u.cell,visible){
+    capture_wait_position(brain,rules,obs,out,u,visible);
+}
+
+fn capture_wait_position(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
+    u:&Unit,visible:&[EnemyEntity]){
+    let id=u.entity_id;let now=obs.tick();
+    if u.in_service()&&safety::native_capture_target(obs,u).is_none(){return;}
+    if brain.safety.specialist_returning(id)||!safety::engineer_leg_safe(brain,rules,obs,id,u.cell,u.cell,visible){
         shelter(brain,rules,obs,out,u,visible,true);
     }else if obs.destination(id).is_some_and(|at|cell_distance(u.cell,at)>1)
         ||safety::native_capture_target(obs,u).is_some(){
@@ -1006,7 +1045,21 @@ fn capture(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut O
     // not safe and not unsafe. The final safety pass has its own witness.
     let native_legal=obs.can_take_building(rules,id,target);
     let site_safe=native_legal.then(||super::site_risk::capture_site_safe(&brain.census,rules,obs,target,visible));
-    let approach_safe=(site_safe==Some(true)).then(||safety::engineer_current_approach(brain,rules,obs,id,target,visible));
+    let approach_check=(site_safe==Some(true)).then(||safety::engineer_current_check(brain,rules,obs,id,target,visible));
+    let approach_safe=approach_check.map(|check|check.allowed());
+    // This branch never admits a Capture and never orders an unavailable
+    // route. The next L3 observation must independently prove access.
+    if !bridge&&!brain.safety.specialist_returning(id)
+        &&approach_check.is_some_and(|check|check.access_wait()){
+        if brain.tasking.moves.remove(&id).is_some(){brain.tracked.void(id,TrackedKind::Move);}
+        if now%60==0{
+            log::info!("auto play: ap101_capture_access_wait tick={now} house={} actor={id} target={target} check={approach_check:?}",
+                obs.house().index());
+        }
+        brain.tasking.pause_capture_access(now,id,target);
+        capture_wait_position(brain,rules,obs,out,u,visible);
+        return;
+    }
     let leg_safe=(approach_safe==Some(true)).then(||true); // shared approach already checked the direct leg
     let safe=leg_safe==Some(true);
     if !safe||brain.safety.specialist_returning(id){
@@ -3855,10 +3908,17 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,vis
         let Some(u)=brain.census.unit(id).copied()else{continue;};
         if !u.controllable()||obs.owned_by_hand(id)||brain.census.factory_handoffs.contains_key(&id){continue;}
         if phase==Phase::AwaitReview{
-            if u.in_service(){continue;}
-            if matches!(spec.objective(),Some(Local::Assault(_)|Local::SupportFront(_))){
-                front_review_hold(brain,rules,obs,out,&u,visible);
-            }else{shelter(brain,rules,obs,out,&u,visible,true);}
+            if u.traits.engineer&&matches!(spec.goal,Strategic::Capture(_)){
+                if u.in_service()&&safety::native_capture_target(obs,&u).is_none(){continue;}
+                if !safe_field_hold(brain,rules,obs,out,&u,visible,true,None){
+                    shelter(brain,rules,obs,out,&u,visible,true);
+                }
+            }else{
+                if u.in_service(){continue;}
+                if matches!(spec.objective(),Some(Local::Assault(_)|Local::SupportFront(_))){
+                    front_review_hold(brain,rules,obs,out,&u,visible);
+                }else{shelter(brain,rules,obs,out,&u,visible,true);}
+            }
             continue;
         }
         if super::siege_work::missile_launcher(rules,obs,id)
@@ -4397,4 +4457,46 @@ pub(super) fn filter(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             brain.census.factory_handoffs.contains_key(&entity_id),
         _=>true,
     });
+}
+
+
+#[cfg(all(test, tests_sim_p_s))]
+mod ap101_tests{
+    use super::*;
+    use vera20k_skylyn_core::{assignment::Disposition,contracts::{DecisionId,DecisionRef},
+        demand::StockLease};
+
+    #[test]
+    fn access_wait_preserves_exact_duty_and_bounds_review_retry(){
+        let mut state=State::default();
+        let actor=7;let target=8;
+        let spec=Spec{lease:StockLease{id:1,actor,demand:DemandRef{
+            decision:DecisionRef{id:DecisionId(1),revision:1},slot:0}},
+            goal:Strategic::Capture(target),deadline:None,threshold:1};
+        state.book.sync(0,[spec],true);
+        let task=state.book.get(actor).unwrap().id;
+        state.pause_capture_access(0,actor,target+1);
+        assert!(!state.recovery.contains_key(&actor));
+        for now in [0,15,60,239]{
+            state.pause_capture_access(now,actor,target);
+            let duty=state.book.get(actor).unwrap();
+            assert_eq!(duty.id,task);
+            assert_eq!(duty.phase,Phase::Recovering);
+            assert_eq!(duty.spec.lease,spec.lease);
+        }
+        state.pause_capture_access(240,actor,target);
+        let notice=state.book.pending_reviews().next().unwrap();
+        assert_eq!(notice.task,task);
+        assert_eq!(notice.reason,EndReason::Unconfirmed);
+        assert_eq!(notice.scope,ReviewScope::Actor);
+        state.pause_capture_access(255,actor,target);
+        assert_eq!(state.book.pending_reviews().next(),Some(notice));
+        assert!(state.book.acknowledge_review(notice,Disposition::Retain));
+        state.pause_capture_access(300,actor,target);
+        assert!(state.book.pending_reviews().next().is_none());
+        assert!(!state.recovery.contains_key(&actor));
+        state.pause_capture_access(420,actor,target);
+        assert_eq!(state.book.get(actor).unwrap().id,task);
+        assert!(state.recovery.contains_key(&actor));
+    }
 }

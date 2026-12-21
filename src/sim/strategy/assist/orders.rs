@@ -592,11 +592,6 @@ pub(super) fn captures(
                 .filter(|target|brain.safety.engineer_assignment(rules,obs,unit,target.entity_id))
                 .filter(|target|!brain.specialist_waypoints.iter().any(|(actor,(site,_,_,_,end))|
                     *actor!=unit.entity_id&&*site==target.entity_id&&tick<*end))
-                // A visible neutral factory across an impassable cliff is not
-                // an engineer mission. Evaluate the building entrance, not
-                // its blocked footprint cell.
-                .filter(|target| engineer_building_approachable(
-                    rules,obs,ty.movement_zone,unit.cell,target))
                 .filter(|target| {
                     !brain.tracked.claimed_by_other(
                         tick,
@@ -1815,16 +1810,21 @@ pub(super) fn building_perimeter_reachable(rules:&RuleSet,obs:&Observation<'_>,
         .any(|cell|obs.can_reach(zone,from,cell))
 }
 
+/// Actual engineer access, distinct from producer-side hypothetical routes.
+pub(super) fn engineer_perimeter_access(rules:&RuleSet,obs:&Observation<'_>,
+    actor:u64,target:u64)->Option<bool>{
+    let ty=obs.entity_type(rules,actor)?;
+    if ty.movement_zone==MovementZone::Fly{return Some(true);}
+    obs.observed_object_cell(target)?;
+    obs.entity_type(rules,target)?;
+    if !obs.has_ground_grid(){return None;}
+    let rows=obs.building_perimeter_rows(rules,target);
+    obs.own_ground_reaches_any(actor,ty.movement_zone,rows.as_slice())
+}
+
 pub(super) fn building_perimeter(rules:&RuleSet,obs:&Observation<'_>,
     target:u64)->Vec<(u16,u16)> {
     obs.building_perimeter_rows(rules,target).into_vec()
-}
-
-pub(super) fn engineer_building_approachable(rules:&RuleSet,obs:&Observation<'_>,
-    zone:MovementZone,from:(u16,u16),site:&EnemyEntity)->bool {
-    // Use the actual building footprint in both modes. Do not mistake
-    // a cell on the opposite side of a cliff for a legal entrance.
-    building_perimeter_reachable(rules,obs,zone,from,site.entity_id)
 }
 
 /// Preparing one engineer is distinct from authorizing its Capture walk.

@@ -96,7 +96,7 @@ def run_gate(root: Path) -> dict:
             "source_sha256_before": start, "source_sha256_after": end,
             "engineering": verdict(results), "stages": results,
             "native_match_acceptance": {"status": "NOT_RUN",
-                                        "detail": "requires native smoke and AP022/AP077/AP099/AP100 paired logs"}}
+                                        "detail": "requires native smoke and AP022/AP077/AP099/AP100/current candidate paired logs"}}
 
 
 def main() -> int:

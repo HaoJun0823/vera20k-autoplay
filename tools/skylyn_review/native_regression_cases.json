@@ -39,6 +39,7 @@
     "AP-022": {"source_heads": ["deba49cf56e331b8f012960c86539d642d02708f"], "native_stamp": "AP-022", "host_baseline": null},
     "AP-077": {"source_heads": ["6dea6948f6db855a7e8dca6825697365d8de8849"], "native_stamp": "AP-073", "host_baseline": "AP-073"},
     "AP-099": {"source_heads": ["0617e28b987b25d789f198bf64296aa958cfecba", "f4e656ec6669bc6d3679f596dce16f386626fe25"], "native_stamp": "AP-073", "host_baseline": "AP-099"},
-    "AP-100": {"source_heads": [], "native_stamp": "AP-100", "host_baseline": "AP-100"}
+    "AP-100": {"source_heads": [], "native_stamp": "AP-100", "host_baseline": "AP-100"},
+    "AP-101": {"source_heads": [], "native_stamp": "AP-101", "host_baseline": "AP-101"}
   }
 }

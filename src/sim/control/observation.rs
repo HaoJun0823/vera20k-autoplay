@@ -4529,6 +4529,24 @@ impl<'a> Observation<'a> {
         })
     }
 
+    /// Connectivity from an observed own actor's actual layer to ground
+    /// entrances. Missing topology or source label is unknown, not blocked.
+    /// This is neither native pathfinding nor order admission.
+    pub(crate) fn own_ground_reaches_any(&self,actor:u64,zone:MovementZone,
+        destinations:&[(u16,u16)])->Option<bool>{
+        use crate::sim::pathfinding::zone_map::ZONE_INVALID;
+        let e=self.sim.entities().get(actor)?;
+        if e.owner()!=self.house{return None;}
+        let from=self.observed_object_cell(actor)?;
+        let layer=if self.sim.entities().status(actor)?.on_bridge(){
+            MovementLayer::Bridge
+        }else{MovementLayer::Ground};
+        let map=self.sim.zone_grid()?.map_for(zone)?;
+        let label=map.zone_at(from.0,from.1,layer);
+        if label==ZONE_INVALID{return None;}
+        Some(destinations.iter().any(|&(x,y)|map.zone_at(x,y,MovementLayer::Ground)==label))
+    }
+
     /// The structure standing whose foundation covers `cell`, as `(id, mine)`.
     ///
     /// A structure is several cells of closed ground and it is not an overlay,

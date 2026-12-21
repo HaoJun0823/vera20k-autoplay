@@ -644,6 +644,15 @@ impl Director {
 
     /// Safety invalidated a specific proposed/native assignment. Release only
     /// its claimant; never turn an unseen site into a current target.
+    /// Preserve the observed native claimant until its Stop is observed.
+    /// A physical access interruption is not an engineer loss.
+    pub(super) fn access_interrupted(&mut self,now:u64,engineer:u64,target:u64){
+        if let Some(site)=self.sites.get_mut(&target)
+            &&site.phase==Phase::Capturing&&site.claimant==Some(engineer){
+            site.retry_after=site.retry_after.max(now.saturating_add(CAPTURE_SETTLE));
+        }
+    }
+
     pub(super) fn aborted(&mut self, now:u64, engineer:u64,target:u64) {
         if let Some(site)=self.sites.get_mut(&target)
             && site.phase==Phase::Capturing && site.claimant==Some(engineer)

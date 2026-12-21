@@ -182,6 +182,8 @@ python tools/skylyn_review/native_baseline.py run --candidate AP-022 --binary PA
 python tools/skylyn_review/native_baseline.py run --candidate AP-077 --binary PATH_TO_AP077 --source-dir AP077_CHECKOUT --ra2-dir RETAIL --run-dir target/skylyn-probes/ap077
 python tools/skylyn_review/native_baseline.py run --candidate AP-099 --binary PATH_TO_AP099 --source-dir AP099_CHECKOUT --ra2-dir RETAIL --run-dir target/skylyn-probes/ap099
 python tools/skylyn_review/native_baseline.py run --candidate AP-100 --binary PATH_TO_AP100 --source-dir AP100_CHECKOUT --ra2-dir RETAIL --run-dir target/skylyn-probes/ap100
+python tools/skylyn_review/native_baseline.py run --candidate AP-101 --binary PATH_TO_AP101 --source-dir AP101_CHECKOUT --ra2-dir RETAIL --run-dir target/skylyn-probes/ap101
+python tools/skylyn_review/native_baseline.py compare target/skylyn-probes/ap100 target/skylyn-probes/ap101
 python tools/skylyn_review/native_baseline.py compare target/skylyn-probes/ap022 target/skylyn-probes/ap100
 python tools/skylyn_review/native_baseline.py compare target/skylyn-probes/ap077 target/skylyn-probes/ap099
 python tools/skylyn_review/native_baseline.py audit-gui --log ra2.log --replay replay_tick10059_1797878806.json
@@ -1039,3 +1041,16 @@ original shortcut until verification succeeds.
 ```sh
 python -m tools.verify_storage_archive /path/to/local-index/study.json /path/to/restored-study
 ```
+
+
+### AP101 engineer access regression
+
+Pure access failure is now distinct from danger. Check the final
+`ap072_capture_veto` disposition `AccessWait` and sampled
+`ap101_capture_access_wait` events alongside actual native Stop receipts,
+capture/effect and any subsequent task/lease transitions. A missing
+zone label is `PerimeterUnknown`, not permission to issue Capture.
+Require no danger retreat for pure access errors, no repeated Stop
+before the request cooldown, bounded L3 review for unresolved access,
+and preservation of true danger withdrawals. The logged events are
+diagnostics, not evidence of a completed capture or a match win.

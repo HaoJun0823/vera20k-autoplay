@@ -77,6 +77,7 @@ def make_command(binary, ra2, case):
 def event_summary(text):
     counts = Counter()
     veto = Counter()
+    dispositions = Counter()
     engineers = set()
     same = 0
     for line in text.splitlines():
@@ -87,7 +88,7 @@ def event_summary(text):
         if kind == "rc12_r11_capture_queued" and re.search(r"\brole=engineer\b", payload):
             counts["capture_queued_engineer"] += 1
         elif kind in ("ap020_capture_end", "ap052_capture_backoff", "ap026_asset_owned",
-                      "ap072_duty_replace", "ap092_watch_transfer"):
+                      "ap072_duty_replace", "ap092_watch_transfer", "ap101_capture_access_wait"):
             counts[kind] += 1
         if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot"):
             continue
@@ -101,6 +102,7 @@ def event_summary(text):
         if kind == "ap072_capture_veto":
             counts[kind] += 1
             veto[str(obj.get("native_check", "Unknown"))] += 1
+            dispositions[str(obj.get("disposition", "Unknown"))] += 1
         elif kind == "ap072_duty_replace":
             a, b = obj.get("previous_decision"), obj.get("next_decision")
             same += bool(a and b and a[0] == b[0] and obj.get("previous_goal") == obj.get("next_goal"))
@@ -112,11 +114,12 @@ def event_summary(text):
     # Older versions do not emit many of these event families. Absence is not
     # evidence of zero events; preserve null, not an invented improvement.
     keys = ("capture_queued_engineer", "ap020_capture_end", "ap052_capture_backoff",
-            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots")
+            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait")
     result = {key: counts.get(key) for key in keys}
     result.update(same_goal_decision_replacements=same if counts["ap072_duty_replace"] else None,
                   observed_engineer_ids=sorted(engineers) if counts["snapshots"] else None,
                   veto_native_checks=dict(veto) if counts["ap072_capture_veto"] else None,
+                  capture_veto_dispositions=dict(dispositions) if counts["ap072_capture_veto"] else None,
                   malformed_json=counts["malformed_json"],
                   note="diagnostic event counts, not proven effects; absent event families are null")
     return result

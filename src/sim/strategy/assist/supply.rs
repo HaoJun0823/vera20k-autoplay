@@ -332,7 +332,16 @@ pub(super) fn stock_qualified_with_owner(brain:&AssistBrain,rules:&RuleSet,obs:&
         &&super::tasking::safe_standby_position(brain,rules,obs,u,visible);
     let local_field=matches!(need.goal,Goal::Muster|Goal::MobileStandby)&&super::regional_advantage::usable(brain,obs,u)
         &&obs.has_zone_grid()&&obs.is_ground_walkable(u.cell.0,u.cell.1);
-    if !(native_mining||survey||local_standby||local_survey||local_field||local_defense||route_from(brain,rules,obs,ty,need,u.cell))
+    // Actual existing engineer stock uses the same observed layer as L3
+    // and final admission. Producer/future stock still uses route_from.
+    let stock_route=||match need.goal{
+        Goal::Capture(id)=>obs.current_contact(rules,id).is_some_and(|contact|
+            !contact.own&&obs.object_type(rules,contact.type_id).is_some_and(|victim|
+                victim.capturable&&(obs.visible_passive_structure(id)||obs.is_hostile(id)))
+            &&super::orders::engineer_perimeter_access(rules,obs,u.entity_id,id)==Some(true)),
+        _=>route_from(brain,rules,obs,ty,need,u.cell),
+    };
+    if !(native_mining||survey||local_standby||local_survey||local_field||local_defense||stock_route())
         ||!target_combat_compatible(rules,obs,need,u){return false;}
     if let Goal::BridgeRepair(id)=need.goal{
         if !obs.can_take_building(rules,u.entity_id,id)
