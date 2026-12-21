@@ -53,6 +53,7 @@ pub enum Intent {
     Attack { actor:GlobalId, epoch:u64, target:GlobalId, target_epoch:u64 },
     ForceAttackCell { actor:GlobalId, epoch:u64, target:WorldCell },
     QueueProduction { type_name:String },
+    CancelProduction { type_name:String, all:bool },
     PlaceBuilding { type_name:String, cell:WorldCell },
 }
 
@@ -81,7 +82,7 @@ struct Pending { admission:Admission, intent:Intent }
 #[derive(Clone, Debug)]
 pub(crate) enum NativeIntent {
     Travel(Route,WorldCell), Pursue(Route,Route), Move(Route,LocalCell), Stop(Route), Deploy(Route), Attack(Route,Route), ForceAttackCell(Route,LocalCell),
-    QueueProduction(String), PlaceBuilding(String,LocalCell),
+    QueueProduction(String), CancelProduction(String,bool), PlaceBuilding(String,LocalCell),
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct SightCheck {admission:Admission,actor:Route,target:Route}
@@ -137,10 +138,23 @@ impl Client {
         b.pending.entry(frame).or_default().push(Pending{admission,intent});
         Ok(admission)
     }
+    /// Before opening the listener, bind the original square source map.
+    pub fn set_presentation_map(&self,map_hash:u64,size:u32)->Result<()>{
+        let mut b=lock(&self.shared)?;self.verify(&b)?;
+        if !b.view_allowed||b.view.is_some()||b.committed!=0{return Err("presentation map already in use".into());}
+        let m=b.content.as_mut().ok_or("missing manifest")?;
+        let mut candidate=m.clone();
+        if candidate.cols!=candidate.rows||size!=candidate.cols*candidate.tile_size||size>500 {
+            return Err("source map size does not match world grid".into());
+        }
+        candidate.world_content=Some([map_hash,candidate.content.first().ok_or("missing region")?[1]]);
+        candidate.bootstrap_content().ok_or("incompatible regional rules")?;
+        *m=candidate;Ok(())
+    }
     pub(crate) fn enable_view(&self,home:[u64;2])->Result<wire::Manifest>{
         let mut b=lock(&self.shared)?;self.verify(&b)?;
         let m=b.content.clone().ok_or("missing playable content manifest")?;
-        if !b.view_allowed||m.content.first()!=Some(&home)||b.view.is_some(){return Err("view content or attachment mismatch".into());}
+        if !b.view_allowed||m.bootstrap_content()!=Some(home)||b.view.is_some(){return Err("view content or attachment mismatch".into());}
         b.view=Some(view::ViewBook::new(m.clone(),b.grid.count()));Ok(m)
     }
     pub(crate) fn view_picture(&self,rect:wire::Rect)->Result<(u64,Option<Arc<Picture>>)>{
@@ -292,6 +306,10 @@ impl Book {
             Intent::QueueProduction{type_name}=>{
                 if type_name.is_empty()||type_name.len()>64{return Err("invalid type name".into());}
                 (self.players[0].seat.region,NativeIntent::QueueProduction(type_name.clone()))
+            }
+            Intent::CancelProduction{type_name,all}=>{
+                if type_name.is_empty()||type_name.len()>64{return Err("invalid type name".into());}
+                (self.players[0].seat.region,NativeIntent::CancelProduction(type_name.clone(),*all))
             }
             Intent::PlaceBuilding{type_name,cell}=>{
                 let(region,cell)=locate(*cell)?;
@@ -638,6 +656,8 @@ fn submit_native_order(engine:&mut Engine,owner:InternedId,intent:NativeIntent,t
             attacker_id:r.native.local_id,target_rx:c.x,target_ry:c.y},
         NativeIntent::QueueProduction(name) if home=>{let Some(type_id)=sim.interner().get(&name) else{return false;};
             Command::QueueProduction{type_id}}
+        NativeIntent::CancelProduction(name,all) if home=>{let Some(type_id)=sim.interner().get(&name)else{return false;};
+            Command::CancelProductionByType{type_id,all}}
         NativeIntent::PlaceBuilding(name,c) if home&&valid_cell(c)=>{let Some(type_id)=sim.interner().get(&name) else{return false;};
             Command::PlaceReadyBuilding{type_id,rx:c.x,ry:c.y}}
         _=>return false,
@@ -718,7 +738,7 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
     let(control,tickets)=crate::frame_gate::Controller::new(loads.len(),limit)?;
     let shared=Arc::new(std::sync::OnceLock::<Shared>::new());
     let mut tasks=Vec::new();let mut players=Vec::new();let mut initial=Vec::new();
-    let mut profile:Option<HomeProfile>=None;let mut profiles=BTreeMap::new();let mut proxies=Vec::new();let mut gate_boots=Vec::new();let mut player_boots=Vec::new();let mut contents=Vec::new();
+    let mut profile:Option<HomeProfile>=None;let mut profiles=BTreeMap::new();let mut proxies=Vec::new();let mut gate_boots=Vec::new();let mut player_boots=Vec::new();let mut contents=Vec::new();let mut home_focus=None;
     for (region,(load,ticket)) in loads.into_iter().zip(tickets).enumerate(){
         let assigned:Vec<_>=seats.iter().filter(|s|s.region==region).copied().collect();
         let common=shared.clone();
@@ -759,6 +779,12 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
             let mut engine=Engine::new(runtime)?;
             engine.runtime_mut().simulation.enable_federation_lifecycle();
             engine.runtime_mut().simulation.enable_federation_impacts(impact::window(grid,region));
+            let focus=if region==0&&config.paced{
+                let house=bindings.iter().find(|(_,p)|*p==0).map(|(h,_)|*h);
+                engine.runtime().simulation.entities().values_sorted().filter(|a|Some(a.owner())==house)
+                    .find_map(|a|grid.project(0,LocalCell{x:a.position.rx(),y:a.position.ry()}))
+                    .map(|c|wire::Cell{u:c.u,v:c.v})
+            }else{None};
             let initial=capture(&mut engine,&bindings)?;
             global::validate_ffa(&engine,&bindings)?;
             let player_boot=global::capture(&mut engine,&bindings)?;
@@ -769,11 +795,11 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
                 let start=std::time::Instant::now();
                 let(report,samples,cells)=host.run_playable_sampled(config,ticket,true,Some(lane))?;
                 Ok(RegionReport{region,elapsed:start.elapsed(),report,samples,cells})
-            },(resolved,initial,profile,proxy,gates,local_profiles,player_boot,content)))
+            },(resolved,initial,profile,proxy,gates,local_profiles,player_boot,content,focus)))
         });
         match loaded{
-            Ok((task,(resolved,delta,source,proxy,gates,local_profiles,player_boot,content)))=>{
-                tasks.push(task);players.extend(resolved);initial.push(delta);gate_boots.push(gates);profiles.extend(local_profiles);player_boots.push(player_boot);contents.push(content);
+            Ok((task,(resolved,delta,source,proxy,gates,local_profiles,player_boot,content,focus)))=>{
+                tasks.push(task);players.extend(resolved);initial.push(delta);gate_boots.push(gates);profiles.extend(local_profiles);player_boots.push(player_boot);contents.push(content);if focus.is_some(){home_focus=focus;}
                 if source.is_some(){profile=source;}if let Some(proxy)=proxy{proxies.push(proxy);}
             }
             Err(error)=>{control.abort(error.clone());cancel(tasks);return Err(error);}
@@ -787,7 +813,7 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
         b.profiles=profiles;
         b.view_allowed=config.paced;
         b.content=Some(wire::Manifest{version:wire::VERSION,session:match_id,cols:grid.world().width/grid.pitch(),
-            rows:grid.world().height/grid.pitch(),tile_size:grid.size(),content:contents});
+            rows:grid.world().height/grid.pitch(),tile_size:grid.size(),content:contents,world_content:None,home_focus});
         let book=&mut *b;
         if let Err(error)=book.ledger.initialize(&book.directory,player_boots){
             control.abort(error.clone());cancel(tasks);return Err(error);

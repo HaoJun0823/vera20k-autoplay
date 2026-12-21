@@ -358,3 +358,10 @@ The original 11O gate remains partial: native global terrain/camera,
 animated effects and full native command/sidebar/visibility integration
 are the next 11O work before 11P launch integration. Rust compile/runtime
 remain unverified; preserve 11R consolidated performance and gameplay gate.
+
+11O closeout source batch: [FEDERATION_11O_COMPLETION.md](FEDERATION_11O_COMPLETION.md).
+Global source-map bootstrap, cross-tile pose/selection, stock production
+projection, visible overlays and bounded detached SHP samples are now
+implemented in source. Move on to 11P integration; Rust compilation,
+live seam/command smoke and actual cosmetic/performance acceptance remain
+unverified. See the closeout for explicit limitations and launcher contract.

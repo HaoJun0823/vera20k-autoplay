@@ -65,6 +65,7 @@ fn intent(c:w::Command,picture:Option<&Picture>)->Option<Intent>{
             target:seen(target,target_epoch)?,target_epoch},
         w::Command::ForceAttackCell{actor,epoch,target}=>Intent::ForceAttackCell{actor:own(actor,epoch)?,epoch,target:world(target)},
         w::Command::QueueProduction{type_name} if valid_name(&type_name)=>Intent::QueueProduction{type_name},
+        w::Command::CancelProduction{type_name,all} if valid_name(&type_name)=>Intent::CancelProduction{type_name,all},
         w::Command::PlaceBuilding{type_name,cell} if valid_name(&type_name)=>Intent::PlaceBuilding{type_name,cell:world(cell)},
         _=>return None,
     })
@@ -74,17 +75,17 @@ fn patch(current:&Picture,previous:Option<&Picture>,baseline:Option<w::Stamp>)->
     let remove=base.into_iter().flat_map(|p|p.actors.keys()).filter(|id|!current.actors.contains_key(*id)).copied().collect();
     let upsert=current.actors.iter().filter(|(id,a)|base.is_none_or(|p|p.actors.get(*id)!=Some(*a))).map(|(_,a)|a.clone()).collect();
     w::Patch{stamp:current.stamp,baseline:base.map(|p|p.stamp),rect:current.rect,
-        partial:current.partial,remove,upsert,player:current.player.clone(),fog:current.fog.clone()}
+        partial:current.partial,remove,upsert,player:current.player.clone(),fog:current.fog.clone(),overlays:current.overlays.clone(),production:current.production.clone(),effects:current.effects.clone()}
 }
 fn serve(mut socket:TcpStream,token:&str,client:&Client,stop:&AtomicBool)->Result<(),String>{
     socket.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e|e.to_string())?;
     socket.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e|e.to_string())?;
     socket.set_nodelay(true).map_err(|e|e.to_string())?;
-    let w::Request::Hello{version,token:given,home_content}=w::read_packet(&mut socket)? else{return Err("expected hello".into());};
+    let w::Request::Hello{version,token:given,bootstrap_content}=w::read_packet(&mut socket)? else{return Err("expected hello".into());};
     if version!=w::VERSION||given!=token{
         w::write_packet(&mut socket,&w::Response::Rejected)?;return Err("hello rejected".into());
     }
-    let manifest=match client.enable_view(home_content){
+    let manifest=match client.enable_view(bootstrap_content){
         Ok(m)=>m,Err(_)=>{w::write_packet(&mut socket,&w::Response::Rejected)?;return Err("content rejected".into());}
     };
     w::write_packet(&mut socket,&w::Response::Hello(manifest))?;
@@ -129,7 +130,7 @@ mod tests{
         let row=w::Actor{id,epoch:2,region:0,player:Some(0),type_name:"MTNK".into(),
             cell:w::Cell{u:33,v:32},native_xy:[8192,8192],height:0,level:0,facing:0,health:100,strength:100};
         Picture{stamp:w::Stamp{generation:1,frame:3},rect:w::Rect{u:0,v:0,width:64,height:64},
-            partial:false,actors:std::collections::BTreeMap::from([(id,row)]),fog:vec![],
+            partial:false,actors:std::collections::BTreeMap::from([(id,row)]),fog:vec![],overlays:vec![],production:Default::default(),effects:vec![],
             player:w::Player{frame:3,cash:10,available:10,eliminated:false,outcome:w::Outcome::Running}}
     }
     #[test]

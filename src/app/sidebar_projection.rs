@@ -560,6 +560,11 @@ impl SidebarModel {
         }
     }
 
+    #[cfg(feature="federation-client")]
+    pub(crate) fn federation_cameo_recheck(&mut self,owner:InternedId,types:&[BuildTypeId]){
+        self.pending_cameo_recheck=Some(owner);
+        self.pending_cameo_additions=types.to_vec();
+    }
     pub fn needs_cameo_seed(&self, owner: InternedId) -> bool {
         !self
             .cameos

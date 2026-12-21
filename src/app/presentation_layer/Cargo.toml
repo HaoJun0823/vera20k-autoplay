@@ -26,6 +26,7 @@ app-presentation-instances = ["app::presentation::instances"]
 app-presentation-render = ["app::presentation::render"]
 
 [features]
+federation-client = []
 wasm = [
     "vera20k-sim/wasm",
     "vera20k-net/wasm",

@@ -227,6 +227,19 @@ impl Simulation {
             h.economy_mut().add_credits(change);
         }
     }
+    /// Update only visible presentation overlay bytes, never authority terrain.
+    pub fn federation_draw_overlay(&mut self,x:u16,y:u16,kind:Option<u16>,data:u8){
+        let Some(grid)=self.map.overlay_grid.as_mut()else{return;};
+        if x>=grid.width()||y>=grid.height(){return;}
+        let old=grid.cell(x,y);
+        if old.overlay_id==kind&&(kind.is_none()||old.overlay_data==data){return;}
+        if let Some(kind)=kind{grid.place_overlay(x,y,kind,data);}else{grid.clear_overlay(x,y);}
+    }
+    pub fn federation_move_draw_actor(&mut self,id:u64,xyz:[i32;3]){
+        if let Some(entity)=self.substrate.entities.get_mut(id){
+            entity.position.put_location(crate::sim::components::DriveCoord{x:xyz[0],y:xyz[1],z:xyz[2]});
+        }
+    }
     pub fn federation_select_draw_actor(&mut self,id:u64,selected:bool) {
         self.substrate.entities.set_selected_without_waking(id,selected);
     }

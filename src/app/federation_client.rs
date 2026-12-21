@@ -32,7 +32,7 @@ thread_local! { static VIEWER: RefCell<Viewer> = RefCell::new(Viewer::default())
 fn title(state: &AppState, message: &str) {
     #[cfg(any(windows, target_os = "macos"))]
     if let Some(window) = state.platform.window.as_winit() {
-        window.set_title(&format!("VERA20k | Federation region 0 | {message}"));
+        window.set_title(&format!("VERA20k | Federation | {message}"));
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (state, message);

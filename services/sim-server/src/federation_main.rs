@@ -328,6 +328,23 @@ fn run() -> Result<(), String> {
         }else{1};
         let (prepared,client)=vera20k_authority::playable::prepare(loads,RunConfig{paced:interactive,..config},grid.ok_or("grid required")?,match_id)?;
         let _socket=if let Some(address)=address{
+            if let Some(path)=std::env::var_os("VERA20K_FEDERATION_PLAY_WORLD_MAP"){
+                let path=std::path::PathBuf::from(path);
+                if std::fs::metadata(&path).map_err(|e|e.to_string())?.len()>32*1024*1024{
+                    return Err("source map exceeds presentation limit".into());
+                }
+                let bytes=std::fs::read(path).map_err(|e|e.to_string())?;
+                let ini=vera20k_core::rules::ini_parser::IniFile::from_bytes(&bytes).map_err(|e|e.to_string())?;
+                let header=ini.section("Map").ok_or("missing source map header")?;
+                let values:Vec<u32>=header.raw_value("Size").ok_or("missing source map Size")?.split(',')
+                    .map(|v|v.trim().parse::<u32>().map_err(|_|"invalid source map Size"))
+                    .collect::<Result<_,_>>()?;
+                if values.len()!=4||values[0]!=0||values[1]!=0||values[2]!=values[3]
+                    ||header.raw_value("Theater").is_none_or(|v|!v.eq_ignore_ascii_case("TEMPERATE")){
+                    return Err("unsupported source map profile".into());
+                }
+                client.set_presentation_map(ini.content_hash(),values[2])?;
+            }
             let address=address.parse().map_err(|_|"invalid playable loopback address")?;
             let token=std::env::var("VERA20K_FEDERATION_PLAY_TOKEN").map_err(|_|"missing playable token")?;
             Some(vera20k_authority::playable_socket::Service::start(address,token,client.clone())?)

@@ -12,11 +12,11 @@ const INTERVAL:u64=3;
 pub(super) struct Query{generation:u64,rect:wire::Rect,frame:u64}
 struct Local {id:u64,player:Option<u32>,type_name:String,cell:wire::Cell,xy:[i32;2],
     height:i32,level:u8,facing:u8,health:i32,strength:i32}
-pub(super) struct Sample{query:Query,region:usize,partial:bool,rows:Vec<Local>,fog:Vec<wire::FogCell>}
+pub(super) struct Sample{query:Query,region:usize,partial:bool,rows:Vec<Local>,fog:Vec<wire::FogCell>,overlays:Vec<wire::Overlay>,production:Option<wire::Production>,effects:Vec<wire::Effect>}
 #[derive(Clone,Debug)]
 pub(crate) struct Picture{
     pub stamp:wire::Stamp,pub rect:wire::Rect,pub partial:bool,
-    pub actors:BTreeMap<wire::Id,wire::Actor>,pub player:wire::Player,pub fog:Vec<wire::FogCell>,
+    pub actors:BTreeMap<wire::Id,wire::Actor>,pub player:wire::Player,pub fog:Vec<wire::FogCell>,pub overlays:Vec<wire::Overlay>,pub production:wire::Production,pub effects:Vec<wire::Effect>,
 }
 pub(super) struct ViewBook{
     pub manifest:wire::Manifest,
@@ -56,12 +56,16 @@ impl ViewBook{
             ||stages.iter().any(|s|s.as_ref().is_none_or(|s|s.query!=q)){return;}
         let Some(p)=ledger.state(0)else{return;};
         let mut picture=Picture{stamp:wire::Stamp{generation:q.generation,frame},rect:q.rect,
-            partial:false,actors:BTreeMap::new(),fog:Vec::new(),player:wire::Player{frame,cash:p.cash,available:p.available,
+            partial:false,actors:BTreeMap::new(),fog:Vec::new(),overlays:Vec::new(),production:Default::default(),effects:Vec::new(),player:wire::Player{frame,cash:p.cash,available:p.available,
                 eliminated:p.eliminated,outcome:match ledger.audit().outcome{
                     MatchOutcome::Running=>wire::Outcome::Running,MatchOutcome::Draw=>wire::Outcome::Draw,
                     MatchOutcome::Winner(p)=>wire::Outcome::Winner(p as u32)}}};
         for s in stages.into_iter().flatten(){
-            picture.partial|=s.partial;picture.fog.extend(s.fog);
+            picture.partial|=s.partial;picture.fog.extend(s.fog);picture.overlays.extend(s.overlays);
+            if let Some(p)=s.production{picture.production=p;}
+            let remaining=wire::MAX_EFFECTS.saturating_sub(picture.effects.len());
+            picture.partial|=s.effects.len()>remaining;
+            picture.effects.extend(s.effects.into_iter().take(remaining));
             for r in s.rows{
                 if picture.actors.len()==wire::MAX_ROWS{picture.partial=true;break;}
                 let Ok(Some(route))=dir.by_native(NativeKey{region:s.region,local_id:r.id})else{
@@ -86,24 +90,72 @@ pub(crate) fn native_id(id:wire::Id)->GlobalId{
     GlobalId{match_id:id.session,origin:id.origin as usize,serial:id.serial}
 }
 pub(super) fn sample(engine:&Engine,grid:Grid,region:usize,houses:&[(InternedId,usize)],q:Query)->Sample{
-    let mut result=Sample{query:q,region,partial:false,rows:Vec::new(),fog:Vec::new()};
+    let mut result=Sample{query:q,region,partial:false,rows:Vec::new(),fog:Vec::new(),overlays:Vec::new(),production:None,effects:Vec::new()};
     let rect=Viewport{u:q.rect.u,v:q.rect.v,width:q.rect.width,height:q.rect.height};
-    if !grid.tile(region).is_some_and(|t|battle_view::intersects(t,rect)){return result;}
+    if region!=0&&!grid.tile(region).is_some_and(|t|battle_view::intersects(t,rect)){return result;}
     let sim=&engine.runtime().simulation;
     let Some(viewer)=houses.iter().find(|(_,p)|*p==0).map(|(h,_)|*h)else{
         result.partial=true;return result;
     };
+    if region==0{
+        use vera20k_core::sim::production as p;
+        let rules=&engine.runtime().resources.rules;
+        let owner=sim.resolve(viewer);
+        let category=|c:p::ProductionCategory|match c{
+            p::ProductionCategory::Building=>0,p::ProductionCategory::Defense=>1,p::ProductionCategory::Infantry=>2,
+            p::ProductionCategory::Vehicle=>3,p::ProductionCategory::Aircraft=>4,p::ProductionCategory::Ship=>5,
+        };
+        let options=p::build_options_for_owner(sim,rules,owner).into_iter().filter_map(|o|{
+            let name=sim.resolve(o.type_id);
+            (!name.is_empty()&&name.len()<=wire::MAX_NAME).then(||wire::BuildOption{name:name.to_owned(),category:category(o.queue_category),
+                cost:o.cost,enabled:o.enabled,limited:o.at_build_limit})
+        }).take(wire::MAX_BUILD_ROWS).collect();
+        let queue=p::queue_view_for_owner(sim,rules,owner).into_iter().filter_map(|o|{
+            let name=sim.resolve(o.type_id);
+            (!name.is_empty()&&name.len()<=wire::MAX_NAME).then(||wire::BuildItem{name:name.to_owned(),category:category(o.queue_category),
+                state:match o.state{p::BuildQueueState::Queued=>0,p::BuildQueueState::Building=>1,p::BuildQueueState::Paused=>2,p::BuildQueueState::Done=>3}})
+        }).take(wire::MAX_BUILD_ROWS).collect();
+        let ready=p::ready_buildings_for_owner(sim.interner(),sim.production(),rules,owner).into_iter().filter_map(|o|{
+            let name=sim.resolve(o.type_id);
+            (!name.is_empty()&&name.len()<=wire::MAX_NAME).then(||wire::BuildItem{name:name.to_owned(),category:category(o.queue_category),state:3})
+        }).take(wire::MAX_BUILD_ROWS).collect();
+        let (produced,drained)=p::power_balance_for_owner(sim,rules,owner);
+        result.production=Some(wire::Production{options,queue,ready,power:[produced,drained]});
+    }
+    if !grid.tile(region).is_some_and(|t|battle_view::intersects(t,rect)){return result;}
     if let Some(clip)=grid.tile(region).and_then(|t|t.intersection(rect)){
         for v in clip.v..clip.v+clip.height{
             for u in clip.u..clip.u+clip.width{
                 let Some((_,c))=grid.unproject(WorldCell{u,v})else{continue;};
                 let fog=sim.fog();
                 if fog.shows_objects_to(viewer,c.x,c.y,false,sim.resolved_terrain()){
-                    result.fog.push(wire::FogCell{cell:wire::Cell{u,v},
-                        visible:fog.shows_objects_to(viewer,c.x,c.y,true,sim.resolved_terrain())});
+                    let visible=fog.shows_objects_to(viewer,c.x,c.y,true,sim.resolved_terrain());
+                    let cell=wire::Cell{u,v};
+                    result.fog.push(wire::FogCell{cell,visible});
+                    if visible{
+                        let overlay=sim.overlay_grid().map(|g|g.cell(c.x,c.y));
+                        result.overlays.push(wire::Overlay{cell,kind:overlay.and_then(|o|o.overlay_id),data:overlay.map_or(0,|o|o.overlay_data)});
+                    }
                 }
             }
         }
+    }
+    // Detached native SHP effects only. No projectile or attached-object
+    // references cross the wire. Bound both the scan and the output.
+    let visible:std::collections::BTreeSet<_>=result.fog.iter().filter(|f|f.visible).map(|f|(f.cell.u,f.cell.v)).collect();
+    for (i,(&id,a)) in sim.anims().enumerate(){
+        if i>=4096||result.effects.len()>=wire::MAX_EFFECTS{result.partial=true;break;}
+        if a.hidden_for(Some(viewer))||a.completed()||a.is_building_anim()||a.owner_entity().is_some()
+            ||a.owner_house().is_some()||a.terrain_attached()||a.attached_bullet().is_some()||a.runtime().inactive
+            ||a.runtime().delay_remaining>0{continue;}
+        let Some(pos)=sim.anim_absolute_coord(id)else{continue;};
+        let (Ok(x),Ok(y))=(u16::try_from(pos.x.div_euclid(256)),u16::try_from(pos.y.div_euclid(256)))else{continue;};
+        let Some(c)=grid.project(region,LocalCell{x,y})else{continue;};
+        if !visible.contains(&(c.u,c.v)){continue;}
+        let name=sim.resolve(a.type_id());let stage=a.runtime().current_frame;
+        if name.is_empty()||name.len()>wire::MAX_NAME||!(0..=4096).contains(&stage){continue;}
+        result.effects.push(wire::Effect{region:region as u32,serial:id,name:name.to_owned(),cell:wire::Cell{u:c.u,v:c.v},
+            native_xy:[pos.x,pos.y],height:pos.z,stage});
     }
     let store=sim.entities();let occupancy=sim.occupancy();
     let rows=battle_view::collect_indexed(grid,region,battle_view::Query{
@@ -117,7 +169,7 @@ pub(super) fn sample(engine:&Engine,grid:Grid,region:usize,houses:&[(InternedId,
             Some(battle_view::Row{local_id:id,cell,world,type_index:a.type_ref().index(),
                 local_slot:None,observer:None})
         });
-    result.partial=rows.partial();
+    result.partial|=rows.partial();
     for r in rows.rows{
         let Some((a,core))=store.get_with_core(r.local_id)else{result.partial=true;continue;};
         let type_name=sim.resolve(a.type_ref());
@@ -140,7 +192,7 @@ mod tests{
     use super::*;
     #[test]
     fn changing_interest_never_relabels_an_inflight_picture(){
-        let m=wire::Manifest{version:wire::VERSION,session:1,cols:2,rows:1,tile_size:32,content:vec![[1,2],[3,2]]};
+        let m=wire::Manifest{version:wire::VERSION,session:1,cols:2,rows:1,tile_size:32,content:vec![[1,2],[3,2]],world_content:None,home_focus:None};
         let mut b=ViewBook::new(m,2);
         let rect=wire::Rect{u:0,v:0,width:64,height:64};
         assert!(b.request(rect).unwrap().is_none());
@@ -149,7 +201,7 @@ mod tests{
         let target=wire::Rect{u:32,v:0,width:64,height:64};
         b.request(target).unwrap();
         assert_eq!(b.query(1),Some(old)); // all owners still capture the same frame
-        b.stage(Sample{query:old,region:0,partial:false,rows:vec![],fog:vec![]});
+        b.stage(Sample{query:old,region:0,partial:false,rows:vec![],fog:vec![],overlays:vec![],production:None,effects:Vec::new()});
         assert!(b.request(target).unwrap().is_none()); // no publication before commit
         assert!(b.request(wire::Rect{u:0,v:0,width:128,height:64}).is_err());
     }

@@ -38,6 +38,29 @@ use crate::ui::game_screen::GameScreen;
 // Sidebar view construction
 // ---------------------------------------------------------------------------
 
+// Only the optional live native client supplies this projection, on the UI
+// thread. No authority Simulation or factory state is reconstructed.
+#[cfg(feature="federation-client")]
+thread_local! {
+    static FEDERATION_SIDEBAR:std::cell::RefCell<Option<std::sync::Arc<crate::app::sidebar_projection::SidebarSimInputs>>> =
+        const {std::cell::RefCell::new(None)};
+}
+#[cfg(feature="federation-client")]
+pub fn set_federation_sidebar(options:Vec<production::BuildOption>,queue:Vec<production::QueueItemView>,
+    ready:Vec<production::ReadyBuildingView>,cash:i32,power:[i32;2]){
+    FEDERATION_SIDEBAR.with(|slot|*slot.borrow_mut()=Some(std::sync::Arc::new(crate::app::sidebar_projection::SidebarSimInputs{
+        build_options:options,queue_items:queue,ready_buildings:ready,credits:cash.max(0),
+        power_produced:power[0],power_drained:power[1],sw_views:Vec::new(),factory_slots:Vec::new(),
+        factories_able_to_take:Default::default(),observers:None,
+    })));
+}
+fn federation_sidebar()->Option<std::sync::Arc<crate::app::sidebar_projection::SidebarSimInputs>>{
+    #[cfg(feature="federation-client")]
+    {return FEDERATION_SIDEBAR.with(|slot|slot.borrow().clone());}
+    #[cfg(not(feature="federation-client"))]
+    {None}
+}
+
 /// Return the one retained sidebar projection. Reading it never advances
 /// credits, clears targeting, or clamps scroll state.
 pub fn current_sidebar_view(presentation: &MatchPresentationState) -> Option<&SidebarView> {
@@ -523,7 +546,8 @@ fn refresh_projection(
     // A scenario's first projection seeds its strips from every building's
     // construction options (`UpdateConstructionOptions`), once: a query of
     // the live world, which waits for a pass that holds it.
-    let seed_additions = if match_state
+    let fed=federation_sidebar();
+    let seed_additions = if let Some(fed)=fed.as_ref(){fed.build_options.iter().map(|o|o.build_type()).collect()}else if match_state
         .match_presentation
         .sidebar()
         .projection()
@@ -549,15 +573,11 @@ fn refresh_projection(
         .projection()
         .model
         .asked_types(&seed_additions);
-    match_state
-        .match_presentation
-        .effects_mut()
-        .frame_cache_mut()
-        .ask_sidebar_types(&match_state.sim_runtime, &asked);
-    match_state
-        .match_presentation
-        .ensure_frame(match_state.sim_runtime);
-    let inputs = {
+    if fed.is_none(){
+        match_state.match_presentation.effects_mut().frame_cache_mut().ask_sidebar_types(&match_state.sim_runtime,&asked);
+        match_state.match_presentation.ensure_frame(match_state.sim_runtime);
+    }
+    let inputs = if let Some(fed)=fed.as_ref(){fed.clone()}else {
         let Some(frame) = match_state
             .match_presentation
             .frame(&match_state.sim_runtime)
@@ -672,12 +692,13 @@ fn refresh_projection(
             .projection_mut()
             .model;
         model.set_cameo_columns(spec.columns());
+        #[cfg(feature="federation-client")]
+        if fed.is_some(){model.federation_cameo_recheck(owner,&seed_additions);}
         let reconciled =
             model.reconcile_cameos(owner, &cameos, visible_rows, &seed_additions, rules.ares());
         model.set_observer_entries(inputs.observers.as_ref().map(Vec::len));
         model.set_cameo_frame(sim.session().binary_frame() as i32);
-        model.reconcile_factory_links(sim, owner);
-        model.advance_cameo_requests(sim, owner);
+        if fed.is_none(){model.reconcile_factory_links(sim, owner);model.advance_cameo_requests(sim, owner);}
         reconciled
     };
     {
@@ -767,12 +788,12 @@ fn refresh_projection(
         );
     }
 
-    let display_credits = match_state
+    let display_credits = if fed.is_some(){inputs.credits}else{match_state
         .match_presentation
         .sidebar_mut()
         .projection_mut()
         .model
-        .displayed_credits_or_seed(&owner_name, inputs.credits);
+        .displayed_credits_or_seed(&owner_name, inputs.credits)};
     let (
         tab_btn_size,
         repair_btn_size,
@@ -1074,7 +1095,7 @@ fn build_view(
     }
     // The rebuilt view takes its drawn cameo state from the same projection
     // write as every later frame, so it is never built from other rules.
-    if let (Some(runtime), Some(frame)) = (
+    if federation_sidebar().is_none() && let (Some(runtime), Some(frame)) = (
         match_state.sim_runtime.presentation(),
         match_state
             .match_presentation
@@ -1114,6 +1135,7 @@ fn build_view(
 /// RepaintSidebarFor2Frames 6A60E0 only set redraw flags and RedrawUntilFrame;
 /// VERA draws the sidebar every frame, so they have no port.
 pub fn refresh_sidebar_cameo_draw_state(match_state: &mut PresentationMatchMut<'_>) {
+    if federation_sidebar().is_some(){return;}
     let Some(owner_name) = preferred_local_owner_name(&match_state.sim_runtime) else {
         return;
     };

@@ -531,6 +531,12 @@ impl AnimObject {
         world_coord: AnimWorldCoord,
         runtime: AnimRuntime,
     ) -> Self {
+        Self::unattached_record(stable_id,native_unique_id,type_id,world_coord,runtime)
+    }
+
+    #[cfg(any(test, feature="test-support",feature="region-authority"))]
+    fn unattached_record(stable_id:AnimId,native_unique_id:i32,type_id:InternedId,
+        world_coord:AnimWorldCoord,runtime:AnimRuntime)->Self {
         Self {
             stable_id,
             native_unique_id,
@@ -829,4 +835,35 @@ pub(crate) fn anim_world_coords(
         coord.z = phobos_attached_ground_z(terrain, coord.x, coord.y);
     }
     coord
+}
+
+
+#[cfg(feature="region-authority")]
+impl crate::sim::world::Simulation {
+    /// Install a detached, sampled SHP effect into the local-only draw list.
+    /// No AnimClass constructor, LogicVector, start/middle effects or RNG.
+    pub fn federation_draw_effect(&mut self,previous:Option<AnimId>,name:&str,xyz:[i32;3],stage:i32,
+        rules:&crate::rules::ruleset::RuleSet)->Option<AnimId>{
+        use crate::sim::world::display_layers::DisplayLayer;
+        if rules.art().anim_runtime_config(name).is_none(){return None;}
+        let type_id=self.interner.intern(name);
+        let pos=AnimWorldCoord{x:xyz[0],y:xyz[1],z:xyz[2]};
+        if let Some(id)=previous{
+            if let Some(a)=self.substrate.anims.get_mut(id){
+                if a.is_presentation()&&a.type_id==type_id{a.world_coord=pos;a.runtime.current_frame=stage;return Some(id);}
+            }
+            self.substrate.anims.remove(id);
+        }
+        let id=self.substrate.anims.allocate_local_id();
+        let runtime=AnimRuntime{current_frame:stage,frame_step:1,delay_remaining:0,rate_reload:1,
+            frame_timer:CdTimer::default(),loop_remaining:0,first_ai_guard:false,constructor_reverse:false,
+            inactive:false,paused:true,is_veins:false,temporal_paused:false};
+        let mut a=AnimObject::unattached_record(id,0,type_id,pos,runtime);
+        a.no_effects=true;a.draw_flags=0x2600;a.z_adjust=-15;
+        a.effective_end=stage.saturating_add(1);a.effective_loop_end=a.effective_end;
+        a.presentation=Some(Some(DisplayLayer::GROUND));a.presentation_order=self.substrate.display.unshared_order();
+        a.display.marked_on_map=true;
+        self.substrate.anims.insert(a);Some(id)
+    }
+    pub fn federation_remove_draw_effect(&mut self,id:AnimId){self.substrate.anims.remove(id);}
 }

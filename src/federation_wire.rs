@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MAX_PACKET: usize = 4 * 1024 * 1024;
 pub const MAX_ROWS: usize = 2048;
 pub const MAX_CELLS: u32 = 4096;
 pub const MAX_COMMANDS: usize = 32;
 pub const MAX_NAME: usize = 96;
+pub const MAX_BUILD_ROWS:usize=512;
+pub const MAX_EFFECTS:usize=256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Id { pub session: u64, pub origin: u32, pub serial: u64 }
@@ -37,6 +39,9 @@ pub struct Manifest {
     pub version:u32, pub session:u64, pub cols:u32, pub rows:u32, pub tile_size:u32,
     /// Static content identities, one pair per region, in allocation order.
     pub content:Vec<[u64;2]>,
+    /// Original unsliced map and matching native rules, for the square flat-map profile.
+    pub world_content:Option<[u64;2]>,
+    pub home_focus:Option<Cell>,
 }
 impl Manifest {
     pub fn dimensions(&self)->Option<(u32,u32)>{
@@ -45,6 +50,39 @@ impl Manifest {
             return None;
         }
         Some((self.cols*self.tile_size*2,self.rows*self.tile_size*2))
+    }
+    pub fn bootstrap_content(&self)->Option<[u64;2]> {
+        self.dimensions()?;
+        if self.home_focus.is_some_and(|c|self.unproject(c).is_none_or(|(r,_,_)|r!=0)){return None;}
+        if let Some(content)=self.world_content {
+            if self.cols!=self.rows || self.cols*self.tile_size>500
+                || self.content.iter().any(|pair|pair[1]!=content[1]) { return None; }
+            Some(content)
+        } else { self.content.first().copied() }
+    }
+    pub fn display_size(&self)->u32 {
+        if self.world_content.is_some(){self.cols*self.tile_size}else{self.tile_size}
+    }
+    /// Project into the unsliced native map lattice (or diagnostic home tile).
+    pub fn display_project(&self,x:u16,y:u16)->Option<Cell>{
+        self.bootstrap_content()?;
+        let n=self.display_size() as i32;let(x,y)=(i32::from(x),i32::from(y));
+        if !(1..2*n).contains(&x)||!(1..2*n).contains(&y)||(x-y).abs()>=n||x+y<=n||x+y>3*n{return None;}
+        Some(Cell{u:(x-y+n)as u32,v:(x+y-n-1)as u32})
+    }
+    pub fn display_cell(&self,c:Cell)->Option<(u16,u16)>{
+        let(region,x,y)=self.unproject(c)?;
+        if self.world_content.is_none(){return (region==0).then_some((x,y));}
+        let n=self.display_size() as i32;
+        let x=u16::try_from((c.u+c.v+1)/2).ok()?;
+        let y=u16::try_from((c.v as i32-c.u as i32+2*n+1)/2).ok()?;
+        (self.display_project(x,y)==Some(c)).then_some((x,y))
+    }
+    pub fn display_xy(&self,a:&Actor)->Option<[i32;2]>{self.display_position(a.cell,a.native_xy)}
+    pub fn display_position(&self,cell:Cell,native_xy:[i32;2])->Option<[i32;2]>{
+        let (x,y)=self.display_cell(cell)?;
+        Some([i32::from(x)*256+native_xy[0].rem_euclid(256),
+            i32::from(y)*256+native_xy[1].rem_euclid(256)])
     }
     pub fn unproject(&self,c:Cell)->Option<(u32,u16,u16)>{
         let(w,h)=self.dimensions()?;if c.u>=w||c.v>=h{return None;}
@@ -79,6 +117,24 @@ pub enum Outcome { Running, Winner(u32), Draw }
 pub struct Stamp { pub generation:u64,pub frame:u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FogCell {pub cell:Cell,pub visible:bool}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Effect {pub region:u32,pub serial:u64,pub name:String,pub cell:Cell,pub native_xy:[i32;2],pub height:i32,pub stage:i32}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Overlay {pub cell:Cell,pub kind:Option<u16>,pub data:u8}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct BuildOption {pub name:String,pub category:u8,pub cost:i32,pub enabled:bool,pub limited:bool}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct BuildItem {pub name:String,pub category:u8,pub state:u8}
+#[derive(Clone,Default,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Production {pub options:Vec<BuildOption>,pub queue:Vec<BuildItem>,pub ready:Vec<BuildItem>,pub power:[i32;2]}
+impl Production{
+    fn valid(&self)->bool{
+        let name=|n:&str|!n.is_empty()&&n.len()<=MAX_NAME;
+        self.options.len()<=MAX_BUILD_ROWS&&self.queue.len()<=MAX_BUILD_ROWS&&self.ready.len()<=MAX_BUILD_ROWS
+        &&self.options.iter().all(|o|name(&o.name)&&o.category<6)
+        &&self.queue.iter().chain(&self.ready).all(|o|name(&o.name)&&o.category<6&&o.state<4)
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Patch {
     pub stamp:Stamp, pub baseline:Option<Stamp>, pub rect:Rect, pub partial:bool,
@@ -86,13 +142,14 @@ pub struct Patch {
     pub remove:Vec<Id>, pub upsert:Vec<Actor>, pub player:Player,
     /// Complete known-cell mask for this bounded interest. Omission is shroud.
     pub fog:Vec<FogCell>,
+    pub overlays:Vec<Overlay>,pub production:Production,pub effects:Vec<Effect>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Move{actor:Id,epoch:u64,target:Cell}, Stop{actor:Id,epoch:u64}, Deploy{actor:Id,epoch:u64},
     Attack{actor:Id,epoch:u64,target:Id,target_epoch:u64},
     ForceAttackCell{actor:Id,epoch:u64,target:Cell},
-    QueueProduction{type_name:String}, PlaceBuilding{type_name:String,cell:Cell},
+    QueueProduction{type_name:String}, CancelProduction{type_name:String,all:bool}, PlaceBuilding{type_name:String,cell:Cell},
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Order { pub request:u64,pub command:Command }
@@ -102,7 +159,7 @@ pub struct Admission { pub request:u64,pub sequence:Option<u64>,pub frame:Option
 pub struct Receipt { pub sequence:u64,pub frame:u64,pub admitted:bool }
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
-    Hello{version:u32,token:String,home_content:[u64;2]},
+    Hello{version:u32,token:String,bootstrap_content:[u64;2]},
     Poll{rect:Rect,baseline:Option<Stamp>,commands:Vec<Order>},
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -131,6 +188,7 @@ pub fn read_packet<R:Read,T:serde::de::DeserializeOwned>(input:&mut R)->Result<T
 pub struct Replica {
     pub stamp:Option<Stamp>,pub rect:Option<Rect>,pub partial:bool,
     pub actors:BTreeMap<Id,Actor>,pub player:Option<Player>,pub fog:Vec<FogCell>,
+    pub overlays:Vec<Overlay>,pub production:Production,pub effects:Vec<Effect>,
 }
 impl Replica {
     pub fn apply(&mut self,manifest:&Manifest,p:Patch)->Result<(),String>{
@@ -162,6 +220,22 @@ impl Replica {
         if p.fog.iter().any(|f|!p.rect.contains(f.cell)||manifest.unproject(f.cell).is_none()||!cells.insert((f.cell.u,f.cell.v))){
             return Err("invalid fog mask".into());
         }
+        let visible:std::collections::BTreeSet<_>=p.fog.iter().filter(|f|f.visible).map(|f|(f.cell.u,f.cell.v)).collect();
+        let mut changed=std::collections::BTreeSet::new();
+        if p.overlays.len()>MAX_CELLS as usize||!p.production.valid()||p.overlays.iter().any(|o|
+            !visible.contains(&(o.cell.u,o.cell.v))||!changed.insert((o.cell.u,o.cell.v))){
+            return Err("invalid visible overlay or production".into());
+        }
+        let mut effects=std::collections::BTreeSet::new();
+        if p.effects.len()>MAX_EFFECTS||p.effects.iter().any(|e|{
+            let x=u16::try_from(e.native_xy[0].div_euclid(256)).ok();
+            let y=u16::try_from(e.native_xy[1].div_euclid(256)).ok();
+            e.serial==0||e.name.is_empty()||e.name.len()>MAX_NAME||!(0..=4096).contains(&e.stage)
+                ||x.zip(y).and_then(|(x,y)|manifest.project(e.region,x,y))!=Some(e.cell)
+                ||!visible.contains(&(e.cell.u,e.cell.v))||!effects.insert((e.region,e.serial))
+        }){return Err("invalid visible effect".into());}
+        self.effects=p.effects;
+        self.production=p.production;self.overlays=p.overlays;
         self.fog=p.fog;self.actors=next;self.rect=Some(p.rect);self.stamp=Some(p.stamp);
         self.partial=p.partial;self.player=Some(p.player);Ok(())
     }
@@ -170,7 +244,7 @@ impl Replica {
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn manifest()->Manifest{Manifest{version:VERSION,session:42,cols:2,rows:1,tile_size:32,content:vec![[1,2],[3,2]]}}
+    fn manifest()->Manifest{Manifest{version:VERSION,session:42,cols:2,rows:1,tile_size:32,content:vec![[1,2],[3,2]],world_content:None,home_focus:None}}
     fn actor(region:u32,epoch:u64)->Actor{
         let m=manifest();Actor{id:Id{session:42,origin:0,serial:8},epoch,region,player:Some(0),
             type_name:"MTNK".into(),cell:m.project(region,32,32).unwrap(),native_xy:[8192,8192],
@@ -179,7 +253,7 @@ mod tests{
     fn picture(generation:u64,frame:u64,region:u32)->Patch{
         let a=actor(region,generation-1);
         Patch{stamp:Stamp{generation,frame},baseline:None,rect:Rect{u:region*64,v:0,width:64,height:64},
-            partial:false,remove:vec![],fog:vec![FogCell{cell:a.cell,visible:true}],upsert:vec![a],
+            partial:false,remove:vec![],overlays:vec![],production:Production::default(),effects:vec![],fog:vec![FogCell{cell:a.cell,visible:true}],upsert:vec![a],
             player:Player{frame,cash:100,available:100,eliminated:false,outcome:Outcome::Running}}
     }
     #[test]
@@ -189,6 +263,20 @@ mod tests{
             if let Some(c)=m.project(r,x,y){assert_eq!(m.unproject(c),Some((r,x,y)));}
         }}}
         assert!(m.unproject(Cell{u:0,v:0}).is_none());
+    }
+    #[test]
+    fn global_native_map_projection_preserves_subcells_and_identity(){
+        let mut m=manifest();m.rows=2;m.content.extend([[4,2],[5,2]]);m.world_content=Some([9,2]);
+        assert_eq!(m.bootstrap_content(),Some([9,2]));
+        for r in 0..4{for x in 1..64{for y in 1..64{
+            if let Some(c)=m.project(r,x,y){
+                let (gx,gy)=m.display_cell(c).unwrap();
+                assert_eq!(m.display_project(gx,gy),Some(c));
+                let mut a=actor(0,0);a.region=r;a.cell=c;a.native_xy=[i32::from(x)*256+17,i32::from(y)*256+93];
+                assert_eq!(m.display_xy(&a),Some([i32::from(gx)*256+17,i32::from(gy)*256+93]));
+            }
+        }}}
+        m.content[3][1]=7;assert_eq!(m.bootstrap_content(),None);
     }
     #[test]
     fn baseline_and_global_identity_across_interest_changes(){
@@ -211,6 +299,21 @@ mod tests{
         let mut duplicate=picture(2,6,1);duplicate.upsert.push(duplicate.upsert[0].clone());
         assert!(r.apply(&m,duplicate).is_err());
         assert_eq!(r.actors[&actor(0,0).id].region,0);
+    }
+    #[test]
+    fn hidden_effect_or_overlay_and_oversized_production_are_atomic_refusals(){
+        let m=manifest();let mut r=Replica::default();
+        r.apply(&m,picture(1,3,0)).unwrap();
+        let mut bad=picture(1,6,0);bad.fog[0].visible=false;
+        bad.overlays.push(Overlay{cell:bad.fog[0].cell,kind:Some(102),data:7});
+        assert!(r.apply(&m,bad).is_err());assert_eq!(r.stamp.unwrap().frame,3);
+        let mut bad=picture(1,6,0);bad.fog[0].visible=false;
+        let a=&bad.upsert[0];
+        bad.effects.push(Effect{region:0,serial:9,name:"EXPLOSION".into(),cell:a.cell,native_xy:a.native_xy,height:0,stage:0});
+        assert!(r.apply(&m,bad).is_err());
+        let mut bad=picture(1,6,0);
+        bad.production.options=vec![BuildOption{name:"MTNK".into(),category:3,cost:500,enabled:true,limited:false};MAX_BUILD_ROWS+1];
+        assert!(r.apply(&m,bad).is_err());assert_eq!(r.stamp.unwrap().frame,3);
     }
     #[test]
     fn bounded_packets_roundtrip_and_reject_oversize(){
