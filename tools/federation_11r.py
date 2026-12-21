@@ -2,7 +2,8 @@
 """11R: one-command strict playable versus native monolith on eight CPUs.
 
 Headless, no client or artificial work: one active unattended human +119 AI
-in both. Partition terrain/boundary rules, seeds and trajectories differ.
+in both, using the same explicit Battle-derived fixed FFA (AlliesAllowed=no).
+Partition terrain/boundary rules, seeds and trajectories differ.
 Compare complete wall time, not the sum of regional frames or simulated FPS.
 """
 import argparse
@@ -52,7 +53,7 @@ def analyze(path, playable, ticks, warmup, workers):
                     scope="strict_roster_identity" if playable else "ordinary",
                     instances=str(n), shared_workers=str(workers), seats="120",
                     computers="119", ticks=str(ticks), total_frames=str(ticks*n),
-                    all_completed="true", passive_local="false")
+                    all_completed="true", passive_local="false", diplomacy="fixed_ffa")
     if any(run.get(k) != v for k, v in expected.items()):
         raise ValueError("incomplete or wrong benchmark manifest")
     elapsed = number(run["elapsed_ms"])
@@ -145,8 +146,9 @@ def assessment(results, ticks):
 def render(summary):
     lines=["# 11R strict playable headless performance", "",
            "**Not equivalent gameplay.** One active unattended human +119 AI in both cases; same source terrain and eight logical CPUs. "
+           "Both use the Battle-derived fixed FFA policy (AlliesAllowed=no); ordinary unmodified Battle/11G results are not the same rules profile. "
            "Split geometry, regional seed assignment and cross-region gameplay differ. No GUI or client view traffic. "
-           "The monolith uses ordinary native Simulation, not a ROM/original executable.", "",
+           "The monolith uses ordinary native Simulation with this explicit diplomacy override, not a ROM/original executable.", "",
            "| Case | Elapsed (s) | Global ticks/s | Late slowest-owner P95 (ms) | P99 (ms) | Late objects |",
            "|---|---:|---:|---:|---:|---:|"]
     for name,r in summary["results"].items():
@@ -201,7 +203,7 @@ def main():
             raise ValueError("requires exact 120-seat 2x2 fixture")
         commands={"monolithic":[str(exe),"--ra2-dir",str(retail),"--out",str(out/"monolithic"),"--mode","parallel",
               "--instances","1","--computers","119","--workers",str(a.mono_workers),"--ticks",str(a.ticks),
-              "--seed",str(a.seed),"--difficulty","hard","--active-local","--map",str(source)]}
+              "--seed",str(a.seed),"--difficulty","hard","--active-local","--fixed-ffa","--map",str(source)]}
         for name,workers in [("playable",a.workers),("playable_alt",a.compare_workers)]:
             if workers is not None:
                 commands[name]=server_command(exe,retail,out/name,info["region_maps"],info["size"],a.ticks,a.seed,workers)
@@ -212,7 +214,7 @@ def main():
         summary=dict(cpus=actual,platform=platform.platform(),processor=platform.processor(),profile_declared=a.profile,
                      exe_sha256=sha256(exe),source_sha256=sha256(source),layout_sha256=sha256(layout),
                      map_hashes=[sha256(Path(m)) for m in info["region_maps"]],ticks=a.ticks,warmup=a.warmup,
-                     seed=a.seed,commands=commands,results={},natural_ends={},stages={},assessment={})
+                     seed=a.seed,diplomacy="fixed_ffa",commands=commands,results={},natural_ends={},stages={},assessment={})
         def checkpoint():
             summary["assessment"]=assessment(summary["results"],a.ticks)
             write_json(out/"summary.json",summary)
@@ -229,7 +231,7 @@ def main():
                 if rc==1 and name=="monolithic" and not child.log_error and not child.forced:
                     # Legitimate natural end is evidence, never a 9000-frame result.
                     try:
-                        early=analyze_natural_end(out/name,name,a.ticks,a.warmup,a.workers,a.mono_workers)
+                        early=analyze_natural_end(out/name,name,a.ticks,a.warmup,a.workers,a.mono_workers,expected_diplomacy="fixed_ffa")
                     except (ValueError,OSError,KeyError):
                         pass
                     else:

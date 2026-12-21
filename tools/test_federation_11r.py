@@ -13,9 +13,9 @@ def rows(path, name, header, data):
 
 def fixture(path, playable=True, ticks=4, workers=3):
     n=4 if playable else 1
-    rows(path,"run.csv","mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local",
+    rows(path,"run.csv","mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local,diplomacy",
          [["Playable" if playable else "Parallel",n,workers,120,119,ticks,100 if playable else 220,ticks*n,"true",
-           "strict_roster_identity" if playable else "ordinary","false"]])
+           "strict_roster_identity" if playable else "ordinary","false","fixed_ffa"]])
     seats=[(i,i//30 if playable else 0,(i%30+int(i>=30)) if playable else i,"Local" if i==0 else "Computer") for i in range(120)]
     rows(path,"seats.csv","global_id,region,local_slot,kind",seats)
     rows(path,"regions.csv","region,reason,frames,world_tick,objects,hash,elapsed_ms",
@@ -55,6 +55,16 @@ class BenchmarkTests(unittest.TestCase):
             p=path/"run.csv";p.write_text(p.read_text().replace("true","false"))
             with self.assertRaisesRegex(ValueError,"manifest"):
                 analyze(path,True,4,1,3)
+
+    def test_diplomacy_mismatch_rejects_unmatched_native_battle(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=Path(root)
+            for playable,workers in ((True,3),(False,7)):
+                fixture(path,playable,workers=workers)
+                p=path/"run.csv"
+                p.write_text(p.read_text().replace("fixed_ffa","native"))
+                with self.assertRaisesRegex(ValueError,"manifest"):
+                    analyze(path,playable,4,1,workers)
 
     def test_bad_global_watermark_or_income_fails(self):
         with tempfile.TemporaryDirectory() as root:

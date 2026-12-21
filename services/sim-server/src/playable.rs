@@ -602,7 +602,7 @@ impl Lane {
         }).collect();
         let stamp=(engine.runtime().simulation.house_alliances().writes(),self.houses.len());
         if self.alliance_stamp!=Some(stamp){
-            global::validate_ffa(engine,&self.houses)?;
+            global::validate_ffa(engine,&self.houses).map_err(|error|format!("region {}: {error}",self.region))?;
             self.alliance_stamp=Some(stamp);
         }
         let picture=query.map(|q|view::sample(engine,self.grid,self.region,&self.houses,q));
@@ -776,7 +776,10 @@ pub fn prepare(loads:Vec<crate::LoadConfig>,config:crate::RunConfig,grid:Grid,ma
         let home_profile=profile.clone();
         let loaded=prepare_with_ready(region,move||{
             let (mut runtime,map_hash)=crate::engine::load_region(&load,region!=0,true)?;
+            // Content identity is the source map/assets/rules used by the
+            // non-simulating client's bootstrap, not the server-only FFA policy.
             let content=[map_hash,runtime.resources.rules.simulation_config_hash()];
+            crate::engine::enable_fixed_ffa(&mut runtime)?;
             validate_grid(&runtime,Some(grid),region)?;
             let (boot,ids)=crate::live::inspect_boot(&runtime,region,load.computers)?;
             let mut bindings=Vec::new();let mut resolved=Vec::new();let mut local_profiles=Vec::new();

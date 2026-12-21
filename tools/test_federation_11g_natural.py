@@ -44,6 +44,16 @@ class NaturalEndTests(unittest.TestCase):
         self.assertEqual(d["owner_frames"],[3])
         self.assertFalse(d["fixed_work_comparison"])
 
+    def test_fixed_ffa_early_completion_requires_manifest_profile(self):
+        path=self.fixture("monolithic")
+        with self.assertRaisesRegex(ValueError,"manifest"):
+            analyze_natural_end(path,"monolithic",4,0,3,7,expected_diplomacy="fixed_ffa")
+        f=path/"run.csv"
+        head,row=f.read_text().splitlines()
+        f.write_text(head+",diplomacy\n"+row+",fixed_ffa\n")
+        result=analyze_natural_end(path,"monolithic",4,0,3,7,expected_diplomacy="fixed_ffa")
+        self.assertEqual(result["owner_frames"],[3])
+
     def test_refuse_requested_or_false_limit(self):
         for reason in ("Requested","Limit"):
             path=self.fixture("monolithic",reason=reason)

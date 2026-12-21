@@ -205,12 +205,8 @@ pub(super) fn human_can_target(engine:&Engine,viewer:InternedId,id:u64)->bool{
 /// House alliances do not become player teams.
 pub(super) fn validate_ffa(engine:&Engine,bindings:&[(InternedId,usize)])->Result<()>{
     let sim=&engine.runtime().simulation;
-    for &(a,_) in bindings{
-        if bindings.iter().any(|&(b,_)|a!=b&&sim.house_alliances().is_allied(sim.interner(),a,b)){
-            return Err("native competitive alliance is unsupported in global FFA".into());
-        }
-    }
-    Ok(())
+    crate::engine::validate_competitive_alliances(sim.house_alliances(), sim.interner(),
+        sim.session().tick(), bindings.iter().map(|&(house,_)|house))
 }
 
 #[cfg(test)]

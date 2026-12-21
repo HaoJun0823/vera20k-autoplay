@@ -43,7 +43,9 @@ Requires a grid of at least two regions; use --ticks 60 for a short check.
 --mode strict requires every independent owner to commit the same frame; no shared-world interactions.
 --mode playable runs the finite regional game; VERA20K_FEDERATION_PLAY_ADDR and
 VERA20K_FEDERATION_PLAY_TOKEN opt into the paced local 11O view and order socket.
---active-local enables an active but unattended home seat for ordinary runs.";
+--active-local enables an active but unattended home seat for ordinary runs.
+--fixed-ffa disables native competitive automatic alliances for the active one-owner reference;
+playable mode always uses this Battle-derived FFA profile.";
 
 fn run() -> Result<(), String> {
     if std::env::args().skip(1).eq(["--migration-smoke-only".to_string()]) {
@@ -83,6 +85,7 @@ fn run() -> Result<(), String> {
     let mut joint_observe = false;
     let mut native_view = false;
     let mut active_local = false;
+    let mut fixed_ffa = false;
     let mut shape: Option<(u32, u32)> = None;
     let mut tile_size: Option<u32> = None;
     let mut viewport: Option<Viewport> = None;
@@ -98,6 +101,7 @@ fn run() -> Result<(), String> {
         if flag == "--joint-observe" {joint_observe=true;continue;}
         if flag == "--native-view" {native_view=true;continue;}
         if flag == "--active-local" {active_local=true;continue;}
+        if flag == "--fixed-ffa" {fixed_ffa=true;continue;}
         if flag == "--control-smoke" {
             control_smoke = true;
             continue;
@@ -206,6 +210,12 @@ fn run() -> Result<(), String> {
     if mode==Mode::Playable && (grid.is_none() || computers>29 || n.checked_mul(computers+1).is_none_or(|count|count>120)) {
         return Err("11K playable identity mode requires grid, <=29 home AI and <=120 competitive seats".into());
     }
+    if fixed_ffa && !(n == 1 && mode == Mode::Parallel && active_local
+        && !joint_smoke && !joint_local && !joint_performance && !joint_observe
+        && !native_probe && !native_async && !control_smoke) {
+        return Err("--fixed-ffa requires an ordinary active-local single-owner parallel run (playable uses FFA automatically)".into());
+    }
+    let fixed_ffa = fixed_ffa || mode == Mode::Playable;
     if maps.len() == 1 {
         maps.resize(n, maps[0].clone());
     }
@@ -217,7 +227,7 @@ fn run() -> Result<(), String> {
     let loads = maps.into_iter().enumerate().map(|(region, map)| LoadConfig {
         retail_dir: retail.clone(), map, seed: seed + region as u32, computers: computers + usize::from(mode==Mode::Playable && region!=0), difficulty,
         passive_local: !(control_smoke || active_local || joint_performance || joint_observe || mode==Mode::Playable),
-        region_flights: false, region_anims: false, region_events: false,
+        fixed_ffa, region_flights: false, region_anims: false, region_events: false,
         region_receivers: false, region_damage: false, region_volley: false,
         region_actors: false, region_active: false, region_joint_crossings: false,
         region_joint_claims: false, region_buildings: false, region_planning: false,
@@ -512,10 +522,10 @@ fn run() -> Result<(), String> {
         }
         // Write the manifest last: a missing manifest denotes an incomplete run.
         let mut manifest = BufWriter::new(std::fs::File::create(output.join("run.csv"))?);
-        writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local")?;
-        writeln!(manifest, "{mode:?},{n},{workers},{},{},{ticks},{elapsed:.3},{total},{all_completed},{},{}",
+        writeln!(manifest, "mode,instances,shared_workers,seats,computers,ticks,elapsed_ms,total_frames,all_completed,scope,passive_local,diplomacy")?;
+        writeln!(manifest, "{mode:?},{n},{workers},{},{},{ticks},{elapsed:.3},{total},{all_completed},{},{},{}",
             report.seats.len(), report.seats.iter().filter(|s|s.kind==SeatKind::Computer).count(),
-            if joint_performance {"joint_idle"} else if mode == Mode::Strict {"strict_independent"} else if managed {"managed_local_play"} else if mode == Mode::Playable {"strict_roster_identity"} else {"ordinary"}, !(active_local || joint_performance || mode == Mode::Playable))?;
+            if joint_performance {"joint_idle"} else if mode == Mode::Strict {"strict_independent"} else if managed {"managed_local_play"} else if mode == Mode::Playable {"strict_roster_identity"} else {"ordinary"}, !(active_local || joint_performance || mode == Mode::Playable), if fixed_ffa {"fixed_ffa"} else {"native"})?;
         manifest.flush()
     };
     write().map_err(|e| format!("write benchmark output: {e}"))?;

@@ -112,6 +112,11 @@ impl AuthorityHost {
         Ok((Self { inner }, LocalClient { inner: client }))
     }
 
+    pub(crate) fn new_fixed_ffa(runtime: SimRuntime, ids: Vec<vera20k_core::sim::intern::InternedId>) -> Result<(Self, LocalClient), String> {
+        let (inner, client) = Host::new(Engine::new_fixed_ffa(runtime, ids)?);
+        Ok((Self { inner }, LocalClient { inner: client }))
+    }
+
     pub(crate) fn from_playable_engine(engine: Engine) -> Self {
         let (inner, client)=Host::new(engine);
         drop(client);

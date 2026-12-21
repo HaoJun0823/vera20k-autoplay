@@ -127,7 +127,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         load: LoadConfig {
             retail_dir: retail.ok_or("set --ra2-dir or RA2_DIR")?,
             map: map.ok_or("--map is required")?,
-            computers, seed, difficulty, passive_local, region_flights, region_anims, region_events, region_receivers, region_damage, region_volley, region_actors, region_active, region_joint_crossings, region_joint_claims, region_occupancy, region_claims, region_buildings, region_planning, region_post, region_fused,
+            computers, seed, difficulty, passive_local, fixed_ffa: false, region_flights, region_anims, region_events, region_receivers, region_damage, region_volley, region_actors, region_active, region_joint_crossings, region_joint_claims, region_occupancy, region_claims, region_buildings, region_planning, region_post, region_fused,
         },
         run: RunConfig { tick_ms, max_frames: Some(ticks), paced },
         workers,

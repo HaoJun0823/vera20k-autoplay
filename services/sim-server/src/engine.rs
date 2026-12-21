@@ -13,7 +13,10 @@ use vera20k_core::map::source::load_map_ini_by_name_or_path_with_assets;
 use vera20k_core::map::waypoints::skirmish_player_capacity;
 use vera20k_core::sim::command::{Command, CommandEnvelope};
 use vera20k_core::sim::runtime::SimRuntime;
-use vera20k_core::sim::intern::InternedId;
+use vera20k_core::sim::intern::{InternedId, StringInterner};
+use vera20k_core::sim::house_diplomacy::HouseAlliances;
+use vera20k_core::rules::rule_policy::RulePolicy;
+use vera20k_core::rules::ruleset::RuleSet;
 use vera20k_core::sim::scenario_session::ScenarioGameMode;
 use vera20k_core::sim::world::{FrameEffects, TickLane};
 use vera20k_core::skirmish_launch::{AiDifficulty, LaunchCountry, computer_house_name};
@@ -39,6 +42,8 @@ pub struct LoadConfig {
     pub difficulty: Difficulty,
     /// Match the headless benchmark's passive local seat when requested.
     pub passive_local: bool,
+    /// Opt-in Battle rules with competitive alliances disabled, for a matched FFA reference.
+    pub fixed_ffa: bool,
     pub region_flights: bool,
     pub region_anims: bool,
     pub region_events: bool,
@@ -139,6 +144,11 @@ pub(crate) fn load_region(config: &LoadConfig, observer: bool, playable: bool) -
     )?;
     let map_hash = scene.map.ini.content_hash();
     let mut runtime = scene.runtime;
+    // The playable loader binds the original art/rules content identity for
+    // its read-only client, then enables the same server-side FFA profile.
+    if config.fixed_ffa && !playable {
+        enable_fixed_ffa(&mut runtime)?;
+    }
     let sim = &mut runtime.simulation;
     let local = sim.session().current_house().ok_or("no local seat after launch")?;
     // Verify each requested seat actually exists; neutral/system Houses may also exist.
@@ -183,9 +193,65 @@ pub(crate) fn load_region(config: &LoadConfig, observer: bool, playable: bool) -
     Ok((runtime, map_hash))
 }
 
+/// A Battle launch can call Computer_Paranoid while establishing a base.
+/// Fixed FFA suppresses that mechanism before the first native frame, not
+/// by clearing a live alliance graph. Presentation never advances frames.
+pub(crate) fn enable_fixed_ffa(runtime: &mut SimRuntime) -> Result<(), String> {
+    let policy = runtime.simulation.session().rule_policy();
+    configure_fixed_ffa(&mut runtime.resources_mut().rules, policy)
+}
+
+/// Preserve every other Battle rule (especially AINearestEnemy); do not
+/// depend on the map supplying a particular [General] section.
+fn configure_fixed_ffa(rules: &mut RuleSet, policy: RulePolicy) -> Result<(), String> {
+    if policy.paranoid_ignores_allies_allowed() {
+        return Err("fixed FFA cannot use a mode that bypasses AlliesAllowed".into());
+    }
+    rules.general.allies_allowed = false;
+    Ok(())
+}
+
+/// Fail closed on an actual directed competitive alliance, including one
+/// from a scripted rule. Self, neutral and observer Houses are not teams.
+pub(crate) fn validate_competitive_alliances(
+    alliances: &HouseAlliances, interner: &StringInterner, tick: u64,
+    ids: impl Iterator<Item = InternedId> + Clone,
+) -> Result<(), String> {
+    for a in ids.clone() {
+        for b in ids.clone() {
+            if a != b && alliances.is_allied(interner, a, b) {
+                return Err(format!("native competitive alliance is unsupported in global FFA: tick {tick}, {} -> {}",
+                    interner.resolve(a), interner.resolve(b)));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Monolithic FFA reference: same invariant as playable, only revalidate on
+// native graph writes. No added per-frame pair scan in the timing workload.
+struct FfaGuard {
+    ids: Vec<InternedId>,
+    writes: u64,
+}
+
+impl FfaGuard {
+    fn validate(&mut self, runtime: &SimRuntime) -> Result<(), String> {
+        let sim = &runtime.simulation;
+        let graph = sim.house_alliances();
+        if graph.writes() != self.writes {
+            validate_competitive_alliances(graph, sim.interner(), sim.session().tick(),
+                self.ids.iter().copied())?;
+            self.writes = graph.writes();
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Engine {
     runtime: SimRuntime,
     strict_owner: Option<InternedId>,
+    fixed_ffa: Option<FfaGuard>,
 }
 
 impl Engine {
@@ -283,6 +349,16 @@ impl Engine {
         }).collect()
     }
 
+    pub(crate) fn new_fixed_ffa(runtime: SimRuntime, ids: Vec<InternedId>) -> Result<Self, String> {
+        let sim = &runtime.simulation;
+        let graph = sim.house_alliances();
+        validate_competitive_alliances(graph, sim.interner(), sim.session().tick(), ids.iter().copied())?;
+        let guard = FfaGuard { ids, writes: graph.writes() };
+        let mut engine = Self::new(runtime)?;
+        engine.fixed_ffa = Some(guard);
+        Ok(engine)
+    }
+
     pub(crate) fn new(runtime: SimRuntime) -> Result<Self, String> {
         if runtime.simulation.session().game_mode() != ScenarioGameMode::Skirmish {
             return Err("authority round 1 only supports offline skirmish".into());
@@ -290,7 +366,7 @@ impl Engine {
         if runtime.simulation.session().current_house().is_none() {
             return Err("authority round 1 requires a local player seat".into());
         }
-        Ok(Self { runtime, strict_owner: None })
+        Ok(Self { runtime, strict_owner: None, fixed_ffa: None })
     }
 }
 
@@ -357,6 +433,9 @@ impl super::host::Driver for Engine {
         {
             return Err("authority frame unexpectedly suspended; no committed projection published".into());
         }
+        if let Some(guard) = &mut self.fixed_ffa {
+            guard.validate(&self.runtime)?;
+        }
         // Same no-commit end detection as the existing headless play driver.
         // Rich effects/render events are NOT yet exported by this diagnostic host.
         Ok(frame.tick.frame_committed)
@@ -405,5 +484,40 @@ mod tests {
         assert_eq!(entries.len(), 119);
         assert_eq!(entries[0], entries[30]);
         assert_eq!(roster(119, Difficulty::Hard).len(), 119);
+    }
+}
+
+#[cfg(test)]
+mod fixed_ffa_tests {
+    use super::*;
+    use vera20k_core::rules::ini_parser::IniFile;
+
+    #[test]
+    fn fixed_ffa_uses_native_gate_without_changing_ai_target_policy() {
+        let mut rules = RuleSet::from_ini(&IniFile::from_str("[General]\nAlliesAllowed=yes\n")).unwrap();
+        assert!(rules.general.allies_allowed);
+        let nearest = rules.general.ai_nearest_enemy;
+        let stock = RulePolicy::stock_multiplayer();
+        assert!(configure_fixed_ffa(&mut rules, stock.with_paranoid_ignores_allies_allowed(true)).is_err());
+        assert!(rules.general.allies_allowed);
+        configure_fixed_ffa(&mut rules, stock).unwrap();
+        assert!(!rules.general.allies_allowed);
+        assert_eq!(rules.general.ai_nearest_enemy, nearest);
+    }
+
+    #[test]
+    fn alliance_guard_rejects_one_way_competitive_edges_not_neutral_or_self() {
+        let mut interner = StringInterner::new();
+        let a = interner.intern("a");
+        let b = interner.intern("b");
+        let neutral = interner.intern("neutral");
+        let mut graph = HouseAlliances::default();
+        graph.set_ally_bit("a".into(), "a".into(), true);
+        graph.set_ally_bit("a".into(), "neutral".into(), true);
+        assert!(validate_competitive_alliances(&graph, &interner, 26, [a,b].into_iter()).is_ok());
+        assert!(graph.is_allied(&interner, a, neutral));
+        graph.set_ally_bit("b".into(), "a".into(), true);
+        let error = validate_competitive_alliances(&graph, &interner, 26, [a,b].into_iter()).unwrap_err();
+        assert!(error.contains("tick 26, b -> a"));
     }
 }

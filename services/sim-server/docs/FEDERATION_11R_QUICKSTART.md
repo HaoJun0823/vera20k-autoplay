@@ -1,5 +1,7 @@
 # 11R 实机性能测试（第一阶段）
 
+> 11R.2：修复第 26 帧原生 AI 结盟与全局 FFA 冲突的问题。两组现改为相同的 Battle 衍生固定 FFA 规则（AlliesAllowed=no），保留同盟校验。先参阅 [FEDERATION_11R2_FIXED_FFA.md](FEDERATION_11R2_FIXED_FFA.md) 运行 120 帧 smoke，再运行 9000 帧性能门控；不可与旧 Battle 测试直接混用。
+
 ## 一、准备源码
 
 使用 feature/regional-sim-runtime-11i-native-client 分支。务必在独立工作树处理补丁，先运行 git status 和 git log -1。

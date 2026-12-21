@@ -58,7 +58,7 @@ def analyze(path, name, ticks, warmup, region_workers, mono_workers):
     return data, signature
 
 
-def analyze_natural_end(path, name, ticks, warmup, region_workers, mono_workers):
+def analyze_natural_end(path, name, ticks, warmup, region_workers, mono_workers, expected_diplomacy=None):
     """Validate legitimate early game completion, never invent missing frames."""
     n,computers,workers=(1,119,mono_workers) if name=="monolithic" else (4,29,region_workers)
     manifest,=table(path/"run.csv")
@@ -66,6 +66,8 @@ def analyze_natural_end(path, name, ticks, warmup, region_workers, mono_workers)
                   instances=str(n),shared_workers=str(workers),seats="120",computers=str(n*computers),
                   ticks=str(ticks),all_completed="false",scope="joint_idle" if name=="joint_idle" else "ordinary",
                   passive_local="false")
+    if expected_diplomacy is not None:
+        expected["diplomacy"]=expected_diplomacy
     if any(manifest.get(k)!=v for k,v in expected.items()):
         raise ValueError("natural-end manifest mismatch")
     elapsed=float(manifest["elapsed_ms"])

@@ -208,7 +208,12 @@ pub fn run_with_grid(loads: Vec<LoadConfig>, config: RunConfig, mode: Mode, grid
         let task = prepare(region, move || {
             let runtime = load_skirmish(&load)?;
             validate_grid(&runtime, grid, region)?;
-            let (host, client) = AuthorityHost::new(runtime)?;
+            let (host, client) = if load.fixed_ffa {
+                let (_, ids) = crate::live::inspect_boot(&runtime, region, load.computers)?;
+                AuthorityHost::new_fixed_ffa(runtime, ids)?
+            } else {
+                AuthorityHost::new(runtime)?
+            };
             Ok(move || {
                 let begin = Instant::now();
                 let result = if let Some(ticket) = ticket {
