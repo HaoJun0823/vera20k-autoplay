@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Static mesh extraction, in preview cell coordinates (X,Y horizontal,Z up).
-//! Keep the exact source voxel grid. Only merge coplanar faces with the same
-//! palette index; never downsample the artwork to meet a frame budget.
+//! Full-detail native meshes and screen-space LOD for optional static models.
 use super::Vertex;
 use crate::assets::{hva_file::HvaFile, pal_file::{Color, Palette}, vxl_file::VxlFile};
 
@@ -22,6 +21,8 @@ pub(super) struct Mesh {
     pub palette: Option<Box<[[u8; 3]; 256]>>,
     pub ground_shift: f32,
     pub radius:f32,
+    pub bounds: [[f32;3];2],
+    pub voxel_step: f32,
 }
 
 fn index(p: [usize; 3], dims: [usize; 3]) -> usize {
@@ -45,30 +46,41 @@ fn rectangles(mask: &mut [u16], width: usize, height: usize, mut emit: impl FnMu
     true
 }
 
-fn build(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, vertex_cap:usize) -> Option<Vec<LocalVertex>> {
+fn build(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, vertex_cap:usize, stride:usize) -> Option<(Vec<LocalVertex>,f32)> {
     let mut out = Vec::new();
+    let mut voxel_step=0.0f32;
     let root_scale = model.limbs.first()?.scale;
     for (limb_index, limb) in model.limbs.iter().enumerate() {
         let original = [limb.size_x, limb.size_y, limb.size_z].map(usize::from);
         if original.contains(&0) || !limb.bounds.iter().all(|v| v.is_finite() && v.abs() < 8192.0) { return None; }
-        let dims = original;
+        let dims = original.map(|v|v.div_ceil(stride));
         let mut solid = vec![EMPTY; dims[0] * dims[1] * dims[2]];
         for v in &limb.voxels {
             let p = [v.x,v.y,v.z].map(usize::from);
             if (0..3).any(|i| p[i] >= original[i]) { return None; }
-            solid[index(p, dims)] = u16::from(v.color_index);
+            // Stable representative: first source voxel in file order. Never average
+            // palette indices or lose occupancy by sampling only one coordinate.
+            let at=index(p.map(|v|v/stride),dims);
+            if solid[at]==EMPTY {solid[at]=u16::from(v.color_index);}
         }
-        let steps: [f32; 3] = std::array::from_fn(|i| (limb.bounds[i+3]-limb.bounds[i]) / dims[i] as f32);
+        let steps: [f32; 3] = std::array::from_fn(|i| (limb.bounds[i+3]-limb.bounds[i]) / original[i] as f32);
         if steps.iter().any(|v| *v <= 0.0 || !v.is_finite()) { return None; }
         let bone = hva.and_then(|h| h.get_transform(0, limb_index as u32)).map(|m| (m,root_scale))
             .or_else(|| custom.then_some((&limb.transform, limb.scale)));
         let transform = |p: [f32;3]| -> [f32;3] {
-            let p: [f32;3] = std::array::from_fn(|i| limb.bounds[i] + p[i] * steps[i]);
+            let p: [f32;3] = std::array::from_fn(|i| limb.bounds[i] + (p[i]*stride as f32).min(original[i] as f32) * steps[i]);
             let p = if let Some((m,scale)) = bone {
                 std::array::from_fn(|i| m[4*i]*p[0] + m[4*i+1]*p[1] + m[4*i+2]*p[2] + m[4*i+3]*scale)
             } else { p };
             [p[0]*MODEL_SCALE,-p[1]*MODEL_SCALE,p[2]*MODEL_SCALE]
         };
+        let origin=transform([0.;3]);
+        // Bound the largest transformed coarse cell edge (in world cells).
+        for axis in 0..3 {
+            let mut unit=[0.;3];unit[axis]=1.;
+            let edge=transform(unit);
+            voxel_step=voxel_step.max((0..3).map(|i|(edge[i]-origin[i]).powi(2)).sum::<f32>().sqrt());
+        }
         for axis in 0..3 {
             let a=(axis+1)%3; let b=(axis+2)%3;
             let mut mask=vec![EMPTY; dims[a]*dims[b]];
@@ -99,16 +111,61 @@ fn build(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, vertex_cap:usize)
         }
     }
     if out.is_empty() || out.iter().any(|v| !v.pos.iter().all(|x| x.is_finite() && x.abs()<512.0)) { return None; }
-    Some(out)
+    Some((out,voxel_step))
 }
 
 pub(super) fn surface(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, ground: bool) -> Option<Mesh> {
-    let mut vertices=build(model,hva,custom,MAX_LOCAL_VERTICES)?;
+    surface_stride(model,hva,custom,ground,1)
+}
+fn surface_stride(model: &VxlFile, hva: Option<&HvaFile>, custom: bool, ground: bool, stride:usize) -> Option<Mesh> {
+    let (mut vertices,voxel_step)=build(model,hva,custom,MAX_LOCAL_VERTICES,stride)?;
     let ground_shift=if ground {-vertices.iter().map(|v|v.pos[2]).fold(f32::INFINITY,f32::min)}else{0.};
     for v in &mut vertices{v.pos[2]+=ground_shift;}
     let radius=vertices.iter().map(|v|v.pos.iter().map(|x|x*x).sum::<f32>())
         .fold(0.,f32::max).sqrt();
-    Some(Mesh { vertices, palette:None, ground_shift,radius })
+    let mut bounds=[[f32::INFINITY;3],[f32::NEG_INFINITY;3]];
+    for v in &vertices {for i in 0..3{bounds[0][i]=bounds[0][i].min(v.pos[i]);bounds[1][i]=bounds[1][i].max(v.pos[i]);}}
+    Some(Mesh { vertices, palette:None, ground_shift,radius,bounds,voxel_step })
+}
+
+/// A pack model retains the finest surviving mesh and bounded coarse tiers.
+/// Tier choice depends only on projected voxel size, not remaining frame budget.
+pub(super) struct LodSet { tiers:[Option<Mesh>;4], pub radius:f32 }
+impl LodSet {
+    pub fn new(model:&VxlFile,hva:Option<&HvaFile>,palette:Option<Box<[[u8;3];256]>>)->Option<Self>{
+        let tiers:[Option<Mesh>;4]=std::array::from_fn(|i|{
+            let mut mesh=surface_stride(model,hva,true,true,1<<i)?;
+            mesh.palette=palette.clone();
+            Some(mesh)
+        });
+        let radius=tiers.iter().flatten().map(|m|m.radius).fold(0.,f32::max);
+        (radius>0.).then_some(Self{tiers,radius})
+    }
+    pub fn len(&self)->usize{self.tiers.iter().flatten().map(|m|m.vertices.len()).sum()}
+    pub fn select(&self,view:&super::CameraUniform,center:[f32;3],yaw:f32,height:u32,previous:Option<usize>,force_full:bool)->(usize,&Mesh){
+        let (first,fine)=self.tiers.iter().enumerate().find_map(|(i,m)|m.as_ref().map(|m|(i,m))).expect("nonempty VXL LOD set");
+        let (sin,cos)=yaw.sin_cos();
+        let dx=view.eye[0]-center[0];let dy=view.eye[1]-center[1];
+        let eye=[dx*cos+dy*sin,-dx*sin+dy*cos,view.eye[2]-center[2]];
+        let gap=(0..3).map(|i|(fine.bounds[0][i]-eye[i]).max(eye[i]-fine.bounds[1][i]).max(0.).powi(2)).sum::<f32>().sqrt();
+        // Protect nearby silhouettes, even when the model center is far away.
+        if force_full||gap<3.0{return (first,fine);}
+        let fx=view.forward[0]*cos+view.forward[1]*sin;
+        let fy=-view.forward[0]*sin+view.forward[1]*cos;
+        let depth=(0..3).map(|i|{
+            let f=[fx,fy,view.forward[2]][i];
+            (fine.bounds[if f<0. {1}else{0}][i]-eye[i])*f
+        }).sum::<f32>();
+        let pixels=height as f32*0.5*view.projection[1]/depth.max(super::NEAR);
+        let steps=self.tiers.each_ref().map(|m|m.as_ref().map(|m|m.voxel_step*pixels));
+        let tier=select_tier(steps,previous).unwrap_or(first);
+        (tier,self.tiers[tier].as_ref().unwrap())
+    }
+}
+fn select_tier(steps:[Option<f32>;4],previous:Option<usize>)->Option<usize>{
+    let first=steps.iter().position(Option::is_some)?;
+    // Coarsen below 1.45 px, refine above 2.15 px. Stable across camera jitter.
+    (first..4).rev().find(|&i|steps[i].is_some_and(|px|px<=if previous.is_some_and(|p|i<=p){2.15}else{1.45})).or(Some(first))
 }
 
 /// VXL model +X faces east; native facing 0 points north.
@@ -150,6 +207,15 @@ mod tests {
         assert!(mesh.vertices.iter().any(|v|v.index==20));
         assert!(mesh.vertices.iter().any(|v|v.index==21));
         assert_eq!(mesh.vertices.len(),60); // two touching voxels, 10 exposed faces
+        let coarse=surface_stride(&source,None,false,true,2).unwrap();
+        assert_eq!(coarse.vertices.len(),36);
+        assert!((coarse.bounds[0][0]-mesh.bounds[0][0]).abs()<1e-5);
+        assert!((coarse.bounds[1][0]-mesh.bounds[1][0]).abs()<1e-5);
+        assert_eq!(coarse.bounds[0][2],0.);
+        let lods=LodSet::new(&source,None,None).unwrap();
+        let camera=super::super::FirstPersonCamera::default();
+        let view=super::super::CameraUniform::new(camera,[0.;3],1.);
+        assert_eq!(lods.select(&view,[4.,0.,0.],0.,1080,None,true).0,0);
     }
     #[test] fn rectangles_merge_only_equal_colors() {
         let mut m=vec![1,1,2,1,1,2,EMPTY,3,3];
@@ -160,11 +226,18 @@ mod tests {
     }
     #[test] fn gun_uses_grounded_body_pivot_and_raises_barrel() {
         let mesh=Mesh{vertices:vec![LocalVertex{pos:[1.,0.,0.],index:0,shade:1.,uv:[0.;2]}],
-            palette:None,ground_shift:0.,radius:1.};
+            palette:None,ground_shift:0.,radius:1.,bounds:[[1.,0.,0.];2],voxel_step:1.};
         let mut out=vec![];
         append_posed(&mut out,&mesh,[3.,4.,0.5],0.,std::f32::consts::FRAC_PI_2,None,None);
         assert!((out[0].position[0]-3.).abs()<1e-5);
         assert!((out[0].position[2]-1.5).abs()<1e-5);
+    }
+    #[test] fn lod_thresholds_keep_near_and_hysteresis(){
+        assert_eq!(select_tier([Some(3.),Some(6.),Some(12.),Some(24.)],None),Some(0));
+        assert_eq!(select_tier([Some(0.3),Some(0.6),Some(1.2),Some(2.4)],None),Some(2));
+        assert_eq!(select_tier([Some(0.4),Some(0.8),Some(1.6),Some(3.2)],Some(2)),Some(2));
+        assert_eq!(select_tier([Some(0.4),Some(0.8),Some(1.6),Some(3.2)],Some(1)),Some(1));
+        assert_eq!(select_tier([None,Some(3.),None,Some(10.)],None),Some(1));
     }
     #[test] fn native_yaw_cardinal() {
         assert!((yaw(0).sin()+1.0).abs()<1e-6);

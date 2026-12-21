@@ -1,7 +1,7 @@
 //! Read the retained CellClass overlay and TerrainClass picture, independently
 //! of ObjectRecord. Map-pack seed entries are not the live map after harvesting,
 //! wall placement/destruction or TerrainClass death.
-use super::{Vertex, PickRay, CameraUniform, quad, math, ground_at, visible_cell, assets, voxels};
+use super::{Vertex, PickRay, CameraUniform, quad, math, ground_at, visible_cell, assets, voxels, gpu_models};
 use crate::app::renderer_state::RendererState;
 use crate::assets::pal_file::Palette;
 use crate::sim::overlay_grid::OverlayGrid;
@@ -69,14 +69,28 @@ fn pick_cell(ray:&mut PickRay,verts:&[Vertex],cell:(u16,u16),z:f32){
 fn tree_model(pack:&mut assets::Pack,renderer:&RendererState,palette:Option<&Palette>,
     name:&str,center:[f32;3],cell:(u16,u16),ray:&mut PickRay,
     solid:&mut Vec<Vertex>,glb:&mut Vec<(String,Vec<Vertex>)>,glb_count:&mut usize,
-    available:usize,view:&CameraUniform)->bool{
+    available:usize,view:&CameraUniform,height:u32,
+    cache:&mut gpu_models::Cache,draws:&mut Vec<(gpu_models::Key,gpu_models::Instance)>,model_vertices:&mut usize)->bool{
     if let Some((key,model))=pack.get(renderer,name){
         if !view.sphere_visible(center,model.radius()){return true;}
         match model{
-            assets::Model::Vxl(m) if super::full_model_fits(m.vertices.len(),available)=>{
-                let start=solid.len();
-                voxels::append_world(solid,m,center,0.,palette,None);
-                if ray.sphere_intersects(center,m.radius){pick_cell(ray,&solid[start..],cell,center[2]);}
+            assets::Model::Vxl(lods)=>{
+                let (tier,m)=lods.select(view,center,0.,height,None,false);
+                let count=m.vertices.len();
+                let cached=model_vertices.saturating_add(count)<=super::MAX_VERTICES/4
+                    &&cache.queue(renderer.gpu.device(),draws,gpu_models::Key{
+                        model:key.to_owned(),tier,house:crate::rules::house_colors::NO_REMAP.0,
+                    },m,gpu_models::Instance::new(center,0.),palette,None);
+                if cached{*model_vertices+=count;}
+                else if super::full_model_fits(count,available){voxels::append_world(solid,m,center,0.,palette,None);}
+                else{return true;}
+                if ray.sphere_intersects(center,m.radius){
+                    let previous=ray.depth;
+                    ray.voxel_geometry(m,center,0.,None);
+                    if ray.depth<previous&&let Some(pick)=ray.pick.as_mut(){
+                        pick.point=[f32::from(cell.0)+0.5,f32::from(cell.1)+0.5,center[2]];
+                    }
+                }
             }
             assets::Model::Glb{mesh,tint,..} if super::full_model_fits(mesh.len(),available)=>{
                 let mut verts=Vec::with_capacity(mesh.len());
@@ -102,8 +116,9 @@ pub(super) fn append(
     palette:Option<&Palette>,solid:&mut Vec<Vertex>,glb:&mut Vec<(String,Vec<Vertex>)>,glb_count:&mut usize,
     sim:&SimView<'_>,rules:&RuleSet,
     colors:&HouseColorMap,fallback_colors:&HouseColorMap,lighting:&CellLightGrid,
-    viewer:InternedId,eye:[f32;3],yaw:f32,view:&CameraUniform,
+    viewer:InternedId,eye:[f32;3],yaw:f32,view:&CameraUniform,height:u32,
     revealed:impl Fn(u16,u16)->bool,ray:&mut PickRay,budget:usize,
+    cache:&mut gpu_models::Cache,draws:&mut Vec<(gpu_models::Key,gpu_models::Instance)>,model_vertices:&mut usize,
 ){
     let registry=rules.overlay_registry();
     if let Some(live)=sim.overlay_grid(){
@@ -172,7 +187,7 @@ pub(super) fn append(
             let art=ty.map(|t|t.image_file()).filter(|s|!s.is_empty()&&!s.eq_ignore_ascii_case(image));
             if [Some(image),art].into_iter().flatten().any(|name|
                 tree_model(pack,renderer,palette,name,center,(rx,ry),ray,
-                    solid,glb,glb_count,budget-used,view)){
+                    solid,glb,glb_count,budget-used,view,height,cache,draws,model_vertices)){
                 continue;
             }
         }

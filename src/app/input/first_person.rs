@@ -6,6 +6,12 @@ use crate::sim::game_entity::GameEntityRuntime;
 use crate::sim::{combat::TargetKind,command::Command,runtime::SimRuntime};
 use super::context_order::{AttackAction,attack_action,resolved_unit_in_range};
 
+/// Only offline human-playable modes; callers also enforce the live
+/// menu, replay, scenario and campaign-script input locks.
+pub fn local_mode(mode:crate::app::match_runtime::session::SessionMode)->bool{
+    use crate::app::match_runtime::session::SessionMode;
+    matches!(mode,SessionMode::Campaign|SessionMode::Skirmish)
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AimPick {
     pub target: Option<u64>,
@@ -247,6 +253,12 @@ pub fn move_goal(rt:&SimRuntime,id:u64,yaw:f32,forward:f32,right:f32)->Option<(u
 #[cfg(all(test, tests_app_input_d_z))]
 mod tests{
     use super::*;
+    #[test]fn perspective_mode_admits_only_offline_campaign_and_skirmish(){
+        use crate::app::match_runtime::session::SessionMode;
+        assert!(local_mode(SessionMode::Campaign));
+        assert!(local_mode(SessionMode::Skirmish));
+        for mode in [SessionMode::Lan,SessionMode::Wol,SessionMode::Other]{assert!(!local_mode(mode));}
+    }
     #[test]fn route_refreshes_before_braking_but_not_every_tick(){
         let forward=movement_direction(0.,1.,0.).unwrap();
         let right=movement_direction(0.,0.,1.).unwrap();

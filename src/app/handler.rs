@@ -726,8 +726,9 @@ impl App {
 
     fn first_person_allowed(state: &AppState) -> bool {
         *state.frontend.chrome.screen() == GameScreen::InGame
-            && state.match_state.session_mode()
-                == crate::app::match_runtime::session::SessionMode::Skirmish
+            && crate::app::input::first_person::local_mode(state.match_state.session_mode())
+            && !state.match_state.is_input_locked()
+            && state.match_state.scenario_exit.is_none()
             && !state.match_state.paused()
             && !state.match_state.menus.is_open()
             && state.match_state.live_network.is_none()
@@ -776,7 +777,7 @@ impl App {
     fn exit_first_person(state: &mut AppState) {
         use crate::sim::command::Command;
         if let Some(camera) = state.match_state.input.first_person {
-            if let Some(actor) = camera.actor {
+            if let Some(actor) = camera.actor && Self::first_person_allowed(state) {
                 state.match_state.sim_runtime.reclaim_for_lend();
                 let owned_attack = camera.attack_target.is_some_and(|target|
                     state.match_state.sim_runtime.home_runtime().is_some_and(|rt|

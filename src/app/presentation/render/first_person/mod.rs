@@ -9,6 +9,7 @@ mod math;
 mod assets;
 mod voxels;
 mod scenery;
+mod gpu_models;
 
 use crate::app::input::state::FirstPersonCamera;
 use crate::app::input::first_person::{AimPick,AimDecision};
@@ -28,8 +29,7 @@ use math::{FAR, LEPTONS, NEAR};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
-// No visual LOD: permit full meshes, bounded by actual device limits and
-// a deliberately generous safety ceiling for malformed/massive scenes.
+// Transient geometry still has a safety ceiling; cached VXL has its own limit.
 const MAX_VERTICES: usize = 6_000_000;
 const MAX_TERRAIN_VERTICES:usize=300_000;
 const MAX_VOXEL_MODELS: usize = 96;
@@ -73,7 +73,7 @@ impl CameraUniform {
             projection: [scale / aspect.max(0.01), scale, NEAR, FAR],
         }
     }
-    /// Conservative frustum rejection of a full-resolution model sphere.
+    /// Conservative frustum rejection of a model sphere.
     /// Never changes the mesh or rejects geometry that intersects the view.
     fn sphere_visible(&self,center:[f32;3],radius:f32)->bool{
         let dot=|axis:[f32;4]|(0..3).map(|i|(center[i]-self.eye[i])*axis[i]).sum::<f32>();
@@ -345,6 +345,39 @@ impl PickRay {
         let closest=delta.dot(direction).clamp(0.,self.depth);
         (delta-direction*closest).length_squared()<=radius*radius
     }
+    fn voxel_geometry(&mut self,mesh:&voxels::Mesh,center:[f32;3],yaw:f32,target:Option<u64>){
+        let (sin,cos)=yaw.sin_cos();
+        let local=|p:[f32;3]|[p[0]*cos+p[1]*sin,-p[0]*sin+p[1]*cos,p[2]];
+        let origin=local(std::array::from_fn(|i|self.eye[i]-center[i]));
+        let dir=local(self.dir);
+        let mut lo=0.0f32;let mut hi=self.depth;
+        for i in 0..3{
+            if dir[i].abs()<1e-7{
+                if origin[i]<mesh.bounds[0][i]||origin[i]>mesh.bounds[1][i]{return;}
+            }else{
+                let a=(mesh.bounds[0][i]-origin[i])/dir[i];
+                let b=(mesh.bounds[1][i]-origin[i])/dir[i];
+                lo=lo.max(a.min(b));hi=hi.min(a.max(b));if lo>hi{return;}
+            }
+        }
+        let mut updated=false;
+        for t in mesh.vertices.chunks_exact(3){
+            if let Some(d)=ray_triangle(origin,dir,t[0].pos,t[1].pos,t[2].pos)&&d<self.depth{
+                self.depth=d;self.pick=Some(AimPick{target,point:std::array::from_fn(|i|self.eye[i]+d*self.dir[i])});updated=true;
+            }
+        }
+        if updated{
+            self.bounds=target.map(|_|{
+                let mut b=WorldBounds{min:[f32::INFINITY;3],max:[f32::NEG_INFINITY;3]};
+                for n in 0..8{
+                    let p:[f32;3]=std::array::from_fn(|i|mesh.bounds[(n>>i)&1][i]);
+                    let w=[center[0]+p[0]*cos-p[1]*sin,center[1]+p[0]*sin+p[1]*cos,center[2]+p[2]];
+                    for i in 0..3{b.min[i]=b.min[i].min(w[i]);b.max[i]=b.max[i].max(w[i]);}
+                }
+                b
+            });
+        }
+    }
     fn geometry(&mut self,verts:&[Vertex],target:Option<u64>){
         let mut updated=false;
         for t in verts.chunks_exact(3) {
@@ -461,6 +494,8 @@ fn beam_quad(out:&mut Vec<Vertex>,from:[f32;3],to:[f32;3],eye:[f32;3],width:f32,
 pub(crate) struct FirstPersonRenderer {
     pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
+    model_pipeline: wgpu::RenderPipeline,
+    gpu_models:gpu_models::Cache,
     camera_layout: wgpu::BindGroupLayout,
     depth: Option<((u32, u32), wgpu::TextureView)>,
     voxel_meshes: HashMap<String, Option<voxels::Mesh>>,
@@ -498,17 +533,23 @@ impl FirstPersonRenderer {
         let attributes = wgpu::vertex_attr_array![
             0 => Float32x3, 1 => Float32x2, 2 => Float32x3, 3 => Uint32, 4 => Uint32
         ];
-        let make_pipeline = |shadow: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let instance_attributes=wgpu::vertex_attr_array![5 => Float32x3,6 => Float32x2];
+        let base_layout=||Some(wgpu::VertexBufferLayout{
+            array_stride:std::mem::size_of::<Vertex>() as u64,
+            step_mode:wgpu::VertexStepMode::Vertex,attributes:&attributes,
+        });
+        let main_buffers=[base_layout()];
+        let model_buffers=[base_layout(),Some(wgpu::VertexBufferLayout{
+            array_stride:std::mem::size_of::<gpu_models::Instance>() as u64,
+            step_mode:wgpu::VertexStepMode::Instance,attributes:&instance_attributes,
+        })];
+        let make_pipeline = |shadow: bool, instanced:bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(if shadow { "First-person contact shadow" } else { "First-person preview" }),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attributes,
-                })],
+                entry_point: Some(if instanced {"vs_model"}else{"vs_main"}),
+                buffers: if instanced {&model_buffers[..]}else{&main_buffers[..]},
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -533,10 +574,11 @@ impl FirstPersonRenderer {
             multiview_mask: None,
             cache: None,
         });
-        let pipeline = make_pipeline(false);
-        let shadow_pipeline = make_pipeline(true);
+        let pipeline = make_pipeline(false,false);
+        let model_pipeline=make_pipeline(false,true);
+        let shadow_pipeline = make_pipeline(true,false);
         Self {
-            pipeline, shadow_pipeline, camera_layout, depth: None,
+            pipeline, shadow_pipeline, model_pipeline,gpu_models:Default::default(), camera_layout, depth: None,
             voxel_meshes: HashMap::new(), pack: assets::Pack::new(), building_profiles: HashMap::new(), unit_palette: palette,lod_debug:HashMap::new(),
         }
     }
@@ -583,6 +625,10 @@ impl FirstPersonRenderer {
         let camera_uniform = CameraUniform::new(*camera, eye, size.0 as f32 / size.1.max(1) as f32);
 
         self.pack.begin_frame();
+        self.gpu_models.begin_frame();
+        let mut model_draws:Vec<(gpu_models::Key,gpu_models::Instance)>=Vec::new();
+        let mut model_vertices=0usize;
+        let device=renderer.gpu.device();
         let mut vertices = Vec::new();
         terrain_vertices(&mut vertices, terrain, grid, atlas, eye, revealed);
         let mut ray=PickRay{eye,dir:math::ray_direction(math::camera_basis(camera.yaw,camera.pitch),camera.aim_ndc,[camera_uniform.projection[0],camera_uniform.projection[1]]),depth:FAR,pick:None,bounds:None};
@@ -594,7 +640,7 @@ impl FirstPersonRenderer {
             .map(|_| Vec::new()).collect();
         let max_vertices=MAX_VERTICES.min(
             (renderer.gpu.device().limits().max_buffer_size / std::mem::size_of::<Vertex>() as u64) as usize);
-        let geometry_budget=max_vertices.saturating_sub(EFFECT_RESERVE+HUD_RESERVE);
+        let geometry_budget=max_vertices.saturating_sub(EFFECT_RESERVE+HUD_RESERVE+6);
         let mut glb_count = 0usize;
         let mut sprite_count = 0usize;
         let mut scenery_vertices=Vec::new();
@@ -605,8 +651,8 @@ impl FirstPersonRenderer {
                 &sim,rules,state.match_presentation.effective_house_color_map(),
                 state.match_presentation.house_color_map(),
                 state.match_presentation.effects().lighting().grid(),viewer,
-                eye,camera.yaw,&camera_uniform,revealed,&mut ray,
-                scenery_budget);
+                eye,camera.yaw,&camera_uniform,size.1,revealed,&mut ray,
+                scenery_budget,&mut self.gpu_models,&mut model_draws,&mut model_vertices);
             sprite_count+=scenery_vertices.len();
         }
         // Developer A/B: keep corrected terrain while comparing the old
@@ -675,27 +721,42 @@ impl FirstPersonRenderer {
                 if self.pack.is_deferred(id){deferred=true;break;}
             }
             let report=|statuses:&mut HashMap<u64,u8>,tier:u8|{
-                if lod_debug&&(statuses.len()<4096||statuses.contains_key(&actor.stable_id()))
-                    && statuses.insert(actor.stable_id(),tier)!=Some(tier)
+                if (statuses.len()<4096||statuses.contains_key(&actor.stable_id()))
+                    && statuses.insert(actor.stable_id(),tier)!=Some(tier)&&lod_debug
                 {
                     log::info!("Perspective LOD actor={} type={} tier={} available={}",actor.stable_id(),type_id,tier,available);
                 }
             };
-            if deferred{report(&mut self.lod_debug,5);continue;}
+            if deferred{report(&mut self.lod_debug,11);continue;}
             if let Some(key)=external{
                 if let Some((_,model))=self.pack.get(renderer,&key){
                     if !camera_uniform.sphere_visible(model_center,model.radius()){continue;}
                     match model{
-                        assets::Model::Vxl(m) if full_model_fits(m.vertices.len(),available)=>{
-                            report(&mut self.lod_debug,0);
-                            let start=vertices.len();
-                            voxels::append_world(&mut vertices,m,model_center,yaw,self.unit_palette.as_ref(),remap);
+                        assets::Model::Vxl(lods)=>{
+                            let previous=self.lod_debug.get(&actor.stable_id()).copied().filter(|v|*v<4).map(usize::from);
+                            let (tier,m)=lods.select(&camera_uniform,model_center,yaw,size.1,previous,camera.actor==Some(actor.stable_id()));
+                            // Do not force a coarse nearest model because a budget changed.
+                            // Cached meshes avoid rebuilding/reuploading the entire scene.
+                            let count=m.vertices.len();
+                            let key=gpu_models::Key{model:key.clone(),tier,house:house.0};
+                            let cached=model_vertices.saturating_add(count)<=MAX_VERTICES
+                                &&self.gpu_models.queue(device,&mut model_draws,key,m,
+                                    gpu_models::Instance::new(model_center,yaw),self.unit_palette.as_ref(),remap);
+                            if cached {model_vertices+=count;}
+                            else if full_model_fits(count,available){
+                                voxels::append_world(&mut vertices,m,model_center,yaw,self.unit_palette.as_ref(),remap);
+                            }else{report(&mut self.lod_debug,12);continue;}
+                            report(&mut self.lod_debug,tier as u8);
                             if camera.actor!=Some(actor.stable_id())&&ray.sphere_intersects(model_center,m.radius){
-                                ray.geometry(&vertices[start..],Some(actor.stable_id()));
+                                ray.voxel_geometry(m,model_center,yaw,Some(actor.stable_id()));
+                            }
+                            if structure && available>=(if cached{6}else{count+6}) {
+                                let footprint=kind.map(|k|rules.building_dimensions(k)).map(|[w,d,_]|[w as f32/LEPTONS,d as f32/LEPTONS]);
+                                if let Some(f)=footprint{contact_shadow(&mut shadows,model_center,f,grid);}
                             }
                         }
                         assets::Model::Glb{mesh,tint,..} if mesh.len()<=available=>{
-                            report(&mut self.lod_debug,3);
+                            report(&mut self.lod_debug,10);
                             let mut data=Vec::with_capacity(mesh.len());
                             assets::append_glb(&mut data,mesh,*tint,model_center,yaw);
                             if camera.actor!=Some(actor.stable_id())&&ray.sphere_intersects(model_center,model.radius()){
@@ -703,15 +764,21 @@ impl FirstPersonRenderer {
                             }
                             glb_count+=data.len();
                             glb_draws.push((key,data));
+                            if structure && available>=mesh.len()+6 {
+                                if let Some(k)=kind{
+                                    let [w,d,_]=rules.building_dimensions(k);
+                                    contact_shadow(&mut shadows,model_center,[w as f32/LEPTONS,d as f32/LEPTONS],grid);
+                                }
+                            }
                         }
-                        _=>{report(&mut self.lod_debug,4);}
+                        _=>{report(&mut self.lod_debug,12);}
                     }
                 }
                 // Resource exists and parsed: budget pressure is not a
                 // license to show the original isometric SHP.
                 continue;
             }
-            report(&mut self.lod_debug,6);
+            report(&mut self.lod_debug,13);
             // Original VXL body, independently posed turret and barrel.
             // HVA frame zero is provisional; no mutation of animation state.
             if actor.is_voxel() {
@@ -974,6 +1041,19 @@ impl FirstPersonRenderer {
             crosshair(&mut vertices,*camera,eye,&camera_uniform,decision);
         }
         let hud_end=vertices.len() as u32;
+        if lod_debug {self.gpu_models.report(model_draws.len(),model_vertices,vertices.len());}
+        let sky_start=hud_end;
+        let z=FAR*0.99;
+        let point=|x:f32,y:f32|std::array::from_fn(|i|eye[i]+camera_uniform.forward[i]*z+
+            camera_uniform.right[i]*x*z/camera_uniform.projection[0]+camera_uniform.up[i]*y*z/camera_uniform.projection[1]);
+        quad(&mut vertices,[point(-1.01,-1.01),point(1.01,-1.01),point(1.01,1.01),point(-1.01,1.01)],
+            [[-0.005,-0.005],[1.005,-0.005],[1.005,1.005],[-0.005,1.005]],[1.;3],5,0);
+        let sky_end=vertices.len() as u32;
+        model_draws.sort_by(|a,b|a.0.cmp(&b.0));
+        let instances:Vec<_>=model_draws.iter().map(|(_,v)|*v).collect();
+        let instance_buffer=(!instances.is_empty()).then(||device.create_buffer_init(&wgpu::util::BufferInitDescriptor{
+            label:Some("Perspective VXL instances"),contents:bytemuck::cast_slice(&instances),usage:wgpu::BufferUsages::VERTEX,
+        }));
         let device = renderer.gpu.device();
         if self.depth.as_ref().is_none_or(|(old, _)| *old != size) {
             self.depth = Some((size, renderer.gpu.create_depth_texture_of(size)));
@@ -1012,6 +1092,9 @@ impl FirstPersonRenderer {
             pass.set_bind_group(0, &camera_group, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.draw(sky_start..sky_end,0..1);
+            pass.set_pipeline(&self.pipeline);
             if terrain_end != 0 { pass.draw(0..terrain_end, 0..1); }
             // Contact shadows blend with terrain color, but never write
             // depth or cover foreground units drawn after them.
@@ -1021,6 +1104,12 @@ impl FirstPersonRenderer {
                 pass.set_pipeline(&self.pipeline);
             }
             if voxel_end > terrain_end { pass.draw(terrain_end..voxel_end, 0..1); }
+            if let Some(instances)=&instance_buffer{
+                pass.set_pipeline(&self.model_pipeline);
+                self.gpu_models.draw(&mut pass,&model_draws,instances);
+                pass.set_pipeline(&self.pipeline);
+                pass.set_vertex_buffer(0,buffer.slice(..));
+            }
             for (key,range) in glb_ranges {
                 if let Some(texture)=self.pack.texture(&key){
                     pass.set_bind_group(1,&texture.bind_group,&[]);
@@ -1059,16 +1148,18 @@ pub(super) fn draw_preview(
     screen: &GameScreen,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
-) {
-    let Some(mut camera) = match_state.input.first_person else { return; };
-    if match_state.session_mode() != crate::app::match_runtime::session::SessionMode::Skirmish
+) -> bool {
+    let Some(mut camera) = match_state.input.first_person else { return false; };
+    if *screen!=GameScreen::InGame || !crate::app::input::first_person::local_mode(match_state.session_mode())
         || match_state.live_network.is_some() || match_state.as_view().menu_open()
-        || match_state.as_view().has_scenario_exit()
+        || match_state.as_view().has_scenario_exit() || match_state.is_input_locked()
+        || match_state.paused() || match_state.as_view().is_watching()
+        || match_state.match_diagnostics.is_replay_playback()
     {
-        return;
+        return false;
     }
     let size = renderer.composition_size(screen);
-    if size.0 == 0 || size.1 == 0 { return; }
+    if size.0 == 0 || size.1 == 0 { return false; }
     if camera.actor.is_some()&&camera.third_person{
         camera.set_aim(match_state.input.cursor_position(),renderer.render_size(screen));
     }
@@ -1089,12 +1180,26 @@ pub(super) fn draw_preview(
     if rendered {match_state.input.first_person=Some(camera);}
     else if camera.actor.is_some(){match_state.input.exit_first_person();}
     match_state.match_presentation.first_person_renderer = Some(preview);
+    rendered
 }
 
 #[cfg(all(test, tests_app_presentation_render))]
 mod tests {
     use super::*;
     use crate::render::tile_atlas::TileUV;
+
+    #[test]
+    fn cached_voxel_pick_uses_same_yaw_and_bounds(){
+        let verts=[[1.,-1.,0.],[1.,1.,0.],[1.,0.,2.]].map(|pos|voxels::LocalVertex{pos,index:0,shade:1.,uv:[0.;2]});
+        let m=voxels::Mesh{vertices:verts.to_vec(),palette:None,ground_shift:0.,radius:3.,
+            bounds:[[1.,-1.,0.],[1.,1.,2.]],voxel_step:1.};
+        let mut ray=PickRay{eye:[3.,0.,1.],dir:[0.,1.,0.],depth:FAR,pick:None,bounds:None};
+        ray.voxel_geometry(&m,[3.,4.,0.],std::f32::consts::FRAC_PI_2,Some(9));
+        let picked=ray.pick.unwrap();
+        assert_eq!(picked.target,Some(9));
+        assert!((picked.point[1]-5.).abs()<1e-4);
+        assert!(ray.bounds.is_some());
+    }
 
     #[test]
     fn budget_never_substitutes_a_coarser_voxel_mesh(){

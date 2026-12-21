@@ -28,8 +28,7 @@ struct Varying {
     @location(3) @interpolate(flat) palette: u32,
     @location(4) view_depth: f32,
 };
-@vertex
-fn vs_main(v: Vertex) -> Varying {
+fn project(v: Vertex) -> Varying {
     let delta = v.world - camera.eye.xyz;
     let z = dot(delta, camera.forward.xyz);
     let near = camera.projection.z;
@@ -47,6 +46,20 @@ fn vs_main(v: Vertex) -> Varying {
     return out;
 }
 
+@vertex
+fn vs_main(v: Vertex) -> Varying { return project(v); }
+
+@vertex
+fn vs_model(v: Vertex, @location(5) origin: vec3f, @location(6) rotation: vec2f) -> Varying {
+    var posed = v;
+    let p = v.world;
+    let sn = rotation.x;
+    let cs = rotation.y;
+    posed.world = origin + vec3f(p.x*cs-p.y*sn,p.x*sn+p.y*cs,p.z);
+    return project(posed);
+}
+
+const HORIZON: vec3f = vec3f(0.40, 0.48, 0.54);
 fn texel(uv: vec2f, size: vec2u) -> vec2i {
     let dims = vec2f(size);
     return vec2i(clamp(uv * dims, vec2f(0.0), dims - 1.0));
@@ -54,6 +67,14 @@ fn texel(uv: vec2f, size: vec2u) -> vec2i {
 
 @fragment
 fn fs_main(v: Varying) -> @location(0) vec4f {
+    if v.mode == 5u {
+        let ndc = v.uv * 2.0 - vec2f(1.0);
+        let dir = normalize(camera.forward.xyz + camera.right.xyz * ndc.x / camera.projection.x
+                            + camera.up.xyz * ndc.y / camera.projection.y);
+        let zenith = smoothstep(0.0, 0.85, dir.z);
+        let sky = mix(HORIZON, vec3f(0.12, 0.24, 0.43), zenith);
+        return vec4f(sky, 1.0);
+    }
     if v.mode == 4u {
         let edge = abs(v.uv * 2.0 - vec2f(1.0));
         let soft = 1.0 - smoothstep(0.65, 1.0, max(edge.x, edge.y));
@@ -76,6 +97,6 @@ fn fs_main(v: Varying) -> @location(0) vec4f {
         rgb = select(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3f(2.4)),
                      rgb > vec3f(0.04045));
     }
-    let fog = smoothstep(camera.projection.w * 0.5, camera.projection.w, v.view_depth);
-    return vec4f(mix(rgb, vec3f(0.18, 0.24, 0.30), fog), 1.0);
+    let fog = smoothstep(camera.projection.w * 0.42, camera.projection.w, v.view_depth);
+    return vec4f(mix(rgb, HORIZON, fog), 1.0);
 }

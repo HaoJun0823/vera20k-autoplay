@@ -14,11 +14,11 @@ const MAX_GLB_VERTICES: usize = 240_000;
 const MAX_TEXTURE: u32 = 2048;
 
 pub(super) enum Model {
-    Vxl(voxels::Mesh),
+    Vxl(voxels::LodSet),
     Glb { mesh: Vec<([f32;3],[f32;2])>, texture: BatchTexture, tint: [f32;3],radius:f32 },
 }
 impl Model {
-    pub fn len(&self)->usize {match self {Self::Vxl(mesh)=>mesh.vertices.len(),Self::Glb{mesh,..}=>mesh.len()}}
+    pub fn len(&self)->usize {match self {Self::Vxl(mesh)=>mesh.len(),Self::Glb{mesh,..}=>mesh.len()}}
     pub fn radius(&self)->f32{match self{Self::Vxl(m)=>m.radius,Self::Glb{radius,..}=>*radius}}
 }
 pub(super) struct Pack {
@@ -101,12 +101,11 @@ impl Pack {
                 .or_else(||read_file(&root,&base.with_extension("vxl")).and_then(|b|{
                     let vxl=VxlFile::from_bytes(&b).ok()?;
                     let hva=read_file(&root,&base.with_extension("hva")).and_then(|h|HvaFile::from_bytes(&h).ok());
-                    let mut mesh=voxels::surface(&vxl,hva.as_ref(),true,true)?;
-                    mesh.palette=embedded_palette(&b);
+                    let mesh=voxels::LodSet::new(&vxl,hva.as_ref(),embedded_palette(&b))?;
                     Some(Model::Vxl(mesh))
                 }));
             if let Some(m)=model.as_ref(){
-                // Admit actual full-resolution storage, not hypothetical LOD.
+                // Admit the total storage of all successfully built tiers.
                 if !self.make_room(m.len()){
                     self.deferred.insert(id);
                     return None;

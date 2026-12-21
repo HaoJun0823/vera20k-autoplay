@@ -1833,9 +1833,23 @@ pub(super) fn dispatch_draw_passes<S>(
     // every completed UI/sidebar surface and no cursor: the cursor goes over
     // its copies (`draw_software_cursor`, `window_ui::draw_battlefield`).
     drop(pass);
-    super::first_person::draw_preview(
+    let perspective_rendered = super::first_person::draw_preview(
         renderer, match_state, process_assets, screen, encoder, view,
     );
+    // Campaign objectives/script messages must remain readable in the
+    // perspective view. Reuse the native screen-fixed text, not a second
+    // message queue. The preview has its own depth attachment.
+    if perspective_rendered && text_in_frame
+        && match_state.session_mode()==crate::app::match_runtime::session::SessionMode::Campaign
+    {
+        let mut messages=begin_main_load_pass(encoder,view,frame_depth);
+        messages.set_scissor_rect(0,0,target_width,target_height);
+        let solid=match_state.match_presentation.atlases().selection_overlay().map(|o|o.white_texture());
+        let font=Some(renderer.bit_font.atlas());
+        for (texture,key) in [(solid,"message_fill"),(font,"message_text")]{
+            draw_pooled_ui_passthrough(&mut messages,&renderer.batch_renderer,pool,texture,key);
+        }
+    }
     renderer
         .retail_screenshot_frame_cache
         .stage_in_place_composition(
