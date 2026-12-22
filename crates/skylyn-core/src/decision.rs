@@ -44,6 +44,11 @@ impl Need {
     pub fn forecast_readiness(self)->bool{
         matches!((self.goal,self.priority),(Goal::Defense,FORECAST_GROUND_PRIORITY)|(Goal::AirDefense,FORECAST_AIR_PRIORITY))
     }
+    /// Procurement policy is a quote for this review, not the identity
+    /// of the existing force/stock duty. All other fields stay exact.
+    fn same_duty(self, other:Self)->bool {
+        Self{max_new:other.max_new,..self}==other
+    }
     fn permitted(self,s:Scope)->bool {
         (s.production||s.forces)&&(!self.requires_forces||s.forces)
     }
@@ -525,6 +530,8 @@ pub struct Substitute<K> { pub product:K,pub max_price:u64 }
 #[derive(Debug,Clone)]
 pub struct Record<K> {
     pub need:Need,pub decision:Option<DecisionRef>,pub deadline:Option<Tick>,
+    /// Published revision ceiling, retained across procurement suspension.
+    /// For current spending rights consult Mandates::requirement / allows_product.
     pub allowance:Option<PurchaseAllowance>,pub substitutes:Vec<Substitute<K>>,
     pub stock_hint:u32,
     /// Latest L0 candidates are informational; only substitutes grant authority.
@@ -613,7 +620,7 @@ impl<K:Copy+Ord> Council<K> {
         if !self.scope.production||d.slot!=0||self.mandates.requirement(now,d)
             .is_none_or(|r|r.production.is_none()){return false;}
         self.records.values().any(|r|r.decision==Some(d.decision)
-            &&self.portfolio.as_ref().is_none_or(|selected|selected.get(&r.need.goal)==Some(&product))
+            &&self.portfolio.as_ref().is_none_or(|selected|r.need.max_new>0&&selected.get(&r.need.goal)==Some(&product))
             && r.substitutes.iter().any(|s|s.product==product&&price<=s.max_price))
     }
     fn grant(p:&Proposal<K>,scope:Scope,funds:u64)->(Option<PurchaseAllowance>,Vec<Substitute<K>>) {
@@ -638,8 +645,8 @@ impl<K:Copy+Ord> Council<K> {
         (Some(PurchaseAllowance{quantity:count,total_cost:unit_ceiling*u64::from(count)}),chosen)
     }
     fn publish(&mut self,now:Tick,p:&Proposal<K>,previous:Option<DecisionRef>,cause:DecisionCause,
-        allowance:Option<PurchaseAllowance>,substitutes:Vec<Substitute<K>>)->Result<Change,Error>{
-        let deadline=p.need.window.and_then(|w|now.checked_add(w));
+        allowance:Option<PurchaseAllowance>,substitutes:Vec<Substitute<K>>,retained_deadline:Option<Tick>)->Result<Change,Error>{
+        let deadline=retained_deadline.or_else(||p.need.window.and_then(|w|now.checked_add(w)));
         if p.need.window.is_some()&&deadline.is_none(){return Err(Error::InvalidRequirement);}
         let req=Requirement{slot:0,key:p.need.key,threshold:p.need.threshold,deadline,
             purpose:p.need.purpose,production:allowance};
@@ -694,6 +701,7 @@ impl<K:Copy+Ord> Council<K> {
     fn reconcile_inner(&mut self,now:Tick,scope:Scope,proposals:&[Proposal<K>],
         mut funds:u64,completed:&[Goal],usage:&BTreeMap<DecisionRef,(u32,u64)>,
         purchases:&BTreeSet<Goal>,portfolio:Option<(&BTreeMap<Goal,SupplyReport>,&BTreeMap<Goal,K>)>)->Vec<Change>{
+        let portfolio_changed=self.portfolio.is_some()!=portfolio.is_some();
         self.portfolio=portfolio.map(|(_,selected)|(*selected).clone());
         let reports=portfolio.map(|(reports,_)|reports);
         let previous_scope=self.scope;self.scope=scope;
@@ -723,11 +731,22 @@ impl<K:Copy+Ord> Council<K> {
             let mut tranche=(*p).clone();
             let selected=purchases.contains(&g);
             let strict=reports.is_some();
+            let same=existing.is_some_and(|r|if strict{r.need.same_duty(p.need)}else{r.need==p.need});
+            let authority_changed=previous_scope.production!=scope.production||portfolio_changed;
+            let expired=existing.is_some_and(|r|r.deadline.is_some_and(|d|now>=d));
+            // A new purchase tranche under the same live duty must use the
+            // existing absolute horizon, not restart the task's clock.
+            let retained_deadline=if strict&&same&&!authority_changed&&!scope_changed&&!expired{
+                existing.and_then(|r|r.deadline)
+            }else{None};
             let report=existing.and_then(|r|r.decision).and_then(|decision|
                 reports.and_then(|rows|rows.get(&g)).copied()
                     .filter(|r|r.current(now,DemandRef{decision,slot:0},p.need)));
             if strict {
                 tranche.need.max_new=if selected{tranche.need.max_new.min(1)}else{0};
+                if let Some(deadline)=retained_deadline{
+                    tranche.need.window=Some(deadline-now);
+                }
                 tranche.products.retain(|c|self.portfolio.as_ref().and_then(|p|p.get(&g))==Some(&c.key));
                 // A current L2 allocation may cover more than the L1 quote,
                 // including actual in-flight supply. Never grant against it.
@@ -736,9 +755,6 @@ impl<K:Copy+Ord> Council<K> {
                 }
             }
             let (allowance,subs)=Self::grant(&tranche,scope,funds);
-            let same=existing.is_some_and(|r|r.need==p.need);
-            let authority_changed=previous_scope.production!=scope.production;
-            let expired=existing.is_some_and(|r|r.deadline.is_some_and(|d|now>=d));
             if same&&!authority_changed&&expired {
                 let old=self.records.get_mut(&g).expect("record");
                 if let Some(id)=old.decision.take(){
@@ -747,7 +763,8 @@ impl<K:Copy+Ord> Council<K> {
                         changes.push(Change{goal:g,previous:Some(id),current:None,cause:DecisionCause::ChangedEvidence});
                     }
                 }
-                old.allowance=None;old.substitutes.clear();old.stock_hint=p.stock_hint;old.candidates=p.products.clone();
+                old.allowance=None;old.substitutes.clear();old.need.max_new=p.need.max_new;
+                old.stock_hint=p.stock_hint;old.candidates=p.products.clone();
                 continue;
             }
             // First funded/qualified tranche when an active decision has
@@ -765,18 +782,40 @@ impl<K:Copy+Ord> Council<K> {
                         let (n,c)=r.decision.and_then(|d|usage.get(&d).copied()).unwrap_or_default();
                         n>=a.quantity||c.saturating_add(subs.first().map_or(0,|s|s.max_price))>a.total_cost
                     })));
+            // The quote may disappear even though the exact same force
+            // duty is still needed. Only a real new grant, changed duty
+            // or authority change publishes a new decision revision.
+            let purchase_ready=allowance.is_some();
             if !same||authority_changed||first_grant||substitute_changed||replenishment {
                 let old=existing.and_then(|r|r.decision);
-                let cause=if scope_changed {DecisionCause::AuthorizationChanged}
+                let cause=if scope_changed||portfolio_changed {DecisionCause::AuthorizationChanged}
                     else if existing.is_none(){DecisionCause::StrategicChoice}else{DecisionCause::ChangedEvidence};
-                if let Ok(change)=self.publish(now,p,old,cause,allowance,subs) {changes.push(change);}
-            }else if let Some(old)=self.records.get_mut(&g){old.stock_hint=p.stock_hint;old.candidates=p.products.clone();}
+                if let Ok(change)=self.publish(now,p,old,cause,allowance,subs,retained_deadline) {changes.push(change);}
+            }else if let Some(old)=self.records.get_mut(&g){
+                old.need.max_new=p.need.max_new;old.stock_hint=p.stock_hint;old.candidates=p.products.clone();
+            }
+            // No grant or no current qualified portfolio choice means no
+            // new approval, even through L2's direct Mandates reference.
+            // A resumed original ceiling still includes all past usage.
+            if strict{
+                if let Some(r)=self.records.get(&g){
+                    if let Some(decision)=r.decision{
+                        let enabled=scope.production&&selected&&p.need.max_new>0&&purchase_ready
+                            &&r.substitutes.iter().any(|s|self.portfolio.as_ref()
+                                .and_then(|choices|choices.get(&g))==Some(&s.product));
+                        let _=self.mandates.set_purchase_enabled(now,DemandRef{decision,slot:0},enabled);
+                    }
+                }
+            }
             // Do not confuse an unused authorization with actual cash debt.
             // Only count still-needed live ceilings against this epoch's
             // proposal envelope; AP032 reconciles real liabilities separately.
             if p.stock_hint<p.need.threshold&&(!strict||selected) {
                 if let Some(r)=self.records.get(&g){
-                    funds=funds.saturating_sub(remaining_ceiling(r,usage));
+                    if !strict||r.decision.is_some_and(|decision|self.mandates.requirement(now,
+                        DemandRef{decision,slot:0}).is_some_and(|row|row.production.is_some())){
+                        funds=funds.saturating_sub(remaining_ceiling(r,usage));
+                    }
                 }
             }
         }
@@ -801,7 +840,7 @@ impl<K:Copy+Ord> Council<K> {
             return Err(Error::Unauthorized);
         }
         let active=old.decision;
-        let mut change=self.publish(now,p,active,DecisionCause::ChangedEvidence,None,Vec::new())?;
+        let mut change=self.publish(now,p,active,DecisionCause::ChangedEvidence,None,Vec::new(),None)?;
         if let Some(r)=self.records.get_mut(&p.need.goal){r.granted=true;}
         change.previous=Some(request.expected);
         Ok(change)
@@ -842,7 +881,7 @@ impl<K:Copy+Ord> Council<K> {
         if allowance.is_none(){return Err(Error::NoFunds);}
         // Keep the policy need unchanged, so the next periodic sample cannot
         // undo the review merely because the temporary tranche was smaller.
-        let mut change=self.publish(now,p,active,DecisionCause::ResourceConflict,allowance,subs)?;
+        let mut change=self.publish(now,p,active,DecisionCause::ResourceConflict,allowance,subs,None)?;
         change.previous=Some(request.expected);Ok(change)
     }
 }

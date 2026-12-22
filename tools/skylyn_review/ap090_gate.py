@@ -90,7 +90,7 @@ def run_gate(root: Path) -> dict:
         results["core_tests"] = command(root, prefix + ["test", "--locked", "-p", "vera20k-skylyn-core", "--lib"],
                                         rust_tests=True)
         # Assist implementation/tests live in the runtime crate, not the
-        # re-exporting core crate. Explicit group also covers our AP107 tests.
+        # re-exporting core crate. Explicit group also covers stabilization tests.
         results["host_assist_tests"] = command(root, prefix + ["test", "--locked", "-p", "vera20k-sim-runtime", "--lib",
                                                                "--features", "tests-sim-p-s",
                                                                "sim::strategy::assist::"], rust_tests=True)
@@ -100,7 +100,7 @@ def run_gate(root: Path) -> dict:
             "source_sha256_before": start, "source_sha256_after": end,
             "engineering": verdict(results), "stages": results,
             "native_match_acceptance": {"status": "NOT_RUN",
-                                        "detail": "AP107 stabilization: focused native tests and fixed Break 13 behavior comparison; no win-count gate"}}
+                                        "detail": "Stabilization: focused native tests and fixed Break 13 behavior comparison; no win-count gate"}}
 
 
 def main() -> int:

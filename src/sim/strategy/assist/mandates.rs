@@ -41,7 +41,8 @@ fn stock_downshift_eligible<K>(now:u64,scope:Scope,previous_scope:Scope,
     report:Option<decision::SupplyReport>,review_pending:bool)->bool{
     let mut shape=old.need;shape.threshold=raw.threshold;
     scope.forces&&scope==previous_scope&&matches!(raw.goal,Goal::Defense|Goal::Muster)
-        &&old.decision==Some(demand.decision)&&old.deadline.is_none()&&old.allowance.is_none()
+        &&old.decision==Some(demand.decision)&&old.deadline.is_none()
+        &&(old.allowance.is_none()||old.need.max_new==0)
         &&shape==raw&&!review_pending&&hint>=raw.threshold
         &&report.is_some_and(|r|r.current(now,demand,old.need)&&r.progress.usable>=raw.threshold)
 }
@@ -2115,7 +2116,19 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         }
     }
     let reports=brain.procurement.supply_reports();
+    let purchase_history_from=brain.director.l1.council.mandates().history().sequence();
     let mut changes=brain.director.l1.council.reconcile_portfolio(now,scope,&proposals,funds,&complete,&usage,&chosen_products,reports);
+    // Quote/portfolio deferral may suspend a live purchase ceiling without
+    // changing the stock decision; record only transitions, not every poll.
+    for entry in brain.director.l1.council.mandates().history().entries().rev()
+        .take_while(|e|e.sequence>purchase_history_from){
+        if let vera20k_skylyn_core::demand::DecisionEvent::PurchaseAvailability{demand,enabled}=&entry.event{
+            log::info!("auto play: ap108_purchase_availability {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"decision":[demand.decision.id.0,u64::from(demand.decision.revision),u64::from(demand.slot)],
+                "enabled":enabled
+            }));
+        }
+    }
     // Discard state of any superseded decision, including a failed hold on
     // an explicit revision. Never leave a timer on a different mandate.
     let council=&brain.director.l1.council;
@@ -2146,7 +2159,9 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             continue;
         }
         let other=brain.director.l1.council.records().filter(|r|r.need.goal!=p.need.goal
-            &&chosen_goals.contains(&r.need.goal)&&r.stock_hint<r.need.threshold)
+            &&chosen_goals.contains(&r.need.goal)&&r.stock_hint<r.need.threshold
+            &&r.decision.is_some_and(|decision|brain.director.l1.council.mandates().requirement(now,
+                DemandRef{decision,slot:0}).is_some_and(|row|row.production.is_some())))
             .fold(0u64,|sum,r|sum.saturating_add(decision::remaining_ceiling(r,&usage)));
         let renewed=if request.unallocated>0||request.pending>0||p.need.max_new==0||!chosen_goals.contains(&p.need.goal){
             brain.director.l1.council.renew_duty(now,scope,p,request)
@@ -2204,6 +2219,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     for r in brain.director.l1.council.records(){
         let Some(id)=r.decision else{continue;};
         for p in &r.substitutes{
+            if !brain.director.l1.council.allows_product(now,DemandRef{decision:id,slot:0},p.product,p.max_price){continue;}
             if let Some(&actor)=producer_rows.get(&(r.need.goal,p.product)){
                 approvals.insert((id,p.product),actor);
             }
@@ -2371,6 +2387,31 @@ mod tests {
         let mut funded=(*old).clone();
         funded.allowance=Some(vera20k_skylyn_core::demand::PurchaseAllowance{quantity:1,total_cost:100});
         assert!(!stock_downshift_eligible(20,scope,scope,&funded,demand,raw,8,Some(report),false));
+    }
+
+    #[test]
+    fn ap108_paused_ceiling_does_not_disable_ap102_stock_only_quota_hold(){
+        use vera20k_skylyn_core::{decision::NeedKey,demand::{Purpose,Progress}};
+        let scope=Scope{production:true,forces:true,abilities:false};
+        let need=Need{goal:Goal::Muster,key:NeedKey{capability:C::LineCombat,area:Area::Field},
+            purpose:Purpose::ImmediateTask,threshold:10,max_new:1,priority:87,window:None,requires_forces:true};
+        let product=Product{key:1u32,price:100,base_ticks:Some(10),suitability:100,readiness:Readiness::Ready};
+        let mut council=Council::default();
+        let selected=BTreeMap::from([(need.goal,1u32)]);
+        council.reconcile_portfolio(0,scope,&[Proposal{need,stock_hint:8,products:vec![product]}],1000,
+            &[],&BTreeMap::new(),&selected,&BTreeMap::new());
+        let demand=council.demand(0,need.goal).unwrap();
+        let stock_only=Need{max_new:0,..need};
+        assert!(council.reconcile_portfolio(10,scope,&[Proposal{need:stock_only,stock_hint:8,products:Vec::new()}],
+            1000,&[],&BTreeMap::new(),&BTreeMap::new(),&BTreeMap::new()).is_empty());
+        let old=council.records().next().unwrap();
+        assert!(old.allowance.is_some());
+        assert!(council.mandates().requirement(10,demand).unwrap().production.is_none());
+        let raw=Need{threshold:8,..stock_only};
+        let report=decision::SupplyReport{demand,key:need.key,observed_at:10,
+            progress:Progress{threshold:10,usable:8,pending:0,unallocated:0},external:0};
+        assert!(stock_downshift_eligible(20,scope,scope,old,demand,raw,8,Some(report),false));
+        assert!(!stock_downshift_eligible(20,scope,scope,old,demand,Need{max_new:1,..raw},8,Some(report),false));
     }
 
     #[test]

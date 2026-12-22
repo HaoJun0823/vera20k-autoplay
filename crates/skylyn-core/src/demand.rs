@@ -52,12 +52,18 @@ pub enum DecisionEvent<K> {
     Published { decision: DecisionRef, predecessor: Option<DecisionRef>,
         cause: DecisionCause, requirements: Vec<Requirement<K>> },
     Revoked { decision: DecisionRef, cause: DecisionCause },
+    /// A current L1 portfolio can suspend or resume the *unused* ceiling
+    /// without revoking the independent stock obligation.
+    PurchaseAvailability { demand: DemandRef, enabled: bool },
 }
 
 #[derive(Debug)]
 struct Decision<K> {
     id: DecisionRef,
     requirements: BTreeMap<u32, Requirement<K>>,
+    // The published ceiling and L2 approval usage remain revision-bound.
+    // Suspension masks spending rights; it never resets those counters.
+    purchase_suspended: BTreeSet<u32>,
     // Only the immediate predecessor and unchanged stock semantics. Not a
     // live mandate, an allocation, or permission to execute under old rights.
     stock_continuity: Option<(DecisionRef, BTreeSet<u32>)>,
@@ -112,7 +118,7 @@ impl<K: Copy + Ord> Mandates<K> {
         let rows = Self::validate(now, requirements)?;
         let id = DecisionRef { id: DecisionId(self.next), revision: 1 };
         self.next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
-        self.active.insert(id.id, Decision { id, requirements: rows, stock_continuity: None });
+        self.active.insert(id.id, Decision { id, requirements: rows, purchase_suspended: BTreeSet::new(), stock_continuity: None });
         self.history.record(now, DecisionEvent::Published { decision: id, predecessor: None,
             cause, requirements: requirements.to_vec() });
         Ok(id)
@@ -136,7 +142,7 @@ impl<K: Copy + Ord> Mandates<K> {
             }).collect();
             (previous, slots)
         });
-        self.active.insert(id.id, Decision { id, requirements: rows, stock_continuity });
+        self.active.insert(id.id, Decision { id, requirements: rows, purchase_suspended: BTreeSet::new(), stock_continuity });
         self.history.record(now, DecisionEvent::Published { decision: id, predecessor: Some(previous),
             cause, requirements: requirements.to_vec() });
         Ok(id)
@@ -154,8 +160,25 @@ impl<K: Copy + Ord> Mandates<K> {
     pub fn requirement(&self, now: Tick, demand: DemandRef) -> Option<Requirement<K>> {
         let decision = self.active.get(&demand.decision.id)?;
         if decision.id != demand.decision { return None; }
-        let row = *decision.requirements.get(&demand.slot)?;
+        let mut row = *decision.requirements.get(&demand.slot)?;
+        if decision.purchase_suspended.contains(&demand.slot) { row.production = None; }
         row.deadline.is_none_or(|until| now < until).then_some(row)
+    }
+
+    /// L1 only: gate the existing exact purchase ceiling on the latest
+    /// portfolio selection. No new authorization, lease, deadline or
+    /// approval counter is created. Already admitted work remains settleable.
+    pub(crate) fn set_purchase_enabled(&mut self, now: Tick, demand: DemandRef,
+                                       enabled: bool) -> Result<(), Error> {
+        let decision = self.active.get_mut(&demand.decision.id)
+            .filter(|d| d.id == demand.decision).ok_or(Error::StaleDecision)?;
+        let row = decision.requirements.get(&demand.slot).ok_or(Error::InvalidRequirement)?;
+        if row.deadline.is_some_and(|until| now >= until) { return Err(Error::StaleDecision); }
+        if row.production.is_none() { return Ok(()); }
+        let changed = if enabled { decision.purchase_suspended.remove(&demand.slot) }
+            else { decision.purchase_suspended.insert(demand.slot) };
+        if changed { self.history.record(now, DecisionEvent::PurchaseAvailability { demand, enabled }); }
+        Ok(())
     }
 
     /// A narrow, direct lineage witness for stock continuity, never old

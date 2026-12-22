@@ -831,3 +831,162 @@ fn forecast_readiness_can_recall_reserve_but_not_active_support_or_survey(){
     let aa=choose(Facts{home_raiders:1,air_threats:1,..base()},&[]).into_iter().find(|n|n.goal==Goal::AirDefense).unwrap();
     donor.goal=Goal::SupportFront(1);assert!(recall_allowed(donor,aa));
 }
+
+#[test]
+fn ap108_same_muster_quote_flip_preserves_exact_lease_task_and_review() {
+    use crate::assignment::{Book,Spec,ReviewScope};
+    use crate::contracts::EndReason;
+    let mut c=Council::new(32);
+    let n=need(Goal::Muster,Capability::LineCombat,Area::Field,
+        Purpose::ImmediateTask,16,1,87,None,true);
+    let mut ledger=DemandBook::new(32);
+    let mut duties=Book::default();
+    let no_selection=BTreeMap::new();
+    c.reconcile_portfolio(24945,full(),&[proposal(n,15,vec![ready(1,600)])],
+        6000,&[],&BTreeMap::new(),&no_selection,&BTreeMap::new());
+    let d=c.demand(24945,n.goal).unwrap();
+    let lease=ledger.reserve_stock(24945,c.mandates(),d,2287,n.key,true).unwrap();
+    let spec=Spec{lease,goal:n.goal,deadline:None,threshold:16};
+    duties.sync(24945,[spec],true);
+    let task=duties.get(2287).unwrap().id;
+    let mission=duties.get(2287).unwrap().mission;
+    assert!(duties.conclude(24945,2287,task,EndReason::TargetChanged,ReviewScope::Actor));
+    let notice=duties.get(2287).unwrap().pending_review().unwrap();
+    for (now,max_new,stock) in [(24960,0,16),(24975,1,16),(24990,0,15),(25005,1,16),(25020,0,16)] {
+        let p=proposal(Need{max_new,..n},stock,vec![ready(1,600)]);
+        assert!(c.reconcile_portfolio(now,full(),&[p],6000,&[],&BTreeMap::new(),
+            &no_selection,&BTreeMap::new()).is_empty());
+        assert_eq!(c.demand(now,n.goal),Some(d));
+        assert_eq!(c.records().next().unwrap().need.max_new,max_new);
+        ledger.reconcile_mandates(now,c.mandates());
+        assert_eq!(ledger.stock_lease(2287),Some(lease));
+        assert!(duties.sync(now,[spec],true).is_empty());
+        let duty=duties.get(2287).unwrap();
+        assert_eq!((duty.id,duty.mission,duty.pending_review()),(task,mission,Some(notice)));
+        assert!(!c.allows_product(now,d,1,600));
+    }
+}
+
+#[test]
+fn ap108_purchase_pause_is_fail_closed_and_never_refunds_usage_or_paid_work() {
+    use crate::demand::{Attempt,PurchaseOutcome,DecisionEvent};
+    let mut c=Council::new(32);
+    let n=need(Goal::Muster,Capability::LineCombat,Area::Field,
+        Purpose::ImmediateTask,16,1,87,None,true);
+    let selected=BTreeMap::from([(n.goal,1)]);
+    let p=proposal(n,1,vec![ready(1,600)]);
+    c.reconcile_portfolio(0,full(),&[p.clone()],6000,&[],&BTreeMap::new(),&selected,&BTreeMap::new());
+    let d=c.demand(0,n.goal).unwrap();
+    let mut ledger=DemandBook::new(32);
+    let lease=ledger.reserve_stock(0,c.mandates(),d,2287,n.key,true).unwrap();
+    let usable=BTreeSet::from([2287]);
+    let mut budget=Budget{free:6000,committed:0,income:None};
+    // Even an incorrectly retained selected product cannot spend at max_new=0.
+    let zero=proposal(Need{max_new:0,..n},1,vec![ready(1,600)]);
+    assert!(c.reconcile_portfolio(1,full(),&[zero.clone()],6000,&[],&BTreeMap::new(),
+        &selected,&BTreeMap::new()).is_empty());
+    assert_eq!(c.mandates().requirement(1,d).unwrap().production,None);
+    assert!(!c.allows_product(1,d,1,600));
+    assert_eq!(ledger.propose_purchase(1,c.mandates(),d,&usable,n.key,600,true,&mut budget),Err(DemandError::Unauthorized));
+    assert_eq!(ledger.approved_usage(d),(0,0));
+    // The exact old unused ceiling can be used once upon a fresh qualified choice.
+    assert!(c.reconcile_portfolio(2,full(),&[p.clone()],6000,&[],&BTreeMap::new(),
+        &selected,&BTreeMap::new()).is_empty());
+    assert!(c.allows_product(2,d,1,600));
+    let id=ledger.propose_purchase(2,c.mandates(),d,&usable,n.key,600,true,&mut budget).unwrap();
+    let attempt=Attempt{id:1,issued_at:2};
+    ledger.admit(2,id,attempt).unwrap();
+    ledger.executed(2,id,attempt).unwrap();
+    let usage=BTreeMap::from([(d.decision,ledger.approved_usage(d))]);
+    assert!(c.reconcile_portfolio(3,full(),&[zero],6000,&[],&usage,
+        &BTreeMap::new(),&BTreeMap::new()).is_empty());
+    ledger.reconcile_mandates(3,c.mandates());
+    assert_eq!(ledger.stock_lease(2287),Some(lease));
+    assert_eq!(ledger.approved_usage(d),(1,600));
+    assert_eq!(ledger.progress(3,c.mandates(),d,&usable).unwrap().pending,1);
+    assert_eq!(ledger.finish(4,id,Some(attempt),PurchaseOutcome::Delivered(77)).unwrap().origin,d);
+    // No fresh same-demand L2 gap report => no new allowance or reset.
+    assert!(c.reconcile_portfolio(5,full(),&[p],6000,&[],&usage,&selected,&BTreeMap::new()).is_empty());
+    assert_eq!(ledger.approved_usage(d),(1,600));
+    assert_eq!(ledger.propose_purchase(5,c.mandates(),d,&usable,n.key,600,true,&mut budget),Err(DemandError::AllowanceExceeded));
+    assert_eq!(c.mandates().history().entries().filter(|e|
+        matches!(&e.event,DecisionEvent::PurchaseAvailability{demand,..} if *demand==d)).count(),4);
+}
+
+#[test]
+fn ap108_actual_grant_revises_but_never_slides_live_deadline_or_replays_old_rights() {
+    let mut c=Council::new(32);
+    let n=Need{window:Some(300),..reserve()};
+    let selected=BTreeMap::from([(n.goal,1)]);
+    let p=proposal(n,0,vec![ready(1,500)]);
+    c.reconcile_portfolio(0,full(),&[p.clone()],5000,&[],&BTreeMap::new(),
+        &BTreeMap::new(),&BTreeMap::new());
+    let prior=c.demand(0,n.goal).unwrap();
+    c.reconcile_portfolio(100,full(),&[p.clone()],5000,&[],&BTreeMap::new(),&selected,&BTreeMap::new());
+    let d=c.demand(100,n.goal).unwrap();
+    assert_ne!(d,prior);
+    assert_eq!(c.mandates().requirement(100,d).unwrap().deadline,Some(300));
+    assert!(c.mandates().stock_continues(100,prior,d));
+    assert!(!c.allows_product(100,prior,1,500));
+    let usage=BTreeMap::from([(d.decision,(1,500))]);
+    // Product takes 120 ticks; only 110 remain. A fresh gap does not extend time.
+    let reports=BTreeMap::from([(n.goal,ap069_supply(d,n,190,1,0,0,0))]);
+    assert!(c.reconcile_portfolio(190,full(),&[p.clone()],5000,&[],&usage,&selected,&reports).is_empty());
+    assert!(!c.allows_product(190,d,1,500));
+    let zero=proposal(Need{max_new:0,..n},1,vec![ready(1,500)]);
+    c.reconcile_portfolio(300,full(),&[zero],5000,&[],&usage,&selected,&BTreeMap::new());
+    assert!(c.demand(300,n.goal).is_none());
+    assert!(c.reconcile_portfolio(301,full(),&[p],5000,&[],&usage,&selected,&BTreeMap::new()).is_empty());
+    assert!(c.demand(301,n.goal).is_none());
+}
+
+#[test]
+fn ap108_real_qualification_and_scope_changes_retire_the_old_binding() {
+    let mut c=Council::new(32);
+    let n=need(Goal::Muster,Capability::LineCombat,Area::Field,
+        Purpose::ImmediateTask,16,0,87,None,true);
+    let p=proposal(n,16,vec![]);
+    c.reconcile_portfolio(0,full(),&[p.clone()],5000,&[],&BTreeMap::new(),&BTreeMap::new(),&BTreeMap::new());
+    let d=c.demand(0,n.goal).unwrap();
+    let mut ledger=DemandBook::new(32);
+    ledger.reserve_stock(0,c.mandates(),d,2287,n.key,true).unwrap();
+    let up=proposal(Need{threshold:18,..n},16,vec![]);
+    assert_eq!(c.reconcile_portfolio(1,full(),&[up.clone()],5000,&[],&BTreeMap::new(),
+        &BTreeMap::new(),&BTreeMap::new()).len(),1);
+    let next=c.demand(1,n.goal).unwrap();
+    assert_ne!(next,d);
+    assert!(c.mandates().requirement(1,d).is_none());
+    ledger.reconcile_mandates(1,c.mandates());
+    assert!(ledger.stock_lease(2287).is_none());
+    ledger.reserve_stock(1,c.mandates(),next,2287,n.key,true).unwrap();
+    assert_eq!(c.reconcile_portfolio(2,Scope{forces:false,..full()},&[up],5000,&[],&BTreeMap::new(),
+        &BTreeMap::new(),&BTreeMap::new()).len(),1);
+    assert!(c.demand(2,n.goal).is_none());
+    ledger.reconcile_mandates(2,c.mandates());
+    assert!(ledger.stock_lease(2287).is_none());
+}
+
+#[test]
+fn ap108_unready_or_changed_exact_product_cannot_spend_the_old_ceiling() {
+    let mut c=Council::new(32);
+    let n=reserve();
+    let p=proposal(n,0,vec![ready(1,500),ready(2,550)]);
+    let first=BTreeMap::from([(n.goal,1)]);
+    c.reconcile_portfolio(0,full(),&[p.clone()],5000,&[],&BTreeMap::new(),&first,&BTreeMap::new());
+    let old=c.demand(0,n.goal).unwrap();
+    let blocked=proposal(n,0,vec![Product{readiness:Readiness::Prerequisites,..ready(2,550)}]);
+    let second=BTreeMap::from([(n.goal,2)]);
+    assert!(c.reconcile_portfolio(1,full(),&[blocked],5000,&[],&BTreeMap::new(),&second,&BTreeMap::new()).is_empty());
+    assert_eq!(c.mandates().requirement(1,old).unwrap().production,None);
+    assert!(!c.allows_product(1,old,1,500));
+    assert!(!c.allows_product(1,old,2,550));
+    let mut ledger=DemandBook::new(16);
+    let mut budget=Budget{free:5000,committed:0,income:None};
+    assert_eq!(ledger.propose_purchase(1,c.mandates(),old,&BTreeSet::new(),n.key,500,true,&mut budget),Err(DemandError::Unauthorized));
+    assert_eq!(c.reconcile_portfolio(2,full(),&[p],5000,&[],&BTreeMap::new(),&second,&BTreeMap::new()).len(),1);
+    let next=c.demand(2,n.goal).unwrap();
+    assert_ne!(next,old);
+    assert!(c.mandates().requirement(2,old).is_none());
+    assert!(!c.allows_product(2,next,1,500));
+    assert!(c.allows_product(2,next,2,550));
+}
