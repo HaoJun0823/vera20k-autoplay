@@ -49,6 +49,7 @@
     "AP-107": {"source_heads": [], "native_stamp": "AP-107", "host_baseline": "AP-107"},
     "AP-108": {"source_heads": [], "native_stamp": "AP-108", "host_baseline": "AP-108"},
     "AP-109": {"source_heads": [], "native_stamp": "AP-109", "host_baseline": "AP-109"},
-    "AP-110": {"source_heads": [], "native_stamp": "AP-110", "host_baseline": "AP-110"}
+    "AP-110": {"source_heads": [], "native_stamp": "AP-110", "host_baseline": "AP-110"},
+    "AP-111": {"source_heads": [], "native_stamp": "AP-111", "host_baseline": "AP-111"}
   }
 }

@@ -83,6 +83,10 @@ def event_summary(text):
     same_by_goal = Counter()
     same_thresholds = Counter()
     air_timing = {}
+    screen_rejections = Counter()
+    screen_access = Counter()
+    screen_rows = 0
+    screen_invalid = 0
     for line in text.splitlines():
         m = re.search(r"auto play: (\w+) (.*)", line)
         if not m:
@@ -92,9 +96,9 @@ def event_summary(text):
             counts["capture_queued_engineer"] += 1
         elif kind in ("ap020_capture_end", "ap052_capture_backoff", "ap026_asset_owned",
                       "ap072_duty_replace", "ap092_watch_transfer", "ap101_capture_access_wait",
-                      "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue"):
+                      "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access"):
             counts[kind] += 1
-        if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot", "ap103_opponent_forecast", "ap103_forecast_plan"):
+        if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot", "ap103_opponent_forecast", "ap103_forecast_plan", "ap043_offensive_review"):
             continue
         try:
             obj = json.loads(payload)
@@ -103,7 +107,34 @@ def event_summary(text):
         except ValueError:
             counts["malformed_json"] += 1
             continue
-        if kind in ("ap103_opponent_forecast", "ap103_forecast_plan"):
+        if kind == "ap043_offensive_review":
+            screen = obj.get("ap111_screen")
+            if screen is None:  # AP110 and earlier, not a zero-rejection report
+                continue
+            reasons = screen.get("rejections") if isinstance(screen, dict) else None
+            names = {"NativeIneligible", "Deployed", "TargetRoute", "ApproachDanger",
+                     "RegionalRisk", "UnsupportedTrade", "StockRoute"}
+            options = obj.get("options")
+            valid = (isinstance(reasons, dict) and all(
+                k in names and type(v) is int and v >= 0 for k, v in reasons.items())
+                and all(type(screen.get(k)) is int and screen[k] >= 0
+                        for k in ("ready_stock", "approach_stock"))
+                and isinstance(options, list) and all(isinstance(row, dict)
+                    and type(row.get("fighters_checked")) is int and row["fighters_checked"] >= 0
+                    and type(row.get("route_qualified")) is int and 0 <= row["route_qualified"] <= row["fighters_checked"]
+                    for row in options))
+            if not valid:
+                screen_invalid += 1
+                continue
+            accepted = screen["ready_stock"] + screen["approach_stock"]
+            if (accepted != sum(row["route_qualified"] for row in options)
+                    or accepted + sum(reasons.values()) != sum(row["fighters_checked"] for row in options)):
+                screen_invalid += 1
+                continue
+            screen_rows += 1
+            screen_rejections.update(reasons)
+            screen_access.update({k: screen[k] for k in ("ready_stock", "approach_stock")})
+        elif kind in ("ap103_opponent_forecast", "ap103_forecast_plan"):
             seat, tick = obj.get("house"), obj.get("tick")
             if type(seat) is not int or type(tick) is not int or tick < 0:
                 continue
@@ -144,7 +175,7 @@ def event_summary(text):
     # Older versions do not emit many of these event families. Absence is not
     # evidence of zero events; preserve null, not an invented improvement.
     keys = ("capture_queued_engineer", "ap020_capture_end", "ap052_capture_backoff",
-            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue")
+            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access")
     result = {key: counts.get(key) for key in keys}
     timing_keys = ("first_visible_armed_air_tick", "first_home_air_tick",
                    "first_observed_air_preparation_tick", "first_early_aa_portfolio_selection_tick")
@@ -161,6 +192,9 @@ def event_summary(text):
                   observed_engineer_ids=sorted(engineers) if counts["snapshots"] else None,
                   veto_native_checks=dict(veto) if counts["ap072_capture_veto"] else None,
                   capture_veto_dispositions=dict(dispositions) if counts["ap072_capture_veto"] else None,
+                  ap111_attack_screen={"reviews":screen_rows,"rejections":dict(screen_rejections),
+                      "stock_access":dict(screen_access),"invalid_reviews":screen_invalid}
+                      if screen_rows or screen_invalid else None,
                   malformed_json=counts["malformed_json"],
                   note="diagnostic events, not proven effects; absent families are null; AP103 timing is seat-level, not matched aircraft or native purchase receipt")
     return result

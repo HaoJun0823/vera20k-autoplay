@@ -235,6 +235,11 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
     let local_added=shortlist.iter().filter(|&&i|i>=TARGET_LIMIT).count();
     let candidates:Vec<_>=shortlist.iter().map(|&i|ranked[i].0).collect();
     let mut stock_options=Vec::new();
+    // The same screened pairs feed the quote and a compact decision-local
+    // audit. No extra target scans or danger/route queries for logging.
+    let mut screen_rejections=[0u32;7];
+    let mut ready_stock_access=0u32;
+    let mut approach_stock_access=0u32;
     let mut physical_rows=BTreeMap::new();
     let mut best:Option<Front>=None;
     for &e in &candidates{
@@ -249,11 +254,25 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
         let mut checked=0usize;
         fighters=fighters.into_iter().take(FIGHTER_SCAN).filter(|u|{
             checked+=1;
-            super::super::advance::ordinary::route_ok(brain,rules,obs,u,e)
-                &&obs.can_hurt(rules,u.entity_id,e.entity_id)
-                &&(obs.engage(rules,u.entity_id,e.entity_id)==crate::sim::control::observation::Engage::Ready
-                    ||obs.object_type(rules,u.type_id).is_some_and(|ty|
-                        super::super::supply::route_from(brain,rules,obs,ty,exact_need(e.entity_id),u.cell)))
+            use super::super::{advance::ordinary::{route_check,AttackRouteCheck as Check},
+                supply::{attack_stock_access,AttackStockAccess as Access}};
+            let check=route_check(brain,rules,obs,u,e);
+            let reason=match check{
+                Check::Allowed=>None,Check::NativeIneligible=>Some(0),
+                Check::Deployed=>Some(1),Check::TargetRoute=>Some(2),
+                Check::ApproachDanger=>Some(3),Check::RegionalRisk=>Some(4),
+                Check::UnsupportedTrade=>Some(5),
+            };
+            if let Some(reason)=reason{
+                screen_rejections[reason]+=1;
+                return false;
+            }
+            match obs.object_type(rules,u.type_id).map(|ty|
+                attack_stock_access(brain,rules,obs,ty,exact_need(e.entity_id),u)){
+                Some(Access::Ready)=>{ready_stock_access+=1;true}
+                Some(Access::Approach)=>{approach_stock_access+=1;true}
+                _=>{screen_rejections[6]+=1;false}
+            }
         }).take(FIGHTER_QUOTE).collect();
         let val=value(rules,obs,e);
         let rows=super::super::regional_advantage::actor_rows(brain,rules,obs,e,&fighters,region,|_|true);
@@ -343,10 +362,15 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
             stock:eligible,provider:None,product:None,quote:None,window,value:val,score,paid:0,last_seen:now,unquoted_since:None};
         if best.as_ref().is_none_or(|p|(score,Reverse(e.entity_id))>(p.score,Reverse(p.target))){best=Some(candidate);}
     }
+    let screen_rejections:BTreeMap<_,_>=["NativeIneligible","Deployed","TargetRoute",
+        "ApproachDanger","RegionalRisk","UnsupportedTrade","StockRoute"].into_iter()
+        .zip(screen_rejections).filter(|&(_,n)|n>0).collect();
     log::info!("auto play: ap043_offensive_review {}",serde_json::json!({
         "tick":now,"house":obs.house().index(),"options":stock_options,
         "selected":best.as_ref().map(|p|(p.target,p.required)),"committed":held.map(|p|(p.target,p.required)),
-        "visible_target_candidates":ranked.len(),"local_slots_outside_old_shortlist":local_added}));
+        "visible_target_candidates":ranked.len(),"local_slots_outside_old_shortlist":local_added,
+        "ap111_screen":{"rejections":screen_rejections,"ready_stock":ready_stock_access,
+            "approach_stock":approach_stock_access}}));
     if local_added>0{
         log::info!("auto play: ap105_target_review {}",serde_json::json!({
             "tick":now,"house":obs.house().index(),"ranked":ranked.len(),

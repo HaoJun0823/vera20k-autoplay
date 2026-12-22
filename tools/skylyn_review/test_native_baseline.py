@@ -152,11 +152,11 @@ class NativeBaselineTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         module=(root/"src/sim/strategy/assist/mod.rs").read_text()
         integration=(root/"src/sim/strategy/assist/integration_review.rs").read_text()
-        self.assertIn('const SKYLYN_REVISION: &str = "AP-110";',module)
-        self.assertIn('const SKYLYN_PARENT: &str = "AP-109";',module)
+        self.assertIn('const SKYLYN_REVISION: &str = "AP-111";',module)
+        self.assertIn('const SKYLYN_PARENT: &str = "AP-110";',module)
         self.assertIn('"baseline":SKYLYN_REVISION',module)
         self.assertIn('"version":super::SKYLYN_REVISION',integration)
-        self.assertEqual(ap090_gate.current_revision(root),"AP-110")
+        self.assertEqual(ap090_gate.current_revision(root),"AP-111")
         self.assertNotIn("candidate=AP-073 parent=AP-072",module)
 
     def test_ap103_forecast_identity_and_receipts(self):
@@ -198,6 +198,21 @@ class NativeBaselineTests(unittest.TestCase):
         summary=nb.event_summary('auto play: ap105_target_review {"local_replacements":2,"selected":null}')
         self.assertEqual(summary["ap105_target_review"],1)
         self.assertIsNone(nb.event_summary("")["ap105_target_review"])
+
+    def test_ap111_ready_stock_and_screen_audit(self):
+        self.assertTrue(nb.assess(log("AP-111","AP-111"),CASE,V["AP-111"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-110","AP-110"),CASE,V["AP-111"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-111","AP-110"),CASE,V["AP-111"],0)["eligible"])
+        first = 'auto play: ap043_offensive_review {"options":[{"fighters_checked":5,"route_qualified":2}],"ap111_screen":{"rejections":{"TargetRoute":1,"UnsupportedTrade":2},"ready_stock":1,"approach_stock":1}}'
+        malformed = first.replace('"TargetRoute":1','"TargetRoute":2')
+        rows = first + "\n" + malformed + '\nauto play: ap111_ready_stock_access {"stock_qualified":true}'
+        summary = nb.event_summary(rows)
+        self.assertEqual(summary["ap111_ready_stock_access"],1)
+        self.assertEqual(summary["ap111_attack_screen"],{
+            "reviews":1,"rejections":{"TargetRoute":1,"UnsupportedTrade":2},
+            "stock_access":{"ready_stock":1,"approach_stock":1},"invalid_reviews":1})
+        self.assertIsNone(nb.event_summary('auto play: ap043_offensive_review {"options":[]}')["ap111_attack_screen"])
+        self.assertIsNone(nb.event_summary("")["ap111_ready_stock_access"])
 
     def test_ap110_native_capture_continuation_identity_and_event(self):
         self.assertTrue(nb.assess(log("AP-110","AP-110"),CASE,V["AP-110"],0)["eligible"])

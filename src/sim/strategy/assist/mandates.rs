@@ -2312,6 +2312,54 @@ mod tests {
     use super::*;
     use crate::sim::arena_fixture::{clear_ground_ini,rival_arena};
     #[test]
+    fn ap111_ready_stock_can_be_leased_and_bound_only_to_the_selected_native_gun(){
+        use super::super::{procurement,supply,tasking};
+        use crate::sim::{control::brain::Outbox,pathfinding::{PathGrid,zone_map::ZoneGrid}};
+        use vera20k_skylyn_core::{budget::Budget,knowledge::initiative::{Value,Window}};
+        let (mut sim,rules,arty,tank,target)=supply::ap111_tests::scene();
+        let owner=sim.interner.intern("Americans");
+        let other=sim.spawn_object("ARTY","Americans",10,19,255,&rules).unwrap();
+        let mut grid=PathGrid::new(40,40);
+        for y in 0..40{grid.set_blocked(15,y,true);}
+        *sim.zone_grid_mut_for_test()=Some(ZoneGrid::following_path_grid(&grid));
+        let obs=Observation::new(&sim,owner);
+        let mut brain=AssistBrain::new(0xA436);
+        brain.rebuild_census(&rules,&obs);
+        let n=supply::ap111_tests::need(target);
+        let now=obs.tick();
+        // Install a one-seat L1 decision in the actual L1 owner. This
+        // reproduces the AP106 selected/usable mismatch at the interface;
+        // the native geometry and L2 book/assignment are not mocked.
+        brain.director.l1.front=Some(initiative_adapter::Front{
+            target,phase:initiative_adapter::Phase::Exploit,required:1,
+            stock:BTreeSet::from([arty]),provider:None,product:None,quote:None,
+            window:Window::new(now,2700),value:Value::default(),score:1,paid:0,
+            last_seen:now,unquoted_since:None,
+        });
+        let scope=Scope{production:obs.production_enabled(),forces:obs.forces_enabled(),
+            abilities:obs.abilities_enabled()};
+        brain.director.l1.council.reconcile(now,scope,&[Proposal{need:n,stock_hint:1,products:vec![]}],0);
+        let demand=brain.director.l1.council.demand(now,n.goal).unwrap();
+        let visible:Vec<_>=obs.visible_enemy_entities().collect();
+        let selected=brain.census.unit(arty).unwrap();
+        let ty=obs.object_type(&rules,selected.type_id).unwrap();
+        assert!(fits(&rules,ty,selected.traits,C::LineCombat));
+        assert!(!supply::route_from(&brain,&rules,&obs,ty,n,selected.cell));
+        assert!(supply::stock_qualified(&brain,&rules,&obs,n,selected,&visible));
+        assert!(!supply::stock_qualified(&brain,&rules,&obs,n,brain.census.unit(other).unwrap(),&visible));
+        let mut out=Outbox::default();
+        let _=procurement::run(&mut brain,&rules,&obs,&visible,
+            Budget{free:1000,committed:0,income:None},&mut out);
+        let lease=brain.procurement.stock_lease(arty).expect("ready stock has an exact L2 lease");
+        assert_eq!(lease.demand,demand);
+        assert!(brain.procurement.stock_lease(tank).is_none());
+        assert!(brain.procurement.stock_lease(other).is_none());
+        tasking::sync(&mut brain,&rules,&obs);
+        assert!(brain.tasking.matches_lease(lease));
+        assert_eq!(brain.tasking.goal(arty),Some(n.goal));
+    }
+
+    #[test]
     fn ap107_native_managed_mine_unlocks_factory_quote_only_after_deposit_evidence(){
         use crate::sim::slave_manager_state::{ManagerState,SlaveManager,SlaveNode,SlaveState,SlaveLink};
         use crate::sim::miner::miner_state::{CargoBale,ResourceType};

@@ -770,30 +770,62 @@ fn effect_blocked(brain:&AssistBrain,now:u64,actor:u64,target:u64)->bool {
                 .is_some_and(|p|now<p.retry_until))
 }
 
-fn route_possible(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool {
+/// AP111 diagnostic: the first failed existing attack screen, not a
+/// pathfinding result. Keep the same fail-closed order and same predicates
+/// for the ordinary local actions and final group quotes.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(in crate::sim::strategy::assist) enum AttackRouteCheck {
+    Allowed, NativeIneligible, Deployed, TargetRoute, ApproachDanger, RegionalRisk, UnsupportedTrade,
+}
+impl AttackRouteCheck {
+    pub(in crate::sim::strategy::assist) fn allowed(self)->bool{self==Self::Allowed}
+}
+
+fn route_possible_check(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->AttackRouteCheck{
+    use AttackRouteCheck::*;
     let id=u.entity_id;
     if !obs.can_contribute_attack(rules,id,e.entity_id) || !obs.can_engage(rules,id,e.entity_id) {
-        return false;
+        return NativeIneligible;
     }
     if ready(rules,obs,u,e) {
-        return tactics::psychic_immune(rules,obs,id)
+        return if tactics::psychic_immune(rules,obs,id)
             || (tactics::controller_covering(rules,obs,u.cell).is_none()
                 && (!super::super::p3_standoff_enabled()
                     ||brain.safety.known_control_leg(rules,obs,id,u.cell,u.cell,false)))
-            || safety::ready_mobile_standoff(brain,rules,obs,id,e.entity_id);
+            || safety::ready_mobile_standoff(brain,rules,obs,id,e.entity_id){
+            Allowed
+        }else{ApproachDanger};
     }
-    if obs.is_deployed(id) || !targets::unit_target_reachable(&e,u,rules,obs) {return false;}
-    (tactics::psychic_immune(rules,obs,id)
+    if obs.is_deployed(id){return Deployed;}
+    if !targets::unit_target_reachable(&e,u,rules,obs){return TargetRoute;}
+    if (tactics::psychic_immune(rules,obs,id)
         || tactics::controller_covering_path(rules,obs,u.cell,e.cell).is_none())
         && isolated_battery_approach(rules,obs,id,u.cell,e.cell).is_none()
-        && tactics::lethal_approach(rules,obs,id,u.cell,e.cell).is_none()
+        && tactics::lethal_approach(rules,obs,id,u.cell,e.cell).is_none(){
+        Allowed
+    }else{ApproachDanger}
+}
+
+fn route_possible(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool {
+    route_possible_check(brain,rules,obs,u,e).allowed()
+}
+
+pub(in crate::sim::strategy::assist) fn route_check(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->AttackRouteCheck{
+    use AttackRouteCheck::*;
+    let check=route_possible_check(brain,rules,obs,u,e);
+    if !check.allowed(){return check;}
+    if super::super::tempo_enabled()&&super::super::combat_value::risky_attack(brain,rules,obs,u,e.entity_id){
+        return RegionalRisk;
+    }
+    if tactics::unfavourable_direct_trade(rules,obs,u.entity_id,e.entity_id)
+        && !tactics::supported_direct_trade(&brain.census,rules,obs,u.entity_id,e.entity_id,u.cell){
+        return UnsupportedTrade;
+    }
+    Allowed
 }
 
 pub(in crate::sim::strategy::assist) fn route_ok(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool {
-    route_possible(brain,rules,obs,u,e)
-        && (!super::super::tempo_enabled()||!super::super::combat_value::risky_attack(brain,rules,obs,u,e.entity_id))
-        && (!tactics::unfavourable_direct_trade(rules,obs,u.entity_id,e.entity_id)
-            || tactics::supported_direct_trade(&brain.census,rules,obs,u.entity_id,e.entity_id,u.cell))
+    route_check(brain,rules,obs,u,e).allowed()
 }
 
 /// Live long-range/control batteries retain the specialist owner. Short
