@@ -1,0 +1,28 @@
+{
+  "schema": "12N-native-v1",
+  "server_sha256": "b7a710fe80ee70ab653680d384050f6758f8180d21c54d2546ca5e17955a4552",
+  "schedule_sha256": "f8b847e91f97418fedbe29d34c6d8a5086c3bfc99199f6444d94fe4803654ee1",
+  "launcher_affinity": [
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31
+  ],
+  "platform": "Windows-11-10.0.26300-SP0",
+  "runs": {
+    "ordinary-audit": [
+      {
+        "directory": "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o3-gates\\mgmt\\matrix-schedule\\ordinary-audit",
+        "exit": 1,
+        "process_wall_s": 5.272188400034793
+      }
+    ]
+  },
+  "checks": {},
+  "complete": false,
+  "error": "ordinary-audit: native server failed (1); see log"
+}

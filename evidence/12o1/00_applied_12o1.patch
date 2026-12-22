@@ -1,0 +1,513 @@
+diff --git a/docs/zh-CN/federation-12m-checkpoint.md b/docs/zh-CN/federation-12m-checkpoint.md
+index 9e1047a..16ffb06 100644
+--- a/docs/zh-CN/federation-12m-checkpoint.md
++++ b/docs/zh-CN/federation-12m-checkpoint.md
+@@ -47,7 +47,7 @@ server=$(python -m tools.cargo_run --resolve vera20k-native-server --profile fas
+ - Python federation regression：206 通过。
+ - 12D inventory：44 owners / 853 members / 436 unclassified / 10 lifecycle hooks / 853 transfer-unverified；未添加 Simulation 或 GameSnapshot 持久字段。
+ - Rust runner 在 ZIP 恢复工作区缺少真实 Git checkout 的前置检查失败；当前环境无 rustc/cargo。待真实仓库执行：
+-  - `python -m tools.cargo_run -- test -p vera20k-authority native_server`
++  - `python -m tools.cargo_run -- test -p vera20k-authority --lib native_server`
+   - `python -m tools.cargo_run -- build --profile fast -p vera20k-authority --bin vera20k-native-server`
+ - 增量与累计补丁按 LF 规范化的独立合成 baseline 检查及双向应用，未推送真实仓库。
+ 
+diff --git a/docs/zh-CN/federation-12n-checkpoint.md b/docs/zh-CN/federation-12n-checkpoint.md
+index a8cfe28..a72ead5 100644
+--- a/docs/zh-CN/federation-12n-checkpoint.md
++++ b/docs/zh-CN/federation-12n-checkpoint.md
+@@ -47,8 +47,8 @@
+ 使用已有工作区约定的 cargo runner。先完成真实 Git checkout 编译及基础测试；使用与 stock loader 相容的 Retail build（按项目要求关闭扩展/修正），真实合法原始资源与具备足够出生点的地图。（一 local human + 119 Original Hard AI = 120 席；不能将其描述为 120 AI。）
+ 
+ ```sh
+-python -m tools.cargo_run -- test -p vera20k-authority native_acceptance
+-python -m tools.cargo_run -- test -p vera20k-authority native_server
++python -m tools.cargo_run -- test -p vera20k-authority --lib native_acceptance
++python -m tools.cargo_run -- test -p vera20k-authority --lib native_server
+ python -m tools.cargo_run -- build --profile fast -p vera20k-authority --bin vera20k-native-server
+ server=$(python -m tools.cargo_run --resolve vera20k-native-server --profile fast)
+ ```
+diff --git a/docs/zh-CN/federation-12o1-checkpoint.md b/docs/zh-CN/federation-12o1-checkpoint.md
+new file mode 100644
+index 0000000..0d35717
+--- /dev/null
++++ b/docs/zh-CN/federation-12o1-checkpoint.md
+@@ -0,0 +1,71 @@
++# 12O.1 — Gate A 编译阻塞修复
++
++## 基线和范围
++
++来自真实 Windows 工作树的 12O 报告、`12o-defects.md` 与 `12o-evidence.zip` 确认：12G3→12N 累计补丁已完整应用，HEAD `e06b56f8fd34c2f3a2ed8c1a37bb65fa8ecbba35`，累计补丁 SHA-256 `121a975a08444b0060f92f36d6725bccb5960eb78b3c386b31b9c4cced60e348`。生产 build 和 region-authority check 卡在 runtime lib 的 16 个错误，authority lib 测试编译卡在 10 个错误（dev feature 掩盖 6 个）。Gate B–E 尚未执行。本补丁只修复报告已定位的编译根因和直接回归；不新增 gameplay 功能，不关闭校验、不启用生产 test-support、不降低验收条件。
++
++## 修复对应表
++
++| 报告错误 | 数量 | 源级修复 |
++| --- | ---: | --- |
++| E0425 / E0433：FrameEffects、native_region_phase、native_region_combat | 4 | 这些调用位于 object_turn 子模块（rustc 显示 live_object_pass），`super` 不是 world；用 `crate::sim::world::...` 指向已有公开 re-export / feature-gated 模块，保留原 cfg；同时修正测试中的同类路径。 |
++| E0116 / E0599：NativeCombatPlans::validated_counts | 4 | NativeCombatPlans 是 sim-base 的 RegionComputeReceipt 类型别名，runtime 无权 inherent impl；本地只读自由函数接收真实 receipt，所有 production/test 调用改用该函数。原非零批次、region 范围、checked_add、候选覆盖校验完全保留。 |
++| E0599：SharedCellDummy::state_words | 4 | map crate 既有 region-authority feature 启用原有 8-word getter；不复制 Dummy、不改写其字段或 stamp。 |
++| E0599：SmudgeObject::native_unique_id | 1 | sim-world crate 既有 region-authority feature 开放原始 ID 只读 getter；其他测试 API 不开放。 |
++| E0599：OverlayGrid::mutation_epoch | 1 | 类型属于 sim-bridge；新增独立 region-authority feature，经 sim-world feature 传入，覆盖真实 epoch 字段、两个构造入口、getter、原 mutator bump 与 sync_into 全部条件编译点；仍 serde(skip)，不使用常量替代。 |
++| E0599：ZoneGrid::zone_at | 2 | ZoneGrid 不是 ZoneMap；先取实际 `map_for(MovementZone::Normal)` 行，分别读取 Ground / Bridge。无 ZoneGrid 时保持 None；有 grid 但缺 Normal 行时报错，不吞掉缺失。13 个 native nonbridge rows 完全不变。 |
++
++总计 16 条原始 production 诊断均有明确对应修复。该计数不等于已完成 Rust 编译验证，编译继续深入后可能出现后续诊断。
++
++## 新增直接回归
++
++- `native_region_combat_receipt_counts_reject_bad_external_receipts`：合法合计、global owner、非法 owner、零决策批次、覆盖缺失、溢出。
++- `region_authority_overlay_epoch_tracks_mutators_and_sync`：真实 place/data/clear 各推进 epoch，sync_into 保持真实 epoch 和 cell。
++- `native_map_reduced_zones_use_normal_row_and_preserve_missing_grid`：缺 grid 保持 None，实际 Normal 地面/桥面行和 map capture 逐 Cell 对比。
++
++保留原有 Rust 测试及 gate；新增和既有 Rust 测试均需本地实际执行。修正文档中的 cargo runner 测试命令为显式 `--lib`。
++
++## 验证结果（当前源码环境）
++
++- Python federation：`python -m unittest discover -s tools -p "test_federation*.py"`，222 项，OK。
++- 12D inventory：44 owners / 853 members / 436 unclassified / 10 hooks / 853 transfer-unverified，未修改基线。
++- 静态 Cargo manifest feature closure：core → sim → snapshot → runtime → world → map、bridge；同时 runtime → radiation；生产 region-authority 不启用 test-support。
++- Rust check 已尝试，当前源码仅是 ZIP 派生工作树，无真实 Git metadata，cargo_run preflight exit 128；环境没有可用 rustc/cargo。**Rust 编译/测试仍是 NOT VERIFIED**，不能宣称 Gate A PASS。
++- 12O 的 Gate B–E 保持 BLOCKED，直到本地 Gate A 通过；不提前执行 120 席压力矩阵。
++
++## 本地 Agent：下一次只复验 Gate A（12O.1）
++
++在已经应用 12N 的干净真实工作树上使用增量 `vera20k-federation-12o1.patch`，或在原始 12G3 基线上使用累计 `vera20k-federation-12g3-to-12o1.patch`，**两者二选一**。先记录 HEAD/status、补丁 SHA-256，使用 `git apply --check` 后再 `git apply`，不采用 --3way、--reject、reset 或强制覆盖。按项目 runner 与共享 build lock 执行：
++
++```sh
++python -m unittest discover -s tools -p "test_federation*.py"
++python tools/federation_12d_inventory.py --check tools/fixtures/federation-12d-state-inventory.json
++python -m tools.cargo_run --trim-cache --dry-run --if-low-space
++
++# 先检查真正不带 dev test-support 的基础和区域生产路径
++python -m tools.cargo_run -- check -p vera20k-sim-runtime
++python -m tools.cargo_run -- check -p vera20k-sim-runtime --features region-authority
++python -m tools.cargo_run -- check -p vera20k-core --features region-authority
++
++# 直接修复回归；确认实际命中测试，不能把 0 tests 当 PASS
++python -m tools.cargo_run -- test -p vera20k-sim-bridge --lib --features region-authority region_authority_overlay_epoch_tracks_mutators_and_sync
++python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib --features region-authority native_map
++python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib --features region-authority native_region_combat
++
++# authority 集成，按原 12O Gate A 清单补齐其它已有 Rust 专项
++python -m tools.cargo_run -- test -p vera20k-authority --lib native_acceptance
++python -m tools.cargo_run -- test -p vera20k-authority --lib native_server
++python -m tools.cargo_run -- test -p vera20k-authority --lib native_lifecycle
++python -m tools.cargo_run -- test -p vera20k-authority --lib native_cohort
++python -m tools.cargo_run -- test -p vera20k-authority --lib native_region
++python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib --features region-authority native_region_effects
++python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib --features region-authority canonical_animation_plans
++python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib --features region-authority native_superweapon_audit
++python -m tools.cargo_run -- test -p vera20k-sim-radiation --lib --features region-authority regional_radiation_decay
++
++# 生产 binary 是 Gate A 的必要条件，不能以 test build 替代
++python -m tools.cargo_run -- build --profile fast -p vera20k-authority --bin vera20k-native-server
++python -m tools.cargo_run --resolve vera20k-native-server --profile fast
++```
++
++按编译反馈继续定位最早的新错误；若需修改，限制在 12O.1 编译、API/feature 和直接测试修复，不混入其他子目标。保存完整 stdout/stderr、exit code、Rust/工具链版本、测试数量、diff 与实际 binary 路径；报告旧 16 个错误是否消失、新错误（若有）、每个命令结果和剩余 blocker。若 Gate A 失败，停止在 12O.1；如果通过，返回 Gate A PASS 证据，下一轮按既定 12O 计划进入 Gate B smoke，之后再决定 C/D/E。禁止标记未运行的测试为 PASS。
+diff --git a/services/sim-server/README.md b/services/sim-server/README.md
+index 054e6d7..d3f7393 100644
+--- a/services/sim-server/README.md
++++ b/services/sim-server/README.md
+@@ -12,6 +12,8 @@ for setup, recovery options, local stdin control, and validation limits.
+ 
+ For 12N evidence and matched correctness/pressure matrices, see
+ [12N native acceptance contract](../../docs/zh-CN/federation-12n-checkpoint.md).
++See [12O.1 compile-gate repairs](../../docs/zh-CN/federation-12o1-checkpoint.md)
++for production feature checks and focused Rust retests.
+ The evidence option is separate from ordinary usage, and diagnostic census
+ is separate from matched timing runs. No original-rules or performance
+ acceptance claim is made until the real 12O runs pass these gates.
+@@ -71,7 +73,7 @@ API is implemented yet.
+ Focused tests (no retail assets required for the fake-driver host tests):
+ 
+ ```sh
+-python -m tools.cargo_run -- test -p vera20k-authority
++python -m tools.cargo_run -- test -p vera20k-authority --lib
+ ```
+ 
+ Add `--region-flights` to enable the optional production Phase 4a experiment.
+diff --git a/src/map/resolved_terrain/native_cell.rs b/src/map/resolved_terrain/native_cell.rs
+index 182416b..47c74cb 100644
+--- a/src/map/resolved_terrain/native_cell.rs
++++ b/src/map/resolved_terrain/native_cell.rs
+@@ -715,9 +715,10 @@ impl SharedCellDummy {
+         Ok(())
+     }
+ 
+-    /// Every modeled byte, as [`Self::fork_query_identity`] copies them: a test
+-    /// fixture keys a cache on the Dummy state its cached work starts from.
+-    #[cfg(any(test, feature = "test-support"))]
++    /// Every modeled byte, as [`Self::fork_query_identity`] copies them. A
++    /// read-only cache/authority audit of the retained Dummy state, without
++    /// recording a new query or changing any modeled bytes.
++    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
+     pub fn state_words(&self) -> [u64; 8] {
+         [
+             self.cell_word(),
+diff --git a/src/sim/bridge_state/Cargo.toml b/src/sim/bridge_state/Cargo.toml
+index 0e4ee08..ee093ea 100644
+--- a/src/sim/bridge_state/Cargo.toml
++++ b/src/sim/bridge_state/Cargo.toml
+@@ -23,6 +23,8 @@ sim-bridge = ["sim"]
+ sim-bridge = ["vera20k-sim-pathfinding"]
+ 
+ [features]
++# Read-only overlay mutation audit used by native regional authority.
++region-authority = []
+ wasm = [
+     "vera20k-util/wasm",
+     "vera20k-rules/wasm",
+diff --git a/src/sim/ecs_world/Cargo.toml b/src/sim/ecs_world/Cargo.toml
+index 3ead8c8..0cd3cc0 100644
+--- a/src/sim/ecs_world/Cargo.toml
++++ b/src/sim/ecs_world/Cargo.toml
+@@ -20,7 +20,7 @@ path = "lib.rs"
+ sim-world = ["sim"]
+ 
+ [features]
+-region-authority = ["vera20k-map/region-authority"]
++region-authority = ["vera20k-map/region-authority", "vera20k-sim-bridge/region-authority"]
+ wasm = [
+     "vera20k-util/wasm",
+     "vera20k-assets/wasm",
+diff --git a/src/sim/overlay_grid.rs b/src/sim/overlay_grid.rs
+index 181c2dd..40c8ecc 100644
+--- a/src/sim/overlay_grid.rs
++++ b/src/sim/overlay_grid.rs
+@@ -259,9 +259,9 @@ pub struct OverlayGrid {
+     /// before the authoritative hash. Not part of game state; never serialized.
+     #[serde(skip, default)]
+     dirty_cells: Vec<(u16, u16)>,
+-    /// Test-only epoch bumped by mutators that can change overlay identity or
++    /// Test/region-authority epoch bumped by mutators that can change overlay identity or
+     /// retained neighbor bytes at the public and wall-transaction entry points.
+-    #[cfg(any(test, feature = "test-support"))]
++    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
+     #[serde(skip)]
+     mutation_epoch: u64,
+     /// Projectile work stays valid across ore growth and foot traffic.
+@@ -310,7 +310,7 @@ impl OverlayGrid {
+             retained_neighbor_counts: vec![0; count].into(),
+             presence: Some(Box::default()),
+             dirty_cells: Vec::new(),
+-            #[cfg(any(test, feature = "test-support"))]
++            #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
+             mutation_epoch: 0,
+             wall_plane_epoch: 0,
+             removed_render_cells: Vec::new(),
+@@ -358,7 +358,7 @@ impl OverlayGrid {
+             retained_neighbor_counts: retained_neighbor_counts.into(),
+             presence: Some(presence),
+             dirty_cells: Vec::new(),
+-            #[cfg(any(test, feature = "test-support"))]
++            #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
+             mutation_epoch: 0,
+             wall_plane_epoch: 0,
+             removed_render_cells: Vec::new(),
+@@ -563,15 +563,15 @@ impl OverlayGrid {
+     }
+ 
+     /// Epoch of mutating entry points; see the field note.
+-    #[cfg(any(test, feature = "test-support"))]
++    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
+     pub fn mutation_epoch(&self) -> u64 {
+         self.mutation_epoch
+     }
+ 
+-    /// Bump the test-only `mutation_epoch`; a no-op in other builds.
++    /// Bump the audit `mutation_epoch`; a no-op outside test/region-authority builds.
+     #[inline]
+     fn bump_mutation_epoch(&mut self) {
+-        #[cfg(any(test, feature = "test-support"))]
++        #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
+         {
+             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+         }
+@@ -2405,7 +2405,7 @@ impl OverlayGrid {
+             cells,
+             retained_neighbor_counts,
+             dirty_cells,
+-            #[cfg(any(test, feature = "test-support"))]
++            #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
+             mutation_epoch,
+             wall_plane_epoch,
+             removed_render_cells,
+@@ -2418,7 +2418,7 @@ impl OverlayGrid {
+         retained_neighbor_counts.sync_into(&mut mirror.retained_neighbor_counts);
+         mirror.dirty_cells.clone_from(dirty_cells);
+         mirror.presence.clone_from(presence);
+-        #[cfg(any(test, feature = "test-support"))]
++        #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
+         {
+             mirror.mutation_epoch = *mutation_epoch;
+         }
+@@ -2452,6 +2452,22 @@ mod tests {
+         assert_eq!(cell.wall_owner, None);
+     }
+ 
++    #[test]
++    fn region_authority_overlay_epoch_tracks_mutators_and_sync() {
++        let mut grid = OverlayGrid::new(2, 2);
++        let mut mirror = OverlayGrid::new(2, 2);
++        let start = grid.mutation_epoch();
++        grid.place_overlay(1, 1, 2, 3);
++        assert_eq!(grid.mutation_epoch(), start + 1);
++        grid.set_overlay_data(1, 1, 4);
++        assert_eq!(grid.mutation_epoch(), start + 2);
++        assert_eq!(grid.clear_overlay(1, 1), Some(2));
++        assert_eq!(grid.mutation_epoch(), start + 3);
++        grid.sync_into(&mut mirror);
++        assert_eq!(mirror.mutation_epoch(), grid.mutation_epoch());
++        assert_eq!(mirror.cell(1, 1), grid.cell(1, 1));
++    }
++
+     #[test]
+     fn bridge_publication_literal_fields_do_not_schedule_attribute_recalc() {
+         let mut grid = OverlayGrid::new(1, 1);
+diff --git a/src/sim/smudge_grid.rs b/src/sim/smudge_grid.rs
+index 83e4d7b..c59bb79 100644
+--- a/src/sim/smudge_grid.rs
++++ b/src/sim/smudge_grid.rs
+@@ -35,7 +35,7 @@ impl SmudgeObject {
+     pub fn stable_id(&self) -> u64 {
+         self.stable_id
+     }
+-    #[cfg(any(test, feature = "test-support"))]
++    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
+     pub fn native_unique_id(&self) -> i32 {
+         self.native_unique_id
+     }
+diff --git a/src/sim/world/actor_pass.rs b/src/sim/world/actor_pass.rs
+index f0fc105..a46e687 100644
+--- a/src/sim/world/actor_pass.rs
++++ b/src/sim/world/actor_pass.rs
+@@ -284,7 +284,7 @@ impl Simulation {
+         overlay_registry: Option<&OverlayTypeRegistry>,
+     ) {
+         let mut plans = Batch::default();
+-        self.prepare_actor_pass(rules, overlay_registry, None, &mut plans, &mut super::FrameEffects::empty());
++        self.prepare_actor_pass(rules, overlay_registry, None, &mut plans, &mut crate::sim::world::FrameEffects::empty());
+     }
+ 
+     pub(super) fn prepare_actor_pass(
+@@ -293,7 +293,7 @@ impl Simulation {
+         overlay_registry: Option<&OverlayTypeRegistry>,
+         admission: Option<(&SharedCellDummy, bool)>,
+         plans: &mut Batch,
+-        _effects: &mut super::FrameEffects<'_>,
++        _effects: &mut crate::sim::world::FrameEffects<'_>,
+     ) {
+         let entities = &self.substrate.entities;
+         self.substrate
+@@ -388,7 +388,7 @@ impl Simulation {
+                 if canonical {
+                     let receipt = plans.canonical_receipt(objects);
+                     _effects.federation_region_event(
+-                        super::native_region_phase::NativeRegionPhaseEvent::AdmissionComputed(receipt));
++                        crate::sim::world::native_region_phase::NativeRegionPhaseEvent::AdmissionComputed(receipt));
+                 }
+                 spatial_stats = Some(plans.finish_region_jobs(objects));
+                 result
+@@ -719,7 +719,7 @@ mod tests {
+             &sim.map.shared_cell_dummy,
+         );
+         let mut plans = Batch::default();
+-        sim.prepare_actor_pass(rules, None, Some((&dummy, true)), &mut plans, &mut super::super::FrameEffects::empty());
++        sim.prepare_actor_pass(rules, None, Some((&dummy, true)), &mut plans, &mut crate::sim::world::FrameEffects::empty());
+         let expected = parallel_ai::compute_pre_move_batch(
+             &parallel_ai::make_view(&sim, rules, &dummy),
+             sim.substrate.logic.as_slice(),
+diff --git a/src/sim/world/combat_phase.rs b/src/sim/world/combat_phase.rs
+index d472bb5..89e5255 100644
+--- a/src/sim/world/combat_phase.rs
++++ b/src/sim/world/combat_phase.rs
+@@ -29,7 +29,7 @@ impl Simulation {
+                 let receipt = crate::sim::combat::parallel_fire::compute_post_move_and_turn_regional_into(
+                     &post_view, candidates, changes, owner);
+                 object_ctx.effects.federation_combat_event(
+-                    super::native_region_combat::NativeRegionCombatEvent::FirePlans(receipt));
++                    crate::sim::world::native_region_combat::NativeRegionCombatEvent::FirePlans(receipt));
+             } else {
+                 crate::sim::combat::parallel_fire::compute_post_move_and_turn_batch_into(
+                     &post_view, candidates, changes);
+diff --git a/src/sim/world/movement_phase.rs b/src/sim/world/movement_phase.rs
+index a573e43..f742c60 100644
+--- a/src/sim/world/movement_phase.rs
++++ b/src/sim/world/movement_phase.rs
+@@ -109,7 +109,7 @@ impl Simulation {
+         if let Some(owner) = object_ctx.effects.federation_region_owner() {
+             let report = scratch.plan_regional(&view, candidates, owner);
+             object_ctx.effects.federation_region_event(
+-                super::native_region_phase::NativeRegionPhaseEvent::MovementComputed(report));
++                crate::sim::world::native_region_phase::NativeRegionPhaseEvent::MovementComputed(report));
+         } else {
+             scratch.plan(&view, candidates);
+         }
+diff --git a/src/sim/world/native_map.rs b/src/sim/world/native_map.rs
+index ab5679d..779a35d 100644
+--- a/src/sim/world/native_map.rs
++++ b/src/sim/world/native_map.rs
+@@ -168,7 +168,8 @@ pub struct NativeMapCell {
+     pub air_slot:Option<u64>,
+     pub base_reservation_mask:u128,
+     pub path: Option<PathCell>,
+-    /// Reduced PathGrid zone labels; NOT native GetZoneID on a high bridge.
++    /// Reduced Normal movement-zone labels (ground/deck), NOT native GetZoneID on a high bridge.
++    /// An absent grid stays None; a present grid must contain the Normal row.
+     pub reduced_zones: Option<(u32, u32)>,
+     /// Native nonbridge movement-zone rows in original matrix order. Missing
+     /// entries remain None; never convert them to a locally reachable zone.
+@@ -245,6 +246,8 @@ impl Simulation {
+         let smudges = self.smudge_grid();
+         let paths = self.path_grid();
+         let zones = self.zone_grid();
++        let reduced_zone_row = zones.map(|g| g.map_for(MovementZone::Normal)
++            .ok_or("native ZoneGrid missing Normal movement row")).transpose()?;
+         // Do not silently synthesize missing cells if the current projections
+         // have incompatible dimensions. A missing optional plane stays missing.
+         if overlays.is_some_and(|g| (g.width(), g.height()) != (width, height))
+@@ -278,7 +281,7 @@ impl Simulation {
+                 air_slot:self.air_slots().holder(x,y),
+                 base_reservation_mask:reservations.get(&(x,y)).copied().unwrap_or(0),
+                 path:paths.and_then(|g|g.cell(x,y)).copied(),
+-                reduced_zones:zones.map(|g|(g.zone_at(x,y,MovementLayer::Ground),g.zone_at(x,y,MovementLayer::Bridge))),
++                reduced_zones:reduced_zone_row.map(|row|(row.zone_at(x,y,MovementLayer::Ground),row.zone_at(x,y,MovementLayer::Bridge))),
+                 native_nonbridge_zones,
+             });
+         }
+@@ -332,6 +335,31 @@ mod tests {
+     use crate::{map::resolved_terrain::test_retail_clear_grid,
+         sim::{overlay_grid::OverlayGrid,smudge_grid::SmudgeGrid,occupancy::RawCellKey}};
+ 
++    #[test]
++    fn native_map_reduced_zones_use_normal_row_and_preserve_missing_grid() {
++        use crate::sim::pathfinding::{PathGrid, zone_map::ZoneGrid};
++        let terrain = test_retail_clear_grid(4, 4);
++        let path = PathGrid::from_resolved_terrain(&terrain);
++        let zones = ZoneGrid::build_with_terrain(&path, &terrain, &[], 4, 4);
++        let mut sim = Simulation::with_seed(7);
++        sim.install_resolved_terrain_for_new_map(terrain);
++        sim.map.zone_grid = None;
++        let absent = sim.federation_capture_native_map().unwrap();
++        assert!(absent.cells.iter().all(|cell| cell.reduced_zones.is_none()));
++        sim.map.zone_grid = Some(zones);
++        let row = sim.map.zone_grid.as_ref().unwrap()
++            .map_for(MovementZone::Normal).unwrap();
++        let captured = sim.federation_capture_native_map().unwrap();
++        assert!(!captured.cells.is_empty());
++        for cell in captured.cells {
++            let (x, y) = cell.coord();
++            assert_eq!(cell.reduced_zones, Some((
++                row.zone_at(x, y, MovementLayer::Ground),
++                row.zone_at(x, y, MovementLayer::Bridge),
++            )));
++        }
++    }
++
+     #[test]
+     fn captures_real_sparse_map_planes_without_dummy_stamp_or_slot_reconstruction(){
+         let mut terrain=test_retail_clear_grid(4,4);
+diff --git a/src/sim/world/native_region_combat.rs b/src/sim/world/native_region_combat.rs
+index 019918b..1954b84 100644
+--- a/src/sim/world/native_region_combat.rs
++++ b/src/sim/world/native_region_combat.rs
+@@ -120,23 +120,21 @@ fn valid_owner(owner: Option<u16>, regions: usize) -> bool {
+     owner.is_none_or(|o| usize::from(o) < regions)
+ }
+ 
+-impl NativeCombatPlans {
+-    fn validated_counts(&self, regions: usize) -> Result<BTreeMap<Option<u16>, usize>, String> {
+-        let mut counts = BTreeMap::<Option<u16>, usize>::new();
+-        let mut total = 0usize;
+-        for batch in &self.batches {
+-            if batch.decisions == 0 || !valid_owner(batch.owner, regions) {
+-                return Err("invalid canonical combat batch".into());
+-            }
+-            total = total.checked_add(batch.decisions).ok_or("combat count overflow")?;
+-            let count = counts.entry(batch.owner).or_default();
+-            *count = count.checked_add(batch.decisions).ok_or("combat owner count overflow")?;
+-        }
+-        if total != self.candidates {
+-            return Err("canonical combat decision coverage mismatch".into());
++fn validated_counts(report: &NativeCombatPlans, regions: usize) -> Result<BTreeMap<Option<u16>, usize>, String> {
++    let mut counts = BTreeMap::<Option<u16>, usize>::new();
++    let mut total = 0usize;
++    for batch in &report.batches {
++        if batch.decisions == 0 || !valid_owner(batch.owner, regions) {
++            return Err("invalid canonical combat batch".into());
+         }
+-        Ok(counts)
++        total = total.checked_add(batch.decisions).ok_or("combat count overflow")?;
++        let count = counts.entry(batch.owner).or_default();
++        *count = count.checked_add(batch.decisions).ok_or("combat owner count overflow")?;
+     }
++    if total != report.candidates {
++        return Err("canonical combat decision coverage mismatch".into());
++    }
++    Ok(counts)
+ }
+ 
+ impl NativeRegionCombatReceipt {
+@@ -160,7 +158,7 @@ impl NativeRegionCombatReceipt {
+                     if seen_fire || seen_flight || plans.candidates != movement || movement == 0 {
+                         return Err("unexpected native regional fire phase".into());
+                     }
+-                    plans.validated_counts(regions)?;
++                    validated_counts(plans, regions)?;
+                     seen_fire = true;
+                 }
+                 FlightPlans(plans) => {
+@@ -168,7 +166,7 @@ impl NativeRegionCombatReceipt {
+                         || plans.rows.len() != plans.compute.candidates {
+                         return Err("unexpected native regional flight phase".into());
+                     }
+-                    let counts = plans.compute.validated_counts(regions)?;
++                    let counts = validated_counts(&plans.compute, regions)?;
+                     let mut observed = BTreeMap::new();
+                     let mut mailboxes = BTreeMap::new();
+                     for row in &plans.rows {
+@@ -193,7 +191,7 @@ impl NativeRegionCombatReceipt {
+                     }
+                     if counts != observed { return Err("canonical projectile owner coverage mismatch".into()); }
+                     let joined = NativeCombatPlans { candidates: pending.len(), batches: plans.terminal_mailboxes.clone() };
+-                    if joined.validated_counts(regions)? != mailboxes {
++                    if validated_counts(&joined, regions)? != mailboxes {
+                         return Err("canonical projectile mailbox coverage mismatch".into());
+                     }
+                     seen_flight = true;
+@@ -280,6 +278,27 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn native_region_combat_receipt_counts_reject_bad_external_receipts() {
++        let accepted = plans(&[(None, 1), (Some(0), 2), (Some(0), 3)]);
++        let counts = validated_counts(&accepted, 1).unwrap();
++        assert_eq!(counts.get(&None), Some(&1));
++        assert_eq!(counts.get(&Some(0)), Some(&5));
++        assert!(validated_counts(&plans(&[(Some(1), 1)]), 1).is_err());
++        assert!(validated_counts(&plans(&[(None, 0)]), 1).is_err());
++        let mut missing = accepted;
++        missing.candidates += 1;
++        assert!(validated_counts(&missing, 1).is_err());
++        let overflow = NativeCombatPlans {
++            candidates: usize::MAX,
++            batches: vec![
++                NativeCombatBatch { owner: None, decisions: usize::MAX },
++                NativeCombatBatch { owner: None, decisions: 1 },
++            ],
++        };
++        assert!(validated_counts(&overflow, 1).is_err());
++    }
++
+     #[test]
+     fn native_region_combat_jobs_restore_original_indices_and_bound_dummy() {
+         let dummy=SharedCellDummy::default();
+@@ -299,7 +318,7 @@ mod tests {
+         assert_eq!(dummy.state_words(),before);
+         assert_eq!(receipt.candidates,len);
+         assert!(receipt.batches.iter().all(|b|b.decisions<=128));
+-        let counts=receipt.validated_counts(2).unwrap();
++        let counts=validated_counts(&receipt, 2).unwrap();
+         for owner in [None,Some(0),Some(1)]{
+             assert_eq!(counts[&owner],owners.iter().filter(|&&x|x==owner).count());
+         }

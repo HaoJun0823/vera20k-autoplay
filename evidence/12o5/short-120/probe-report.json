@@ -1,0 +1,3695 @@
+{
+  "complete": true,
+  "scope": "short timing-only diagnostic probes; not Gate D",
+  "server_sha256": "b7a710fe80ee70ab653680d384050f6758f8180d21c54d2546ca5e17955a4552",
+  "map_sha256": "4d627b2ae2da5008ffdc76853abd7d9958d725949a104b790c6f15a56d9d364a",
+  "launcher_affinity": [
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31
+  ],
+  "budget_seconds": 600,
+  "runs": [
+    {
+      "name": "ordinary-8-r1",
+      "mode": "ordinary",
+      "workers": 8,
+      "command": [
+        "E:\\Projects\\vera20k-autoplay\\target\\owned-worktrees\\3820cf828dec7d9d\\fast\\vera20k-native-server.exe",
+        "--ra2-dir",
+        "I:\\SteamLibrary\\steamapps\\common\\Command & Conquer Red Alert II",
+        "--map",
+        "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o4\\prep\\natural-120.map",
+        "--session-id",
+        "92",
+        "--seed",
+        "24301",
+        "--computers",
+        "119",
+        "--stock-mode",
+        "1",
+        "--cols",
+        "8",
+        "--rows",
+        "1",
+        "--halo",
+        "2",
+        "--workers",
+        "8",
+        "--tick-ms",
+        "66",
+        "--numeric-demand",
+        "4096",
+        "--frames",
+        "90",
+        "--journal",
+        "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\short-120\\ordinary-8-r1.journal",
+        "--acceptance-dir",
+        "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\short-120\\ordinary-8-r1",
+        "--timing-only",
+        "--ordinary"
+      ],
+      "exit": 0,
+      "status": "Verified",
+      "wall_s": 106.6706370000029,
+      "all_frames": {
+        "frames": 90,
+        "mean_ms": 1134.0364477777778,
+        "p50_ms": 1139.9451,
+        "p95_ms": 2139.8326,
+        "p99_ms": 3304.2627,
+        "max_ms": 3304.2627,
+        "sum_advance_s": 102.0632803
+      },
+      "frames_21_onward": {
+        "frames": 70,
+        "mean_ms": 1179.24902,
+        "p50_ms": 1178.9056,
+        "p95_ms": 2140.818,
+        "p99_ms": 3304.2627,
+        "max_ms": 3304.2627,
+        "sum_advance_s": 82.54743140000001
+      },
+      "outside_advance_wall_s": 4.607356700002896,
+      "region_rects": [
+        [
+          1,
+          1,
+          113,
+          900
+        ],
+        [
+          113,
+          1,
+          225,
+          900
+        ],
+        [
+          225,
+          1,
+          338,
+          900
+        ],
+        [
+          338,
+          1,
+          450,
+          900
+        ],
+        [
+          450,
+          1,
+          562,
+          900
+        ],
+        [
+          562,
+          1,
+          675,
+          900
+        ],
+        [
+          675,
+          1,
+          787,
+          900
+        ],
+        [
+          787,
+          1,
+          900,
+          900
+        ]
+      ],
+      "actual_houses": [
+        {
+          "bot": false,
+          "difficulty": 1,
+          "human": true,
+          "name": "Player",
+          "owner": 0,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer1",
+          "owner": 14,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer2",
+          "owner": 16,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer3",
+          "owner": 18,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer4",
+          "owner": 20,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer5",
+          "owner": 22,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer6",
+          "owner": 24,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer7",
+          "owner": 26,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer8",
+          "owner": 28,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer9",
+          "owner": 29,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer10",
+          "owner": 31,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer11",
+          "owner": 33,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer12",
+          "owner": 34,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer13",
+          "owner": 35,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer14",
+          "owner": 36,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer15",
+          "owner": 37,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer16",
+          "owner": 38,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer17",
+          "owner": 39,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer18",
+          "owner": 40,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer19",
+          "owner": 41,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer20",
+          "owner": 42,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer21",
+          "owner": 43,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer22",
+          "owner": 44,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer23",
+          "owner": 45,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer24",
+          "owner": 46,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer25",
+          "owner": 47,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer26",
+          "owner": 48,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer27",
+          "owner": 49,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer28",
+          "owner": 50,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer29",
+          "owner": 51,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer30",
+          "owner": 52,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer31",
+          "owner": 53,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer32",
+          "owner": 54,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer33",
+          "owner": 55,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer34",
+          "owner": 56,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer35",
+          "owner": 57,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer36",
+          "owner": 58,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer37",
+          "owner": 59,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer38",
+          "owner": 60,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer39",
+          "owner": 61,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer40",
+          "owner": 62,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer41",
+          "owner": 63,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer42",
+          "owner": 64,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer43",
+          "owner": 65,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer44",
+          "owner": 66,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer45",
+          "owner": 67,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer46",
+          "owner": 68,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer47",
+          "owner": 69,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer48",
+          "owner": 70,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer49",
+          "owner": 71,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer50",
+          "owner": 72,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer51",
+          "owner": 73,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer52",
+          "owner": 74,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer53",
+          "owner": 75,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer54",
+          "owner": 76,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer55",
+          "owner": 77,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer56",
+          "owner": 78,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer57",
+          "owner": 79,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer58",
+          "owner": 80,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer59",
+          "owner": 81,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer60",
+          "owner": 82,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer61",
+          "owner": 83,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer62",
+          "owner": 84,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer63",
+          "owner": 85,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer64",
+          "owner": 86,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer65",
+          "owner": 87,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer66",
+          "owner": 88,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer67",
+          "owner": 89,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer68",
+          "owner": 90,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer69",
+          "owner": 91,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer70",
+          "owner": 92,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer71",
+          "owner": 93,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer72",
+          "owner": 94,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer73",
+          "owner": 95,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer74",
+          "owner": 96,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer75",
+          "owner": 97,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer76",
+          "owner": 98,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer77",
+          "owner": 99,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer78",
+          "owner": 100,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer79",
+          "owner": 101,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer80",
+          "owner": 102,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer81",
+          "owner": 103,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer82",
+          "owner": 104,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer83",
+          "owner": 105,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer84",
+          "owner": 106,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer85",
+          "owner": 107,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer86",
+          "owner": 108,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer87",
+          "owner": 109,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer88",
+          "owner": 110,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer89",
+          "owner": 111,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer90",
+          "owner": 112,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer91",
+          "owner": 113,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer92",
+          "owner": 114,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer93",
+          "owner": 115,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer94",
+          "owner": 116,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer95",
+          "owner": 117,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer96",
+          "owner": 118,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer97",
+          "owner": 119,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer98",
+          "owner": 120,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer99",
+          "owner": 121,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer100",
+          "owner": 122,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer101",
+          "owner": 123,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer102",
+          "owner": 124,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer103",
+          "owner": 125,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer104",
+          "owner": 126,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer105",
+          "owner": 127,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer106",
+          "owner": 128,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer107",
+          "owner": 129,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer108",
+          "owner": 130,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer109",
+          "owner": 131,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer110",
+          "owner": 132,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer111",
+          "owner": 133,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer112",
+          "owner": 134,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer113",
+          "owner": 135,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer114",
+          "owner": 136,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer115",
+          "owner": 137,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer116",
+          "owner": 138,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer117",
+          "owner": 139,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer118",
+          "owner": 140,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer119",
+          "owner": 141,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 1,
+          "human": false,
+          "name": "Neutral",
+          "owner": 142,
+          "passive": true,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 1,
+          "human": false,
+          "name": "Special",
+          "owner": 143,
+          "passive": true,
+          "profile": "Original"
+        }
+      ],
+      "prefix_check": {
+        "scope": "committed prefix only",
+        "equivalent": true,
+        "compared_frames": 90,
+        "reference_frames": 600,
+        "both_diagnostic": false,
+        "reference": "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\120\\correctness\\ordinary-audit",
+        "candidate": "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\short-120\\ordinary-8-r1"
+      }
+    },
+    {
+      "name": "regional-1-r1",
+      "mode": "regional",
+      "workers": 1,
+      "command": [
+        "E:\\Projects\\vera20k-autoplay\\target\\owned-worktrees\\3820cf828dec7d9d\\fast\\vera20k-native-server.exe",
+        "--ra2-dir",
+        "I:\\SteamLibrary\\steamapps\\common\\Command & Conquer Red Alert II",
+        "--map",
+        "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o4\\prep\\natural-120.map",
+        "--session-id",
+        "92",
+        "--seed",
+        "24301",
+        "--computers",
+        "119",
+        "--stock-mode",
+        "1",
+        "--cols",
+        "8",
+        "--rows",
+        "1",
+        "--halo",
+        "2",
+        "--workers",
+        "1",
+        "--tick-ms",
+        "66",
+        "--numeric-demand",
+        "4096",
+        "--frames",
+        "90",
+        "--journal",
+        "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\short-120\\regional-1-r1.journal",
+        "--acceptance-dir",
+        "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\short-120\\regional-1-r1",
+        "--timing-only"
+      ],
+      "exit": 0,
+      "status": "Verified",
+      "wall_s": 107.40811110008508,
+      "all_frames": {
+        "frames": 90,
+        "mean_ms": 1151.845078888889,
+        "p50_ms": 494.0768,
+        "p95_ms": 2598.6678,
+        "p99_ms": 4069.8096,
+        "max_ms": 4069.8096,
+        "sum_advance_s": 103.6660571
+      },
+      "frames_21_onward": {
+        "frames": 70,
+        "mean_ms": 1251.26794,
+        "p50_ms": 505.3769,
+        "p95_ms": 2637.281,
+        "p99_ms": 4069.8096,
+        "max_ms": 4069.8096,
+        "sum_advance_s": 87.5887558
+      },
+      "outside_advance_wall_s": 3.7420540000850764,
+      "region_rects": [
+        [
+          1,
+          1,
+          113,
+          900
+        ],
+        [
+          113,
+          1,
+          225,
+          900
+        ],
+        [
+          225,
+          1,
+          338,
+          900
+        ],
+        [
+          338,
+          1,
+          450,
+          900
+        ],
+        [
+          450,
+          1,
+          562,
+          900
+        ],
+        [
+          562,
+          1,
+          675,
+          900
+        ],
+        [
+          675,
+          1,
+          787,
+          900
+        ],
+        [
+          787,
+          1,
+          900,
+          900
+        ]
+      ],
+      "actual_houses": [
+        {
+          "bot": false,
+          "difficulty": 1,
+          "human": true,
+          "name": "Player",
+          "owner": 0,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer1",
+          "owner": 14,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer2",
+          "owner": 16,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer3",
+          "owner": 18,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer4",
+          "owner": 20,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer5",
+          "owner": 22,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer6",
+          "owner": 24,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer7",
+          "owner": 26,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer8",
+          "owner": 28,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer9",
+          "owner": 29,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer10",
+          "owner": 31,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer11",
+          "owner": 33,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer12",
+          "owner": 34,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer13",
+          "owner": 35,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer14",
+          "owner": 36,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer15",
+          "owner": 37,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer16",
+          "owner": 38,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer17",
+          "owner": 39,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer18",
+          "owner": 40,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer19",
+          "owner": 41,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer20",
+          "owner": 42,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer21",
+          "owner": 43,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer22",
+          "owner": 44,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer23",
+          "owner": 45,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer24",
+          "owner": 46,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer25",
+          "owner": 47,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer26",
+          "owner": 48,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer27",
+          "owner": 49,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer28",
+          "owner": 50,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer29",
+          "owner": 51,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer30",
+          "owner": 52,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer31",
+          "owner": 53,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer32",
+          "owner": 54,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer33",
+          "owner": 55,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer34",
+          "owner": 56,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer35",
+          "owner": 57,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer36",
+          "owner": 58,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer37",
+          "owner": 59,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer38",
+          "owner": 60,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer39",
+          "owner": 61,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer40",
+          "owner": 62,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer41",
+          "owner": 63,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer42",
+          "owner": 64,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer43",
+          "owner": 65,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer44",
+          "owner": 66,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer45",
+          "owner": 67,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer46",
+          "owner": 68,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer47",
+          "owner": 69,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer48",
+          "owner": 70,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer49",
+          "owner": 71,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer50",
+          "owner": 72,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer51",
+          "owner": 73,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer52",
+          "owner": 74,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer53",
+          "owner": 75,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer54",
+          "owner": 76,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer55",
+          "owner": 77,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer56",
+          "owner": 78,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer57",
+          "owner": 79,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer58",
+          "owner": 80,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer59",
+          "owner": 81,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer60",
+          "owner": 82,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer61",
+          "owner": 83,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer62",
+          "owner": 84,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer63",
+          "owner": 85,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer64",
+          "owner": 86,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer65",
+          "owner": 87,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer66",
+          "owner": 88,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer67",
+          "owner": 89,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer68",
+          "owner": 90,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer69",
+          "owner": 91,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer70",
+          "owner": 92,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer71",
+          "owner": 93,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer72",
+          "owner": 94,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer73",
+          "owner": 95,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer74",
+          "owner": 96,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer75",
+          "owner": 97,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer76",
+          "owner": 98,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer77",
+          "owner": 99,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer78",
+          "owner": 100,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer79",
+          "owner": 101,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer80",
+          "owner": 102,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer81",
+          "owner": 103,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer82",
+          "owner": 104,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer83",
+          "owner": 105,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer84",
+          "owner": 106,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer85",
+          "owner": 107,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer86",
+          "owner": 108,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer87",
+          "owner": 109,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer88",
+          "owner": 110,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer89",
+          "owner": 111,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer90",
+          "owner": 112,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer91",
+          "owner": 113,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer92",
+          "owner": 114,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer93",
+          "owner": 115,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer94",
+          "owner": 116,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer95",
+          "owner": 117,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer96",
+          "owner": 118,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer97",
+          "owner": 119,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer98",
+          "owner": 120,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer99",
+          "owner": 121,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer100",
+          "owner": 122,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer101",
+          "owner": 123,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer102",
+          "owner": 124,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer103",
+          "owner": 125,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer104",
+          "owner": 126,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer105",
+          "owner": 127,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer106",
+          "owner": 128,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer107",
+          "owner": 129,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer108",
+          "owner": 130,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer109",
+          "owner": 131,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer110",
+          "owner": 132,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer111",
+          "owner": 133,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer112",
+          "owner": 134,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer113",
+          "owner": 135,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer114",
+          "owner": 136,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer115",
+          "owner": 137,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer116",
+          "owner": 138,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer117",
+          "owner": 139,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer118",
+          "owner": 140,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer119",
+          "owner": 141,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 1,
+          "human": false,
+          "name": "Neutral",
+          "owner": 142,
+          "passive": true,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 1,
+          "human": false,
+          "name": "Special",
+          "owner": 143,
+          "passive": true,
+          "profile": "Original"
+        }
+      ],
+      "prefix_check": {
+        "scope": "committed prefix only",
+        "equivalent": true,
+        "compared_frames": 90,
+        "reference_frames": 600,
+        "both_diagnostic": false,
+        "reference": "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\120\\correctness\\parallel-audit",
+        "candidate": "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\short-120\\regional-1-r1"
+      }
+    },
+    {
+      "name": "regional-8-r1",
+      "mode": "regional",
+      "workers": 8,
+      "command": [
+        "E:\\Projects\\vera20k-autoplay\\target\\owned-worktrees\\3820cf828dec7d9d\\fast\\vera20k-native-server.exe",
+        "--ra2-dir",
+        "I:\\SteamLibrary\\steamapps\\common\\Command & Conquer Red Alert II",
+        "--map",
+        "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o4\\prep\\natural-120.map",
+        "--session-id",
+        "92",
+        "--seed",
+        "24301",
+        "--computers",
+        "119",
+        "--stock-mode",
+        "1",
+        "--cols",
+        "8",
+        "--rows",
+        "1",
+        "--halo",
+        "2",
+        "--workers",
+        "8",
+        "--tick-ms",
+        "66",
+        "--numeric-demand",
+        "4096",
+        "--frames",
+        "90",
+        "--journal",
+        "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\short-120\\regional-8-r1.journal",
+        "--acceptance-dir",
+        "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\short-120\\regional-8-r1",
+        "--timing-only"
+      ],
+      "exit": 0,
+      "status": "Verified",
+      "wall_s": 43.5026081999531,
+      "all_frames": {
+        "frames": 90,
+        "mean_ms": 443.8647188888889,
+        "p50_ms": 399.9809,
+        "p95_ms": 468.1016,
+        "p99_ms": 3043.4552,
+        "max_ms": 3043.4552,
+        "sum_advance_s": 39.9478247
+      },
+      "frames_21_onward": {
+        "frames": 70,
+        "mean_ms": 439.0263257142857,
+        "p50_ms": 397.7613,
+        "p95_ms": 446.704,
+        "p99_ms": 3043.4552,
+        "max_ms": 3043.4552,
+        "sum_advance_s": 30.7318428
+      },
+      "outside_advance_wall_s": 3.5547834999531034,
+      "region_rects": [
+        [
+          1,
+          1,
+          113,
+          900
+        ],
+        [
+          113,
+          1,
+          225,
+          900
+        ],
+        [
+          225,
+          1,
+          338,
+          900
+        ],
+        [
+          338,
+          1,
+          450,
+          900
+        ],
+        [
+          450,
+          1,
+          562,
+          900
+        ],
+        [
+          562,
+          1,
+          675,
+          900
+        ],
+        [
+          675,
+          1,
+          787,
+          900
+        ],
+        [
+          787,
+          1,
+          900,
+          900
+        ]
+      ],
+      "actual_houses": [
+        {
+          "bot": false,
+          "difficulty": 1,
+          "human": true,
+          "name": "Player",
+          "owner": 0,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer1",
+          "owner": 14,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer2",
+          "owner": 16,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer3",
+          "owner": 18,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer4",
+          "owner": 20,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer5",
+          "owner": 22,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer6",
+          "owner": 24,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer7",
+          "owner": 26,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer8",
+          "owner": 28,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer9",
+          "owner": 29,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer10",
+          "owner": 31,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer11",
+          "owner": 33,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer12",
+          "owner": 34,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer13",
+          "owner": 35,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer14",
+          "owner": 36,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer15",
+          "owner": 37,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer16",
+          "owner": 38,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer17",
+          "owner": 39,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer18",
+          "owner": 40,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer19",
+          "owner": 41,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer20",
+          "owner": 42,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer21",
+          "owner": 43,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer22",
+          "owner": 44,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer23",
+          "owner": 45,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer24",
+          "owner": 46,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer25",
+          "owner": 47,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer26",
+          "owner": 48,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer27",
+          "owner": 49,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer28",
+          "owner": 50,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer29",
+          "owner": 51,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer30",
+          "owner": 52,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer31",
+          "owner": 53,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer32",
+          "owner": 54,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer33",
+          "owner": 55,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer34",
+          "owner": 56,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer35",
+          "owner": 57,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer36",
+          "owner": 58,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer37",
+          "owner": 59,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer38",
+          "owner": 60,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer39",
+          "owner": 61,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer40",
+          "owner": 62,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer41",
+          "owner": 63,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer42",
+          "owner": 64,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer43",
+          "owner": 65,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer44",
+          "owner": 66,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer45",
+          "owner": 67,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer46",
+          "owner": 68,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer47",
+          "owner": 69,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer48",
+          "owner": 70,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer49",
+          "owner": 71,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer50",
+          "owner": 72,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer51",
+          "owner": 73,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer52",
+          "owner": 74,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer53",
+          "owner": 75,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer54",
+          "owner": 76,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer55",
+          "owner": 77,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer56",
+          "owner": 78,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer57",
+          "owner": 79,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer58",
+          "owner": 80,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer59",
+          "owner": 81,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer60",
+          "owner": 82,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer61",
+          "owner": 83,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer62",
+          "owner": 84,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer63",
+          "owner": 85,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer64",
+          "owner": 86,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer65",
+          "owner": 87,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer66",
+          "owner": 88,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer67",
+          "owner": 89,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer68",
+          "owner": 90,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer69",
+          "owner": 91,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer70",
+          "owner": 92,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer71",
+          "owner": 93,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer72",
+          "owner": 94,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer73",
+          "owner": 95,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer74",
+          "owner": 96,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer75",
+          "owner": 97,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer76",
+          "owner": 98,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer77",
+          "owner": 99,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer78",
+          "owner": 100,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer79",
+          "owner": 101,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer80",
+          "owner": 102,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer81",
+          "owner": 103,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer82",
+          "owner": 104,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer83",
+          "owner": 105,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer84",
+          "owner": 106,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer85",
+          "owner": 107,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer86",
+          "owner": 108,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer87",
+          "owner": 109,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer88",
+          "owner": 110,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer89",
+          "owner": 111,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer90",
+          "owner": 112,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer91",
+          "owner": 113,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer92",
+          "owner": 114,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer93",
+          "owner": 115,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer94",
+          "owner": 116,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer95",
+          "owner": 117,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer96",
+          "owner": 118,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer97",
+          "owner": 119,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer98",
+          "owner": 120,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer99",
+          "owner": 121,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer100",
+          "owner": 122,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer101",
+          "owner": 123,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer102",
+          "owner": 124,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer103",
+          "owner": 125,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer104",
+          "owner": 126,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer105",
+          "owner": 127,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer106",
+          "owner": 128,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer107",
+          "owner": 129,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer108",
+          "owner": 130,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer109",
+          "owner": 131,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer110",
+          "owner": 132,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer111",
+          "owner": 133,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer112",
+          "owner": 134,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer113",
+          "owner": 135,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer114",
+          "owner": 136,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer115",
+          "owner": 137,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer116",
+          "owner": 138,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer117",
+          "owner": 139,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer118",
+          "owner": 140,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 0,
+          "human": false,
+          "name": "Computer119",
+          "owner": 141,
+          "passive": false,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 1,
+          "human": false,
+          "name": "Neutral",
+          "owner": 142,
+          "passive": true,
+          "profile": "Original"
+        },
+        {
+          "bot": false,
+          "difficulty": 1,
+          "human": false,
+          "name": "Special",
+          "owner": 143,
+          "passive": true,
+          "profile": "Original"
+        }
+      ],
+      "prefix_check": {
+        "scope": "committed prefix only",
+        "equivalent": true,
+        "compared_frames": 90,
+        "reference_frames": 600,
+        "both_diagnostic": false,
+        "reference": "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\120\\correctness\\parallel-audit",
+        "candidate": "E:\\Projects\\vera20k-federation-12g3\\evidence\\12o5\\short-120\\regional-8-r1"
+      }
+    }
+  ],
+  "same_length_checks": [
+    {
+      "left": "ordinary-8-r1",
+      "right": "regional-1-r1",
+      "equivalent": true,
+      "frames": 90
+    },
+    {
+      "left": "ordinary-8-r1",
+      "right": "regional-8-r1",
+      "equivalent": true,
+      "frames": 90
+    }
+  ],
+  "total_wall_s": 257.9962863998953
+}
