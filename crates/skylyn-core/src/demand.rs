@@ -67,6 +67,7 @@ struct Decision<K> {
     // Only the immediate predecessor and unchanged stock semantics. Not a
     // live mandate, an allocation, or permission to execute under old rights.
     stock_continuity: Option<(DecisionRef, BTreeSet<u32>)>,
+    quota_work: BTreeMap<u32, crate::operation::QuotaWork>,
 }
 
 /// Owned by L1. Give L2 &Mandates, never &mut Mandates. Decision IDs are
@@ -118,7 +119,7 @@ impl<K: Copy + Ord> Mandates<K> {
         let rows = Self::validate(now, requirements)?;
         let id = DecisionRef { id: DecisionId(self.next), revision: 1 };
         self.next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
-        self.active.insert(id.id, Decision { id, requirements: rows, purchase_suspended: BTreeSet::new(), stock_continuity: None });
+        self.active.insert(id.id, Decision { id, requirements: rows, purchase_suspended: BTreeSet::new(), stock_continuity: None, quota_work:BTreeMap::new() });
         self.history.record(now, DecisionEvent::Published { decision: id, predecessor: None,
             cause, requirements: requirements.to_vec() });
         Ok(id)
@@ -142,7 +143,7 @@ impl<K: Copy + Ord> Mandates<K> {
             }).collect();
             (previous, slots)
         });
-        self.active.insert(id.id, Decision { id, requirements: rows, purchase_suspended: BTreeSet::new(), stock_continuity });
+        self.active.insert(id.id, Decision { id, requirements: rows, purchase_suspended: BTreeSet::new(), stock_continuity, quota_work:BTreeMap::new() });
         self.history.record(now, DecisionEvent::Published { decision: id, predecessor: Some(previous),
             cause, requirements: requirements.to_vec() });
         Ok(id)
@@ -189,6 +190,19 @@ impl<K: Copy + Ord> Mandates<K> {
         previous.slot == next.slot && self.requirement(now, next).is_some()
             && self.active.get(&next.decision.id).and_then(|d| d.stock_continuity.as_ref())
                 .is_some_and(|(prior, slots)| *prior == previous.decision && slots.contains(&next.slot))
+    }
+
+    /// L1's differential roster decision, never a permission to use a stale lease.
+    pub(crate) fn mark_quota_work(&mut self,now:Tick,previous:DemandRef,next:DemandRef,
+        work:crate::operation::QuotaWork){
+        if work.prefers_delta()&&self.stock_continues(now,previous,next){
+            if let Some(d)=self.active.get_mut(&next.decision.id){d.quota_work.insert(next.slot,work);}
+        }
+    }
+    pub fn quota_work(&self,now:Tick,previous:DemandRef,next:DemandRef)
+        ->Option<crate::operation::QuotaWork>{
+        if !self.stock_continues(now,previous,next){return None;}
+        self.active.get(&next.decision.id)?.quota_work.get(&next.slot).copied()
     }
 
     pub fn history(&self) -> &History<DecisionEvent<K>> { &self.history }

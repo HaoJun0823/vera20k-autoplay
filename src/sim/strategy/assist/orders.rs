@@ -4279,9 +4279,9 @@ pub(super) fn crates(
     // A box at a soldier's feet must not wait behind four distant jobs simply
     // because those boxes are closer to the old home anchor.
     crates.sort_by_key(|cell| {
-        let closest = idle.iter().map(|(_, from, _, _, speed)|
-            squared_distance(*from, *cell) / (*speed).max(1)).min()
-            .unwrap_or(i32::MAX);
+        let closest = idle.iter().map(|(id, from, _, _, speed)|
+            vera20k_skylyn_core::operation::optional_trip(*from,*cell,*speed,obs.destination(*id)).0)
+            .min().unwrap_or(u64::MAX);
         let adjacent = idle.iter().any(|(_, from, _, _, _)|
             squared_distance(*from, *cell) <= 3 * 3);
         // A visible box is known to exist NOW. A remembered box may already
@@ -4327,19 +4327,15 @@ pub(super) fn crates(
                     &super::safety::envelopes(rules,obs,unit.0,&visible_threats,true),
                     unit.1,cell,false)
         };
-        // The soonest arrival, not the nearest body. The walk is the entire cost
-        // of a crate, so the question is who gets there first per unit of army
-        // taken off the line — a dog four cells out beats a Grizzly one cell
-        // out, and a fast IFV beats both a slow one and a rifleman. Distance
-        // over the type's own `Speed=` is that comparison in one integer, and it
-        // is scale-free: a mod that doubles every speed changes nothing here.
+        // The marginal cost includes arrival AND interruption of an existing
+        // native trip; distance squared divided by speed is not an ETA.
+        // This is a relative work quote, not a native path-time prediction.
         //
         // The detour range itself stays as it was. Measured, a *fighter* sent
         // thirty cells for a box turned a win into a timeout, and that is a
         // statement about the range, not about which unit takes it.
         let arrival = |unit: &(u64, (u16, u16), MovementZone, bool, i32)| {
-            let speed = unit.4.max(1);
-            squared_distance(unit.1, cell) / speed
+            vera20k_skylyn_core::operation::optional_trip(unit.1,cell,unit.4,obs.destination(unit.0))
         };
         if brain.crate_claims.values().any(|(claimed,until)|
             *claimed == cell && *until > tick)
@@ -4355,7 +4351,7 @@ pub(super) fn crates(
             .filter(|unit| reachable(unit))
             .min_by_key(|unit| (arrival(unit), unit.0))
             .copied();
-        let Some((id, from, zone, _, _)) = picked else {
+        let Some((id, from, zone, _, speed)) = picked else {
             continue;
         };
         if issue_tracked(
@@ -4367,6 +4363,10 @@ pub(super) fn crates(
             brain.crate_claims.insert(id,(cell,tick.saturating_add(duration)));
             brain.tracked.tasks.claim_requested(tick,id,JobKind::Crate,None,
                 Some(cell),from,Goal::Move{cell});
+            log::info!("auto play: ap117_optional_trip {}",serde_json::json!({
+                "tick":tick,"house":obs.house().index(),"actor":id,"kind":"crate","from":from,"to":cell,
+                "work":arrival(&(id,from,zone,false,speed)).0
+            }));
             log::info!(
                 "auto play: unit {id} goes for the crate at {cell:?} taken={}",
                 obs.ground_object_cells(rules).contains(&cell)

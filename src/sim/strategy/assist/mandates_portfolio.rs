@@ -330,7 +330,9 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                     }
                     tails.push(tail);
                     projects.push(Candidate{project:x,root,authority:first.0,line,
-                        continuing:plans.get(&root).is_some_and(|p|p.executed)});
+                        continuing:plans.get(&root).is_some_and(|p|p.operation_continues(first,|d|
+                            brain.director.l1.council().demand(now,first.0)==Some(d)
+                            &&brain.director.l1.council().allows_product(now,d,first.1,product.price)))});
                 }else{
                     bootstrap_trace(obs,p.need,Some(product.key),"Portfolio","ProjectEvidenceUnavailable");
                 }
@@ -358,7 +360,9 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                     }
                     tails.push(tail);
                     projects.push(Candidate{project:x,root:parent,authority:first.0,line,
-                        continuing:plans.get(&parent).is_some_and(|p|p.executed)});
+                        continuing:plans.get(&parent).is_some_and(|p|p.operation_continues(first,|d|
+                            brain.director.l1.council().demand(now,first.0)==Some(d)
+                            &&brain.director.l1.council().allows_product(now,d,first.1,product.price)))});
                 }else{
                     bootstrap_trace(obs,p.need,Some(product.key),"Portfolio","ChainProjectEvidenceUnavailable");
                 }

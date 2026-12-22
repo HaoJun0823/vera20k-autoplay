@@ -56,6 +56,10 @@ pub(super) struct State{
     primary_pending:BTreeMap<ProductionCategory,Switch>,
     primary_next:BTreeMap<ProductionCategory,u64>,
     arrivals:BTreeMap<u64,Arrival>,
+    // Independent of the short handoff/arrival grace. Never creates supply,
+    // a task or a purchase. Only the exact native delivery establishes it.
+    proposed_purposes:BTreeMap<PurchaseId,vera20k_skylyn_core::operation::ProductionPurpose>,
+    production_purposes:BTreeMap<u64,vera20k_skylyn_core::operation::ProductionPurpose>,
     recent_delivery:BTreeMap<(DemandRef,Provider),(u64,u64)>,
     repair_used:Option<u64>,
     repair_proposal:Option<(u64,u64)>, // frame, exact actor
@@ -309,6 +313,9 @@ impl State{
             *self=Self::default();
         }
         self.owner=Some(obs.house());
+        // Ownership loss/deletion, not handoff, manual scope or a new duty,
+        // ends attribution. Sample on the existing organization cadence.
+        if now%PERIOD==0{self.production_purposes.retain(|actor,_|obs.owns_object(*actor));}
         self.refused_until.retain(|_,until|now<*until);
         let arrivals_before=self.arrivals.len();
         self.arrivals.retain(|actor,a|{
@@ -340,6 +347,23 @@ impl State{
             match self.ledger.observe_delivery(now,t.id,actor,delivery){
                 Ok(true)=>{
                     if delivery==Delivery::Present{
+                        if let Some(origin)=self.proposed_purposes.remove(&t.id).filter(|origin|
+                            prior.is_some_and(|p|p.origin==origin.demand&&p.proposed_at==origin.proposed_at)){
+                            // A transferred beneficiary cannot overwrite why
+                            // we originally chose to produce this actor.
+                            if let std::collections::btree_map::Entry::Vacant(entry)=self.production_purposes.entry(actor){
+                                entry.insert(origin);
+                                log::info!("auto play: ap117_production_purpose {}",serde_json::json!({
+                                    "tick":now,"house":obs.house().index(),"actor":actor,"purchase":origin.purchase.0,
+                                    "goal":format!("{:?}",origin.goal),"key":format!("{:?}",origin.key),"priority":origin.priority,
+                                    "origin":[origin.demand.decision.id.0,u64::from(origin.demand.decision.revision),u64::from(origin.demand.slot)],
+                                    "quoted_cost":origin.quoted_cost,"proposed_at":origin.proposed_at,
+                                    "type_id":t.quote.product.type_id.index(),
+                                    "beneficiary":prior.map(|p|[p.beneficiary.decision.id.0,
+                                        u64::from(p.beneficiary.decision.revision),u64::from(p.beneficiary.slot)])
+                                }));
+                            }
+                        }
                         if let Some(p)=prior{self.recent_delivery.insert((p.origin,t.quote.product),(p.proposed_at,now));
                             self.recent_delivery.insert((p.beneficiary,t.quote.product),(p.proposed_at,now));}
                     }
@@ -362,6 +386,7 @@ impl State{
                 Err(err)=>log::warn!("auto play: ap032_delivery_mismatch tick={now} purchase={} error={err:?}",t.id.0),
             }
         }
+        self.proposed_purposes.retain(|id,_|self.ledger.ticket(*id).is_some());
         let mut primary_updated=false;
         self.primary_pending.retain(|line,s|{
             let selected=supply::exact_type(rules,obs,s.product)
@@ -537,11 +562,18 @@ fn request(state:&mut State,brain:&mut AssistBrain,now:u64,row:&Row,progress:dem
 }
 
 /// One ranking of an already qualified row. It produces no reservation.
-fn rank_stock(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity],row:&Row,
+fn rank_stock(state:&State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity],row:&Row,
     preferred:&BTreeMap<Goal,BTreeSet<u64>>,defense_contacts:&[EnemyEntity])->(Vec<u64>,BTreeSet<u64>){
     let now=obs.tick();
     let mut available:Vec<_>=row.usable.iter().copied().collect();
     let incumbents=preferred.get(&row.goal());
+    // A genuine compatible incumbent avoids downstream work. For equally
+    // qualified free actors, prefer the original investment's purpose.
+    let affinity=|id:u64|Reverse(state.production_purposes.get(&id)
+        .map_or((0,0),|p|p.affinity(row.goal(),row.key())));
+    let switch_work=|id:u64|brain.tasking.duty_snapshot(id).map_or(0u8,|(_,s,phase)|
+        if s.goal==row.goal(){0}else if matches!(phase,vera20k_skylyn_core::assignment::Phase::Working|
+            vera20k_skylyn_core::assignment::Phase::Recovering){2}else{1});
     let mut fixed=incumbents.cloned().unwrap_or_default();
     if matches!(row.goal(),Goal::Defense|Goal::AirDefense){
         // Allocate actual nearby responders before remote stock, without
@@ -557,15 +589,15 @@ fn rank_stock(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[E
                     obs.engage(rules,id,e.entity_id)!=crate::sim::control::observation::Engage::Ready,
                     super::advance::cell_distance(at,e.cell))).min());
             (best.is_none(),best.unwrap_or((Reverse(0),true,i32::MAX)),
-                !incumbents.is_some_and(|ids|ids.contains(&id)),id)
+                !incumbents.is_some_and(|ids|ids.contains(&id)),switch_work(id),affinity(id),id)
         });
-    }else if let Some(ids)=incumbents{
-        available.sort_by_key(|id|(!ids.contains(id),*id));
+    }else{
+        available.sort_by_cached_key(|&id|(!incumbents.is_some_and(|ids|ids.contains(&id)),switch_work(id),affinity(id),id));
     }
     if let Goal::ProtectIncome(target)|Goal::Raid(target)|Goal::Intercept(target)=row.goal(){
         let at=obs.observed_object_cell(target);
-        available.sort_by_key(|&id|(at.zip(obs.observed_object_cell(id))
-            .map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),id));
+        available.sort_by_cached_key(|&id|(at.zip(obs.observed_object_cell(id))
+            .map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),switch_work(id),affinity(id),id));
     }
     if let Goal::Capture(target)|Goal::BridgeRepair(target)=row.goal(){
         // Two separately legal engineers need not trade their sites.
@@ -578,15 +610,15 @@ fn rank_stock(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[E
                 ||brain.director.l1.council().mandates().stock_continues(now,spec.lease.demand,row.demand)));
         fixed.extend(available.iter().copied().filter(|&id|continuing(id)));
         available.sort_by_cached_key(|&id|(!continuing(id),
-            at.zip(obs.observed_object_cell(id)).map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),id));
+            at.zip(obs.observed_object_cell(id)).map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),switch_work(id),affinity(id),id));
     }
     if let Goal::Attack(target)=row.goal(){
         fixed.extend(available.iter().copied().filter(|&id|brain.director.l1.front_preferred(target,id)));
         let at=obs.observed_object_cell(target);
         // First allocate the exact heterogeneous actors which L1 modeled,
         // then validated same-product arrivals. No new lease authority.
-        available.sort_by_key(|&id|(!brain.director.l1.front_preferred(target,id),
-            at.zip(obs.observed_object_cell(id)).map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),id));
+        available.sort_by_cached_key(|&id|(!brain.director.l1.front_preferred(target,id),
+            at.zip(obs.observed_object_cell(id)).map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),switch_work(id),affinity(id),id));
     }
     if let Goal::Garrison(target)=row.goal(){
         let at=obs.observed_object_cell(target);
@@ -747,7 +779,7 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
         if let Goal::SupportFront(front)=row.goal(){
             if super::front_support::anchor_from_leases(brain,rules,obs,front,state.ledger.book().stock_leases()).is_none(){continue;}
         }
-        let (available,fixed)=rank_stock(brain,rules,obs,visible,row,&preferred,&defense_contacts);
+        let (available,fixed)=rank_stock(state,brain,rules,obs,visible,row,&preferred,&defense_contacts);
         let candidates:Vec<_>=available.iter().copied().filter(|&id|state.ledger.book().stock_lease(id).is_none()).collect();
         if requests.len()>=64||candidate_edges.saturating_add(candidates.len())>8192{
             // Do not retain an unbounded second roster. The ordinary
@@ -777,7 +809,7 @@ fn allocate(state:&mut State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
                 continue;
             }
         }
-        let (mut available,fixed)=ranked.remove(&row.demand).unwrap_or_else(||rank_stock(brain,rules,obs,visible,row,&preferred,&defense_contacts));
+        let (mut available,fixed)=ranked.remove(&row.demand).unwrap_or_else(||rank_stock(state,brain,rules,obs,visible,row,&preferred,&defense_contacts));
         let incumbents=preferred.get(&row.goal());
         if let Some(selected)=plan.assignments.get(&row.demand){
             // Keep an explicit/incumbent choice ahead of the joint advisory
@@ -1044,6 +1076,10 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
                 &row.usable,row.key(),quote,obs.production_enabled(),row.external,budget);
             match result{
                 Ok(id)=>{
+                    state.proposed_purposes.insert(id,vera20k_skylyn_core::operation::ProductionPurpose{
+                        purchase:id,demand:row.demand,goal:row.goal(),key:row.key(),
+                        priority:row.record.need.priority,quoted_cost:price,proposed_at:now,
+                    });
                     if let Some((site,air,plot))=branch{
                         brain.asset_defense_builds.insert(sub.product.type_id,site);
                         brain.branch_defense_roles.insert(sub.product.type_id,air);

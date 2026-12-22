@@ -663,8 +663,17 @@ impl<K:Copy+Ord> Council<K> {
         if p.need.window.is_some()&&deadline.is_none(){return Err(Error::InvalidRequirement);}
         let req=Requirement{slot:0,key:p.need.key,threshold:p.need.threshold,deadline,
             purpose:p.need.purpose,production:allowance};
+        // Prefer a differential L2/L3 change over rebuilding every live
+        // member when the marginal work is just a roster resize.
+        let quota_work=self.records.get(&p.need.goal).filter(|r|
+            r.decision==previous&&r.deadline==deadline&&cause==DecisionCause::ChangedEvidence)
+            .and_then(|r|crate::operation::QuotaWork::quote(r.need,p.need));
         let id=if let Some(old)=previous {self.mandates.revise(now,old,cause,&[req])?}
             else{self.mandates.publish(now,cause,&[req])?};
+        if let Some((old,work))=previous.zip(quota_work){
+            self.mandates.mark_quota_work(now,DemandRef{decision:old,slot:0},
+                DemandRef{decision:id,slot:0},work);
+        }
         self.expired.remove(&p.need.goal);
         self.records.insert(p.need.goal,Record{need:p.need,decision:Some(id),deadline,
             allowance,substitutes,stock_hint:p.stock_hint,candidates:p.products.clone(),granted:allowance.is_some()});

@@ -400,8 +400,8 @@ pub(super) mod unstuck;
 pub(super) mod walls;
 
 // One candidate identity for all current native diagnostic receipts.
-const SKYLYN_REVISION: &str = "AP-116";
-const SKYLYN_PARENT: &str = "AP-115";
+const SKYLYN_REVISION: &str = "AP-117";
+const SKYLYN_PARENT: &str = "AP-116";
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -36,6 +36,8 @@ def analyze(lines, house=0):
             elif marker == MARKS[2]:
                 if r["event"] == "retired":
                     retired.add((r["actor"], r["lease"], tuple(r["decision"])))
+                elif r["event"] == "rebound":
+                    retired.add((r["actor"], r["previous_lease"], tuple(r["previous_decision"])))
             elif marker == MARKS[3]:
                 if r["event"] == "proposed" or (
                     r["event"] == "receipt" and r["result"] in ("Queued", "Standing")

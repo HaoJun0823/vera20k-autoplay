@@ -1055,3 +1055,20 @@ fn ap109_pending_increment_preserves_duty_and_requires_real_delivery_before_next
     assert_ne!(c.demand(240,n.goal),Some(d));
     assert!(!c.allows_product(240,d,1,700));
 }
+
+#[test]
+fn ap117_l1_quotes_only_semantically_compatible_delta(){
+    let mut c=Council::new(32);let s=full();
+    let n=need(Goal::Muster,Capability::LineCombat,Area::Field,Purpose::ImmediateTask,5,0,87,None,true);
+    c.reconcile(1,s,&[proposal(n,5,vec![])],0);
+    let a=c.demand(1,n.goal).unwrap();
+    c.reconcile(2,s,&[proposal(Need{threshold:6,..n},6,vec![])],0);
+    let b=c.demand(2,n.goal).unwrap();
+    let q=c.mandates().quota_work(2,a,b).unwrap();
+    assert_eq!((q.common,q.delta),(5,1));
+    assert!(c.mandates().requirement(2,a).is_none());
+    c.reconcile(3,s,&[proposal(Need{threshold:7,priority:100,..n},7,vec![])],0);
+    let d=c.demand(3,n.goal).unwrap();
+    assert!(c.mandates().quota_work(3,b,d).is_none());
+    assert!(c.mandates().quota_work(3,a,d).is_none());
+}

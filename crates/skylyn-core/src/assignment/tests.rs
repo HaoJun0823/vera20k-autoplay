@@ -481,3 +481,38 @@ fn ap115_exact_snapshot_fast_path_matches_full_sync_through_revisions_and_revoca
         assert_eq!(format!("{full:?}"),format!("{fast:?}"),"tick {now}");
     }
 }
+
+#[test]
+fn ap117_delta_keeps_task_and_rejects_old_lease_and_receipt(){
+    let mut b=Book::default();let a=Spec{deadline:None,..spec(1,11,1,Goal::Muster)};
+    let next=Spec{deadline:None,threshold:3,..spec(1,12,2,Goal::Muster)};
+    b.sync(1,[a],true);let id=b.get(1).unwrap().id;
+    let r=b.propose(2,1,a.lease,true,step(Action::Move,Local::Rally)).unwrap();
+    assert!(b.receipt(2,r,Receipt::Queued));
+    let actors=BTreeSet::from([1]);
+    assert_eq!(b.sync_budgeted(3,[next],true,&actors,&actors),
+        vec![Change::Rebound{previous:a,spec:next,id}]);
+    let d=b.get(1).unwrap();
+    assert_eq!(d.id,id);assert_eq!(d.phase,Phase::Working);
+    assert_eq!(d.contract.demand,next.lease.demand);
+    assert!(!b.receipt(3,r,Receipt::Queued));
+    assert!(b.propose(3,1,a.lease,true,step(Action::Move,Local::Rally)).is_none());
+    let new=b.propose(3,1,next.lease,true,step(Action::Move,Local::Rally)).unwrap();
+    assert_ne!(r.serial,new.serial);assert!(b.receipt(3,new,Receipt::Standing));
+}
+#[test]
+fn ap117_delta_fails_closed_for_pending_review_or_missing_witness(){
+    let a=Spec{deadline:None,..spec(1,11,1,Goal::Muster)};
+    let next=Spec{deadline:None,threshold:3,..spec(1,12,2,Goal::Muster)};
+    let actors=BTreeSet::from([1]);
+    for mode in 0..4{
+        let mut b=Book::default();b.sync(1,[a],true);let old=b.get(1).unwrap().id;
+        if mode==0{assert!(b.propose(2,1,a.lease,true,step(Action::Move,Local::Rally)).is_some());}
+        if mode==1{assert!(b.conclude(2,1,old,EndReason::NoProgress,ReviewScope::Actor));}
+        let empty=BTreeSet::new();
+        let specs=if mode==3{vec![next,next]}else{vec![next]};
+        let cs=b.sync_budgeted(3,specs,true,&actors,if mode==2{&empty}else{&actors});
+        assert!(!cs.iter().any(|c|matches!(c,Change::Rebound{..})));
+        assert!(b.get(1).is_none_or(|d|d.id!=old));
+    }
+}

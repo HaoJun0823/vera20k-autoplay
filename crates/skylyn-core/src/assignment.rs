@@ -202,7 +202,8 @@ impl Duty {
     }
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Change { Assigned{spec:Spec,id:TaskId},Retired{spec:Spec,id:TaskId,reason:EndReason} }
+pub enum Change { Assigned{spec:Spec,id:TaskId},Retired{spec:Spec,id:TaskId,reason:EndReason},
+    Rebound{previous:Spec,spec:Spec,id:TaskId} }
 #[derive(Debug,Default)]
 pub struct Book {
     rows:BTreeMap<ActorId,Duty>,ids:TaskIds,serial:u64,
@@ -263,6 +264,14 @@ impl Book {
     /// or terminal reviews; fresh binding and contract are mandatory.
     pub fn sync_continuing(&mut self,now:Tick,specs:impl IntoIterator<Item=Spec>,scoped:bool,
         continuing:&BTreeSet<ActorId>)->Vec<Change>{
+        self.sync_budgeted(now,specs,scoped,continuing,&BTreeSet::new())
+    }
+
+    /// A differential resize requires the separate L1 quota witness plus
+    /// the existing host stock-continuity qualification. A live request or
+    /// terminal review cannot be rebound. Old lease keys still fail closed.
+    pub fn sync_budgeted(&mut self,now:Tick,specs:impl IntoIterator<Item=Spec>,scoped:bool,
+        continuing:&BTreeSet<ActorId>,resizing:&BTreeSet<ActorId>)->Vec<Change>{
         let mut desired=BTreeMap::new();let mut ambiguous=BTreeSet::new();
         if scoped{
             for s in specs{
@@ -272,8 +281,9 @@ impl Book {
         }
         for id in ambiguous{desired.remove(&id);}
         let mut inherited=BTreeMap::new();
+        let mut changes=Vec::new();
         for &actor in continuing{
-            let Some(old)=self.rows.get(&actor)else{continue;};
+            let Some(old)=self.rows.get_mut(&actor)else{continue;};
             let Some(next)=desired.get(&actor)else{continue;};
             let prior=old.spec.lease.demand;
             let successor=next.lease.demand;
@@ -283,13 +293,23 @@ impl Book {
                 &&old.spec.lease.id!=next.lease.id
                 &&prior.slot==successor.slot&&prior.decision.id==successor.decision.id
                 &&prior.decision.revision.checked_add(1)==Some(successor.decision.revision){
+                if resizing.contains(&actor)&&old.spec.threshold!=next.threshold
+                    &&old.pending.is_none()&&old.review.is_none(){
+                    let previous=old.spec;
+                    let Some(objective)=next.objective()else{continue;};
+                    old.spec=*next;
+                    old.contract=contract(*next,old.id,objective);
+                    // Working means a prior step was admitted, not proof of
+                    // completion; native observation still drives progress.
+                    changes.push(Change::Rebound{previous,spec:*next,id:old.id});
+                    continue;
+                }
                 // Only a negative timing constraint can survive: it does
                 // not assert that a prior command is still working.
                 let phase=if old.phase==Phase::Recovering{Phase::Recovering}else{Phase::Assigned};
                 inherited.insert(actor,(old.mission,phase,old.retry_at.max(now)));
             }
         }
-        let mut changes=Vec::new();
         let old:Vec<_>=self.rows.iter().filter_map(|(&id,d)|
             (desired.get(&id)!=Some(&d.spec)).then_some(id)).collect();
         for id in old{

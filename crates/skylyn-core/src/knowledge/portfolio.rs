@@ -132,6 +132,15 @@ impl<K:Copy,D:Copy> Sequence<K,D>{
     }
 }
 
+impl<K:Copy+PartialEq,D:Copy> Sequence<K,D>{
+    /// Earlier actual execution already gives the root continuity value.
+    /// Before execution only the exact still-authorized same first step
+    /// avoids real downstream planning work; a bare suggestion is free to change.
+    pub fn operation_continues(&self,first:K,authorized:impl FnOnce(D)->bool)->bool{
+        self.executed||(self.first==first&&self.demand.is_some_and(authorized))
+    }
+}
+
 /// A logical root, an authority slot and an actual independent native line
 /// are distinct. A shared prerequisite must not be purchased twice.
 #[derive(Debug,Clone,Copy)]
@@ -140,7 +149,8 @@ pub struct Candidate<K,G,L>{
     pub root:G,
     pub authority:G,
     pub line:L,
-    /// Observed earlier execution of this root, never a bare recommendation.
+    /// Observed root execution or exact still-authorized same first step.
+    /// A bare recommendation is not a downstream commitment.
     pub continuing:bool,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -240,6 +250,18 @@ mod tests{
     }
     fn c(p:Project<u8>,root:u8,line:u8)->Candidate<u8,u8,u8>{
         Candidate{project:p,root,authority:p.first,line,continuing:false}
+    }
+    #[test]
+    fn ap117_only_live_exact_first_step_gets_unexecuted_continuation(){
+        let mut p=Sequence{first:1u8,demand:Some(7u8),since:10,until:1000,
+            tail:500,executed:false,recovery:false};
+        assert!(p.operation_continues(1,|d|d==7));
+        assert!(!p.operation_continues(1,|_|false));
+        assert!(!p.operation_continues(2,|_|true));
+        p.demand=None;
+        assert!(!p.operation_continues(1,|_|true));
+        p.executed=true;
+        assert!(p.operation_continues(2,|_|false));
     }
     #[test]
     fn sequence_keeps_no_money_for_bare_selection_and_releases_on_delivery(){

@@ -50,6 +50,14 @@ def analyze(lines, house=0):
                         key = (actor, previous["task"], r["task"], now)
                         paired[key] = (previous, r)
                     last[actor] = live[actor] = r
+                elif event == "rebound":
+                    prior = live.get(actor)
+                    if prior is None:
+                        unknown.append({"kind": "rebound_without_observed_assignment", "actor": actor, "tick": now})
+                    elif (prior["task"] != r["task"] or prior.get("lease") != r["previous_lease"]
+                          or prior["decision"] != r["previous_decision"] or prior["goal"] != r["goal"]):
+                        issues.append({"kind": "rebound_identity_mismatch", "actor": actor, "tick": now})
+                    last[actor] = live[actor] = r
                 elif event == "retired":
                     prior = live.pop(actor, None)
                     if prior is None:

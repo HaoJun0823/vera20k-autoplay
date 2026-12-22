@@ -46,3 +46,16 @@ class Audit(unittest.TestCase):
         result = audit([duty(), step("receipt")])["1"]
         self.assertFalse(result["violations"])
         self.assertEqual(len(result["unknown"]), 2)
+
+    def test_ap117_rebound_refreshes_exact_lease_without_task_replacement(self):
+        released = line("ap032_l2_ledger", seq=2, event={"kind":"stock_released","actor":7,"lease":8})
+        reserved = line("ap032_l2_ledger", seq=3, event={"kind":"stock_reserved","actor":7,"lease":12,"demand":[2,2,0]})
+        rebound = line("ap033_duty", actor=7,task=9,lease=12,decision=[2,2,0],
+                       previous_lease=8,previous_decision=[2,1,0],previous_threshold=5,threshold=6,event="rebound")
+        new = line("ap033_step",actor=7,task=9,lease=12,serial=2,event="proposed")
+        result = audit([stock(),duty(),step(),step("receipt"),released,reserved,rebound,new])["1"]
+        self.assertFalse(result["violations"])
+        self.assertFalse(result["unknown"])
+        self.assertEqual(result["counts"]["rebound"],1)
+        result = audit([stock(),duty(),released,reserved,rebound,step()])["1"]
+        self.assertEqual(result["violations"][0]["kind"],"step_wrong_duty")

@@ -50,6 +50,29 @@ def audit(lines):
                 elif stock != expected:
                     issue("assignment_lease_mismatch")
                 state["duties"][actor] = (task, lease, tuple(row["decision"]))
+            elif row["event"] == "rebound":
+                old = state["duties"].get(actor)
+                prior = (task, row["previous_lease"], tuple(row["previous_decision"]))
+                expected = (lease, tuple(row["decision"]))
+                if old is None:
+                    issue("rebound_without_assignment", True)
+                elif old != prior:
+                    issue("wrong_rebound_predecessor")
+                if (prior[1] == lease or prior[2][0] != expected[1][0]
+                        or prior[2][1] + 1 != expected[1][1]
+                        or prior[2][2] != expected[1][2]
+                        or row["previous_threshold"] == row["threshold"]):
+                    issue("invalid_rebound_delta")
+                stock = state["stock"].get(actor)
+                if stock is None:
+                    issue("rebound_lease_missing", True)
+                elif stock != expected:
+                    issue("rebound_lease_mismatch")
+                for serial, req in list(state["pending"].items()):
+                    if req[:3] == (actor, task, prior[1]):
+                        del state["pending"][serial]
+                        state["closed"].add(serial)
+                state["duties"][actor] = (task, *expected)
             elif row["event"] == "retired":
                 old = state["duties"].get(actor)
                 if old is None:

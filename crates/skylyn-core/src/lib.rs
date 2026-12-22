@@ -6,6 +6,7 @@
 pub mod contracts;
 pub mod autonomy;
 pub mod assignment;
+pub mod operation;
 pub mod budget;
 pub mod demand;
 pub mod decision;

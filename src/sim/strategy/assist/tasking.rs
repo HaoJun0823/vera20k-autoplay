@@ -179,15 +179,20 @@ impl State{
         }
     }
     fn trace_change(&self,now:u64,c:Change){
-        let (spec,id,event,reason)=match c{
-            Change::Assigned{spec,id}=>(spec,id,"assigned",None),
-            Change::Retired{spec,id,reason}=>(spec,id,"retired",Some(format!("{reason:?}"))),
+        let (spec,id,event,reason,previous)=match c{
+            Change::Assigned{spec,id}=>(spec,id,"assigned",None,None),
+            Change::Retired{spec,id,reason}=>(spec,id,"retired",Some(format!("{reason:?}")),None),
+            Change::Rebound{previous,spec,id}=>(spec,id,"rebound",None,Some(previous)),
         };
         log::info!("auto play: ap033_duty {}",serde_json::json!({
             "tick":now,"house":self.house.map(|x|x.index()),"event":event,
             "actor":spec.lease.actor,"lease":spec.lease.id,"task":id.0,
             "decision":[spec.lease.demand.decision.id.0,u64::from(spec.lease.demand.decision.revision),u64::from(spec.lease.demand.slot)],
-            "goal":format!("{:?}",spec.goal),"reason":reason}));
+            "goal":format!("{:?}",spec.goal),"reason":reason,
+            "previous_lease":previous.map(|p|p.lease.id),
+            "previous_threshold":previous.map(|p|p.threshold),"threshold":spec.threshold,
+            "previous_decision":previous.map(|p|[p.lease.demand.decision.id.0,
+                u64::from(p.lease.demand.decision.revision),u64::from(p.lease.demand.slot)])}));
     }
     fn retire_fire_evidence(&mut self,actor:u64){
         let affected:BTreeSet<_>=self.fire_samples.keys().filter_map(|&(d,a,t)|
@@ -356,6 +361,7 @@ pub(super) fn sync(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>){
     state.sync_work.observe(obs,unchanged,desired.len());
     let mut continuation=BTreeMap::new();
     let mut stock_continuity=BTreeSet::new();
+    let mut quota_resizing=BTreeSet::new();
     let mut stock_before=BTreeMap::new();
     let mandates=brain.director.l1.council().mandates();
     let mut carry:BTreeMap<DemandRef,(DemandRef,u32,BTreeSet<u64>)>=BTreeMap::new();
@@ -373,6 +379,10 @@ pub(super) fn sync(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>){
                         continue;
                     }
                     stock_continuity.insert(actor);
+                    if mandates.quota_work(now,old.spec.lease.demand,next.lease.demand)
+                        .is_some_and(|w|w.previous==old.spec.threshold&&w.next==next.threshold){
+                        quota_resizing.insert(actor);
+                    }
                     stock_before.insert(actor,(old.mission,old.id,old.spec.lease.id,old.phase,old.retry_at));
                 }
                 continuation.insert(next.lease.actor,next.goal);
@@ -396,7 +406,7 @@ pub(super) fn sync(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>){
             state.watch_excluded.get(&actor).copied(),d.mission))
     }).collect();
     let changes=if unchanged{Vec::new()}else{
-        state.book.sync_continuing(now,desired,scoped,&stock_continuity)
+        state.book.sync_budgeted(now,desired,scoped,&stock_continuity,&quota_resizing)
     };
     for (actor,(mission,old,old_lease,phase,retry_at)) in stock_before{
         if let Some(next)=state.book.get(actor).filter(|d|d.mission==mission&&d.id!=old){
@@ -431,6 +441,15 @@ pub(super) fn sync(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>){
     for c in changes{
         state.trace_change(now,c);
         match c{
+            Change::Rebound{previous,spec,id}=>{
+                // No retire/reassign cleanup: retained physical work is
+                // sampled normally below and at the next L3 execution.
+                // Old request/lease authority cannot cross this boundary.
+                state.pending.remove(&spec.lease.actor);
+                brain.tracked.tasks.clear_duty_context(spec.lease.actor);
+                log::debug!("auto play: ap117_delta tick={now} actor={} task={} previous={} next={}",
+                    spec.lease.actor,id.0,previous.threshold,spec.threshold);
+            }
             Change::Retired{spec,id,reason}=>{
                 let actor=spec.lease.actor;
                 if let Some(next)=state.book.get(actor){
@@ -2167,9 +2186,16 @@ fn field_actor(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&m
                 &&l.contact==Some(e.entity_id)&&brain.tasking.book.get(**other)
                     .is_some_and(|d|d.id==l.task&&d.phase!=Phase::AwaitReview)).count();
             // Cover distinct opportunities before duplicating a pressure leg.
-            (assigned<2).then_some((kind,assigned,cell_distance(u.cell,e.cell),e.entity_id,e))
+            let work=if kind==Contact::Protect{
+                // Emergency response is never priced out by a patrol.
+                cell_distance(u.cell,e.cell).max(0) as u64
+            }else{
+                vera20k_skylyn_core::operation::optional_trip(u.cell,e.cell,
+                    i32::from(ty.speed),obs.destination(id)).0
+            };
+            (assigned<2).then_some((kind,assigned,work,e.entity_id,e))
         }).collect();
-        contacts.sort_by_key(|&(kind,assigned,d,id,_)|(kind,assigned,d,id));
+        contacts.sort_by_key(|&(kind,assigned,work,id,_)|(kind,assigned,work,id));
         let selected=contacts.into_iter().take(6).find_map(|(kind,assigned,_,_,e)|
             pressure_post(rules,obs,u,e,recent,|at|safe(at)
                 &&!brain.tasking.field_legs.iter().any(|(&other,l)|other!=id
