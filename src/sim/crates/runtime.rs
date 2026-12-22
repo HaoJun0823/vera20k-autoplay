@@ -105,7 +105,6 @@ fn remove_crate_overlay_from_cell(
         playfield_size_height,
         terrain,
         shared_cell_dummy,
-        overlay_grid.as_ref(),
         cell,
     );
     let overlay_id = match &cell_ref {
@@ -190,7 +189,6 @@ pub(super) fn remove_pickup_crate(
         playfield_size_height,
         terrain,
         shared_cell_dummy,
-        overlay_grid.as_ref(),
         cell,
     );
     let overlay_id = match &cell_ref {

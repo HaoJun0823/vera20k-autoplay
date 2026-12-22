@@ -1053,7 +1053,6 @@ fn resolve_crate_mark_cell(
     playfield_size_height: Option<i32>,
     resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     shared_cell_dummy: &crate::map::resolved_terrain::SharedCellDummy,
-    overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
     cell: (i16, i16),
 ) -> CrateMarkCellRef {
     let x = i32::from(cell.0);
@@ -1063,8 +1062,10 @@ fn resolve_crate_mark_cell(
         && resolved_terrain
             .and_then(|terrain| terrain.cell(rx, ry))
             .is_some()
-        && overlays.is_some_and(|grid| rx < grid.width() && ry < grid.height())
     {
+        // CellClass identity is owned by the allocated terrain cell, not
+        // by the optional projection of its overlay fields. A missing
+        // OverlayGrid must never redirect a real Cell to the shared Dummy.
         return CrateMarkCellRef::Real(rx, ry);
     }
     let dummy = effective_shared_cell_dummy(resolved_terrain, shared_cell_dummy);
@@ -1085,15 +1086,12 @@ fn read_crate_mark_fields(
         playfield_size_height,
         terrain,
         shared_cell_dummy,
-        overlays,
         cell,
     ) {
-        CrateMarkCellRef::Real(rx, ry) => {
-            let cell = overlays
-                .expect("real crate Mark cell requires OverlayGrid")
-                .cell(rx, ry);
+        CrateMarkCellRef::Real(rx, ry) => overlays.map_or((None, 0), |grid| {
+            let cell = grid.cell(rx, ry);
             (cell.overlay_id, cell.overlay_data)
-        }
+        }),
         CrateMarkCellRef::Dummy(dummy) => dummy.overlay_fields(),
     }
 }
@@ -1112,10 +1110,11 @@ fn write_crate_mark_raw_data(
         playfield_size_height,
         terrain,
         shared_cell_dummy,
-        overlay_grid.as_ref(),
         cell,
     ) {
         CrateMarkCellRef::Real(rx, ry) => {
+            // No projected storage means no real overlay byte to write.
+            // Never redirect the absent field to an unrelated Dummy.
             if let Some(grid) = overlay_grid.as_mut() {
                 let _ = grid.write_crate_mark_data_field(rx, ry, overlay_data);
             }
@@ -1523,6 +1522,91 @@ pub(crate) mod tests {
         sim.map.overlay_grid = Some(OverlayGrid::new(MAP, MAP));
         sim.map.resolved_terrain = Some(uniform_terrain(false));
         sim
+    }
+
+    /// A valid CellClass with no overlay projection is not the process-wide
+    /// fallback. Exercise both the movement preflight and raw Mark fields;
+    /// genuinely missing CellClasses still stamp and use the shared Dummy.
+    #[cfg(tests_sim_c_g)]
+    #[test]
+    fn crate_mark_real_cell_without_overlay_plane_does_not_stamp_dummy() {
+        let mut sim = sim_with_grid(17);
+        sim.bind_shared_cell_dummy(crate::map::resolved_terrain::SharedCellDummy::default());
+        let rules = crate_ruleset("");
+        let registry = rules.overlay_registry();
+        let crate_id = registry.id_for_name("WOOD").unwrap();
+        let terrain = sim.map.resolved_terrain.as_ref().unwrap();
+        assert!(terrain.cell(7, 8).is_some());
+        let dummy = terrain.shared_cell_dummy();
+        dummy.stamp_coord(5, 6);
+        dummy.set_overlay_fields(Some(crate_id), 19);
+        let before = dummy.state_words();
+        let bounds = sim.playfield_bounds();
+        let height = sim.playfield_size_height();
+
+        // Absent storage and a projection that does not cover this Cell
+        // must both read the same empty OverlayCell as cell_content.
+        for mut overlays in [None, Some(OverlayGrid::new(2, 2))] {
+            assert_eq!(
+                read_crate_mark_fields(
+                    bounds,
+                    height,
+                    Some(terrain),
+                    &dummy,
+                    overlays.as_ref(),
+                    (7, 8),
+                ),
+                (None, 0)
+            );
+            assert!(!crate_pickup_due(
+                bounds, height, Some(terrain), &dummy, overlays.as_ref(), registry, (7, 8)
+            ));
+            write_crate_mark_raw_data(
+                bounds, height, Some(terrain), &dummy, &mut overlays, (7, 8), 4
+            );
+            assert_eq!(dummy.state_words(), before);
+        }
+
+        // An actual overlay on the real Cell still participates normally.
+        let mut overlays = Some(OverlayGrid::new(MAP, MAP));
+        let cell = overlays.as_mut().unwrap().cell_mut_for_test(7, 8);
+        cell.overlay_id = Some(crate_id);
+        cell.overlay_data = 3;
+        assert!(crate_pickup_due(
+            bounds, height, Some(terrain), &dummy, overlays.as_ref(), registry, (7, 8)
+        ));
+        write_crate_mark_raw_data(
+            bounds, height, Some(terrain), &dummy, &mut overlays, (7, 8), 4
+        );
+        assert_eq!(
+            read_crate_mark_fields(
+                bounds,
+                height,
+                Some(terrain),
+                &dummy,
+                overlays.as_ref(),
+                (7, 8),
+            ),
+            (Some(crate_id), 4)
+        );
+        assert_eq!(dummy.state_words(), before);
+
+        // A native CellClass miss continues to read and stamp the Dummy,
+        // even while the overlay plane itself is absent.
+        // Check an unallocated Cell as well as an invalid packed index.
+        assert!(terrain.cell(100, 8).is_none());
+        for missing in [(-1, -1), (100, 8)] {
+            assert!(crate_pickup_due(
+                bounds, height, Some(terrain), &dummy, None, registry, missing
+            ));
+            assert_eq!(dummy.snapshot().coord, (i32::from(missing.0), i32::from(missing.1)));
+            assert_eq!(dummy.overlay_fields(), (Some(crate_id), 19));
+        }
+        write_crate_mark_raw_data(
+            bounds, height, Some(terrain), &dummy, &mut None, (100, 8), 8
+        );
+        assert_eq!(dummy.overlay_fields(), (Some(crate_id), 8));
+        assert_ne!(dummy.state_words(), before);
     }
 
     fn cells_with_overlay(
