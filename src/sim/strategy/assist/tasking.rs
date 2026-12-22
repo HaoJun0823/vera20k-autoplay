@@ -1031,6 +1031,18 @@ fn authored_approach(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             &&orders::reachable(rules,obs,id,m.waypoint)
             &&safety::engineer_leg_safe(brain,rules,obs,id,u.cell,m.waypoint,visible);
         match observe_motion(obs,u,&mut m,brain.tracked.held(now,id)||u.in_service()){
+            Progress::Reached if valid&&super::asset_intel::is_staging_post(
+                &brain.asset_intel,rules,obs,u,target,m.waypoint)=>{
+                // A reached, strictly advancing waypoint is progress, not
+                // one of the three failure attempts. Keep the same duty.
+                brain.tracked.void(id,TrackedKind::Move);
+                brain.tasking.recovery.remove(&id);
+                brain.tasking.excluded_post.remove(&id);
+                log::info!("auto play: ap120_capture_approach {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"actor":id,"site":target,
+                    "event":"stage_reached","post":m.waypoint,"authored":true
+                }));
+            }
             Progress::Reached|Progress::Stalled=>{
                 brain.tasking.excluded_post.insert(id,m.waypoint);
                 brain.tracked.void(id,TrackedKind::Move);
@@ -1065,6 +1077,11 @@ fn authored_approach(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             brain.tracked.tasks.claim_requested(now,id,kind,Some(target),remembered,u.cell,goal);
         }
         log::info!("auto play: ap035_asset_approach tick={now} actor={id} target={target} post={post:?}");
+        log::info!("auto play: ap120_capture_approach {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"actor":id,"site":target,"event":"coordinate_move",
+            "post":post,"authored":brain.asset_intel.prior(obs,target).is_some(),
+            "staging":super::asset_intel::is_staging_post(&brain.asset_intel,rules,obs,u,target,post)
+        }));
         return true;
     }
     false
@@ -1098,7 +1115,8 @@ fn capture(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut O
     let site=if bridge{
         obs.visible_damaged_bridges(rules).find(|e|e.building_id==target).map(|e|e.cell)
     }else{
-        obs.engineering_sites(rules).find(|(e,repair)|!*repair&&e.entity_id==target).map(|(e,_)|e.cell)
+        obs.engineering_site(rules,target).filter(|(_,repair)|!*repair
+            &&obs.current_contact(rules,target).is_some_and(|c|!c.own)).map(|(e,_)|e.cell)
     };
     let Some(site)=site else{
         if !bridge&&!obs.owns_object(target){
@@ -1202,6 +1220,11 @@ fn capture(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut O
         if !bridge{
             brain.capturable_last.insert(target,site);
             brain.asset_ops.submitted(now,id,target);
+            log::info!("auto play: ap120_capture_approach {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"actor":id,"site":target,
+                "event":"native_capture_proposed","visible":obs.current_contact(rules,target).is_some(),
+                "native_legal":native_legal,"site_safe":site_safe,"approach_safe":approach_safe
+            }));
         }
     }
 }

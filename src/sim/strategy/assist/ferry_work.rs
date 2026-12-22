@@ -25,8 +25,8 @@ pub(super) fn stock(obs:&Observation<'_>,plan:Plan,goal:Goal,actor:u64)->bool{
 }
 fn site(rules:&RuleSet,obs:&Observation<'_>,id:u64)->Option<EnemyEntity>{
     if !obs.visible_passive_structure(id)||obs.owns_object(id){return None;}
-    obs.engineering_sites(rules).find_map(|(e,repair)|
-        (!repair&&e.entity_id==id&&obs.is_cell_visible(e.cell.0,e.cell.1)).then_some(e))
+    obs.engineering_site(rules,id).and_then(|(e,repair)|
+        (!repair&&obs.is_cell_visible(e.cell.0,e.cell.1)).then_some(e))
 }
 fn idle(brain:&AssistBrain,obs:&Observation<'_>,id:u64,passenger:bool)->bool{
     alive(obs,id)&&brain.census.unit(id).is_some_and(|u|u.controllable()&&!u.in_service()

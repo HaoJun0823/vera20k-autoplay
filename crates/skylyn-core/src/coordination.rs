@@ -333,3 +333,107 @@ fn exact_selected_actor_cannot_be_replaced_by_recovering_stock(){
     assert!(selected_or_delivered(8,None,false,true));
     assert!(!selected_or_delivered(8,None,false,false));
 }
+
+/// AP120: advisory opening capture matching BEFORE Council authorization.
+/// One row per ranked site. Costs are conditional travel+switch estimates,
+/// not native receipts or authority tokens.
+#[derive(Debug,Clone)]
+pub struct CaptureRequest{
+    pub site:ActorId,
+    pub candidates:Vec<(ActorId,u64)>,
+}
+/// Select at most eight distinct sites and sixteen distinct free engineers.
+/// Maximize covered sites, preserve earlier ranked site preference when
+/// capacity is scarce, then minimize summed work. Actual held leases and
+/// paid in-flight seats are removed by the host before this planner runs.
+pub fn plan_capture_stock(rows:&[CaptureRequest])->BTreeMap<ActorId,ActorId>{
+    const MAX_SITES:usize=8;
+    const MAX_ACTORS:usize=16;
+    let rows=&rows[..rows.len().min(MAX_SITES)];
+    if rows.iter().map(|r|r.site).collect::<BTreeSet<_>>().len()!=rows.len(){
+        return BTreeMap::new();
+    }
+    let mut by_actor=BTreeMap::<ActorId,Vec<(usize,u64)>>::new();
+    for (i,row) in rows.iter().enumerate(){
+        for &(actor,cost) in &row.candidates{
+            by_actor.entry(actor).or_default().push((i,cost));
+        }
+    }
+    // Mask represents only currently allocated rows, so a new actor can
+    // never fill two sites. No synthetic DemandRef or speculative stock.
+    let mut states=BTreeMap::<usize,(u64,Vec<Option<ActorId>>)>::new();
+    states.insert(0,(0,vec![None;rows.len()]));
+    for (actor,edges) in by_actor.into_iter().take(MAX_ACTORS){
+        let old=states.clone();
+        for (mask,(cost,assignment)) in old{
+            for &(i,eta) in &edges{
+                let bit=1usize<<(rows.len()-i-1);
+                if mask&bit!=0{continue;}
+                let mut next=assignment.clone();
+                next[i]=Some(actor);
+                let candidate=(cost.saturating_add(eta),next);
+                let entry=states.entry(mask|bit).or_insert_with(||candidate.clone());
+                if candidate<*entry{*entry=candidate;}
+            }
+        }
+    }
+    let Some((_,(_,assignment)))=states.into_iter().max_by_key(|(mask,_)|(mask.count_ones(),*mask))
+        else{return BTreeMap::new();};
+    rows.iter().zip(assignment).filter_map(|(row,id)|id.map(|id|(row.site,id))).collect()
+}
+
+#[cfg(test)]
+mod ap120_capture_tests{
+    use super::*;
+    fn row(site:ActorId,actors:&[(ActorId,u64)])->CaptureRequest{
+        CaptureRequest{site,candidates:actors.to_vec()}
+    }
+    #[test]fn one_engineer_cannot_cover_two_project_quotes(){
+        let result=plan_capture_stock(&[row(1,&[(10,100)]),row(2,&[(10,1)])]);
+        assert_eq!(result,BTreeMap::from([(1,10)]));
+    }
+    #[test]fn independent_sites_and_reachable_matching(){
+        let result=plan_capture_stock(&[row(1,&[(10,1),(11,20)]),row(2,&[(10,3)])]);
+        assert_eq!(result,BTreeMap::from([(1,11),(2,10)]));
+        let result=plan_capture_stock(&[row(1,&[(10,100),(11,1)]),row(2,&[(10,1),(11,100)])]);
+        assert_eq!(result,BTreeMap::from([(1,11),(2,10)]));
+    }
+    #[test]fn duplicate_site_is_not_a_second_assignment(){
+        assert!(plan_capture_stock(&[row(1,&[(10,1)]),row(1,&[(11,1)])]).is_empty());
+    }
+}
+
+/// Small deterministic shortlist, not a path search. Geometry must advance
+/// toward both the static connected perimeter and historical asset cell.
+pub fn capture_staging_cells(from:(u16,u16),anchor:(u16,u16),site:(u16,u16))->Vec<(u16,u16)>{
+    let distance=|a:(u16,u16),b:(u16,u16)|u32::from(a.0.abs_diff(b.0))+u32::from(a.1.abs_diff(b.1));
+    let dx=i32::from(anchor.0)-i32::from(from.0);
+    let dy=i32::from(anchor.1)-i32::from(from.1);
+    let span=dx.abs().max(dy.abs());
+    if span<3{return Vec::new();}
+    let mut result=BTreeSet::new();
+    for step in [4,8,12]{
+        let step=step.min(span-1);
+        let x=i32::from(from.0)+dx*step/span;
+        let y=i32::from(from.1)+dy*step/span;
+        for (sx,sy) in [(0,0),(-1,0),(1,0),(0,-1),(0,1)]{
+            let (Ok(x),Ok(y))=(u16::try_from(x+sx),u16::try_from(y+sy))else{continue;};
+            let cell=(x,y);
+            if cell!=from&&cell!=anchor&&distance(cell,anchor).saturating_add(2)<=distance(from,anchor)
+                &&distance(cell,site).saturating_add(2)<=distance(from,site){
+                result.insert(cell);
+            }
+        }
+    }
+    result.into_iter().collect()
+}
+
+#[cfg(test)]
+#[test]
+fn ap120_stages_are_strictly_advancing_and_bounded(){
+    let from=(2,2);let anchor=(20,20);let site=(21,21);
+    let result=capture_staging_cells(from,anchor,site);
+    assert!(!result.is_empty()&&result.len()<=15);
+    assert!(result.iter().all(|&(x,y)|x.abs_diff(21)+y.abs_diff(21)<38));
+    assert!(capture_staging_cells((2,2),(3,2),(4,2)).is_empty());
+}

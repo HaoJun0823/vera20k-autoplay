@@ -366,6 +366,7 @@ mod recovery_planning;
 mod super_ops;
 mod site_risk;
 mod capture_access;
+mod capture_plan;
 pub(super) mod siege_counter;
 pub(super) mod squads;
 pub(super) mod safety;
@@ -401,8 +402,8 @@ pub(super) mod unstuck;
 pub(super) mod walls;
 
 // One candidate identity for all current native diagnostic receipts.
-const SKYLYN_REVISION: &str = "AP-119";
-const SKYLYN_PARENT: &str = "AP-118";
+const SKYLYN_REVISION: &str = "AP-120";
+const SKYLYN_PARENT: &str = "AP-119";
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -3112,35 +3112,49 @@ impl<'a> Observation<'a> {
             self.sim.house_alliances.as_map(), self.sim.interner().resolve(self.house));
         let visible_hostiles:std::collections::BTreeSet<_>=self.visible_enemy_entities()
             .map(|e|e.entity_id).collect();
-        self.sim.entities().values().filter_map(move |entity| {
-            if self.el(entity).in_limbo()
-                || self.eh(entity).current() <= 0 || entity.category() != EntityCategory::Structure
-                || self.ew(entity) || entity.building_up(self.em(entity)) || entity.building_down(self.em(entity))
-            { return None; }
-            let cell=(entity.position.rx(),entity.position.ry());
-            if !self.super_actor_observable(rules,entity.stable_id()) { return None; }
-            let ty=self.sim.object_type(entity.type_ref(),rules)?;
-            let repairable=if rules.ares() {
-                ty.building_type_ext().engineer_repairable(ty.repairable)
-            } else {ty.repairable};
-            if !repairable || ty.is_1x1_with_undeploy() || ty.bridge_repair_hut {return None;}
-            let id=entity.stable_id();
-            if self.is_hostile(id) && !visible_hostiles.contains(&id) {return None;}
-            let site=EnemyEntity{entity_id:id,type_id:entity.type_ref(),cell};
-            let owner=entity.owner();
-            let passive=self.sim.houses().get(&owner).is_some_and(|h|h.multiplay_passive());
-            if ty.can_be_occupied && (owner==self.house || passive) {
-                // Repair badly damaged houses; never consume an engineer
-                // on an intact passive house that can already be garrisoned.
-                let hp=f64::from(self.eh(entity).current());
-                let full=f64::from(ty.strength);
-                let red=f64::from(rules.general.condition_red);
-                return (ty.strength>0 && hp<full && hp<=full*red)
-                    .then_some((site,true));
-            }
-            (owner!=self.house && !allied(self.sim.interner().resolve(owner))
-                && ty.capturable).then_some((site,false))
-        })
+        self.sim.entities().values().filter(|entity|entity.category()==EntityCategory::Structure)
+            .filter_map(move |entity|self.engineering_site_row(rules,entity.stable_id(),&allied,|id|visible_hostiles.contains(&id)))
+    }
+
+    /// AP120 exact visible row: the same qualifications as the inventory
+    /// scan, without scanning all entities for every allocated engineer.
+    /// A concealed or refuted authored ID returns None.
+    pub(crate) fn engineering_site(&self,rules:&RuleSet,id:u64)->Option<(EnemyEntity,bool)>{
+        let allied=crate::map::houses::ally_test(
+            self.sim.house_alliances.as_map(),self.sim.interner().resolve(self.house));
+        self.engineering_site_row(rules,id,&allied,|id|self.visible_enemy_contains(id))
+    }
+
+    fn engineering_site_row(&self,rules:&RuleSet,id:u64,allied:&impl Fn(&str)->bool,
+        hostile_visible:impl FnOnce(u64)->bool)->Option<(EnemyEntity,bool)>{
+        let entity=self.sim.entities().get(id)?;
+        if self.el(entity).in_limbo()
+            || self.eh(entity).current() <= 0 || entity.category() != EntityCategory::Structure
+            || self.ew(entity) || entity.building_up(self.em(entity)) || entity.building_down(self.em(entity))
+        { return None; }
+        let cell=(entity.position.rx(),entity.position.ry());
+        if !self.super_actor_observable(rules,entity.stable_id()) { return None; }
+        let ty=self.sim.object_type(entity.type_ref(),rules)?;
+        let repairable=if rules.ares() {
+            ty.building_type_ext().engineer_repairable(ty.repairable)
+        } else {ty.repairable};
+        if !repairable || ty.is_1x1_with_undeploy() || ty.bridge_repair_hut {return None;}
+        let id=entity.stable_id();
+        if self.is_hostile(id) && !hostile_visible(id) {return None;}
+        let site=EnemyEntity{entity_id:id,type_id:entity.type_ref(),cell};
+        let owner=entity.owner();
+        let passive=self.sim.houses().get(&owner).is_some_and(|h|h.multiplay_passive());
+        if ty.can_be_occupied && (owner==self.house || passive) {
+            // Repair badly damaged houses; never consume an engineer
+            // on an intact passive house that can already be garrisoned.
+            let hp=f64::from(self.eh(entity).current());
+            let full=f64::from(ty.strength);
+            let red=f64::from(rules.general.condition_red);
+            return (ty.strength>0 && hp<full && hp<=full*red)
+                .then_some((site,true));
+        }
+        (owner!=self.house && !allied(self.sim.interner().resolve(owner))
+            && ty.capturable).then_some((site,false))
     }
 
     /// Compatibility name for the same visible engineering observation.

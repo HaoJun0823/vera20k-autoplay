@@ -66,7 +66,7 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
                 if facts.active_miners==0{1300}else if facts.expansion_worker{1500}else if facts.income_strained{900}else{350})
         }
         Goal::Capture(id)=>{
-            let asset=assets.iter().find(|a|a.target==id&&!a.remembered&&a.entry_candidate&&a.risk_known_acceptable)?;
+            let asset=assets.iter().find(|a|a.target==id&&!a.remembered&&a.entry_candidate&&a.risk_known_acceptable&&a.kind!=AssetKind::ReserveService)?;
             let mut query=Query::new(obs,rules,QueryBudget::new(24));
             let terms=if asset.authored{query.authored_capture_income(id)}else{query.capture_income(id)}.value?;
             renewable=matches!(terms.base_terms.periodic,Periodic::Known{amount,..} if amount>0)
@@ -81,7 +81,7 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
                     AssetKind::Income=>900+if terms.passive{
                         terms.base_terms.startup.unwrap_or(0).max(0) as u64
                     }else{0},
-                    AssetKind::Recovery=>1300,AssetKind::ImmediateCapability=>650,AssetKind::NeededService=>150})
+                    AssetKind::Recovery=>1300,AssetKind::ImmediateCapability=>650,AssetKind::NeededService=>150,AssetKind::ReserveService=>0})
         }
         Goal::Foundation(C::PowerPlant) if facts.power_short=>(Intent::Protect,800),
         Goal::Foundation(C::YardMaker)=>(Intent::Protect,1200),

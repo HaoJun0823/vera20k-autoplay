@@ -162,10 +162,14 @@ pub(super) fn settling_candidate(brain:&AssistBrain,rules:&RuleSet,obs:&Observat
     let ty=obs.object_type(rules,u.type_id)?;
     if !super::mandates::fits(rules,ty,u.traits,need.key.capability){return None;}
     if let Goal::Capture(target)=need.goal{
-        let site=obs.current_contact(rules,target)?;
-        if !super::site_risk::capture_site_safe(&brain.census,rules,obs,target,visible)
-            ||super::site_risk::engineer_route_risk(rules,obs,ty,visible,u.cell,site.cell)>2
-            ||!route_from(brain,rules,obs,ty,need,u.cell){return None;}
+        if let Some(site)=obs.current_contact(rules,target){
+            if !super::site_risk::capture_site_safe(&brain.census,rules,obs,target,visible)
+                ||super::site_risk::engineer_route_risk(rules,obs,ty,visible,u.cell,site.cell)>2
+                ||!route_from(brain,rules,obs,ty,need,u.cell){return None;}
+        }else{
+            let post=super::asset_intel::approach(&brain.asset_intel,rules,obs,u,target,visible)?;
+            if !super::safety::engineer_leg_safe(brain,rules,obs,actor,u.cell,post,visible){return None;}
+        }
     }else if need.goal!=Goal::Survey&&!route_from(brain,rules,obs,ty,need,u.cell){return None;}
     Some(task)
 }
@@ -469,7 +473,7 @@ pub(super) fn producer_appropriate(brain:&AssistBrain,rules:&RuleSet,obs:&Observ
                     &&super::site_risk::prospective_ground_leg(rules,obs,ty,visible,from,post)));
         };
         if !super::site_risk::capture_site_safe(&brain.census,rules,obs,id,visible){return false;}
-        if !obs.object_type(rules,site.type_id).is_some_and(|t|t.capturable)
+        if !obs.engineering_site(rules,id).is_some_and(|(_,repair)|!repair)
             ||(!obs.visible_passive_structure(id)&&!obs.is_hostile(id)){return false;}
         return super::regional_production::ground_route(rules,obs,ty,producer,site.cell,Some(id),visible,true);
     }

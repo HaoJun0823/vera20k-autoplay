@@ -1097,3 +1097,14 @@ fn ap119_secondary_worker_requires_explicit_safe_berth(){
     let blocked=choose(Facts{emergency:true,..f},&[]);
     assert!(!blocked.iter().any(|n|n.goal==Goal::Foundation(Capability::Harvester)&&n.max_new>0));
 }
+
+#[test]
+fn ap120_reserve_service_uses_real_stock_only(){
+    let service=Asset{kind:AssetKind::ReserveService,own_net:None,..oil(7,0,true,true)};
+    let relevant=|n:&Need|matches!(n.goal,Goal::Capture(7)|Goal::SurveyAsset(7)|Goal::Contest(7));
+    assert!(!choose(base(),&[service]).iter().any(relevant));
+    let facts=Facts{existing_engineers:1,..base()};
+    assert!(choose(facts,&[service]).iter().any(|n|n.goal==Goal::Capture(7)&&n.max_new==0));
+    assert!(!choose(facts,&[Asset{risk_known_acceptable:false,..service}]).iter().any(relevant));
+    assert_eq!(capture_stock_need(7).max_new,0);
+}

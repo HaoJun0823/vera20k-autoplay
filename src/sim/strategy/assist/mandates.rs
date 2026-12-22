@@ -82,6 +82,7 @@ pub(super) struct State {
     plans:BTreeMap<Goal,portfolio_adapter::Plan>,
     tail_hold:u64,
     expansion_worker_bay:Option<u64>,
+    capture_preferred:BTreeMap<u64,u64>,
     available_lines:Option<[bool;6]>,
     field_stock_signal:BTreeSet<u64>,
     front:Option<initiative_adapter::Front>,
@@ -203,6 +204,9 @@ impl State {
         from!=to&&!former&&next
     }
     pub(super) fn expansion_worker_bay(&self)->Option<u64>{self.expansion_worker_bay}
+    pub(super) fn capture_preferred(&self,site:u64,actor:u64)->bool{
+        self.capture_preferred.get(&site)==Some(&actor)
+    }
     /// The current exact selected chain, never a historical or same-type substitute.
     pub(super) fn capital_selection(&self,goal:Goal,product:Provider,demand:DemandRef)
         ->Option<(Goal,u64,u64,u64)>{
@@ -801,6 +805,20 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     let Some(base)=home(brain).or_else(||sources.first().map(|o|o.at))else{return (Vec::new(),Vec::new(),Vec::new());};
     let engineer_cost=engineer.map(|r|r.price).or_else(||sources.iter()
         .filter_map(|o|u64::try_from(obs.cost_of(rules,o.ty)).ok()).min());
+    // Optional public services are alternatives for real surplus stock,
+    // not reasons to buy extra engineers or capture foreign combat capital.
+    let owned:Vec<_>=brain.census.units.iter().filter(|u|u.slot==Slot::Building
+        &&obs.owns_object(u.entity_id)).filter_map(|u|obs.object_type(rules,u.type_id)).collect();
+    let has_engineer=brain.census.units.iter().any(|u|u.traits.engineer&&u.controllable()
+        &&obs.owns_object(u.entity_id)&&!obs.owned_by_hand(u.entity_id));
+    let novel_service=|ty:&ObjectType|has_engineer&&(
+        ty.hospital&&!owned.iter().any(|t|t.hospital)
+        ||ty.unit_repair&&!owned.iter().any(|t|t.unit_repair)
+        ||ty.radar&&!owned.iter().any(|t|t.radar)
+        ||ty.spy_sat&&!owned.iter().any(|t|t.spy_sat)
+        ||ty.secret_lab().enabled()&&!owned.iter().any(|t|t.secret_lab().enabled())
+        ||ty.ore_purifier&&!owned.iter().any(|t|t.ore_purifier)
+        ||ty.factory_plant&&!owned.iter().any(|t|t.factory_plant));
     // Use the very same visible non-repair site list as L3. A mere
     // Capturable rule tag is not a currently legal engineering objective.
     let mut sites:Vec<_>=obs.engineering_sites(rules).filter_map(|(e,repair)|(!repair).then_some(e)).filter_map(|e|{
@@ -821,7 +839,8 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                     ||!brain.census.units.iter().any(|u|u.controllable()&&u.health_permille<750
                     &&((ty.hospital&&u.slot==Slot::Infantry)||(ty.unit_repair&&u.slot==Slot::Vehicle))){return None;}
                 AssetKind::NeededService
-            }else{return None;};
+            }else if obs.visible_passive_structure(e.entity_id)&&novel_service(ty){AssetKind::ReserveService}
+            else{return None;};
         Some((e,kind,ty))
     }).take(256).collect();
     sites.sort_by_key(|(e,kind,ty)|(
@@ -892,9 +911,11 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         let mut candidates:Vec<_>=map.buildings.iter().filter_map(|row|{
             let e=brain.asset_intel.prior(obs,row.site.entity_id)?;
             let ty=obs.object_type(rules,e.type_id)?;
-            if !ty.capturable||ty.can_be_occupied||ty.bridge_repair_hut||ty.is_1x1_with_undeploy(){return None;}
+            let repairable=if rules.ares(){ty.building_type_ext().engineer_repairable(ty.repairable)}else{ty.repairable};
+            if !ty.capturable||ty.can_be_occupied||ty.bridge_repair_hut||ty.is_1x1_with_undeploy()||!repairable{return None;}
             let kind=if ty.produce_cash_amount>0||ty.produce_cash_startup>0{AssetKind::Income}
                 else if super::asset_ops::immediate_public(rules,ty){AssetKind::ImmediateCapability}
+                else if novel_service(ty){AssetKind::ReserveService}
                 else{return None;};
             Some((e,ty,kind))
         }).collect();
@@ -919,7 +940,7 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                 arrival:TickRange::new(d*8,d*20+180).unwrap(),hold:TickRange::exact(1800),
                 costs:MoneyRange::exact(cost),denied:None}).own_net);
             regional.push(super::regional_knowledge::RegionalSite{target:e.entity_id,cell:e.cell,method,
-                value:if kind==AssetKind::Income{net.map_or(0,|m|m.low())}else{1}});
+                value:if kind==AssetKind::Income{net.map_or(0,|m|m.low())}else if kind==AssetKind::ReserveService{0}else{1}});
             priors.push(Asset{target:e.entity_id,kind,own_net:net,denial:None,distance,
                 entry_candidate:entry,risk_known_acceptable:safe,contestable:false,control_stock:0,
                 remembered:false,authored:true});
@@ -1352,7 +1373,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let emergency=signals.core_at_risk;
     let recovery=!signals.field_without_builder&&(brain.director.recovering_income()||objective==Objective::RecoverYard
         ||brain.director.rebuilding_force());
-    if brain.director.l1.council.scope()!=scope {brain.director.l1.quota_downshift.clear();brain.director.l1.capacity_muster=None;brain.director.l1.plans.clear();brain.director.l1.expansion_worker_bay=None;brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.home_contact_signal.clear();brain.director.l1.capture_risk_signal.clear();brain.director.l1.field_stock_signal.clear();brain.director.l1.owned_income_sites=None;
+    if brain.director.l1.council.scope()!=scope {brain.director.l1.quota_downshift.clear();brain.director.l1.capacity_muster=None;brain.director.l1.plans.clear();brain.director.l1.expansion_worker_bay=None;brain.director.l1.capture_preferred.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.home_contact_signal.clear();brain.director.l1.capture_risk_signal.clear();brain.director.l1.field_stock_signal.clear();brain.director.l1.owned_income_sites=None;
         brain.director.l1.front=None;brain.director.l1.exhausted_front=None;
         brain.director.l1.support.clear();brain.director.l1.income_guards.clear();brain.director.l1.pressure_plans.clear();brain.director.l1.support_purchase_window=None;}
     let lines=[ProductionCategory::Building,ProductionCategory::Defense,ProductionCategory::Infantry,
@@ -1682,6 +1703,9 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         .chain(brain.director.l1.task_settled.keys()).copied().collect();
     let blocked=|goal|blocked_tasks.contains(&goal);
     let existing_engineers=count(brain.census.units.iter().filter(|u|u.traits.engineer&&u.controllable()
+        &&obs.owns_object(u.entity_id)&&!obs.owned_by_hand(u.entity_id)
+        &&obs.inside_transport(u.entity_id).is_none()
+        &&!brain.census.factory_handoffs.contains_key(&u.entity_id)
         &&obs.observed_object_cell(u.entity_id).is_some()).count());
     let existing_scouts=count(brain.census.units.iter().filter(|u|u.traits.scout&&u.controllable()
         &&obs.observed_object_cell(u.entity_id).is_some()).count());
@@ -1959,6 +1983,23 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         }
     }
 
+    let capture_plan=super::capture_plan::plan(brain,rules,obs,visible,&facts,&assets,&mut goals,&blocked_tasks);
+    if brain.director.l1.capture_preferred!=capture_plan.preferred||now%600<REVIEW_TICKS{
+        log::info!("auto play: ap120_capture_plan {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"opening":facts.opening,
+            "assignments":capture_plan.preferred.iter().map(|(&site,&actor)|serde_json::json!({
+                "site":site,"actor":actor,"authored":brain.asset_intel.prior(obs,site).is_some(),
+                "cell":super::capture_plan::site_cell(brain,rules,obs,site),
+                "qualified":capture_plan.hints.get(&site)==Some(&1)
+            })).collect::<Vec<_>>(),"incoming":capture_plan.incoming,
+            "projects":goals.iter().filter_map(|n|match n.goal{
+                Goal::Capture(site)=>Some(serde_json::json!({"site":site,"stock_hint":capture_plan.hints.get(&site).copied().unwrap_or(0),
+                    "max_new":n.max_new,"authored":brain.asset_intel.prior(obs,site).is_some()})),_=>None
+            }).collect::<Vec<_>>()
+        }));
+    }
+    brain.director.l1.capture_preferred=capture_plan.preferred.clone();
+
     // A final base policy refusal must not retain a speculative stock
     // reservation. Existing active leases remain the ledger's concern.
     brain.director.l1.pressure_plans.retain(|goal,_|goals.iter().any(|n|n.goal==*goal));
@@ -2100,7 +2141,10 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         }else if let Goal::Contest(site)=need.goal{
             Proposal{need,stock_hint:assets.iter().find(|a|a.target==site).map_or(0,|a|a.control_stock),products:Vec::new()}
         }else{
-            Proposal{need,stock_hint:stock_hint(brain,rules,obs,need,visible),products:if scope.production&&need.max_new>0{
+            let hint=if let Goal::Capture(site)=need.goal{
+                capture_plan.hints.get(&site).copied().unwrap_or(0)
+            }else{stock_hint(brain,rules,obs,need,visible)};
+            Proposal{need,stock_hint:hint,products:if scope.production&&need.max_new>0{
                 products(brain,rules,obs,need,facts.opening,free,
                     if need.goal==Goal::Muster&&capacity_muster.is_some_and(|p|p.purchase){&growth_catalog}else{&catalog},
                     primary.map(|t|t.1),air.map(|t|t.1),&gaps,mix,pressure,measured_working_income)}

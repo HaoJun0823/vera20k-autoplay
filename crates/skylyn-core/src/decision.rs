@@ -74,7 +74,7 @@ pub struct Proposal<K> {
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum AssetKind { Income,ImmediateCapability,NeededService,Recovery }
+pub enum AssetKind { Income,ImmediateCapability,NeededService,ReserveService,Recovery }
 #[derive(Debug,Clone,Copy)]
 pub struct Asset {
     pub target:ActorId,pub kind:AssetKind,
@@ -95,7 +95,7 @@ pub struct Asset {
     pub authored:bool,
 }
 impl Asset {
-    fn rank(self,recovery:bool)->Option<(u8,u8,i64,std::cmp::Reverse<u32>,std::cmp::Reverse<ActorId>)> {
+    pub fn rank(self,recovery:bool)->Option<(u8,u8,i64,std::cmp::Reverse<u32>,std::cmp::Reverse<ActorId>)> {
         // An unreachable authored site is still known geography, but it
         // cannot justify a ground engineer or an exact survey purchase.
         if self.authored&&!self.entry_candidate{return None;}
@@ -114,6 +114,7 @@ impl Asset {
             AssetKind::Income if relative.is_some_and(|r|r.low()>0)=>3,
             AssetKind::ImmediateCapability=>2,
             AssetKind::NeededService=>1,
+            AssetKind::ReserveService if !recovery=>0,
             _=>return None,
         };
         let method=if self.entry_candidate&&self.risk_known_acceptable{3}
@@ -295,9 +296,9 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
         }
         // Select the best control/survey project. Additional profitable
         // paths below compete for independent exact engineer allocations.
-        let best=assets.iter().copied().filter_map(|a|a.rank(f.recovery).map(|r|(r,a)))
+        let best=assets.iter().copied().filter(|a|a.kind!=AssetKind::ReserveService||f.existing_engineers>0&&a.entry_candidate&&a.risk_known_acceptable).filter_map(|a|a.rank(f.recovery).map(|r|(r,a)))
             .max_by_key(|(r,_)|*r);
-        let preferred=assets.iter().copied().find(|a|Some(a.target)==f.preferred_asset)
+        let preferred=assets.iter().copied().find(|a|Some(a.target)==f.preferred_asset&&(a.kind!=AssetKind::ReserveService||f.existing_engineers>0&&a.entry_candidate&&a.risk_known_acceptable))
             .and_then(|a|a.rank(f.recovery).map(|r|(r,a)));
         // Keep paid or physically assigned exact capture while its latest
         // evidence is not disproved. Loss of sight is not evidence of loss.
@@ -320,10 +321,10 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
             if asset.entry_candidate&&asset.risk_known_acceptable||committed.is_some()
                 ||asset.remembered&&f.existing_engineers>0{
                 let max_new=f.committed_capture.filter(|(id,_)|*id==asset.target)
-                    .map_or(u32::from(!asset.remembered),|(_,max_new)|max_new);
+                    .map_or(u32::from(!asset.remembered&&asset.kind!=AssetKind::ReserveService),|(_,max_new)|max_new);
                 goals.push(need(Goal::Capture(asset.target),C::Engineer,Area::Target(asset.target),
                     Purpose::AssetControl,1,max_new,112,Some(1800),true));
-            }else if asset.contestable&&!asset.remembered&&(asset.control_stock>0
+            }else if asset.kind!=AssetKind::ReserveService&&asset.contestable&&!asset.remembered&&(asset.control_stock>0
                 ||committed_control.is_some_and(|a|a.target==asset.target)){
                 // Use currently qualified stock or retain actual duty; no
                 // fixed three-unit purchase or doomed engineer.
@@ -331,7 +332,7 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
                     .map_or(asset.control_stock,|(_,n)|n);
                 goals.push(need(Goal::Contest(asset.target),C::Screen,Area::Target(asset.target),
                     Purpose::AssetControl,cohort.min(4),0,111,Some(1800),true));
-            }else if (asset.remembered||f.existing_scouts==0)
+            }else if asset.kind!=AssetKind::ReserveService&&(asset.remembered||f.existing_scouts==0)
                 &&regional!=Some(asset.target){
                 // Already-visible unsafe sites do not consume the only
                 // general surveyor indefinitely. L0 keeps their evidence;
@@ -514,6 +515,12 @@ pub fn infrastructure_step(parent:Need,step:u64)->Option<Need>{
 
 /// A stock-only exact protection duty. Native L1 may publish several
 /// independently witnessed sites after joint actor/contact allocation.
+/// AP120: a stock-only alternative, not a new engineer purchasing policy.
+/// The host supplies current/preliminary qualified route evidence.
+pub fn capture_stock_need(site:ActorId)->Need{
+    need(Goal::Capture(site),Capability::Engineer,Area::Target(site),
+        Purpose::AssetControl,1,0,112,Some(1800),true)
+}
 pub fn protect_income_need(site:ActorId,n:u32)->Need{
     need(Goal::ProtectIncome(site),Capability::Screen,Area::Target(site),
         Purpose::Defense,n.min(3),0,116,None,true)

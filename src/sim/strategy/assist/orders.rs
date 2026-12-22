@@ -170,6 +170,10 @@ pub(super) fn observe_capture_receipts(brain:&mut AssistBrain,rules:&RuleSet,obs
                     ty.id,ty.produce_cash_startup,ty.produce_cash_amount);
             }
         }
+        log::info!("auto play: ap120_capture_ownership {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"site":id,
+            "owned":true,"engineer_claim":engineer
+        }));
         brain.projects.recovery_landed(now,id,engineer);
         log::info!("auto play: stable_u11_asset_owned tick={now} asset={id} engineering_claim={engineer}");
     }

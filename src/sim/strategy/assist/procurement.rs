@@ -160,6 +160,21 @@ impl State{
                 &&obs.tick().saturating_sub(a.at)<240)
     }
 
+    /// An actual admitted exact capture purchase or a still-held native
+    /// arrival is a commitment, never a second available engineer.
+    pub(super) fn capture_incoming(&self,rules:&RuleSet,obs:&Observation<'_>,
+        demand:DemandRef,key:NeedKey)->bool{
+        self.ledger.tickets().any(|t|t.attempt.is_some()
+            &&self.ledger.book().purchase(t.id).is_some_and(|p|p.beneficiary==demand))
+            ||self.arrivals.iter().any(|(&actor,a)|a.key==key&&controlled_product(obs,actor,a.product)
+                &&obs.own_factory_handoff(rules,actor).is_some())
+    }
+    pub(super) fn capture_origin(&self,actor:u64)->Option<u64>{
+        match self.production_purposes.get(&actor)?.goal{
+            Goal::Capture(site)=>Some(site),_=>None
+        }
+    }
+
     /// Evidence of exact native execution, not submission or same-type
     /// observation. Arrival evidence expires with the ordinary ledger view.
     pub(super) fn purchase_progress(&self,demand:DemandRef,product:Provider,since:u64,obs:&Observation<'_>)->(bool,bool){
@@ -610,13 +625,22 @@ fn rank_stock(state:&State,brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_
         // Two separately legal engineers need not trade their sites.
         // Preserve a currently authorized compatible capture even during its
         // approach; otherwise use observed distance, not a hidden cell.
-        let at=obs.observed_object_cell(target);
+        let at=if matches!(row.goal(),Goal::Capture(_)){
+            super::capture_plan::site_cell(brain,rules,obs,target)
+        }else{obs.observed_object_cell(target)};
         let continuing=|id:u64|brain.tasking.duty_snapshot(id).is_some_and(|(_,spec,phase)|
             spec.goal==row.goal()&&phase!=vera20k_skylyn_core::assignment::Phase::AwaitReview
             &&(spec.lease.demand==row.demand
                 ||brain.director.l1.council().mandates().stock_continues(now,spec.lease.demand,row.demand)));
         fixed.extend(available.iter().copied().filter(|&id|continuing(id)));
+        // L1's joint suggestion is a tie-break for already qualified
+        // free stock, not a lease. Keep the collision-free match when
+        // possible, but native priority and ledger admission still win.
+        if matches!(row.goal(),Goal::Capture(_)){
+            fixed.extend(available.iter().copied().filter(|&id|brain.director.l1.capture_preferred(target,id)));
+        }
         available.sort_by_cached_key(|&id|(!continuing(id),
+            !brain.director.l1.capture_preferred(target,id),
             at.zip(obs.observed_object_cell(id)).map_or(i32::MAX,|(a,b)|super::advance::cell_distance(a,b)),switch_work(id),affinity(id),id));
     }
     if let Goal::Attack(target)=row.goal(){
