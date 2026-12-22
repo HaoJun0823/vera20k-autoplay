@@ -1101,6 +1101,44 @@ pub(crate) fn commit_terrain(
     overlay_registry: Option<&OverlayTypeRegistry>,
     pings: &mut Vec<UnderAttackEvent>,
 ) -> (DeathEffects, i32) {
+    #[cfg(feature = "region-authority")]
+    let audit_target = if run.effects().federation_combat_enabled() {
+        use crate::sim::world::native_region_combat::{NativeDamageTarget, NativeReceiverRoute, NativeRegionCombatEvent};
+        let route = {
+            let owner = run.effects().federation_region_owner().expect("canonical owner");
+            NativeReceiverRoute {
+                target: NativeDamageTarget::Terrain(event.stable_id),
+                attacker: None, attacker_owner: None,
+                receiver_owner: owner(event.rx,event.ry),
+                warhead: event.warhead_ref,
+                requested_damage: event.damage,
+                health_before: world.terrain_objects.get(event.stable_id).map(|t| t.health()),
+            }
+        };
+        let target = route.target;
+        run.effects().federation_combat_event(NativeRegionCombatEvent::ReceiverBegin(route));
+        Some(target)
+    } else { None };
+    let result = commit_terrain_inner(world, run, event, rules, overlay_registry, pings);
+    #[cfg(feature = "region-authority")]
+    if let Some(target) = audit_target {
+        let health_after = world.terrain_objects.get(event.stable_id).map(|t| t.health());
+        run.effects().federation_combat_event(
+            crate::sim::world::native_region_combat::NativeRegionCombatEvent::ReceiverEnd {
+                target, returned_damage: result.1, health_after,
+            });
+    }
+    result
+}
+
+fn commit_terrain_inner(
+    world: &mut Simulation,
+    run: &mut ReceiverRun,
+    event: TerrainDamageEvent,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    pings: &mut Vec<UnderAttackEvent>,
+) -> (DeathEffects, i32) {
     let mut effects = DeathEffects::default();
     let mut caller_damage =
         super::receiver_call::ReceiverDamage::new(event.damage, event.damage_writeback);
@@ -1388,6 +1426,27 @@ fn commit_entity(
     under_attack_events: &mut Vec<UnderAttackEvent>,
     proposed_math: Option<&mut damage::receive::PreparedDamageMath>,
 ) -> i32 {
+    #[cfg(feature = "region-authority")]
+    let audit_target = if run.effects().federation_combat_enabled() {
+        use crate::sim::world::native_region_combat::{NativeDamageTarget, NativeReceiverRoute, NativeRegionCombatEvent};
+        let route = {
+            let owner = run.effects().federation_region_owner().expect("canonical owner");
+            let target = world.substrate.entities.get_with_core(event.target_id);
+            NativeReceiverRoute {
+                target: NativeDamageTarget::Entity(event.target_id),
+                attacker: (event.attacker_id != RAD_NO_ATTACKER).then_some(event.attacker_id),
+                attacker_owner: world.substrate.entities.get(event.attacker_id)
+                    .and_then(|entity| owner(entity.position.rx(),entity.position.ry())),
+                receiver_owner: target.as_ref().and_then(|(entity,_)| owner(entity.position.rx(),entity.position.ry())),
+                warhead: event.warhead_ref,
+                requested_damage: event.damage,
+                health_before: target.map(|(_,core)| core.health().current()),
+            }
+        };
+        let target = route.target;
+        run.effects().federation_combat_event(NativeRegionCombatEvent::ReceiverBegin(route));
+        Some(target)
+    } else { None };
     let ReceiverFrame {
         tick: current_tick,
         scenario_no_damage,
@@ -2686,7 +2745,17 @@ fn commit_entity(
         );
     }
 
-    caller_damage.read(&world.voxel_type_damage, rules)
+    let returned_damage = caller_damage.read(&world.voxel_type_damage, rules);
+    #[cfg(feature = "region-authority")]
+    if let Some(target) = audit_target {
+        let health_after = world.substrate.entities.get_with_core(event.target_id)
+            .map(|(_,core)| core.health().current());
+        run.effects().federation_combat_event(
+            crate::sim::world::native_region_combat::NativeRegionCombatEvent::ReceiverEnd {
+                target, returned_damage, health_after,
+            });
+    }
+    returned_damage
 }
 
 /// Building442A95 refreshes for nonzero returned result;442B37 independently
@@ -4250,6 +4319,21 @@ pub(crate) fn commit_projectiles(
                 impact: coordinate,
                 ..*detonation
             });
+            #[cfg(feature = "region-authority")]
+            let audit_impact = if run.effects().federation_combat_enabled() {
+                use crate::sim::world::native_region_combat::{projectile_owner, NativeImpactRoute, NativeRegionCombatEvent};
+                let route = {
+                    let owner = run.effects().federation_region_owner().expect("canonical owner");
+                    NativeImpactRoute {
+                        detonation: clustered,
+                        launch_owner: world.projectiles.get(clustered.projectile_id)
+                            .and_then(|bullet| projectile_owner(bullet.launch_origin(),owner)),
+                        center_owner: projectile_owner(clustered.impact,owner),
+                    }
+                };
+                run.effects().federation_combat_event(NativeRegionCombatEvent::ImpactBegin(route));
+                true
+            } else { false };
             // Phobos `BulletClass_Logics_NewChecks` (`0x4690D4`): a target
             // failing the warhead's trigger conditions lands at the extras
             // (`0x469AA4`) without the shake draws or the whole body.
@@ -4390,8 +4474,15 @@ pub(crate) fn commit_projectiles(
                 anim_requests,
                 &mut emit.effects.smudge_spawn_requests,
             );
-            world.apply_call_follow_ups(rules, &mut crate::sim::world::FrameEffects::default());
+            world.apply_call_follow_ups(rules, &mut run.effects().combat_audit_only());
             if bullet_gone {
+                #[cfg(feature = "region-authority")]
+                if audit_impact {
+                    run.effects().federation_combat_event(
+                        crate::sim::world::native_region_combat::NativeRegionCombatEvent::ImpactEnd {
+                            projectile_id: clustered.projectile_id,
+                        });
+                }
                 break;
             }
             //46A2A1..46A2FB returns immediately after the nullify Anim.
@@ -4426,7 +4517,7 @@ pub(crate) fn commit_projectiles(
                     );
                     world.apply_call_follow_ups(
                         rules,
-                        &mut crate::sim::world::FrameEffects::empty(),
+                        &mut run.effects().combat_audit_only(),
                     );
                 }
             }
@@ -4444,6 +4535,13 @@ pub(crate) fn commit_projectiles(
                     scatter_max,
                     &mut world.scenario_rng,
                 );
+            }
+            #[cfg(feature = "region-authority")]
+            if audit_impact {
+                run.effects().federation_combat_event(
+                    crate::sim::world::native_region_combat::NativeRegionCombatEvent::ImpactEnd {
+                        projectile_id: clustered.projectile_id,
+                    });
             }
         }
         // Wasm module `Detonated` (RFC 0001 appendix 4.3) once the whole

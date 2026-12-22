@@ -1,3 +1,23 @@
+# Native durable authority server — 12M
+
+The opt-in `vera20k-native-server` owns the real tick-zero native
+authority and its canonical region compute/ordered commit path. It supports
+independent frame advance, bounded/continuous runs, trusted local command
+reservations/cancellation, pause/resume/shutdown and a dedicated append-and-sync
+journal with replay verification. This does not enable normal player saves
+for authority lanes or a network protocol.
+
+See [12M lifecycle and journal contract](../../docs/zh-CN/federation-12m-checkpoint.md)
+for setup, recovery options, local stdin control, and validation limits.
+
+For 12N evidence and matched correctness/pressure matrices, see
+[12N native acceptance contract](../../docs/zh-CN/federation-12n-checkpoint.md).
+The evidence option is separate from ordinary usage, and diagnostic census
+is separate from matched timing runs. No original-rules or performance
+acceptance claim is made until the real 12O runs pass these gates.
+
+---
+
 # Experimental authority server — round 6b
 
 This native, GPU-free target is intentionally separate from the normal game.

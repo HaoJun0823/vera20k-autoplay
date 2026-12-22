@@ -103,7 +103,16 @@ impl Simulation {
             structure_navigation_cells: &self.map.structure_navigation_cells,
             dummy,
         };
+        #[cfg(not(feature = "region-authority"))]
         scratch.plan(&view, candidates);
+        #[cfg(feature = "region-authority")]
+        if let Some(owner) = object_ctx.effects.federation_region_owner() {
+            let report = scratch.plan_regional(&view, candidates, owner);
+            object_ctx.effects.federation_region_event(
+                super::native_region_phase::NativeRegionPhaseEvent::MovementComputed(report));
+        } else {
+            scratch.plan(&view, candidates);
+        }
         let arrival_inputs = self.map.arrival_inputs();
         self.substrate.entities.begin_pass();
         scratch.commit(

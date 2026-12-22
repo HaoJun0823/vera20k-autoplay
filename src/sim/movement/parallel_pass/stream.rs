@@ -387,6 +387,61 @@ impl MovementScratch {
         });
     }
 
+    /// Group independent calculations by canonical region; never reorder the
+    /// original page stream consumed by occupancy and ordered world commits.
+    /// Every actual worker result carries its original candidate index.
+    #[cfg(feature = "region-authority")]
+    pub(super) fn build_region_into(
+        &mut self,
+        candidates: &[super::MoveCandidate],
+        owners: &[Option<u16>],
+        dummy: &SharedCellDummy,
+        compute: impl Fn(usize) -> Decision + Sync,
+    ) -> crate::sim::world::native_region_phase::NativeRegionMovementReceipt {
+        use crate::sim::world::native_region_phase::{NativeRegionBatchReceipt, NativeRegionMovementReceipt};
+        use std::collections::BTreeMap;
+        assert_eq!(owners.len(), candidates.len());
+        let mut grouped = BTreeMap::<Option<u16>, Vec<usize>>::new();
+        for (index, owner) in owners.iter().copied().enumerate() {
+            grouped.entry(owner).or_default().push(index);
+        }
+        // Keep the same bounded width as the native decision pages. A large
+        // busy region can use more than one pool worker without owning writes.
+        let work: Vec<_> = grouped.iter().flat_map(|(&owner, indices)| {
+            indices.chunks(WIDTH).map(move |chunk| (owner, chunk))
+        }).collect();
+        let answers = crate::sim::parallel::map(&work, |&(owner, indices)| {
+            let mut detached = dummy.detach();
+            let mut deferred = 0;
+            let mut rows = Vec::with_capacity(indices.len());
+            for &index in indices {
+                let (decision, stamped) = detached.scope_stamps(|| compute(index));
+                deferred += usize::from(stamped);
+                rows.push((index, if stamped { Decision::Ordered(MovePlan::Deferred) } else { decision }));
+            }
+            (NativeRegionBatchReceipt { owner, computed: rows.len(), dummy_deferred: deferred }, rows)
+        });
+        let mut report = NativeRegionMovementReceipt { candidates: candidates.len(), batches: Vec::new() };
+        let mut ordered: Vec<Option<Decision>> = (0..candidates.len()).map(|_| None).collect();
+        for (receipt, rows) in answers {
+            for (index, decision) in rows {
+                assert!(ordered[index].replace(decision).is_none(), "duplicate regional decision");
+            }
+            report.batches.push(receipt);
+        }
+        let needed = candidates.len().div_ceil(WIDTH);
+        self.pages.truncate(needed);
+        self.pages.extend((self.pages.len()..needed).map(Page::new));
+        for (index, decision) in ordered.into_iter().enumerate() {
+            let page = &mut self.pages[index / WIDTH];
+            let offset = index % WIDTH;
+            if offset == 0 { page.clear(); }
+            page.push(offset as u8, Some(candidates[index].slot),
+                decision.expect("missing regional decision"));
+        }
+        report
+    }
+
     #[inline]
     pub(super) fn pack_local(page_idx: usize, local_idx: u8) -> u32 {
         debug_assert!(usize::from(local_idx) < WIDTH);

@@ -125,6 +125,39 @@ fn launch_command(sim: &mut Simulation, rules: &RuleSet, name: &str, rx: u16, ry
     );
 }
 
+#[cfg(feature = "region-authority")]
+#[test]
+fn native_superweapon_audit_records_actual_click_and_request_without_replaying() {
+    use crate::sim::world::{FrameEffects,native_region_effects::NativeRegionEffectEvent};
+    let (mut sim,rules)=fixture();
+    let owner=sim.interner.intern("Americans");
+    let sw_type_id=sim.interner.intern("IC");
+    let mut instance=SuperWeaponInstance::new(sw_type_id,owner,0);
+    instance.is_active=true;
+    instance.charge_start_tick=sim.session.binary_frame() as i32;
+    instance.charge_duration=1;
+    instance.is_ready=true;
+    sim.super_weapons.map_mut_for_test().entry(owner).or_default().insert(sw_type_id,instance);
+    let mut events=Vec::new();
+    {
+        let classify=|x:u16,_:u16|Some(u16::from(x>=8));
+        let mut noop=|_|{};
+        let mut observe=|event|events.push(event);
+        let mut effects=FrameEffects::default().with_federation_region_phase(&classify,&mut noop)
+            .with_federation_effect_audit(&mut observe);
+        assert!(sim.apply_command_with_overlays(
+            crate::sim::command::CommandSender::Player(None),"Americans",
+            &Command::LaunchSuperWeapon{sw_type_id,target_rx:10,target_ry:10},&rules,None,&mut effects).is_ok());
+    }
+    assert!(!sim.super_weapons[&owner][&sw_type_id].is_ready);
+    assert_eq!(events.len(),2);
+    assert!(matches!(&events[0],NativeRegionEffectEvent::SuperweaponClick(click)
+        if click.house==owner && click.sw_type==sw_type_id && click.called_launch &&
+            click.target==(10,10) && click.target_owner==Some(1)));
+    assert!(matches!(&events[1],NativeRegionEffectEvent::SuperweaponLaunch(request)
+        if request.applied && request.target==(10,10) && request.target_owner==Some(1)));
+}
+
 fn held_infantry_survives_launch(name: &str) {
     let (mut sim, rules) = fixture();
     let owner = sim.interner.intern("Americans");

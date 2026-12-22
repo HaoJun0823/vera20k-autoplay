@@ -530,6 +530,24 @@ impl MovementScratch {
         });
     }
 
+    /// The same pure movement decision, but workers take bounded chunks
+    /// of candidates sharing their physical Cell's canonical region.
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn plan_regional(
+        &mut self, view: &ParallelMoveView<'_>, candidates: &[MoveCandidate],
+        owner: &dyn Fn(u16, u16) -> Option<u16>,
+    ) -> crate::sim::world::native_region_phase::NativeRegionMovementReceipt {
+        let owners: Vec<_> = candidates.iter().map(|candidate| {
+            view.entry.entities.get_at_slot(candidate.slot, candidate.id)
+                .and_then(|(_, entity)| owner(entity.position.rx(), entity.position.ry()))
+        }).collect();
+        self.build_region_into(candidates, &owners, view.dummy, |idx| {
+            let candidate = candidates[idx];
+            let in_file = view.path_batch.is_some_and(|batch| batch.in_file(candidate.id));
+            compute_one_mover(view, candidate, in_file)
+        })
+    }
+
     /// Publish poses, then order world callbacks and any conflicts found
     /// while claiming cells. The caller visits them through [`Self::deferred`].
     pub(crate) fn commit(

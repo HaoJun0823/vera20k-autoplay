@@ -63,6 +63,62 @@ fn move_view<'a>(
     }
 }
 
+/// The scheduler must really run each candidate once (across original page
+/// boundaries and multiple jobs per region), including the unowned fallback.
+#[cfg(feature = "region-authority")]
+#[test]
+fn native_region_phase_restores_logic_pages_and_dummy_fallback() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut sim = Simulation::new();
+    sim.substrate.entities.insert(GameEntity::test_default(1, "MTNK", "Americans", 10, 10));
+    let slot = sim.substrate.entities.slot_of(1).unwrap();
+    let dummy = SharedCellDummy::default();
+    dummy.stamp_coord(10, 10);
+    let before = dummy.state_words();
+    let count = WIDTH * 5 + 7;
+    let candidates: Vec<_> = (0..count).map(|index| MoveCandidate::new(index as u64 + 1, slot, false)).collect();
+    let owners: Vec<_> = (0..count).map(|index| match index % 3 {
+        0 => None,
+        1 => Some(0),
+        _ => Some(1),
+    }).collect();
+    let calls: Vec<_> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+    let mut batch = MovementScratch::default();
+    let mut ordinary = MovementScratch::default();
+    for n in [count, 0, WIDTH + 1, count] {
+        for call in &calls { call.store(0, Ordering::Relaxed); }
+        let report = batch.build_region_into(&candidates[..n], &owners[..n], &dummy, |index| {
+            calls[index].fetch_add(1, Ordering::Relaxed);
+            if index % 5 == 0 { dummy.stamp_coord(27, 31); }
+            Decision::Ordered(if index % 7 == 0 { MovePlan::Deferred } else { MovePlan::NotAdmitted })
+        });
+        ordinary.build_into(&candidates[..n], &dummy, |index| {
+            if index % 5 == 0 { dummy.stamp_coord(27, 31); }
+            Decision::Ordered(if index % 7 == 0 { MovePlan::Deferred } else { MovePlan::NotAdmitted })
+        });
+        assert_eq!(dummy.state_words(), before);
+        assert_eq!(report.candidates, n);
+        assert_eq!(report.batches.iter().map(|b| b.computed).sum::<usize>(), n);
+        assert_eq!(report.batches.iter().map(|b| b.dummy_deferred).sum::<usize>(),
+            (0..n).filter(|index| index % 5 == 0).count());
+        for owner in [None, Some(0), Some(1)] {
+            assert_eq!(report.batches.iter().filter(|b| b.owner == owner).map(|b| b.computed).sum::<usize>(),
+                owners[..n].iter().filter(|&&o| o == owner).count());
+        }
+        assert_eq!(batch.pages().len(), n.div_ceil(WIDTH));
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(call.load(Ordering::Relaxed), usize::from(index < n));
+            if index < n {
+                let a = batch.ordered_for_test(index);
+                let b = ordinary.ordered_for_test(index);
+                assert!(matches!((a,b),
+                    (MovePlan::Deferred, MovePlan::Deferred) |
+                    (MovePlan::NotAdmitted, MovePlan::NotAdmitted)));
+            }
+        }
+    }
+}
+
 #[test]
 fn disjoint_motion_matches_serial_in_reverse_slot_order_and_with_holes() {
     let mut sim = Simulation::new();

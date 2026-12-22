@@ -284,7 +284,7 @@ impl Simulation {
         overlay_registry: Option<&OverlayTypeRegistry>,
     ) {
         let mut plans = Batch::default();
-        self.prepare_actor_pass(rules, overlay_registry, None, &mut plans);
+        self.prepare_actor_pass(rules, overlay_registry, None, &mut plans, &mut super::FrameEffects::empty());
     }
 
     pub(super) fn prepare_actor_pass(
@@ -293,6 +293,7 @@ impl Simulation {
         overlay_registry: Option<&OverlayTypeRegistry>,
         admission: Option<(&SharedCellDummy, bool)>,
         plans: &mut Batch,
+        _effects: &mut super::FrameEffects<'_>,
     ) {
         let entities = &self.substrate.entities;
         self.substrate
@@ -369,10 +370,26 @@ impl Simulation {
             } else {
                 0
             };
-            if plans.prepare_region_jobs(objects, &self.substrate.entities, actor) {
+            // The federation scheduler uses the same native computation
+            // and scatter as resident mission pages, but canonical Cell
+            // owners are independent of cache/creation lane configuration.
+            #[cfg(feature = "region-authority")]
+            let canonical = if let Some(owner) = _effects.federation_region_owner().filter(|_| admission.is_some()) {
+                plans.prepare_canonical_region_jobs(objects, &self.substrate.entities, actor, owner);
+                true
+            } else { false };
+            #[cfg(not(feature = "region-authority"))]
+            let canonical = false;
+            if canonical || plans.prepare_region_jobs(objects, &self.substrate.entities, actor) {
                 let result = with_routes_in_place(paths, self.path_batch.as_ref(), plans.regional_jobs_mut(), |job| {
                     job.compute(wait, scan, plan.as_ref());
                 });
+                #[cfg(feature = "region-authority")]
+                if canonical {
+                    let receipt = plans.canonical_receipt(objects);
+                    _effects.federation_region_event(
+                        super::native_region_phase::NativeRegionPhaseEvent::AdmissionComputed(receipt));
+                }
                 spatial_stats = Some(plans.finish_region_jobs(objects));
                 result
             } else {
@@ -702,7 +719,7 @@ mod tests {
             &sim.map.shared_cell_dummy,
         );
         let mut plans = Batch::default();
-        sim.prepare_actor_pass(rules, None, Some((&dummy, true)), &mut plans);
+        sim.prepare_actor_pass(rules, None, Some((&dummy, true)), &mut plans, &mut super::super::FrameEffects::empty());
         let expected = parallel_ai::compute_pre_move_batch(
             &parallel_ai::make_view(&sim, rules, &dummy),
             sim.substrate.logic.as_slice(),

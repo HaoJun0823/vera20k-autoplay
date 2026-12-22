@@ -9,7 +9,7 @@
 //! inter-Simulation attach: native ID/interner/coordinate namespaces and
 //! world-level memberships must be resolved before that can be enabled.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use crate::sim::bomb::Bomb;
 use crate::sim::entity_store::{HotRow, NativeRowLease};
 use crate::sim::game_entity::GameEntity;
@@ -432,6 +432,457 @@ impl Simulation {
     }
 }
 
+// 12H: reference-closed batch residency. This is a *zero-turn* fixture seam,
+// not a replacement for the runtime's global registries/AI/lifecycle owners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRelationshipRow {
+    pub id: u64,
+    pub references: Vec<NativeReference>,
+    pub blockers: Vec<&'static str>,
+}
+
+/// Undirected connected components of actual directed reference edges.
+/// Inbound-only references and cycles are deliberately part of the closure.
+/// Unknown IDs and non-entity targets are retained as explicit blockers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRelationshipGraph {
+    components: Vec<Vec<u64>>,
+    blockers: Vec<String>,
+}
+
+impl NativeRelationshipGraph {
+    pub fn build(rows: &[NativeRelationshipRow]) -> Result<Self,String> {
+        let mut neighbours = BTreeMap::<u64,BTreeSet<u64>>::new();
+        let mut blockers = Vec::new();
+        for row in rows {
+            if row.id == 0 || neighbours.insert(row.id,BTreeSet::new()).is_some() {
+                return Err("duplicate or reserved native relationship identity".into());
+            }
+            blockers.extend(row.blockers.iter().map(|reason| format!("{}: {reason}",row.id)));
+        }
+        for row in rows {
+            for edge in &row.references {
+                // A local lookup may return None for an entity in another
+                // worker. Only the complete census can resolve that edge.
+                if edge.target_kind.as_deref().is_some_and(|kind|kind!="Entity")
+                    || !neighbours.contains_key(&edge.target) {
+                    blockers.push(format!("{} {}[{}] names unresolved/non-entity {}",
+                        row.id,edge.role,edge.slot,edge.target));
+                    continue;
+                }
+                neighbours.get_mut(&row.id).expect("row exists").insert(edge.target);
+                neighbours.get_mut(&edge.target).expect("target exists").insert(row.id);
+            }
+        }
+        let mut remaining: BTreeSet<_> = neighbours.keys().copied().collect();
+        let mut components = Vec::new();
+        while let Some(id) = remaining.pop_first() {
+            let mut stack = vec![id];
+            let mut component = Vec::new();
+            while let Some(next) = stack.pop() {
+                component.push(next);
+                for &other in &neighbours[&next] {
+                    if remaining.remove(&other) { stack.push(other); }
+                }
+            }
+            component.sort_unstable();
+            components.push(component);
+        }
+        blockers.sort();
+        blockers.dedup();
+        Ok(Self { components, blockers })
+    }
+
+    pub fn components(&self) -> &[Vec<u64>] { &self.components }
+    pub fn blockers(&self) -> &[String] { &self.blockers }
+
+    pub fn validate_assignments(&self, assignments: &BTreeMap<u64,u16>) -> Result<(),String> {
+        if !self.blockers.is_empty() {
+            return Err(format!("native reference closure blocked: {}",self.blockers.join("; ")));
+        }
+        if assignments.len() != self.components.iter().map(Vec::len).sum::<usize>() {
+            return Err("native residency assignment does not cover the census".into());
+        }
+        for component in &self.components {
+            let target = assignments.get(&component[0]).ok_or("missing reference component assignment")?;
+            if component.iter().any(|id| assignments.get(id) != Some(target)) {
+                return Err(format!("native reference component would split: {component:?}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRelocationReport {
+    pub tick: u64,
+    pub moved: Vec<(u64,u16,u16)>,
+    pub cells: Vec<((u16,u16),u16,u16)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeRelocationError {
+    Rejected(String),
+    Terminal(String),
+}
+
+impl std::fmt::Display for NativeRelocationError {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        match self {
+            Self::Rejected(reason)=>write!(f,"relocation rejected: {reason}"),
+            Self::Terminal(reason)=>write!(f,"relocation is terminal: {reason}"),
+        }
+    }
+}
+
+impl Simulation {
+    /// Extends the pointer-expiry inventory with reverse/retained links used
+    /// by the existing object snapshot validator. This is a relocation
+    /// inventory, not a claim that the expiry index itself is incomplete.
+    pub fn federation_relationship_rows(&self) -> Result<Vec<NativeRelationshipRow>,String> {
+        if self.has_suspended_frame() || self.object_placement_scope_active() {
+            return Err("relationship census requires a committed boundary".into());
+        }
+        let mut result = Vec::new();
+        for (id, actor) in self.substrate.entities.iter_sorted() {
+            let evidence = self.residency_row_evidence(id)?;
+            let mut refs = evidence.references;
+            let stores = self.substrate.object_stores(&self.terrain_objects,&self.projectiles,
+                &self.waves,self.map.smudge_grid.as_ref());
+            let mut add = |role: &'static str, slot: usize, target: u64| {
+                refs.push(NativeReference {role,slot,target,
+                    target_kind: stores.kind_of(target).map(|kind|format!("{kind:?}"))});
+            };
+            for (role,target) in [
+                ("tether_partner",actor.seldom.tether.partner()),
+                ("controller",actor.seldom.mind_control.controller()),
+                ("associated_owner",actor.seldom.slave.owner()),
+                ("attached_host",actor.parasite().class().and_then(|p|p.victim())),
+                ("attached_actor",actor.parasite().eater()),
+                ("bunker_occupant",actor.bunker.occupant()),
+                ("drain_target",actor.drain.target()),
+                ("drained_by",actor.drain.draining_me()),
+                ("drain_animation",actor.drain.anim()),
+            ] {
+                if let Some(target) = target { add(role,0,target); }
+            }
+            if let crate::sim::docking::bunker_link::BunkerLink::Installed(target) = actor.bunker.link() {
+                add("bunker_link",0,target);
+            }
+            for (slot,target) in actor.navigation.nav_com_aux().iter().filter_map(|t|t.object_id()).enumerate() { add("aux_navigation",slot,target); }
+            for (slot,target) in actor.temporal().references().enumerate() { add("temporal_link",slot,target); }
+            for (slot,target) in actor.seldom.airstrike.referenced_ids().enumerate() { add("airstrike_link",slot,target); }
+            let mut blockers = Vec::new();
+            if evidence.reaches_all_expiries {
+                blockers.push("global expiry listener has no exclusive residency contract");
+            }
+            if self.team_script_vm.team_of(id).is_some() || self.team_script_vm.team_to_rejoin(id).is_some() {
+                blockers.push("global team registry has no migration contract");
+            }
+            result.push(NativeRelationshipRow {id,references:refs,blockers});
+        }
+        Ok(result)
+    }
+
+    /// Common fail-closed registry gate for relocation, native admission and
+    /// receipts. A non-empty unsupported global owner is significant even if
+    /// no Foot row points to it (for example a team with no current member).
+    /// This is an explicit bounded fixture policy, not an exhaustive census
+    /// of global simulation state and not permission to clone such owners.
+    pub fn federation_residency_registry_gate(&self) -> Result<(),String> {
+        if self.has_suspended_frame() || self.object_placement_scope_active() {
+            return Err("registry gate requires a committed native boundary".into());
+        }
+        if self.federation_identity_inventory()?.values().any(|&kind|kind!="EntityStore") {
+            return Err("unsupported non-EntityStore identity registry".into());
+        }
+        if !self.pending_command_snapshot().is_empty() {
+            return Err("worker retains unprocessed command queue without residency contract".into());
+        }
+        // A native Factory is itself an owning registry even when it holds
+        // no current product. Only 12I's exclusive lifecycle authority may
+        // run that state; 12H must not migrate/advance independent copies.
+        if self.production().factories().holders_insertion_ordered().next().is_some() {
+            return Err("global Factory registry requires exclusive lifecycle authority".into());
+        }
+        if self.team_script_vm.teams_in_order().next().is_some() {
+            return Err("global TeamRoster has no exclusive residency contract".into());
+        }
+        if self.custom_sound_objects().next().is_some() || !self.auto_death_objects.is_empty()
+            || self.active_wave_links.iter().next().is_some() {
+            return Err("unsupported global sound/auto-death/wave registry".into());
+        }
+        if self.substrate.hidden_occupation.entry_count()!=0 || self.substrate.air_slots.entry_count()!=0
+            || self.substrate.base_reservations.entries().next().is_some() {
+            return Err("unsupported non-ground Cell registry".into());
+        }
+        self.substrate.occupancy.validate_memberships(&self.substrate.entities)?;
+        if self.substrate.miners.records().keys().chain(self.substrate.spawn_managers.records().keys())
+            .chain(self.substrate.slave_managers.records().keys()).chain(self.bombs.records().keys())
+            .any(|&id|self.substrate.entities.get(id).is_none()) {
+            return Err("native manager has no resident entity owner".into());
+        }
+        Ok(())
+    }
+
+    fn federation_manager_signature(&self,id:u64)->String {
+        format!("{:?}|{:?}|{:?}|{:?}",self.substrate.miners.get(id),
+            self.bombs.record(id),self.substrate.spawn_managers.get(id),self.substrate.slave_managers.get(id))
+    }
+
+    /// Move entire reference-closed groups between barrier-held Simulations.
+    /// The fixture supports only Foot rows and the existing ground Cell plane.
+    /// ALL lanes, actor assignments, cell routes, manager slots and order
+    /// registrations are preflighted before changing either actual store.
+    /// The source and receiver keep their own allocator, session and RNG.
+    pub fn federation_relocate_related_foot(
+        workers: &mut [&mut Simulation], assignments: &BTreeMap<u64,u16>,
+        cell_leaders: Option<&BTreeMap<(u16,u16),u16>>,
+    ) -> Result<NativeRelocationReport,NativeRelocationError> {
+        let mut committing=false;
+        Self::federation_relocate_related_foot_inner(workers,assignments,cell_leaders,&mut committing)
+            .map_err(|reason|if committing {NativeRelocationError::Terminal(reason)}
+                else {NativeRelocationError::Rejected(reason)})
+    }
+
+    fn federation_relocate_related_foot_inner(
+        workers: &mut [&mut Simulation], assignments: &BTreeMap<u64,u16>,
+        cell_leaders: Option<&BTreeMap<(u16,u16),u16>>, committing:&mut bool,
+    ) -> Result<NativeRelocationReport,String> {
+        let first = workers.first().ok_or("no relocation workers")?;
+        let tick = first.session().tick();
+        let session = first.federation_numeric_receipt()?.grant.session;
+        let dictionary = super::native_namespace::NativeDictionary::from_interner(first.interner())?;
+        let mut references = Vec::new();
+        let mut origins = BTreeMap::new();
+        let mut numeric = BTreeSet::new();
+        let mut states = BTreeMap::new();
+        let mut cold = BTreeMap::new();
+        let mut maps = Vec::new();
+        let mut logic = Vec::new();
+        let mut display = Vec::new();
+        let mut moved = Vec::new();
+        let mut cells = Vec::new();
+        let mut cell_destinations = BTreeSet::new();
+        let mut occupied_cells = BTreeSet::new();
+        let mut expected_cells = BTreeMap::new();
+        let mut manager_values = BTreeMap::new();
+        let mut batches = BTreeMap::<(u16,u16),Vec<u64>>::new();
+        let mut expected_rows = BTreeMap::new();
+        let mut lane_evidence=Vec::new();
+        for (index,sim) in workers.iter().enumerate() {
+            let lane = u16::try_from(index).map_err(|_|"too many residency workers")?;
+            let receipt = sim.federation_numeric_receipt()?;
+            if receipt.grant.lane != lane || receipt.grant.session != session
+                || sim.session().tick() != tick || sim.has_suspended_frame()
+                || sim.object_placement_scope_active() || sim.idle_sleep.is_on()
+                || sim.substrate.next_stable_object_id.federation_lane().is_none_or(|l| usize::from(l.count()) != workers.len())
+            {
+                return Err("relocation requires all distinct awake lanes at one frontier".into());
+            }
+            dictionary.validate_exact(sim.interner())?;
+            lane_evidence.push((receipt,sim.rng_state(),sim.lifecycle_outputs.len()));
+            sim.federation_residency_registry_gate()?;
+            let map = sim.federation_capture_native_map()?;
+            if !map.globals.fringe.is_empty() || !map.globals.tubes.is_empty() {
+                return Err("relocation fixture cannot transfer fringe/tube state".into());
+            }
+            if let Some(prior) = maps.first() {
+                let prior: &super::native_map::NativeMapFrame = prior;
+                if map.addressing != prior.addressing || map.globals != prior.globals
+                    || map.cells.len() != prior.cells.len()
+                { return Err("relocation maps have different geometry".into()); }
+                for (a,b) in map.cells.iter().zip(&prior.cells) {
+                    let mut normalized = a.clone();
+                    normalized.occupants = b.occupants.clone();
+                    normalized.raw_ground = b.raw_ground;
+                    normalized.raw_deck = b.raw_deck;
+                    if normalized != *b { return Err("relocation maps have different static state".into()); }
+                }
+            }
+            maps.push(map);
+            logic.push(sim.substrate.logic.clone());
+            display.push(sim.substrate.display.clone());
+            let frame = sim.federation_capture_native_foot()?;
+            if frame.actors.len() != frame.states.len() {
+                return Err("relocation fixture requires Foot-only census".into());
+            }
+            let rows = sim.federation_relationship_rows()?;
+            for row in &rows {
+                if expected_rows.insert(row.id,row.clone()).is_some() {
+                    return Err("duplicate native relationship row".into());
+                }
+            }
+            references.extend(rows);
+            let mut local = BTreeMap::new();
+            for state in frame.states {
+                let id = state.id;
+                let target = *assignments.get(&id).ok_or("missing native actor assignment")?;
+                let destination = workers.get(usize::from(target)).ok_or("unknown relocation destination")?;
+                if origins.insert(id,lane).is_some() || state.numeric_id<=0
+                    || !numeric.insert(state.numeric_id) || state.pending_delete
+                    || state.on_bridge || state.tube.is_some()
+                    || state.layer != crate::sim::movement::locomotor::MovementLayer::Ground
+                    || (state.live && (state.limbo || !state.logic || state.display_entries!=1))
+                    || (!state.live && (!state.limbo || state.logic || state.display_entries!=0))
+                    || sim.substrate.logic.iter().filter(|&other|other==id).count()!=(if state.logic {1} else {0})
+                    || !destination.houses.contains_key(&state.house)
+                { return Err(format!("unsupported native actor/membership {id}")); }
+                local.insert(id,target);
+                if target != lane {
+                    if destination.substrate.entities.get(id).is_some()
+                        || destination.in_logic_vector(id) || destination.substrate.display.layer_of(id).is_some()
+                        || destination.substrate.miners.get(id).is_some()
+                        || destination.substrate.spawn_managers.get(id).is_some()
+                        || destination.substrate.slave_managers.get(id).is_some()
+                    {return Err(format!("native destination already owns actor {id}"));}
+                    sim.bombs.federation_validate_carrier_move(&destination.bombs,id)?;
+                    batches.entry((lane,target)).or_default().push(id);
+                    moved.push((id,lane,target));
+                }
+                manager_values.insert(id,sim.federation_manager_signature(id));
+                let actor = sim.substrate.entities.get(id).ok_or("missing actual cold row")?;
+                cold.insert(id,format!("{actor:?}"));
+                states.insert(id,state);
+            }
+            let routes=sim.substrate.occupancy.federation_group_cell_routes(
+                &sim.substrate.raw_cell_occupation,lane,&local)?;
+            for cell in &maps[usize::from(lane)].cells {
+                if cell.occupants.is_empty() && cell.raw_ground==(0,None) && cell.raw_deck==(0,None) {continue;}
+                let coord=cell.coord();
+                let target=routes.get(&coord).copied().unwrap_or(lane);
+                if !occupied_cells.insert(coord)
+                    || cell_leaders.is_some_and(|leaders|leaders.get(&coord)!=Some(&target))
+                {return Err(format!("native Cell {coord:?} has duplicate or wrong target residency"));}
+                expected_cells.insert(coord,(target,cell.clone()));
+            }
+            for (coord,target) in routes {
+                let destination = &workers[usize::from(target)];
+                if !cell_destinations.insert((target,coord))
+                    || !destination.substrate.occupancy.federation_cell_destination_empty(
+                        &destination.substrate.raw_cell_occupation,&sim.substrate.raw_cell_occupation,coord)
+                    || !maps[usize::from(lane)].cells.iter().any(|cell|cell.coord()==coord)
+                {return Err(format!("native Cell route conflict at {coord:?}"));}
+                cells.push((coord,lane,target));
+            }
+        }
+        let graph = NativeRelationshipGraph::build(&references)?;
+        graph.validate_assignments(assignments)?;
+        if moved.is_empty() {
+            if !cells.is_empty() || references.iter().flat_map(|row|&row.references)
+                .any(|edge|edge.target_kind.as_deref()!=Some("Entity")) {
+                return Err("no-op relocation has unresolved local reference or Cell route".into());
+            }
+            return Ok(NativeRelocationReport {tick,moved,cells});
+        }
+        // Prepare order structures independently of live storage. A failed
+        // registration here cannot leave a partially transferred actor.
+        for (index,sim) in workers.iter().enumerate() {
+            for id in sim.substrate.logic.iter() {
+                let target = usize::from(*assignments.get(&id).ok_or("unassigned Logic member")?);
+                if index==target {continue;}
+                if !logic[index].remove_first(id) || !logic[target].try_register(id,super::ObjectKind::Entity,None)
+                    .map_err(|err|format!("native Logic batch preflight: {err:?}"))?
+                {return Err("native Logic batch membership conflict".into());}
+            }
+            let mut members: Vec<_> = sim.substrate.display.members_in_order().collect();
+            members.sort_by_key(|&(_,id)|sim.substrate.display.submission_order(id));
+            for (layer,id) in members {
+                let target = usize::from(*assignments.get(&id).ok_or("unassigned Display member")?);
+                if index==target {continue;}
+                if !display[index].remove(id) || !display[target].submit(id,Some(layer)) {
+                    return Err("native Display batch membership conflict".into());
+                }
+            }
+        }
+        // No fallible admission remains beyond this point. All actors and
+        // manager payloads move by value. A broken invariant is terminal, not
+        // a gameplay retry after any worker has already changed.
+        fn pair<'a>(workers: &'a mut [&mut Simulation], a:u16,b:u16)
+            -> (&'a mut Simulation,&'a mut Simulation)
+        {
+            let (a,b) = (usize::from(a),usize::from(b));
+            if a<b {
+                let (left,right)=workers.split_at_mut(b);
+                (&mut *left[a],&mut *right[0])
+            } else {
+                let (left,right)=workers.split_at_mut(a);
+                (&mut *right[0],&mut *left[b])
+            }
+        }
+        *committing=true;
+        for ((source,target),ids) in &mut batches {
+            ids.sort_unstable();
+            let (a,b) = pair(workers,*source,*target);
+            a.substrate.entities.relocate_foot_storage(&mut b.substrate.entities,ids)
+                .expect("whole-batch storage preflight");
+            for &id in ids.iter() {
+                if let Some(value)=a.substrate.miners.residency_records().remove(&id) {
+                    assert!(b.substrate.miners.residency_records().insert(id,value).is_none());
+                }
+                if let Some(value)=a.substrate.spawn_managers.residency_records().remove(&id) {
+                    assert!(b.substrate.spawn_managers.residency_records().insert(id,value).is_none());
+                }
+                if let Some(value)=a.substrate.slave_managers.residency_records().remove(&id) {
+                    assert!(b.substrate.slave_managers.residency_records().insert(id,value).is_none());
+                }
+                a.bombs.federation_commit_carrier_move(&mut b.bombs,id);
+            }
+        }
+        for &(coord,source,target) in &cells {
+            let (a,b) = pair(workers,source,target);
+            a.substrate.occupancy.federation_commit_group_cell(&mut a.substrate.raw_cell_occupation,
+                &mut b.substrate.occupancy,&mut b.substrate.raw_cell_occupation,coord);
+        }
+        for (index,((sim,next_logic),next_display)) in workers.iter_mut().zip(logic).zip(display).enumerate() {
+            sim.substrate.logic=next_logic;
+            sim.substrate.display=next_display;
+            sim.substrate.occupancy.restore_memberships(&sim.substrate.entities)
+                .expect("preflighted unique native Cell pointers");
+            // Derived slots and expiry listener indexes are local to the
+            // physical store, not part of the transferred gameplay payload.
+            sim.path_batch=None;
+            sim.expiry_listeners=Default::default();
+            if sim.session().tick()!=tick || (sim.federation_numeric_receipt()?,sim.rng_state(),
+                sim.lifecycle_outputs.len())!=lane_evidence[index] {
+                return Err("terminal relocation changed clock, allocator, RNG or lifecycle output".into());
+            }
+            sim.federation_residency_registry_gate()?;
+            let frame=sim.federation_capture_native_foot()?;
+            for state in frame.states {
+                let id=state.id;
+                if assignments.get(&id)!=Some(&(index as u16)) || states.remove(&id)!=Some(state)
+                    || cold.remove(&id)!=sim.substrate.entities.get(id).map(|a|format!("{a:?}"))
+                    || manager_values.remove(&id)!=Some(sim.federation_manager_signature(id))
+                {return Err(format!("terminal relocation conservation failure for {id}"));}
+            }
+            for cell in sim.federation_capture_native_map()?.cells {
+                if cell.occupants.is_empty() && cell.raw_ground==(0,None) && cell.raw_deck==(0,None) {continue;}
+                if expected_cells.remove(&cell.coord())!=Some((index as u16,cell)) {
+                    return Err("terminal relocation Cell conservation failure".into());
+                }
+            }
+            // Target kinds of a formerly foreign reference can change from
+            // unresolved to locally resolved. Compare semantic slots/IDs.
+            for row in sim.federation_relationship_rows()? {
+                let before=expected_rows.remove(&row.id).ok_or("unexpected transferred reference row")?;
+                if row.blockers!=before.blockers
+                    || row.references.iter().any(|edge|edge.target_kind.as_deref()!=Some("Entity"))
+                    || !row.references.iter().map(|r|(r.role,r.slot,r.target))
+                    .eq(before.references.iter().map(|r|(r.role,r.slot,r.target)))
+                {return Err("terminal relocation reference conservation failure".into());}
+            }
+        }
+        if !states.is_empty() || !cold.is_empty() || !expected_rows.is_empty()
+            || !expected_cells.is_empty() || !manager_values.is_empty() {
+            return Err("terminal relocation lost actor rows".into());
+        }
+        moved.sort_unstable();
+        cells.sort_unstable();
+        Ok(NativeRelocationReport {tick,moved,cells})
+    }
+}
+
 // Narrow 12G.2 execution fixture. It is deliberately not a server launch
 // option: a full Simulation frame also advances House/trigger/fog authorities,
 // which are not yet federated. Only the fixture may copy those read inputs.
@@ -674,6 +1125,106 @@ pub mod native_worker_tests {
                 "receiver never advanced the migrated native pose");
             history
         })
+    }
+
+    #[test]
+    fn relationship_closure_includes_transitive_inbound_edges_and_rejects_missing_targets() {
+        let edge = |target| NativeReference {role:"fixture",slot:0,target,target_kind:None};
+        let rows=vec![
+            NativeRelationshipRow{id:3,references:vec![edge(2)],blockers:vec![]},
+            NativeRelationshipRow{id:1,references:vec![],blockers:vec![]},
+            NativeRelationshipRow{id:2,references:vec![edge(1)],blockers:vec![]},
+            NativeRelationshipRow{id:4,references:vec![],blockers:vec![]},
+        ];
+        let graph=NativeRelationshipGraph::build(&rows).unwrap();
+        assert_eq!(graph.components(),&[vec![1,2,3],vec![4]]);
+        assert!(graph.validate_assignments(&BTreeMap::from([(1,0),(2,1),(3,1),(4,2)])).is_err());
+        assert!(graph.validate_assignments(&BTreeMap::from([(1,1),(2,1),(3,1),(4,2)])).is_ok());
+        assert!(graph.validate_assignments(&BTreeMap::from([(1,1),(2,1),(3,1),(5,2)])).is_err());
+        let mut missing=rows.clone();
+        missing[0].references.push(edge(99));
+        let graph=NativeRelationshipGraph::build(&missing).unwrap();
+        assert_eq!(graph.blockers().len(),1);
+        assert!(graph.validate_assignments(&BTreeMap::from([(1,1),(2,1),(3,1),(4,2)])).is_err());
+        let mut duplicate=rows;
+        duplicate.push(duplicate[0].clone());
+        assert!(NativeRelationshipGraph::build(&duplicate).is_err());
+    }
+
+    #[test]
+    fn related_native_batch_rejects_partial_closure_then_moves_actual_rows_and_managers() {
+        let (mut a,rules,house,left,right,boot)=bootstrap();
+        let mut b=receiver(&a,&rules,boot);
+        // This association is carried by the actor on one side only.
+        a.substrate.entities.get_mut_for_test(right).unwrap().attach_tether(left);
+        let record=Bomb::planted(left,house,0,123,None,None,false);
+        a.bombs.insert_for_test(right,record.clone());
+        let type_ref=a.entities().get(right).unwrap().type_ref();
+        let miner=Miner::new(crate::sim::miner::MinerKind::War,&crate::sim::miner::MinerConfig::default(),17);
+        let spawn=SpawnManagerState::constructed(type_ref,None,30,45,0,vec![],0,12);
+        let slave=SlaveManager::new(type_ref,[Some(left)],40,50,0);
+        a.substrate.miners.residency_records().insert(right,miner.clone());
+        a.substrate.spawn_managers.residency_records().insert(right,spawn.clone());
+        a.substrate.slave_managers.residency_records().insert(right,slave.clone());
+        let (ha,hb)=(a.state_hash(),b.state_hash());
+        let (ida,idb)=(a.federation_numeric_receipt().unwrap(),b.federation_numeric_receipt().unwrap());
+        let before=a.federation_capture_native_foot().unwrap().states;
+        let before_map=a.federation_capture_native_map().unwrap().cells;
+        assert!(Simulation::federation_relocate_related_foot(&mut [&mut a,&mut b],
+            &BTreeMap::from([(left,0),(right,1)]),None).is_err());
+        assert_eq!((ha,hb),(a.state_hash(),b.state_hash()));
+        assert_eq!(a.bombs.record(right),Some(&record));
+        assert_eq!(a.bomb_observation(10).carriers,vec![right]);
+        // The supplied Cell lease is deliberately wrong. Even a complete
+        // object assignment must not mutate or partially publish a batch.
+        assert!(Simulation::federation_relocate_related_foot(&mut [&mut a,&mut b],
+            &BTreeMap::from([(left,1),(right,1)]),Some(&BTreeMap::new())).is_err());
+        assert_eq!((ha,hb),(a.state_hash(),b.state_hash()));
+        let report=Simulation::federation_relocate_related_foot(&mut [&mut a,&mut b],
+            &BTreeMap::from([(left,1),(right,1)]),None).unwrap();
+        assert_eq!(report.moved,vec![(left,0,1),(right,0,1)]);
+        assert!(!report.cells.is_empty());
+        assert!(a.entities().is_empty());
+        assert!(a.bombs.record(right).is_none());
+        assert!(a.bomb_observation(10).carriers.is_empty());
+        assert_eq!(b.bombs.record(right),Some(&record));
+        assert_eq!(b.substrate.miners.get(right),Some(&miner));
+        assert_eq!(b.substrate.spawn_managers.get(right),Some(&spawn));
+        assert_eq!(b.substrate.slave_managers.get(right),Some(&slave));
+        assert!(a.substrate.miners.get(right).is_none());
+        assert!(a.substrate.spawn_managers.get(right).is_none());
+        assert!(a.substrate.slave_managers.get(right).is_none());
+        assert_eq!(b.bomb_observation(10).carriers,vec![right]);
+        assert_eq!(b.federation_capture_native_foot().unwrap().states,before);
+        assert_eq!(b.federation_capture_native_map().unwrap().cells,before_map);
+        assert_eq!((ida,idb),(a.federation_numeric_receipt().unwrap(),b.federation_numeric_receipt().unwrap()));
+        // Move back without replacing manager records or advancing clocks.
+        Simulation::federation_relocate_related_foot(&mut [&mut a,&mut b],
+            &BTreeMap::from([(left,0),(right,0)]),None).unwrap();
+        assert_eq!(a.bombs.record(right),Some(&record));
+        assert_eq!(a.substrate.miners.get(right),Some(&miner));
+        assert_eq!(a.substrate.spawn_managers.get(right),Some(&spawn));
+        assert_eq!(a.substrate.slave_managers.get(right),Some(&slave));
+        assert_eq!(a.federation_capture_native_foot().unwrap().states,before);
+        assert!(b.entities().is_empty());
+        assert_eq!(a.session().tick(),0);
+        assert_eq!(b.session().tick(),0);
+    }
+
+    #[test]
+    fn related_batch_preserves_suspended_row_without_fabricating_cell_or_logic_membership() {
+        let (mut a,rules,_,left,right,boot)=bootstrap();
+        let mut b=receiver(&a,&rules,boot);
+        let _=a.techno_limbo_with_rules(right,&rules);
+        a.substrate.entities.get_mut_for_test(right).unwrap().attach_tether(left);
+        let before=a.federation_capture_native_foot().unwrap().states;
+        let suspended=before.iter().find(|state|state.id==right).unwrap();
+        assert!(suspended.limbo && !suspended.live && !suspended.logic && suspended.display_entries==0);
+        Simulation::federation_relocate_related_foot(&mut [&mut a,&mut b],
+            &BTreeMap::from([(left,1),(right,1)]),None).unwrap();
+        assert_eq!(b.federation_capture_native_foot().unwrap().states,before);
+        assert!(a.entities().is_empty());
+        assert!(!b.in_logic_vector(right));
     }
 
     #[test]

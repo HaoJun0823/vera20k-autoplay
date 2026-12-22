@@ -57,6 +57,8 @@ pub mod sim {
     pub mod ion_blast_ripple;
     pub mod object_fall;
     pub use vera20k_sim_execution::sim::{parallel, rng};
+    #[path = "base/region_compute.rs"]
+    pub mod region_compute;
     // The production and superweapon views, the radar event types and the
     // saved local view the client's interface (`vera20k-ui`) reads: plain
     // data the simulation fills, kept below it so an edit to the simulation

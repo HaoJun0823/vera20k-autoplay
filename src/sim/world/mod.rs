@@ -234,6 +234,16 @@ mod world_commands;
 mod world_hash;
 #[cfg(feature = "region-authority")]
 pub mod native_residency;
+#[cfg(feature = "region-authority")]
+pub mod native_lifecycle;
+#[cfg(feature = "region-authority")]
+pub mod native_global;
+#[cfg(feature = "region-authority")]
+pub mod native_region_phase;
+#[cfg(feature = "region-authority")]
+pub mod native_region_combat;
+#[cfg(feature = "region-authority")]
+pub mod native_region_effects;
 
 #[cfg(all(test, tests_sim_world_c_o))]
 mod custom_foundation_tests;

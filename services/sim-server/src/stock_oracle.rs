@@ -29,7 +29,10 @@ fn identities(runtime: &SimRuntime) -> String {
 }
 
 fn catalog(runtime: &SimRuntime) -> String {
-    let rules = &runtime.resources.rules;
+    catalog_rules(&runtime.resources.rules)
+}
+
+pub(crate) fn catalog_rules(rules:&vera20k_core::rules::ruleset::RuleSet) -> String {
     let mut out = String::from("registry,index,name,category,locomotor,regional_support\n");
     let mut row = |registry: &str, index: usize, name: &str, category: &str, locomotor: &str| {
         // Registration is not coverage. Future tested native semantics must

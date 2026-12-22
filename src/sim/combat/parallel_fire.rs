@@ -517,6 +517,21 @@ pub(crate) fn compute_post_move_and_turn_batch_into(
     batch.build_into(candidates, view.dummy, post_planner(view, candidates));
 }
 
+/// Use the same native post-turn planner for canonical region jobs. The
+/// owner is the survivor's current physical Cell after movement, not the
+/// shooter's target or the region the actor occupied at admission.
+#[cfg(feature = "region-authority")]
+pub(crate) fn compute_post_move_and_turn_regional_into(
+    view: &ActorView<'_>, candidates: &[MoveCandidate], batch: &mut changes::Batch,
+    owner: &dyn Fn(u16, u16) -> Option<u16>,
+) -> crate::sim::world::native_region_combat::NativeCombatPlans {
+    let owners: Vec<_> = candidates.iter().map(|candidate| {
+        view.world.entities.get_at_slot(candidate.slot, candidate.id)
+            .and_then(|(_, entity)| owner(entity.position.rx(), entity.position.ry()))
+    }).collect();
+    batch.build_regional(candidates, &owners, view.dummy, post_planner(view, candidates))
+}
+
 fn post_planner<'a>(
     view: &'a ActorView<'_>,
     candidates: &'a [MoveCandidate],

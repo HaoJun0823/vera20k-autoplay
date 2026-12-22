@@ -470,6 +470,14 @@ impl Simulation {
             click_payment,
             selecting_paid_source,
         );
+        #[cfg(feature = "region-authority")]
+        if frame_effects.federation_effects_enabled() {
+            use crate::sim::world::native_region_effects::{NativeRegionEffectEvent, NativeSuperweaponClick};
+            let target_owner = frame_effects.federation_region_owner().expect("effect owner")(cell.0, cell.1);
+            frame_effects.federation_effect_event(NativeRegionEffectEvent::SuperweaponClick(
+                NativeSuperweaponClick { house: owner, sw_type: sw_type_id, target: cell,
+                    target_owner, automatic, called_launch }));
+        }
         if !called_launch && guarded {
             return false;
         }

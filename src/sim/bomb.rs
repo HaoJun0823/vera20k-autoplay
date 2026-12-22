@@ -153,6 +153,32 @@ impl BombList {
         &mut self.records
     }
 
+    /// Verify and move a carried record without Attach/Defuse, preserving
+    /// its fuse and the carrier index. The global visibility clock is not
+    /// transferred; both workers must already share the same phase.
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn federation_validate_carrier_move(&self, destination: &Self, id: u64)
+        -> Result<(), &'static str>
+    {
+        if self.records.contains_key(&id) != self.carriers.contains(&id)
+            || destination.records.contains_key(&id) || destination.carriers.contains(&id)
+            || (self.records.contains_key(&id) && self.visibility_countdown != destination.visibility_countdown)
+        {
+            return Err("native carrier index or visibility clock conflict");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn federation_commit_carrier_move(&mut self, destination: &mut Self, id: u64) {
+        debug_assert!(self.federation_validate_carrier_move(destination,id).is_ok());
+        if let Some(record) = self.records.remove(&id) {
+            self.carriers.remove(&id);
+            destination.carriers.insert(id);
+            destination.records.insert(id,record);
+        }
+    }
+
     pub(crate) fn records(&self) -> &BTreeMap<u64, Bomb> {
         &self.records
     }

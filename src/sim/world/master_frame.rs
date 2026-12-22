@@ -431,6 +431,14 @@ impl Simulation {
             if let Some(resume_modules) = finishing_step.filter(|_| logic_step == first_step) {
                 finish_trigger_modules = resume_modules;
             } else {
+                #[cfg(feature = "region-authority")]
+                if inputs.effects.federation_effects_enabled() {
+                    use super::native_region_effects::{NativeEffectStage, NativeRegionEffectEvent};
+                    if let Some(stage) = NativeEffectStage::for_step(step) {
+                        inputs.effects.federation_effect_event(NativeRegionEffectEvent::Begin(
+                            stage, self.session.tick(), self.session.binary_frame()));
+                    }
+                }
                 enter_frame_step(&mut self.revision, &mut self.frame_step_trace, step);
                 match frame_clock.as_mut() {
                     Some(clock) if step == FrameStep::LogicVector => {
@@ -474,6 +482,14 @@ impl Simulation {
                     inputs,
                     frame_clock,
                 ));
+            }
+            #[cfg(feature = "region-authority")]
+            if inputs.effects.federation_effects_enabled() {
+                use super::native_region_effects::{NativeEffectStage, NativeRegionEffectEvent};
+                if let Some(stage) = NativeEffectStage::for_step(step) {
+                    inputs.effects.federation_effect_event(NativeRegionEffectEvent::End(
+                        stage, self.session.tick(), self.session.binary_frame()));
+                }
             }
             if let (Some(clock), Some(slot)) = (frame_clock.as_mut(), step.profile_slot()) {
                 clock.stamp(slot);
@@ -726,12 +742,32 @@ impl Simulation {
             }
             FrameStep::Radiation => {
                 let mut light_deltas = Vec::new();
-                self.radiation.tick_decay(
-                    self.session.binary_frame(),
-                    rules,
-                    self.map.resolved_terrain.as_ref(),
-                    &mut light_deltas,
-                );
+                #[cfg(feature = "region-authority")]
+                let regional = if effects.federation_effects_enabled() {
+                    let dummy = self.effective_shared_cell_dummy();
+                    let (decayed, reports) = self.radiation.tick_decay_regional(
+                        self.session.binary_frame(), rules, self.map.resolved_terrain.as_ref(),
+                        &mut light_deltas, effects.federation_region_owner().expect("effect owner"),
+                        &dummy,
+                    );
+                    effects.federation_effect_event(
+                        super::native_region_effects::NativeRegionEffectEvent::RadiationSweep(decayed));
+                    for report in reports {
+                        effects.federation_effect_event(
+                            super::native_region_effects::NativeRegionEffectEvent::Radiation(report));
+                    }
+                    true
+                } else { false };
+                #[cfg(not(feature = "region-authority"))]
+                let regional = false;
+                if !regional {
+                    self.radiation.tick_decay(
+                        self.session.binary_frame(),
+                        rules,
+                        self.map.resolved_terrain.as_ref(),
+                        &mut light_deltas,
+                    );
+                }
                 self.lighting_sources.apply_radiation_deltas(light_deltas);
                 // `LightSourceClass::UpdateLightConverts @ 0x00554D50`
                 // (0x0055B5EA..0x0055B5F1, a 6 ms budget) applies the cell

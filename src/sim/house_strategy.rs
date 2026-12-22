@@ -115,10 +115,16 @@ pub(crate) fn update_strategy(
     if house.multiplay_passive() {
         return;
     }
+    #[cfg(feature = "region-authority")]
+    let (difficulty,profile)=(house.difficulty(),house.ai_profile());
     let delay = building_strategy(sim, rules, owner, registry, frame_effects);
     if let Some(house) = sim.houses.get_mut(&owner) {
         house.restart_strategy_timer(frame, delay);
     }
+    #[cfg(feature = "region-authority")]
+    frame_effects.federation_global_event(crate::sim::world::native_global::NativeGlobalAuditEvent::StrategyCompleted{
+        tick:sim.session.tick(),binary_frame:sim.session.binary_frame(),owner,difficulty,profile,
+    });
 }
 
 /// Phobos `HouseClass_AIHouseUpdate_CheckAIBaseCenter @ 0x4FD538`:

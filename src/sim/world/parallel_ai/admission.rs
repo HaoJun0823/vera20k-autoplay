@@ -135,11 +135,17 @@ struct RegionActor {
 pub(in crate::sim::world) struct RegionJob {
     actors: Vec<RegionActor>,
     work: WorkPage,
+    #[cfg(feature = "region-authority")]
+    canonical_owner: Option<u16>,
 }
 
 impl RegionJob {
     fn new() -> Self {
-        Self { actors: Vec::with_capacity(WIDTH), work: WorkPage::new(0) }
+        Self {
+            actors: Vec::with_capacity(WIDTH), work: WorkPage::new(0),
+            #[cfg(feature = "region-authority")]
+            canonical_owner: None,
+        }
     }
     pub(in crate::sim::world) fn compute(
         &mut self,
@@ -194,6 +200,67 @@ impl Batch {
             }
         }
         true
+    }
+
+    /// Federated admission uses the canonical allocated Cell owner, not
+    /// the optional resident mission-page cache or its size threshold.
+    #[cfg(feature = "region-authority")]
+    pub(in crate::sim::world) fn prepare_canonical_region_jobs(
+        &mut self, len: usize, entities: &EntityStore,
+        actor: impl Fn(usize) -> (u64, Option<EntitySlot>),
+        owner: &dyn Fn(u16, u16) -> Option<u16>,
+    ) {
+        let mut grouped = BTreeMap::<Option<u16>, Vec<RegionActor>>::new();
+        for index in 0..len {
+            let (id, slot) = actor(index);
+            let region = slot.and_then(|slot| entities.get_at_slot(slot, id))
+                .and_then(|(_, entity)| owner(entity.position.rx(), entity.position.ry()));
+            let building = slot.is_some_and(|slot| entities.category_at(slot) == EntityCategory::Structure);
+            grouped.entry(region).or_default().push(RegionActor { index, id, slot, building });
+        }
+        self.planned_regions = grouped.keys().filter(|key| key.is_some()).count();
+        let count = grouped.values().map(|actors| actors.len().div_ceil(WIDTH)).sum();
+        self.regional_jobs.resize_with(count, RegionJob::new);
+        let mut jobs = self.regional_jobs.iter_mut();
+        for (owner, actors) in grouped {
+            for chunk in actors.chunks(WIDTH) {
+                let job = jobs.next().expect("counted canonical region jobs");
+                job.actors.clear();
+                job.actors.extend_from_slice(chunk);
+                job.canonical_owner = owner;
+            }
+        }
+    }
+
+    /// Inspect the actual compute answers before the existing scatter
+    /// drains them. Admission emits one plan OR waiting record per Logic
+    /// entry (including the explicit NonEntity plan).
+    #[cfg(feature = "region-authority")]
+    pub(in crate::sim::world) fn canonical_receipt(&self, len: usize)
+        -> crate::sim::world::native_region_phase::NativeRegionAdmissionReceipt
+    {
+        use crate::sim::world::native_region_phase::{NativeRegionAdmissionBatchReceipt, NativeRegionAdmissionReceipt};
+        let mut covered = vec![false; len];
+        let mut batches = Vec::new();
+        for job in &self.regional_jobs {
+            let mut local = vec![false; job.actors.len()];
+            let offsets = job.work.plans.iter().map(|(offset,_)| *offset)
+                .chain(job.work.waiting.iter().map(|waiting| waiting.offset));
+            for offset in offsets {
+                let offset = usize::from(offset);
+                assert!(!std::mem::replace(&mut local[offset], true), "duplicate admission decision");
+                let index = job.actors[offset].index;
+                assert!(!std::mem::replace(&mut covered[index], true), "duplicate canonical Logic entry");
+            }
+            assert!(local.iter().all(|&seen| seen), "missing admission decision");
+            batches.push(NativeRegionAdmissionBatchReceipt {
+                owner: job.canonical_owner,
+                planned_or_waiting: job.work.plans.len() + job.work.waiting.len(),
+                scans: job.work.answers.len(),
+            });
+        }
+        assert!(covered.iter().all(|&seen| seen), "missing canonical Logic entry");
+        NativeRegionAdmissionReceipt { logic_entries: len, batches }
     }
 
     pub(in crate::sim::world) fn regional_jobs_mut(&mut self) -> &mut [RegionJob] {

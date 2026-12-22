@@ -278,6 +278,8 @@ impl NativeMapPartition {
     }
 
     pub fn regions(&self)->&[RegionMap]{&self.regions}
+    pub(crate) fn layout(&self)->WorldOwnership{self.geometry.layout}
+    pub(crate) fn halo_width(&self)->u16{self.geometry.halo}
     pub fn frontier(&self)->u64{self.frontier}
     pub fn globals_revision(&self)->u64{self.globals_revision}
     pub fn globals(&self)->&NativeMapGlobals{&self.globals}

@@ -32,6 +32,8 @@ type RawOccupationCells = OccupancyCells<RawCellOccupation>;
 type RawOccupationCells = CellMap<RawCellOccupation>;
 
 use std::collections::BTreeSet;
+#[cfg(feature = "region-authority")]
+use std::collections::BTreeMap;
 
 use crate::map::entities::EntityCategory;
 use crate::sim::cell_map::CellMap;
@@ -1338,6 +1340,90 @@ impl OccupancyGrid {
             }
         }
         Ok(coords.into_iter().collect())
+    }
+
+    /// 12H: classify complete ordered cell envelopes by their destination.
+    /// The caller supplies a destination for EVERY source actor (including
+    /// retained actors). Never split a list or guess the owner of raw-only
+    /// occupancy when some rows stay behind or go to different workers.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_group_cell_routes(
+        &self, raw: &RawCellOccupationGrid, source: u16,
+        assignments: &BTreeMap<u64, u16>,
+    ) -> Result<BTreeMap<(u16,u16),u16>, String> {
+        let mut result = BTreeMap::new();
+        let mut listed = BTreeSet::new();
+        if raw.dummy != RawCellOccupation::default() || raw.dummy.ground_infantry_count != 0 {
+            return Err("unsupported shared Dummy occupancy".into());
+        }
+        for (coord, cell) in self.cells.iter() {
+            let mut target = None;
+            for occupant in cell.as_slice() {
+                let owner = *assignments.get(&occupant.entity_id)
+                    .ok_or("native Cell references an unassigned actor")?;
+                if target.is_some_and(|previous| previous != owner) {
+                    return Err(format!("native Cell {coord:?} would split its ordered list"));
+                }
+                target = Some(owner);
+            }
+            if let Some(owner) = target {
+                listed.insert(coord);
+                if owner != source { result.insert(coord, owner); }
+            }
+        }
+        let destinations: BTreeSet<_> = assignments.values().copied().collect();
+        for (coord, _) in raw.cells.iter() {
+            if listed.contains(&coord) { continue; }
+            match destinations.len() {
+                0 => return Err("raw occupancy in an actorless source".into()),
+                1 => {
+                    let owner = *destinations.first().expect("one destination");
+                    if owner != source { result.insert(coord, owner); }
+                }
+                _ => return Err(format!("unattributed raw Cell {coord:?} during partial relocation")),
+            }
+        }
+        Ok(result)
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn federation_cell_destination_empty(
+        &self, raw: &RawCellOccupationGrid, source_raw: &RawCellOccupationGrid,
+        coord: (u16,u16),
+    ) -> bool {
+        raw.counts_infantry == source_raw.counts_infantry
+            && !self.cells.get(&coord).is_some_and(|c| !c.is_empty())
+            && raw.cells.get(&coord).is_none()
+    }
+
+    /// Commit only a completely preflighted cell route. Ownership is unique;
+    /// a Cell record, its ordered members and exact raw bits move together.
+    #[cfg(feature = "region-authority")]
+    pub fn federation_commit_group_cell(
+        &mut self, raw: &mut RawCellOccupationGrid, destination: &mut Self,
+        destination_raw: &mut RawCellOccupationGrid, coord: (u16,u16),
+    ) {
+        assert!(destination.federation_cell_destination_empty(destination_raw, raw, coord),
+            "preflighted native Cell route changed");
+        let (x,y) = coord;
+        if let Some(mut value) = self.cells.remove(&coord) {
+            for member in value.as_mut_slice() { member.slot = None; }
+            *destination.cells.get_or_insert_with(coord, CellOccupancy::default) = value;
+            destination.has_unresolved_slots = true;
+        }
+        if let Some(value) = raw.cells.remove(&coord) {
+            *destination_raw.cells.get_or_insert_with(coord, RawCellOccupation::default) = value;
+            raw.writes = raw.writes.wrapping_add(1);
+            destination_raw.writes = destination_raw.writes.wrapping_add(1);
+            raw.entry_dirty.note(x,y);
+            destination_raw.entry_dirty.note(x,y);
+        }
+        self.bump_generation();
+        destination.bump_generation();
+        self.entry_dirty.note(x,y);
+        destination.entry_dirty.note(x,y);
+        self.targets.note(x,y);
+        destination.targets.note(x,y);
     }
 
     /// Consume the previously preflighted, exclusive cell envelope at a

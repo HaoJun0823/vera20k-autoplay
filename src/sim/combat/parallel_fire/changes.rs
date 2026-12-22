@@ -322,6 +322,25 @@ impl Batch {
         });
     }
 
+    #[cfg(feature = "region-authority")]
+    pub(super) fn build_regional(
+        &mut self, candidates: &[MoveCandidate], owners: &[Option<u16>], dummy: &SharedCellDummy,
+        plan: impl Fn(&mut DetachedRun, usize) -> (Option<PostMovePlan>, PostTurnPlan) + Sync,
+    ) -> crate::sim::world::native_region_combat::NativeCombatPlans {
+        assert_eq!(candidates.len(), owners.len());
+        let (ordered, receipt) = crate::sim::world::native_region_combat::compute_by_region(
+            owners, WIDTH, dummy, plan);
+        let needed = candidates.len().div_ceil(WIDTH);
+        self.pages.truncate(needed);
+        self.pages.extend((self.pages.len()..needed).map(Page::new));
+        for (index, (motion, turn)) in ordered.into_iter().enumerate() {
+            let page = &mut self.pages[index / WIDTH];
+            if index % WIDTH == 0 { page.clear(); }
+            page.push(index, candidates[index], motion, turn);
+        }
+        receipt
+    }
+
     #[cfg(test)]
     pub(super) fn build(
         candidates: &[MoveCandidate],

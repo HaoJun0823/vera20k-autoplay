@@ -381,6 +381,8 @@ impl Simulation {
                 index += 1;
                 continue;
             }
+            #[cfg(feature = "region-authority")]
+            let generated_before=generated.len();
             let kind = if let Some(kind) = resumed_kind.take() {
                 Some(kind)
             } else {
@@ -581,6 +583,11 @@ impl Simulation {
             if has_world_follow_ups(&self.substrate.anims, &self.substrate.discovery_follow_ups) {
                 self.apply_world_follow_ups(rules, frame_effects);
             }
+            #[cfg(feature = "region-authority")]
+            frame_effects.federation_global_event(super::native_global::NativeGlobalAuditEvent::HouseCompleted{
+                tick:self.session.tick(),binary_frame:self.session.binary_frame(),index,owner,
+                generated_commands:generated.len()-generated_before,
+            });
             index += 1;
         }
         Ok(generated)

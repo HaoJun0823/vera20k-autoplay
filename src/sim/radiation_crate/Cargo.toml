@@ -21,6 +21,7 @@ path = "lib.rs"
 sim-radiation = ["sim::radiation"]
 
 [features]
+region-authority = []
 wasm = [
     "vera20k-util/wasm",
     "vera20k-rules/wasm",

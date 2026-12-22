@@ -329,6 +329,16 @@ pub struct FrameEffects<'a> {
     production_factories: &'a [crate::sim::production::ProductionFactoryVisit],
     production_request_cleared: Option<&'a mut dyn FnMut(crate::sim::production::BuildTypeId)>,
     client: Option<&'a mut dyn FrameClient>,
+    #[cfg(feature = "region-authority")]
+    federation_global_audit: Option<&'a mut dyn FnMut(super::native_global::NativeGlobalAuditEvent)>,
+    #[cfg(feature = "region-authority")]
+    federation_region_owner: Option<&'a dyn Fn(u16, u16) -> Option<u16>>,
+    #[cfg(feature = "region-authority")]
+    federation_region_audit: Option<&'a mut dyn FnMut(super::native_region_phase::NativeRegionPhaseEvent)>,
+    #[cfg(feature = "region-authority")]
+    federation_combat_audit: Option<&'a mut dyn FnMut(super::native_region_combat::NativeRegionCombatEvent)>,
+    #[cfg(feature = "region-authority")]
+    federation_effect_audit: Option<&'a mut dyn FnMut(super::native_region_effects::NativeRegionEffectEvent)>,
 }
 
 impl<'a> FrameEffects<'a> {
@@ -358,6 +368,16 @@ impl<'a> FrameEffects<'a> {
             production_factories: &[],
             production_request_cleared: None,
             client: None,
+            #[cfg(feature = "region-authority")]
+            federation_global_audit: None,
+            #[cfg(feature = "region-authority")]
+            federation_region_owner: None,
+            #[cfg(feature = "region-authority")]
+            federation_region_audit: None,
+            #[cfg(feature = "region-authority")]
+            federation_combat_audit: None,
+            #[cfg(feature = "region-authority")]
+            federation_effect_audit: None,
         }
     }
 
@@ -382,7 +402,103 @@ impl<'a> FrameEffects<'a> {
                 .as_deref_mut()
                 .map(|f| f as _),
             client: self.client.as_deref_mut().map(|c| c as _),
+            #[cfg(feature = "region-authority")]
+            federation_global_audit: self.federation_global_audit.as_deref_mut().map(|audit| audit as _),
+            #[cfg(feature = "region-authority")]
+            federation_region_owner: self.federation_region_owner,
+            #[cfg(feature = "region-authority")]
+            federation_region_audit: self.federation_region_audit.as_deref_mut().map(|audit| audit as _),
+            #[cfg(feature = "region-authority")]
+            federation_combat_audit: self.federation_combat_audit.as_deref_mut().map(|audit| audit as _),
+            #[cfg(feature = "region-authority")]
+            federation_effect_audit: self.federation_effect_audit.as_deref_mut().map(|audit| audit as _),
         }
+    }
+
+    /// Observation only, scoped to this admitted frame. Ordinary clients
+    /// never allocate a visit log or install a second House scheduler.
+    #[cfg(feature = "region-authority")]
+    pub fn with_federation_global_audit(self,
+        audit:&'a mut dyn FnMut(super::native_global::NativeGlobalAuditEvent))->Self{
+        Self{federation_global_audit:Some(audit),..self}
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn federation_global_event(&mut self,event:super::native_global::NativeGlobalAuditEvent){
+        if let Some(audit)=self.federation_global_audit.as_deref_mut(){audit(event);}
+    }
+
+    /// Read-only canonical Cell owner lookup and observations are lent for
+    /// exactly one frame; neither callback is invoked on a compute worker.
+    #[cfg(feature = "region-authority")]
+    pub fn with_federation_region_phase(self,
+        owner: &'a dyn Fn(u16, u16) -> Option<u16>,
+        audit: &'a mut dyn FnMut(super::native_region_phase::NativeRegionPhaseEvent),
+    ) -> Self {
+        Self { federation_region_owner: Some(owner), federation_region_audit: Some(audit), ..self }
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn federation_region_owner(&self) -> Option<&dyn Fn(u16, u16) -> Option<u16>> {
+        self.federation_region_owner
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn federation_region_event(&mut self, event: super::native_region_phase::NativeRegionPhaseEvent) {
+        if let Some(audit) = self.federation_region_audit.as_deref_mut() {
+            audit(event);
+        }
+    }
+
+    /// Scoped observation of the existing native combat continuations.
+    #[cfg(feature = "region-authority")]
+    pub fn with_federation_combat_audit(self,
+        audit: &'a mut dyn FnMut(super::native_region_combat::NativeRegionCombatEvent),
+    ) -> Self {
+        Self { federation_combat_audit: Some(audit), ..self }
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn federation_combat_enabled(&self) -> bool {
+        self.federation_combat_audit.is_some() && self.federation_region_owner.is_some()
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn federation_combat_event(&mut self, event: super::native_region_combat::NativeRegionCombatEvent) {
+        if let Some(audit) = self.federation_combat_audit.as_deref_mut() { audit(event); }
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn with_federation_effect_audit(self,
+        audit: &'a mut dyn FnMut(super::native_region_effects::NativeRegionEffectEvent),
+    ) -> Self {
+        Self { federation_effect_audit: Some(audit), ..self }
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn federation_effects_enabled(&self) -> bool {
+        self.federation_effect_audit.is_some() && self.federation_region_owner.is_some()
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub(crate) fn federation_effect_event(&mut self, event: super::native_region_effects::NativeRegionEffectEvent) {
+        if let Some(audit) = self.federation_effect_audit.as_deref_mut() { audit(event); }
+    }
+
+    /// A native nested continuation that historically had empty frame
+    /// effects must not start delivering client/network/sound callbacks.
+    /// Carry only the opt-in combat/effect observations across that boundary.
+    pub(crate) fn combat_audit_only(&mut self) -> FrameEffects<'_> {
+        #[cfg(feature = "region-authority")]
+        let effects = FrameEffects {
+            federation_region_owner: self.federation_region_owner,
+            federation_combat_audit: self.federation_combat_audit.as_deref_mut().map(|audit| audit as _),
+            federation_effect_audit: self.federation_effect_audit.as_deref_mut().map(|audit| audit as _),
+            ..FrameEffects::empty()
+        };
+        #[cfg(not(feature = "region-authority"))]
+        let effects = FrameEffects::empty();
+        effects
     }
 
     pub(crate) fn holds_for_trigger_movie(&self) -> bool {

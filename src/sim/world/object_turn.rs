@@ -1641,6 +1641,10 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut super::FrameEffects<'_>,
     ) -> Result<LiveObjectPassOutcome, super::FrameAdvanceError> {
+        #[cfg(feature = "region-authority")]
+        effects.federation_region_event(super::native_region_phase::NativeRegionPhaseEvent::Begin {
+            parallel_admitted: self.federation_regional_movement_available(),
+        });
         // The pass's key for its turns' own streams, drawn on every frame
         // alike (`world::turn_streams`, sim-scale).
         begin_turn_streams(
@@ -1666,7 +1670,7 @@ impl Simulation {
             .then(|| (&dummy, effects.has_sound_boundary()));
         #[cfg(feature = "region-authority")]
         self.substrate.entities.sync_actor_regions();
-        self.prepare_actor_pass(rules, overlay_registry, admission, &mut scratch.admission);
+        self.prepare_actor_pass(rules, overlay_registry, admission, &mut scratch.admission, effects);
         let mut object_ctx = techno_ai::ObjectAiCtx {
             effects: effects.reborrow(),
             overlay_registry,
@@ -2247,6 +2251,8 @@ impl Simulation {
                 let phase4_appended_mark = self.substrate.logic.append_watermark();
                 let phase4_removals_before = self.substrate.logic.removals();
                 if !bullet_ids.is_empty() {
+                    #[cfg(feature = "region-authority")]
+                    let canonical_flights = object_ctx.effects.federation_combat_enabled();
                     let (post_flight_bullets, regional_events) = {
                         let _area = crate::sim::frame_profile::area(
                             crate::sim::frame_profile::phase::BULLETS,
@@ -2273,17 +2279,26 @@ impl Simulation {
                             rules,
                             dummy: &dummy,
                         };
-                        use crate::sim::combat::parallel_bullets::{
-                            advance_region_bullet_batch, apply_pure_bullet_batch, compute_bullet_batch,
-                        };
-                        if let Some(remaining) = advance_region_bullet_batch(
-                            &view, &mut self.projectiles, bullet_ids,
-                        ) {
-                            remaining
+                        use crate::sim::combat::parallel_bullets::advance_native_bullet_batch;
+                        #[cfg(feature = "region-authority")]
+                        let result = if canonical_flights {
+                            use crate::sim::combat::parallel_bullets::{
+                                apply_canonical_bullet_batch, compute_canonical_bullet_batch,
+                            };
+                            let owner = object_ctx.effects.federation_region_owner().expect("canonical owner");
+                            let (plans, mut receipt) = compute_canonical_bullet_batch(&view, &self.projectiles, bullet_ids, owner);
+                            let remaining = apply_canonical_bullet_batch(&mut self.projectiles, bullet_ids, plans, &mut receipt);
+                            object_ctx.effects.federation_combat_event(
+                                super::native_region_combat::NativeRegionCombatEvent::FlightPlans(receipt));
+                            // The canonical mailboxes are independent of the
+                            // optional internal 64x64 storage/event counters.
+                            (remaining, false)
                         } else {
-                            let plans = compute_bullet_batch(&view, &self.projectiles, bullet_ids);
-                            (apply_pure_bullet_batch(&mut self.projectiles, bullet_ids, plans), false)
-                        }
+                            advance_native_bullet_batch(&view, &mut self.projectiles, bullet_ids)
+                        };
+                        #[cfg(not(feature = "region-authority"))]
+                        let result = advance_native_bullet_batch(&view, &mut self.projectiles, bullet_ids);
+                        result
                     };
                     // Invalidate only for changes made since the workers
                     // read the world. Earlier phases are already in that view.
@@ -2311,6 +2326,13 @@ impl Simulation {
                             if regional_events {
                                 self.projectiles.note_region_event_outcome(RegionEventOutcome::Removed);
                             }
+                            #[cfg(feature = "region-authority")]
+                            if canonical_flights {
+                                object_ctx.effects.federation_combat_event(
+                                    super::native_region_combat::NativeRegionCombatEvent::FlightDispatch {
+                                        id: stable_id, outcome: super::native_region_combat::NativeBulletDispatch::Removed,
+                                    });
+                            }
                             continue;
                         }
                         let geometry_changed = flight.bridge_state_changed
@@ -2322,7 +2344,7 @@ impl Simulation {
                                 .as_ref()
                                 .map(|grid| grid.blocker_plane_epoch())
                                 != phase4_wall_epoch_before;
-                        let was_prepared = regional_events && matches!(
+                        let was_prepared = matches!(
                             &step, crate::sim::combat::parallel_bullets::BulletPostFlight::Prepared(..)
                         );
                         let prepared = match step {
@@ -2349,6 +2371,19 @@ impl Simulation {
                             };
                             self.projectiles.note_region_event_outcome(result);
                         }
+                        #[cfg(feature = "region-authority")]
+                        if canonical_flights {
+                            use super::native_region_combat::{NativeBulletDispatch, NativeRegionCombatEvent};
+                            let result = if prepared.is_some() {
+                                NativeBulletDispatch::ReusePrepared
+                            } else if was_prepared {
+                                NativeBulletDispatch::ReplanPrepared
+                            } else {
+                                NativeBulletDispatch::Deferred
+                            };
+                            object_ctx.effects.federation_combat_event(
+                                NativeRegionCombatEvent::FlightDispatch { id: stable_id, outcome: result });
+                        }
                         if let Err(error) = visit_full_turn(
                             self,
                             stable_id,
@@ -2360,6 +2395,11 @@ impl Simulation {
                             walked = Err(error);
                             break;
                         }
+                    }
+                    #[cfg(feature = "region-authority")]
+                    if canonical_flights && walked.is_ok() {
+                        object_ctx.effects.federation_combat_event(
+                            super::native_region_combat::NativeRegionCombatEvent::FlightEnd);
                     }
                     // Also clear on the error/break path; never carry arithmetic
                     // candidates past this terminal dispatch window.
@@ -2404,15 +2444,46 @@ impl Simulation {
                 let phase4b_appended_mark = self.substrate.logic.append_watermark();
                 let phase4b_removals_before = self.substrate.logic.removals();
                 if walked.is_ok() && !anim_ids.is_empty() {
+                    #[cfg(feature = "region-authority")]
+                    let canonical_anims = object_ctx.effects.federation_effects_enabled();
                     let deferred_anims = {
                         let _area = crate::sim::frame_profile::area(
                             crate::sim::frame_profile::phase::EFFECTS,
                         );
                         #[cfg(feature = "region-authority")]
-                        let regional = self.substrate.anims.advance_region_clocks(
-                            &anim_ids, &self.substrate.pending_delete, &self.interner, rules,
-                            self.session.binary_frame(), object_ctx.overlay_registry.is_some(),
-                        );
+                        let regional = if canonical_anims {
+                            let owner = object_ctx.effects.federation_region_owner().expect("effect owner");
+                            let owners: Vec<_> = anim_ids.iter().map(|&id| {
+                                // Attached anim coordinates are relative in storage. The
+                                // read-only classifier must not stamp the actual Dummy.
+                                let (coord, _, touched) = dummy.detached_touches(|| self.anim_absolute_coord(id));
+                                if touched { return None; }
+                                coord.and_then(|coord| {
+                                    let (rx, ry, _, _, _) = coord.to_cell_sub_z();
+                                    owner(rx, ry)
+                                })
+                            }).collect();
+                            let view = crate::sim::anim_class::parallel_anim::ParallelAnimView {
+                                anims: &self.substrate.anims,
+                                pending_delete: &self.substrate.pending_delete,
+                                interner: &self.interner,
+                                rules,
+                                binary_frame: self.session.binary_frame(),
+                                has_overlay_registry: object_ctx.overlay_registry.is_some(),
+                            };
+                            let (plans, audit) = crate::sim::anim_class::parallel_anim::compute_anim_regional(
+                                &view, &anim_ids, &owners, &dummy);
+                            let deferred = crate::sim::anim_class::parallel_anim::apply_pure_anim_batch(
+                                &mut self.substrate.anims, &anim_ids, &plans);
+                            object_ctx.effects.federation_effect_event(
+                                super::native_region_effects::NativeRegionEffectEvent::AnimPlans(audit));
+                            Some(deferred)
+                        } else {
+                            self.substrate.anims.advance_region_clocks(
+                                &anim_ids, &self.substrate.pending_delete, &self.interner, rules,
+                                self.session.binary_frame(), object_ctx.overlay_registry.is_some(),
+                            )
+                        };
                         #[cfg(not(feature = "region-authority"))]
                         let regional: Option<Vec<crate::sim::anim_class::parallel_anim::DeferredAnim>> = None;
                         if let Some(deferred) = regional {
@@ -2448,6 +2519,12 @@ impl Simulation {
                                 .first_append_number(stable_id)
                                 .is_some_and(|num| num < phase4b_appended_mark)
                         {
+                            #[cfg(feature = "region-authority")]
+                            if canonical_anims {
+                                use super::native_region_effects::{NativeAnimDispatch, NativeRegionEffectEvent};
+                                object_ctx.effects.federation_effect_event(
+                                    NativeRegionEffectEvent::AnimDispatch(stable_id, NativeAnimDispatch::Removed));
+                            }
                             continue;
                         }
                         // A plain completion read again at its turn (an
@@ -2474,6 +2551,12 @@ impl Simulation {
                             None
                         };
                         if let Some(runtime) = plain_runtime {
+                            #[cfg(feature = "region-authority")]
+                            if canonical_anims {
+                                use super::native_region_effects::{NativeAnimDispatch, NativeRegionEffectEvent};
+                                object_ctx.effects.federation_effect_event(
+                                    NativeRegionEffectEvent::AnimDispatch(stable_id, NativeAnimDispatch::CompletePlain));
+                            }
                             #[cfg(any(test, feature = "test-support"))]
                             let _draw_context = crate::sim::rng::observe_logic_object(stable_id);
                             enter_turn_stream(&mut self.scenario_rng, self.turn_streams, stable_id);
@@ -2522,6 +2605,12 @@ impl Simulation {
                             }
                             leave_turn_stream(&mut self.scenario_rng, self.turn_streams, stable_id);
                             continue;
+                        }
+                        #[cfg(feature = "region-authority")]
+                        if canonical_anims {
+                            use super::native_region_effects::{NativeAnimDispatch, NativeRegionEffectEvent};
+                            object_ctx.effects.federation_effect_event(
+                                NativeRegionEffectEvent::AnimDispatch(stable_id, NativeAnimDispatch::FullVisit));
                         }
                         if let Err(error) = visit_full_turn(
                             self,
@@ -2659,6 +2748,8 @@ impl Simulation {
             self.map.resolved_terrain.as_ref(),
             rules,
         );
+        #[cfg(feature = "region-authority")]
+        effects.federation_region_event(super::native_region_phase::NativeRegionPhaseEvent::End);
         Ok(outcome)
     }
 }

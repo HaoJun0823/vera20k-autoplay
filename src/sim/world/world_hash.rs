@@ -155,6 +155,23 @@ impl Simulation {
         fold_parts(&self.state_hash_parts())
     }
 
+    /// The 12L publication reuses the same hash-part traversal as its
+    /// lifecycle census. Do not scan all House/Fog/Cell state a second time
+    /// merely to attribute the global effect owners.
+    #[cfg(feature = "region-authority")]
+    pub(super) fn federation_state_hash_with_effect_digests(&self)
+        -> (u64, std::collections::BTreeMap<&'static str, u64>)
+    {
+        let parts = self.state_hash_parts();
+        let state_hash = fold_parts(&parts);
+        let owners = parts.into_iter().filter(|(name, _)| matches!(*name,
+            "trigger_globals" | "trigger_locals" | "trigger_definitions" | "trigger_live" |
+            "team_script_vm" | "fog_alliances" | "map_objects" | "effects" | "super_weapons" |
+            "anims" | "particles" | "ext_modules" | "scenario_rng" | "shared_cell_dummy"
+        )).collect();
+        (state_hash, owners)
+    }
+
     /// Every part of the state hash with its digest, in fold order.
     ///
     /// The parts folded whole, each House, each viewer's fog grids, the

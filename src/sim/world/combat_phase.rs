@@ -23,9 +23,20 @@ impl Simulation {
         {
             let _area = crate::sim::frame_profile::area(crate::sim::frame_profile::phase::FIRING);
             let post_view = self.actor_view(rules, dummy, object_ctx.overlay_registry, false);
+            #[cfg(feature = "region-authority")]
+            if let Some(owner) = object_ctx.effects.federation_region_owner()
+                .filter(|_| object_ctx.effects.federation_combat_enabled()) {
+                let receipt = crate::sim::combat::parallel_fire::compute_post_move_and_turn_regional_into(
+                    &post_view, candidates, changes, owner);
+                object_ctx.effects.federation_combat_event(
+                    super::native_region_combat::NativeRegionCombatEvent::FirePlans(receipt));
+            } else {
+                crate::sim::combat::parallel_fire::compute_post_move_and_turn_batch_into(
+                    &post_view, candidates, changes);
+            }
+            #[cfg(not(feature = "region-authority"))]
             crate::sim::combat::parallel_fire::compute_post_move_and_turn_batch_into(
-                &post_view, candidates, changes,
-            );
+                &post_view, candidates, changes);
         }
         // Keep any sound edge in the original motion phase. Only the
         // no-edge case may fuse post-motion and pure post-turn row writes.

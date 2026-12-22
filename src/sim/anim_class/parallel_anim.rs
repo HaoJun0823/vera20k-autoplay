@@ -98,6 +98,26 @@ pub(crate) fn compute_anim_batch(
     crate::sim::parallel::map(anim_ids, |&id| view.plan(id))
 }
 
+/// Use physical region ownership for the same existing pure clock plans.
+#[cfg(feature = "region-authority")]
+pub(crate) fn compute_anim_regional(
+    view: &ParallelAnimView<'_>, anim_ids: &[AnimId], owners: &[Option<u16>],
+    dummy: &crate::map::resolved_terrain::SharedCellDummy,
+) -> (Vec<AnimPlan>, crate::sim::world::native_region_effects::NativeAnimPlans) {
+    use crate::sim::world::{native_region_combat::compute_by_region,
+        native_region_effects::{NativeAnimDecision, NativeAnimPlanRow, NativeAnimPlans}};
+    assert_eq!(anim_ids.len(), owners.len());
+    let (plans, compute) = compute_by_region(owners, 128, dummy, |_, i| view.plan(anim_ids[i]));
+    let rows = anim_ids.iter().zip(owners).zip(&plans).map(|((&id, &owner), plan)|
+        NativeAnimPlanRow { id, owner, decision: match plan {
+            AnimPlan::NoOp => NativeAnimDecision::NoOp,
+            AnimPlan::CompletePlain(_) => NativeAnimDecision::CompletePlain,
+            AnimPlan::Deferred => NativeAnimDecision::Deferred,
+            _ => NativeAnimDecision::Pure,
+        } }).collect();
+    (plans, NativeAnimPlans { compute, rows })
+}
+
 /// Pending deletion is queried only after the first visit and delay gates.
 pub(super) fn plan_clock(
     anim: &AnimObject,
@@ -245,7 +265,7 @@ mod tests {
     use crate::sim::world::{FrameEffects, Simulation};
 
     fn anim_rules() -> RuleSet {
-        let rules_ini = clear_ground_ini("[Animations]\n0=PUFF\n1=DONE\n");
+        let rules_ini = clear_ground_ini("[Animations]\n0=PUFF\n1=DONE\n[Radiation]\nRadLevelDelay=2\nRadLightDelay=2\nRadDurationMultiple=3\n");
         let art_ini = IniFile::from_str(
             "[PUFF]\nRate=450\nStart=0\nEnd=10\nLoopCount=1\n\
              [DONE]\nRate=900\nStart=0\nEnd=1\nLoopCount=1\n",
@@ -324,6 +344,92 @@ mod tests {
             binary_frame: sim.session.binary_frame(),
             has_overlay_registry: false,
         }
+    }
+
+    #[cfg(feature = "region-authority")]
+    #[test]
+    fn native_region_effects_actual_frame_matches_ordinary_and_thread_counts() {
+        use crate::sim::{radiation::RadDetonation, world::{TickLane,
+            native_region_effects::NativeRegionEffectsReceipt}};
+        use std::collections::BTreeSet;
+        let rules=anim_rules();
+        let run=|regional:bool| {
+            let mut sim=rival_arena(&rules,0x92);
+            sim.bind_shared_cell_dummy(crate::map::resolved_terrain::SharedCellDummy::fresh());
+            sim.separate_turn_streams(true);
+            for x in [10u16,21] {
+                for i in 0..6 {
+                    let mut desc=descriptor(&mut sim,&rules,if i%2==0{"PUFF"}else{"DONE"},i);
+                    desc.rx=x;
+                    let id=sim.spawn_anim_at_world(&rules,desc,AnimWorldCoord{x:i32::from(x)*256,y:10*256,z:0}).unwrap();
+                    assert!(sim.in_logic_vector(id));
+                }
+            }
+            sim.apply_radiation_detonation_for_test(RadDetonation{
+                rx:15,ry:15,spread:4,rad_level:40,rad_type:None,firing_house:None,invoker:None,
+            },"temperate",&rules);
+            let mut hashes=Vec::new();
+            let mut receipts=Vec::new();
+            let owner=|x:u16,y:u16| (x<32&&y<32).then_some(u16::from(x>=16));
+            for _ in 0..20 {
+                let tick=sim.session.tick(); let frame=sim.session.binary_frame();
+                let mut events=Vec::new();
+                {
+                    let mut noop=|_|{};
+                    let mut tap=|event|events.push(event);
+                    let mut effects=if regional {
+                        FrameEffects::empty().with_federation_region_phase(&owner,&mut noop)
+                            .with_federation_effect_audit(&mut tap)
+                    } else {FrameEffects::empty()};
+                    let out=sim.advance_app_frame(&[],&rules,33,TickLane::Ordinary,&mut effects).unwrap();
+                    assert!(out.tick.frame_committed);
+                }
+                if regional {
+                    receipts.push(NativeRegionEffectsReceipt::from_events(events,2,tick,frame).unwrap());
+                }
+                hashes.push(sim.state_hash());
+            }
+            (hashes,receipts)
+        };
+        let one=crate::sim::parallel::worker_pool().num_threads(1).build().unwrap();
+        let four=crate::sim::parallel::worker_pool().num_threads(4).build().unwrap();
+        let ordinary=one.install(||run(false));
+        let a=one.install(||run(true));
+        let b=four.install(||run(true));
+        assert_eq!(a,b);
+        assert_eq!(a.0,ordinary.0);
+        let anim_owners:BTreeSet<_>=a.1.iter().filter_map(|r|r.animations.as_ref())
+            .flat_map(|r|r.compute.batches.iter().filter_map(|b|b.owner)).collect();
+        let rad_owners:BTreeSet<_>=a.1.iter().flat_map(|r|&r.radiation)
+            .flat_map(|r|r.compute.batches.iter().filter_map(|b|b.owner)).collect();
+        assert_eq!(anim_owners,BTreeSet::from([0,1]));
+        assert_eq!(rad_owners,BTreeSet::from([0,1]));
+        assert!(a.1.iter().any(|r|!r.anim_dispatch.is_empty()));
+        assert!(a.1.iter().flat_map(|r|&r.radiation).any(|r|r.pure>0));
+    }
+
+    #[cfg(feature = "region-authority")]
+    #[test]
+    fn canonical_animation_plans_restore_native_logic_order() {
+        let rules=anim_rules();
+        let mut sim=rival_arena(&rules,0x95);
+        let ids:Vec<_>=(0..263).map(|i|spawn_anim(&mut sim,&rules,
+            if i%2==0 { "PUFF" } else { "DONE" }, (i%3) as u16)).rev().collect();
+        let owners:Vec<_>=(0..ids.len()).map(|i|if i%7==0 {None} else {Some((i%2) as u16)}).collect();
+        let dummy=sim.effective_shared_cell_dummy();
+        let before=dummy.state_words();
+        let view=view_of(&sim,&rules);
+        let ordinary=compute_anim_batch(&view,&ids);
+        let (regional,receipt)=compute_anim_regional(&view,&ids,&owners,&dummy);
+        assert_eq!(ordinary,regional);
+        assert_eq!(receipt.rows.iter().map(|r|r.id).collect::<Vec<_>>(),ids);
+        assert_eq!(receipt.rows.iter().map(|r|r.owner).collect::<Vec<_>>(),owners);
+        assert!(receipt.compute.batches.iter().all(|b|b.decisions<=128));
+        assert_eq!(before,dummy.state_words());
+        let mut a=sim.substrate.anims.clone(); let mut b=sim.substrate.anims.clone();
+        assert_eq!(apply_pure_anim_batch(&mut a,&ids,&ordinary),
+            apply_pure_anim_batch(&mut b,&ids,&regional));
+        assert_eq!(a,b);
     }
 
     #[cfg(feature = "region-authority")]

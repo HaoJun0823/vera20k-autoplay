@@ -297,7 +297,13 @@ impl Simulation {
         frame_effects: &mut crate::sim::world::FrameEffects<'_>,
     ) {
         match team_scripts(self.team_driver, &*self.team_script_vm) {
-            Some(teams) => (teams.team_creation)(self, rules, owner, frame_effects),
+            Some(teams) => {
+                (teams.team_creation)(self, rules, owner, frame_effects);
+                #[cfg(feature = "region-authority")]
+                frame_effects.federation_global_event(super::native_global::NativeGlobalAuditEvent::TeamDriverVisited{
+                    tick:self.session.tick(),binary_frame:self.session.binary_frame(),owner,
+                });
+            }
             None => {
                 if forms_teams(&self.houses, &self.ext_modules, &self.session, owner) {
                     DormantTeams::team_creation_without_scripts(&mut *self.team_script_vm);

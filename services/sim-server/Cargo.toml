@@ -14,10 +14,16 @@ name = "vera20k-server"
 path = "src/main.rs"
 
 [dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
 vera20k-core = { path = "../../src", features = ["region-authority"] }
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "vera20k-native-server"
+path = "src/native_server_main.rs"
 
 [[bin]]
 name = "vera20k-federation"

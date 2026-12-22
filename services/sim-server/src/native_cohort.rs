@@ -13,8 +13,9 @@ use std::{collections::{BTreeMap,BTreeSet},sync::Arc};
 use vera20k_core::{
     rules::ruleset::RuleSet,
     sim::{command::{Command,CommandEnvelope},movement::locomotor::MovementLayer,
-        world::{Simulation,FrameEffects,native_foot::NativeFootFrame,
-            native_map::{NativeMapCell,NativeMapFrame,NativeOccupancyJournal,NativeNavigationInput}}},
+        world::{Simulation,FrameEffects,native_foot::{NativeFootFrame,NativeFootState},
+            native_map::{NativeMapCell,NativeMapFrame,NativeOccupancyJournal,NativeNavigationInput},
+            native_residency::{NativeRelationshipGraph,NativeRelationshipRow,NativeRelocationReport,NativeRelocationError}}},
 };
 use crate::native_map_partition::{NativeMapPartition,MapBatch,CellPatch,Publication};
 
@@ -37,6 +38,13 @@ pub struct CohortPlan {
     frontier:u64,
     globals_revision:u64,
     leaders:Vec<u16>,
+    // Geometric plans bind the exact ordered command batch. Explicit reach
+    // plans remain a low-level fixture oracle with caller-supplied scope.
+    commands:Option<Vec<CommandEnvelope>>,
+    // Native Foot observations are independent of lane placement. A valid
+    // zero-turn relocation preserves them; a same-frontier retask does not.
+    planned_feet:Option<BTreeMap<u64,NativeFootState>>,
+    related:bool,
 }
 
 impl CohortPlan {
@@ -79,6 +87,31 @@ fn unsupported(cell:&NativeMapCell)->bool {
         || cell.occupants.iter().any(|o|o.building || o.layer!=MovementLayer::Ground)
 }
 
+fn valid_foot_membership(state:&NativeFootState,allow_suspended:bool)->bool {
+    state.category.is_foot() && !state.pending_delete && !state.on_bridge
+        && state.tube.is_none() && state.layer==MovementLayer::Ground
+        && ((state.live && !state.limbo && state.logic && state.display_entries==1)
+            || (allow_suspended && !state.live && state.limbo && !state.logic && state.display_entries==0))
+}
+
+/// Complete local census, including the non-spatial members of a live
+/// component. Limbo's retained world/cell coordinates are not authority.
+fn local_relationship_closure(owner:u16,feet:&NativeFootFrame,rows:&[NativeRelationshipRow])
+    ->Result<(),String>
+{
+    let assignments:BTreeMap<_,_>=feet.states.iter().map(|state|(state.id,owner)).collect();
+    let graph=NativeRelationshipGraph::build(rows)?;
+    graph.validate_assignments(&assignments)?;
+    if rows.iter().flat_map(|row|&row.references).any(|edge|edge.target_kind.as_deref()!=Some("Entity")) {
+        return Err("native relationship target is not resolved in the local entity registry".into());
+    }
+    let live:BTreeSet<_>=feet.states.iter().filter(|state|state.live && !state.limbo).map(|state|state.id).collect();
+    if graph.components().iter().any(|component|!component.iter().any(|id|live.contains(id))) {
+        return Err("local reference component has no active geographical anchor".into());
+    }
+    Ok(())
+}
+
 /// Ticket is tied to one coordinator/frontier and one actual native actor
 /// inventory. No new objects or retirements are permitted in this fixture.
 pub struct CohortTicket {
@@ -86,6 +119,10 @@ pub struct CohortTicket {
     plan:CohortPlan,
     session:u64,
     actors:BTreeMap<u64,(u16,i32)>,
+    live:BTreeSet<u64>,
+    relationships:BTreeMap<u16,Vec<NativeRelationshipRow>>,
+    foot_frames:BTreeMap<u16,NativeFootFrame>,
+    commands:Option<BTreeMap<u16,Vec<CommandEnvelope>>>,
     navigation:BTreeMap<u16,NativeNavigationInput>,
     world_hashes:BTreeMap<u16,u64>,
     worker_dummy:BTreeMap<u16,[u64;8]>,
@@ -99,6 +136,7 @@ pub struct CohortReport {
     session:u64,
     map:NativeMapFrame,
     feet:NativeFootFrame,
+    relationships:Vec<NativeRelationshipRow>,
     journal:NativeOccupancyJournal,
     dummy:[u64;8],
 }
@@ -129,16 +167,32 @@ pub fn advance_worker(ticket:&CohortTicket,sim:&mut Simulation,rules:&RuleSet,
     if !navigation.unchanged(&sim.federation_native_navigation_input()?){
         return Err("worker native navigation changed after ticket admission".into());
     }
+    sim.federation_residency_registry_gate()?;
+    if sim.federation_requires_global_turn(){
+        return Err("native movement worker requires 12J global rendezvous".into());
+    }
+    if ticket.relationships.get(&lane)!=Some(&sim.federation_relationship_rows()?){
+        return Err("native relationship graph changed after admission".into());
+    }
+    if ticket.commands.as_ref().is_some_and(|by_lane|
+        by_lane.get(&lane).map(Vec::as_slice).unwrap_or(&[])!=commands){
+        return Err("native commands differ from issued geometric plan".into());
+    }
     let expected:BTreeSet<_>=ticket.actors.iter().filter_map(|(&id,&(owner,_))|(owner==lane).then_some(id)).collect();
     let actual=sim.federation_capture_native_foot()?;
-    if actual.actors.iter().map(|&(id,_)|id).collect::<BTreeSet<_>>()!=expected{
+    if ticket.foot_frames.get(&lane).is_none_or(|prior|
+        prior.actors!=actual.actors || prior.states!=actual.states || prior.tick!=actual.tick)
+        || actual.actors.iter().map(|&(id,_)|id).collect::<BTreeSet<_>>()!=expected{
         return Err("native cohort residency changed after admission".into());
     }
     // Only the fixture's ordinary Move commands are accepted. No late
     // implicit worker selection, gameplay filtering or fallback command.
     for cmd in commands{
+        if ticket.plan.frontier.checked_add(1)!=Some(cmd.execute_tick){
+            return Err("native fixture cannot retain a deferred Move command".into());
+        }
         match &cmd.payload{
-            Command::Move{entity_id,..} if expected.contains(entity_id)=>{},
+            Command::Move{entity_id,..} if expected.contains(entity_id) && ticket.live.contains(entity_id)=>{},
             _=>return Err("unrouted or non-movement command in native cohort fixture".into()),
         }
     }
@@ -147,13 +201,16 @@ pub fn advance_worker(ticket:&CohortTicket,sim:&mut Simulation,rules:&RuleSet,
     if !navigation.unchanged(&sim.federation_native_navigation_input()?){
         return Err("native navigation was mutated during static-map turn".into());
     }
-    if sim.federation_identity_inventory()?.values().any(|&kind|kind!="EntityStore"){
-        return Err("native worker created unsupported registry object".into());
+    sim.federation_residency_registry_gate()?;
+    if sim.federation_requires_global_turn(){
+        return Err("executed movement worker entered global native scope; cannot publish".into());
     }
+    let relationships=sim.federation_relationship_rows()?;
     let map=sim.federation_capture_native_map()?;
     let feet=sim.federation_capture_native_foot()?;
+    local_relationship_closure(lane,&feet,&relationships)?;
     let dummy=sim.effective_shared_cell_dummy().state_words();
-    Ok(CohortReport{turn:ticket.turn.clone(),owner:lane,session:receipt.grant.session,map,feet,journal,dummy})
+    Ok(CohortReport{turn:ticket.turn.clone(),owner:lane,session:receipt.grant.session,map,feet,relationships,journal,dummy})
 }
 
 /// Owns the only committed map frontier. A native frame cannot be rewound
@@ -165,15 +222,34 @@ pub struct NativeCohortCoordinator {
     in_flight:bool,
     poisoned:bool,
     identities:Option<BTreeMap<u64,i32>>,
+    session:Option<u64>,
     dummy:Option<[u64;8]>,
     static_navigation:Option<NativeNavigationInput>,
 }
 
 impl NativeCohortCoordinator {
     pub fn new(map:NativeMapPartition)->Self{
-        Self{map,identity:Arc::new(()),in_flight:false,poisoned:false,identities:None,dummy:None,static_navigation:None}
+        Self{map,identity:Arc::new(()),in_flight:false,poisoned:false,identities:None,session:None,dummy:None,static_navigation:None}
     }
     pub fn map(&self)->&NativeMapPartition{&self.map}
+    pub(crate) fn plan_exclusive_lifecycle(&self)->Result<CohortPlan,String>{
+        let reach:Vec<_>=(0..self.map.regions().len()).map(|_|DynamicReach::Unknown).collect();
+        let mut plan=self.plan(&reach)?;
+        plan.related=true;
+        Ok(plan)
+    }
+    pub(crate) fn into_lifecycle_map(self)->NativeMapPartition{
+        assert!(!self.in_flight&&!self.poisoned,"only committed cohorts may transfer map authority");
+        self.map
+    }
+    /// Reissue plan/ticket identity at a zero-turn reversal, but retain the
+    /// census, session, Dummy and navigation authorities already certified
+    /// at the same frontier. Never accept a fresh startup identity ledger.
+    pub(crate) fn resume_lifecycle_map(map:NativeMapPartition,identities:BTreeMap<u64,i32>,
+        session:u64,dummy:[u64;8],navigation:NativeNavigationInput)->Self{
+        Self{map,identity:Arc::new(()),in_flight:false,poisoned:false,
+            identities:Some(identities),session:Some(session),dummy:Some(dummy),static_navigation:Some(navigation)}
+    }
     pub fn poisoned(&self)->bool{self.poisoned}
     /// Explicit failure from a worker/channel after admission.
     pub fn abort(&mut self){self.in_flight=false;self.poisoned=true;}
@@ -203,7 +279,7 @@ impl NativeCohortCoordinator {
         }
         let leaders=(0..n).map(|owner|root(&parent,owner)).collect();
         Ok(CohortPlan{identity:self.identity.clone(),frontier:self.map.frontier(),
-            globals_revision:self.map.globals_revision(),leaders})
+            globals_revision:self.map.globals_revision(),leaders,commands:None,planned_feet:None,related:false})
     }
 
     /// Heuristic PRE-selection for the unarmed flat Drive/Walk fixture.
@@ -215,6 +291,12 @@ impl NativeCohortCoordinator {
     pub fn plan_ground_fixture(&self,workers:&[&Simulation],commands:&[CommandEnvelope],guard:u16)
         ->Result<CohortPlan,String>
     {
+        self.plan_ground_fixture_inner(workers,commands,guard,false)
+    }
+
+    fn plan_ground_fixture_inner(&self,workers:&[&Simulation],commands:&[CommandEnvelope],guard:u16,
+        related:bool)->Result<CohortPlan,String>
+    {
         use vera20k_core::{rules::locomotor_type::LocomotorKind,sim::components::NavTargetRef};
         use crate::world_ownership::CellRect;
         if workers.len()!=self.map.regions().len() || guard>32{
@@ -223,16 +305,19 @@ impl NativeCohortCoordinator {
         let mut goals=BTreeMap::<u64,Vec<Coord>>::new();
         let mut unknown=false;
         for command in commands{
+            if self.map.frontier().checked_add(1)!=Some(command.execute_tick){
+                return Err("geometric fixture accepts only next-frame commands".into());
+            }
             match &command.payload{
                 Command::Move{entity_id,target_rx,target_ry}=>{
                     goals.entry(*entity_id).or_default().push((*target_rx,*target_ry));
                 }
-                _=>unknown=true,
+                _=>return Err("geometric fixture accepts only Move commands".into()),
             }
         }
         let mut reach:Vec<BTreeSet<u16>>=(0..workers.len()).map(|_|BTreeSet::new()).collect();
         let mut lanes=BTreeSet::new();
-        let mut seen=BTreeSet::new();
+        let mut planned_feet=BTreeMap::new();
         for sim in workers{
             let lane=sim.federation_numeric_receipt()?.grant.lane;
             if usize::from(lane)>=workers.len() || !lanes.insert(lane)
@@ -242,7 +327,18 @@ impl NativeCohortCoordinator {
             let frame=sim.federation_capture_native_foot()?;
             unknown|=frame.actors.len()!=frame.states.len();
             for actor in frame.states{
-                if !seen.insert(actor.id){return Err("duplicate native actor in reach planner".into());}
+                if planned_feet.insert(actor.id,actor.clone()).is_some(){
+                    return Err("duplicate native actor in reach planner".into());
+                }
+                // Limbo retains stale coordinates, not an independent geographic
+                // home. Only the reference-aware planner may ignore them, and
+                // it must prove the component has a live anchor below.
+                if related && actor.limbo && !actor.live {
+                    if !valid_foot_membership(&actor,true) || goals.contains_key(&actor.id) {
+                        return Err("suspended relationship member has invalid membership or Move intent".into());
+                    }
+                    continue;
+                }
                 let Some(coord)=actor.physical_anchor() else{unknown=true;continue;};
                 let Some((owner,_))=self.map.owned_at(coord) else{unknown=true;continue;};
                 if actor.limbo || !actor.live || actor.tube.is_some() || actor.on_bridge
@@ -275,10 +371,181 @@ impl NativeCohortCoordinator {
                 }
             }
         }
-        unknown|=!goals.is_empty();
+        if !goals.is_empty(){return Err("Move intent lacks a planned resident actor".into());}
         let intents:Vec<_>=reach.into_iter().map(|owners|if unknown{DynamicReach::Unknown}
             else{DynamicReach::Owners(owners.into_iter().collect())}).collect();
-        self.plan(&intents)
+        let mut plan=self.plan(&intents)?;
+        plan.commands=Some(commands.to_vec());
+        plan.planned_feet=Some(planned_feet);
+        plan.related=related;
+        Ok(plan)
+    }
+
+    /// Reference-aware extension to the geometric fixture planner. Every
+    /// linked component's live physical homes must execute in the same
+    /// cohort, even when the edge is only inbound or not spatially nearby.
+    /// Unresolved/global edges are a gate, never silently removed.
+    pub fn plan_related_fixture(&self,workers:&[&Simulation],commands:&[CommandEnvelope],guard:u16)
+        -> Result<CohortPlan,String>
+    {
+        let mut plan=self.plan_ground_fixture_inner(workers,commands,guard,true)?;
+        let (graph,homes)=self.relationship_layout(workers)?;
+        for component in graph.components() {
+            let mut home=component.iter().filter_map(|id|homes[id]);
+            let first=home.next().ok_or("reference component has no active geographical anchor")?;
+            for other in home { join(&mut plan.leaders,first,other); }
+        }
+        let leaders=(0..plan.leaders.len() as u16)
+            .map(|owner|root(&plan.leaders,owner)).collect();
+        plan.leaders=leaders;
+        Ok(plan)
+    }
+
+    fn relationship_layout(&self,workers:&[&Simulation])
+        -> Result<(NativeRelationshipGraph,BTreeMap<u64,Option<u16>>),String>
+    {
+        let mut rows=Vec::new();
+        let mut homes=BTreeMap::new();
+        for sim in workers {
+            sim.federation_residency_registry_gate()?;
+            rows.extend(sim.federation_relationship_rows()?);
+            let frame=sim.federation_capture_native_foot()?;
+            if frame.states.len()!=frame.actors.len() {
+                return Err("fixture relationship layout cannot assign non-Foot objects".into());
+            }
+            for state in frame.states {
+                if !valid_foot_membership(&state,true) {return Err("invalid relationship Foot membership".into());}
+                let home=if state.live && !state.limbo {
+                    let coord=state.physical_anchor().ok_or("live actor lacks physical anchor")?;
+                    Some(self.map.owned_at(coord).ok_or("live actor has no geographical owner")?.0)
+                } else if state.limbo {None}
+                else {return Err("unsupported unanchored relationship member".into());};
+                if homes.insert(state.id,home).is_some() {
+                    return Err("duplicate geographical relationship actor".into());
+                }
+            }
+        }
+        let graph=NativeRelationshipGraph::build(&rows)?;
+        if rows.iter().map(|r|r.id).collect::<BTreeSet<_>>()!=homes.keys().copied().collect() {
+            return Err("relationship census does not match Foot inventory".into());
+        }
+        if !graph.blockers().is_empty() {
+            return Err(format!("relationship planner blocked: {}",graph.blockers().join("; ")));
+        }
+        Ok((graph,homes))
+    }
+
+    /// Automatic physical co-location and separation, before issuing a
+    /// native turn. No authority frontier advances during relocation.
+    /// A new plan may split an old cohort if every remaining object/Cell
+    /// dependency is independently assignable. Multi-source admission uses
+    /// the actual complete native state, not shadow actors.
+    pub fn rebalance_related_fixture(&mut self,plan:&CohortPlan,workers:&mut [&mut Simulation])
+        -> Result<NativeRelocationReport,String>
+    {
+        self.validate_plan(plan)?;
+        if self.in_flight || workers.len()!=plan.leaders.len() {
+            return Err("relocation requires all workers before admission".into());
+        }
+        let (graph,homes)={
+            let views:Vec<&Simulation>=workers.iter().map(|sim|&**sim).collect();
+            self.relationship_layout(&views)?
+        };
+        if !plan.related && homes.values().any(Option::is_none) {
+            return Err("suspended rows require a reference-aware plan".into());
+        }
+        for command in plan.commands.iter().flatten() {
+            let Command::Move{entity_id,..}=&command.payload else {
+                return Err("non-Move command in relocation plan".into());
+            };
+            if !homes.get(entity_id).is_some_and(Option::is_some) {
+                return Err("relocation plan names missing or suspended actor".into());
+            }
+        }
+        let mut assignments=BTreeMap::new();
+        for component in graph.components() {
+            let destinations:BTreeSet<_>=component.iter().filter_map(|id|homes[id])
+                .filter_map(|home|plan.leader(home)).collect();
+            if destinations.len()!=1 {
+                return Err("reference component is split or unanchored in cohort plan".into());
+            }
+            let target=*destinations.first().expect("one planned target");
+            for &id in component {assignments.insert(id,target);}
+        }
+        graph.validate_assignments(&assignments)?;
+        // Compare the complete actual dynamic plane against the previous
+        // canonical frontier, regardless of physical worker placement. The
+        // new Cell leader certificate is bound to the plan BEFORE movement.
+        let mut dynamic=BTreeSet::new();
+        let mut cell_leaders=BTreeMap::new();
+        let mut foot_census=BTreeMap::new();
+        let mut identities=BTreeMap::new();
+        let mut numbers=BTreeSet::new();
+        let mut session=self.session;
+        let mut navigation=self.static_navigation.clone();
+        let mut dummy=self.dummy;
+        for (lane,sim) in workers.iter().enumerate() {
+            let receipt=sim.federation_numeric_receipt()?;
+            if sim.session().tick()!=plan.frontier || usize::from(receipt.grant.lane)!=lane
+                || session.is_some_and(|prior|prior!=receipt.grant.session) {
+                return Err("relocation workers not at the issued session/frontier/lane".into());
+            }
+            session=Some(receipt.grant.session);
+            let input=sim.federation_native_navigation_input()?;
+            if navigation.as_ref().is_some_and(|prior|!input.same_navigation(prior)) {
+                return Err("relocation worker PathGrid or Zone hierarchy differs".into());
+            }
+            navigation=Some(input);
+            if plan.leader(receipt.grant.lane)==Some(receipt.grant.lane) {
+                let observed=sim.effective_shared_cell_dummy().state_words();
+                if dummy.is_some_and(|prior|prior!=observed) {
+                    return Err("relocation would activate a stale global Dummy".into());
+                }
+                dummy=Some(observed);
+            }
+            let feet=sim.federation_capture_native_foot()?;
+            for state in &feet.states {
+                if state.numeric_id<=0 || !numbers.insert(state.numeric_id)
+                    || identities.insert(state.id,state.numeric_id).is_some()
+                    || foot_census.insert(state.id,state.clone()).is_some() {
+                    return Err("duplicate native actor before relocation".into());
+                }
+            }
+            let frame=sim.federation_capture_native_map()?;
+            Self::verify_cell_references(&frame,&feet)?;
+            self.static_certificate(&frame)?;
+            for cell in &frame.cells {
+                let (home,prior)=self.map.owned_at(cell.coord()).ok_or("unknown native Cell")?;
+                cell_leaders.insert(cell.coord(),plan.leader(home).ok_or("missing Cell leader")?);
+                if !empty(cell) && (!dynamic.insert(cell.coord()) || !dynamic_equal(cell,&prior.value)) {
+                    return Err("relocation input differs from committed Cell plane".into());
+                }
+            }
+        }
+        for (&coord,_) in &cell_leaders {
+            let (_,prior)=self.map.owned_at(coord).expect("known canonical Cell");
+            if !empty(&prior.value) && !dynamic.contains(&coord) {
+                return Err("relocation input lost committed Cell occupancy".into());
+            }
+        }
+        if self.identities.as_ref().is_some_and(|prior|prior!=&identities) {
+            return Err("relocation input identity census differs from committed frontier".into());
+        }
+        if plan.planned_feet.as_ref().is_some_and(|prior|prior!=&foot_census) {
+            return Err("native Foot changed after geometric planning".into());
+        }
+        let result=Simulation::federation_relocate_related_foot(workers,&assignments,Some(&cell_leaders));
+        // The lower layer preflights ordinary errors. If it ever detects an
+        // invariant failure after commit, never publish or execute a retry.
+        if matches!(&result,Err(NativeRelocationError::Terminal(_))) {self.poisoned=true;}
+        let report=result.map_err(|error|error.to_string())?;
+        // Only a successful relocation establishes these initial invariants;
+        // an ordinary rejected attempt must not pin a different session.
+        self.identities=Some(identities);
+        self.session=session;
+        if self.static_navigation.is_none(){self.static_navigation=navigation;}
+        self.dummy=dummy;
+        Ok(report)
     }
 
     fn validate_plan(&self,plan:&CohortPlan)->Result<(),String>{
@@ -313,14 +580,15 @@ impl NativeCohortCoordinator {
             return Err("native cohort fixture cannot omit a non-Foot actor".into());
         }
         for (actor,state) in feet.actors.iter().zip(&feet.states){
-            if actor.0!=state.id || actor.1!=state.category || !state.category.is_foot()
-                || state.pending_delete || !state.live || state.limbo || !state.logic
-                || state.display_entries!=1 || state.layer!=MovementLayer::Ground
-                || state.on_bridge || state.tube.is_some()
+            if actor.0!=state.id || actor.1!=state.category || !valid_foot_membership(state,plan.related)
+                || plan.leader(owner)!=Some(owner)
             {return Err("unsupported native cohort actor".into());}
-            let coord=state.physical_anchor().ok_or("Foot left native map")?;
-            let (home,_)=self.map.owned_at(coord).ok_or("Foot has no Cell owner")?;
-            if plan.leader(home)!=Some(owner) || rows.insert(state.id,(owner,state.numeric_id)).is_some()
+            if state.live {
+                let coord=state.physical_anchor().ok_or("Foot left native map")?;
+                let (home,_)=self.map.owned_at(coord).ok_or("Foot has no Cell owner")?;
+                if plan.leader(home)!=Some(owner){return Err("Foot escaped cohort".into());}
+            }
+            if rows.insert(state.id,(owner,state.numeric_id)).is_some()
                 || state.numeric_id<=0 || !numeric.insert(state.numeric_id){
                 return Err("Foot escaped cohort or has duplicate identity".into());
             }
@@ -328,9 +596,10 @@ impl NativeCohortCoordinator {
         Ok(rows)
     }
 
-    fn verify_cell_references(frame:&NativeMapFrame,actors:&BTreeMap<u64,(u16,i32)>)->Result<(),String>{
-        if frame.cells.iter().flat_map(|c|&c.occupants).any(|o|!actors.contains_key(&o.stable_id)){
-            return Err("foreign Cell list would require a dangling native actor".into());
+    fn verify_cell_references(frame:&NativeMapFrame,feet:&NativeFootFrame)->Result<(),String>{
+        let live:BTreeSet<_>=feet.states.iter().filter(|state|state.live && !state.limbo).map(|state|state.id).collect();
+        if frame.cells.iter().flat_map(|c|&c.occupants).any(|o|!live.contains(&o.stable_id)){
+            return Err("Cell list would name a foreign or suspended native actor".into());
         }
         Ok(())
     }
@@ -348,7 +617,10 @@ impl NativeCohortCoordinator {
         let mut lanes=BTreeSet::new();
         let mut actors=BTreeMap::new();
         let mut numbers=BTreeSet::new();
-        let mut session=None;
+        let mut session=self.session;
+        let mut live=BTreeSet::new();
+        let mut relationships=BTreeMap::new();
+        let mut foot_frames=BTreeMap::new();
         let mut navigation=BTreeMap::<u16,NativeNavigationInput>::new();
         let mut world_hashes=BTreeMap::new();
         let mut worker_dummy=BTreeMap::new();
@@ -358,11 +630,14 @@ impl NativeCohortCoordinator {
             let owner=receipt.grant.lane;
             if plan.leader(owner).is_none() || !lanes.insert(owner)
                 || session.is_some_and(|s|s!=receipt.grant.session)
-                || sim.session().tick()!=plan.frontier
-                || sim.federation_identity_inventory()?.values().any(|&kind|kind!="EntityStore"){
+                || sim.session().tick()!=plan.frontier{
                 return Err("native cohort worker session, clock or registry mismatch".into());
             }
             session=Some(receipt.grant.session);
+            sim.federation_residency_registry_gate()?;
+            if sim.federation_requires_global_turn(){
+                return Err("independent native House execution is forbidden; use 12J global rendezvous".into());
+            }
             let input=sim.federation_native_navigation_input()?;
             if self.static_navigation.as_ref().is_some_and(|prior|!input.same_navigation(prior))
                 || navigation.values().next().is_some_and(|prior|!input.same_navigation(prior)){
@@ -382,7 +657,11 @@ impl NativeCohortCoordinator {
             let feet=sim.federation_capture_native_foot()?;
             self.static_certificate(&frame)?;
             let local=self.actor_inventory(&plan,owner,&feet)?;
-            Self::verify_cell_references(&frame,&local)?;
+            Self::verify_cell_references(&frame,&feet)?;
+            let rows=sim.federation_relationship_rows()?;
+            local_relationship_closure(owner,&feet,&rows)?;
+            relationships.insert(owner,rows);
+            live.extend(feet.states.iter().filter(|state|state.live).map(|state|state.id));
             for cell in &frame.cells{
                 let (home,prior)=self.map.owned_at(cell.coord()).unwrap();
                 if plan.leader(home)==Some(owner){
@@ -394,17 +673,37 @@ impl NativeCohortCoordinator {
                     return Err("duplicate native actor across cohort workers".into());
                 }
             }
+            foot_frames.insert(owner,feet);
+        }
+        if let Some(planned)=&plan.planned_feet {
+            if planned.len()!=actors.len() || foot_frames.values().flat_map(|frame|&frame.states)
+                .any(|state|planned.get(&state.id)!=Some(state)) {
+                return Err("native Foot changed after geometric planning".into());
+            }
         }
         let session=session.ok_or("empty native cohort")?;
         let identities:BTreeMap<_,_>=actors.iter().map(|(&id,&(_,numeric))|(id,numeric)).collect();
         if self.identities.as_ref().is_some_and(|old|old!=&identities){
             return Err("native cohort identity inventory changed between frontiers".into());
         }
+        let commands=plan.commands.as_ref().map(|commands|{
+            let mut by_lane=BTreeMap::<u16,Vec<CommandEnvelope>>::new();
+            for command in commands {
+                let Command::Move{entity_id,..}=&command.payload else {
+                    return Err("non-Move command in geometric cohort plan".to_string());
+                };
+                let (lane,_)=actors.get(entity_id).ok_or("planned Move has no resident actor")?;
+                if !live.contains(entity_id){return Err("planned Move names suspended actor".into());}
+                by_lane.entry(*lane).or_default().push(command.clone());
+            }
+            Ok(by_lane)
+        }).transpose()?;
         self.identities=Some(identities);
+        self.session=Some(session);
         if self.static_navigation.is_none(){self.static_navigation=navigation.values().next().cloned();}
         self.dummy=dummy;
         self.in_flight=true;
-        Ok(CohortTicket{turn:Arc::new(()),plan,session,actors,navigation,world_hashes,worker_dummy})
+        Ok(CohortTicket{turn:Arc::new(()),plan,session,actors,live,relationships,foot_frames,commands,navigation,world_hashes,worker_dummy})
     }
 
     /// All frames have already run. Validate every receipt before touching
@@ -437,14 +736,19 @@ impl NativeCohortCoordinator {
         let mut patches=Vec::new();
         let mut dummy=self.dummy;
         for report in reports{
-            let CohortReport{turn,owner,session,map,feet,journal,dummy:after_dummy}=report;
+            let CohortReport{turn,owner,session,map,feet,relationships,journal,dummy:after_dummy}=report;
             if !Arc::ptr_eq(&turn,&ticket.turn) || session!=ticket.session || ticket.plan.leader(owner).is_none()
                 || !lanes.insert(owner) || map.tick!=next || feet.tick!=next{
                 return Err("stale, duplicate or wrong native cohort receipt".into());
             }
             self.static_certificate(&map)?;
             let local=self.actor_inventory(&ticket.plan,owner,&feet)?;
-            Self::verify_cell_references(&map,&local)?;
+            Self::verify_cell_references(&map,&feet)?;
+            local_relationship_closure(owner,&feet,&relationships)?;
+            // Life/limbo transitions are a later lifecycle-authority gate.
+            if feet.states.iter().any(|state|state.live!=ticket.live.contains(&state.id)) {
+                return Err("native cohort changed actor liveness during movement-only turn".into());
+            }
             if journal.access.blocker_pairs.iter().any(|(a,b)|!local.contains_key(a)||!local.contains_key(b)){
                 return Err("native blocker receipt references foreign actor".into());
             }
@@ -553,6 +857,34 @@ mod tests{
         assert_eq!(c.plan_ground_fixture(&[&a,&b],&cross,2).unwrap().leaders,vec![0,0]);
     }
 
+    #[test]
+    fn related_cohorts_merge_then_split_actual_workers_without_tick_publication(){
+        let (mut a,rules,_,left,right,boot)=bootstrap_at((6,8),(26,24));
+        let mut c=coordinator(&a,2,1);
+        let mut b=receiver(&a,&rules,boot);
+        let split=c.plan_related_fixture(&[&a,&b],&[],2).unwrap();
+        assert_eq!(split.leaders,vec![0,1]);
+        let report=c.rebalance_related_fixture(&split,&mut [&mut a,&mut b]).unwrap();
+        assert_eq!(report.moved,vec![(right,0,1)]);
+        // Only the remote row points to the first. The relationship closure
+        // must be undirected, and not dependent on worker enumeration order.
+        b.entities_mut_for_test().get_mut_for_test(right).unwrap().attach_tether(left);
+        let merge=c.plan_related_fixture(&[&a,&b],&[],2).unwrap();
+        assert_eq!(merge.leaders,vec![0,0]);
+        let report=c.rebalance_related_fixture(&merge,&mut [&mut a,&mut b]).unwrap();
+        assert_eq!(report.moved,vec![(right,1,0)]);
+        assert!(b.entities().get(right).is_none());
+        a.entities_mut_for_test().get_mut_for_test(right).unwrap().release_tether();
+        let split=c.plan_related_fixture(&[&a,&b],&[],2).unwrap();
+        assert_eq!(split.leaders,vec![0,1]);
+        let report=c.rebalance_related_fixture(&split,&mut [&mut a,&mut b]).unwrap();
+        assert_eq!(report.moved,vec![(right,0,1)]);
+        assert_eq!(a.session().tick(),0);
+        assert_eq!(b.session().tick(),0);
+        assert_eq!(c.map().frontier(),0);
+        assert!(c.admit(split,&[&a,&b]).is_ok());
+    }
+
     fn all_reach()->[DynamicReach;2]{
         [DynamicReach::Cells(vec![(16,8)]),DynamicReach::Cells(vec![(15,8)])]
     }
@@ -567,6 +899,156 @@ mod tests{
             vera20k_core::sim::world::native_map::NativeOccupancyValue{
                 coord:c.coord(),raw_ground:c.raw_ground,raw_deck:c.raw_deck,occupants:c.occupants.clone()
             }).collect()
+    }
+
+    #[test]
+    fn suspended_relationship_follows_live_anchor_without_leasing_stale_location(){
+        let (mut a,rules,house,left,right,boot)=bootstrap_at((6,8),(26,24));
+        let _=a.techno_limbo_with_rules(left,&rules);
+        let mut c=coordinator(&a,2,1);
+        let mut b=receiver(&a,&rules,boot);
+        assert!(c.plan_related_fixture(&[&a,&b],&[],2).is_err(),"unanchored suspended row");
+        a.entities_mut_for_test().get_mut_for_test(left).unwrap().attach_tether(right);
+        let cmd=CommandEnvelope::new(house,1,Command::Move{entity_id:left,target_rx:8,target_ry:8});
+        assert!(c.plan_related_fixture(&[&a,&b],&[cmd],2).is_err(),"direct Move of suspended row");
+        let plan=c.plan_related_fixture(&[&a,&b],&[],2).unwrap();
+        assert_eq!(plan.leaders,vec![0,1],"stale suspended position joined unrelated region");
+        let before=a.federation_capture_native_foot().unwrap().states;
+        let moved=c.rebalance_related_fixture(&plan,&mut [&mut a,&mut b]).unwrap();
+        assert_eq!(moved.moved,vec![(left,0,1),(right,0,1)]);
+        assert_eq!(b.federation_capture_native_foot().unwrap().states,before);
+        assert!(!b.in_logic_vector(left));
+        let ticket=c.admit(plan,&[&a,&b]).unwrap();
+        assert!(!ticket.live.contains(&left));
+        assert_eq!(ticket.actors[&left].0,1);
+        let ra=advance_worker(&ticket,&mut a,&rules,&[],33).unwrap();
+        let rb=advance_worker(&ticket,&mut b,&rules,&[],33).unwrap();
+        assert!(rb.feet.states.iter().any(|s|s.id==left && s.limbo && !s.live));
+        c.commit(ticket,vec![ra,rb]).unwrap();
+        assert_eq!(c.map().frontier(),1);
+    }
+
+    #[test]
+    fn queued_input_and_preflight_census_mismatch_reject_before_relocation(){
+        let (mut a,rules,house,left,right,boot)=bootstrap_at((6,8),(26,24));
+        let mut c=coordinator(&a,2,1);
+        let mut b=receiver(&a,&rules,boot);
+        let plan=c.plan_related_fixture(&[&a,&b],&[],2).unwrap();
+        // A stale coordinator census must be rejected before any native move.
+        let expected=a.federation_capture_native_foot().unwrap();
+        c.identities=Some(expected.states.iter().map(|s|(s.id,s.numeric_id+1)).collect());
+        assert!(c.rebalance_related_fixture(&plan,&mut [&mut a,&mut b]).is_err());
+        assert_eq!(a.federation_capture_native_foot().unwrap().states,expected.states);
+        assert!(b.entities().is_empty());
+        assert!(!c.poisoned());
+        c.identities=None;
+        let mut stale=plan.clone();
+        stale.planned_feet.as_mut().unwrap().get_mut(&right).unwrap().cell=(31,31);
+        assert!(c.rebalance_related_fixture(&stale,&mut [&mut a,&mut b]).is_err());
+        assert!(b.entities().is_empty());
+        assert_eq!(a.federation_capture_native_foot().unwrap().states,expected.states);
+        a.queue_command(CommandEnvelope::new(house,5,Command::Move{entity_id:right,target_rx:27,target_ry:24}));
+        assert!(a.federation_residency_registry_gate().is_err());
+        assert!(c.rebalance_related_fixture(&plan,&mut [&mut a,&mut b]).is_err());
+        assert!(a.entities().get(left).is_some() && a.entities().get(right).is_some());
+        assert!(b.entities().is_empty());
+        assert_eq!(c.map().frontier(),0);
+        assert!(!c.poisoned());
+    }
+
+    /// Same actual native entry, same geographic cuts and same command
+    /// schedule for both dispatch modes. Neither report may be an empty
+    /// follower; both workers must make audited writes and move their Foot.
+    fn two_active(parallel:bool)->Vec<Observation>{
+        let (mut a,rules,house,left,right,boot)=bootstrap_at((6,8),(26,24));
+        let mut c=coordinator(&a,2,1);
+        let mut b=receiver(&a,&rules,boot);
+        let mut history=Vec::new();
+        let mut writes=[0usize;2];
+        for tick in 1..=90 {
+            let (ca,cb)=if tick==1 {
+                (vec![CommandEnvelope::new(house,tick,Command::Move{entity_id:left,target_rx:9,target_ry:8})],
+                 vec![CommandEnvelope::new(house,tick,Command::Move{entity_id:right,target_rx:29,target_ry:24})])
+            } else { (vec![],vec![]) };
+            let commands:Vec<_>=ca.iter().chain(&cb).cloned().collect();
+            let plan=c.plan_related_fixture(&[&a,&b],&commands,2).unwrap();
+            assert_eq!(plan.leaders,vec![0,1],"local routes joined at tick {tick}");
+            let relocated=c.rebalance_related_fixture(&plan,&mut [&mut a,&mut b]).unwrap();
+            if tick==1 {assert_eq!(relocated.moved,vec![(right,0,1)]);}
+            else {assert!(relocated.moved.is_empty());}
+            let ticket=c.admit(plan,&[&a,&b]).unwrap();
+            if tick==1 {
+                // Matching stable ID is not enough: a late replacement of
+                // the planned destination or removal of a command is invalid.
+                let changed=CommandEnvelope::new(house,1,Command::Move{entity_id:left,target_rx:26,target_ry:24});
+                let hash=a.state_hash();
+                assert!(advance_worker(&ticket,&mut a,&rules,&[changed],33).is_err());
+                assert!(advance_worker(&ticket,&mut a,&rules,&[],33).is_err());
+                assert_eq!(a.session().tick(),0);
+                assert_eq!(a.state_hash(),hash);
+            }
+            let (ra,rb)=if parallel {
+                let (a,b,rules,ticket)=(&mut a,&mut b,&rules,&ticket);
+                std::thread::scope(|scope| {
+                    let ha=scope.spawn(||advance_worker(ticket,a,rules,&ca,33));
+                    let hb=scope.spawn(||advance_worker(ticket,b,rules,&cb,33));
+                    (ha.join().unwrap().unwrap(),hb.join().unwrap().unwrap())
+                })
+            } else {
+                (advance_worker(&ticket,&mut a,&rules,&ca,33).unwrap(),
+                 advance_worker(&ticket,&mut b,&rules,&cb,33).unwrap())
+            };
+            assert_eq!(ra.feet.states.iter().map(|s|s.id).collect::<Vec<_>>(),vec![left]);
+            assert_eq!(rb.feet.states.iter().map(|s|s.id).collect::<Vec<_>>(),vec![right]);
+            writes[0]+=ra.observed_writes();
+            writes[1]+=rb.observed_writes();
+            let mut feet=ra.feet.states.clone();
+            feet.extend(rb.feet.states.iter().cloned());
+            feet.sort_by_key(|s|s.id);
+            c.commit(ticket,vec![ra,rb]).unwrap();
+            assert_eq!(c.map().frontier(),tick);
+            // Independently assemble the canonical observational plane from
+            // the two actual worlds' disjoint leases, including raw/list.
+            let mut combined=a.federation_capture_native_map().unwrap();
+            let remote=b.federation_capture_native_map().unwrap();
+            for (cell,other) in combined.cells.iter_mut().zip(remote.cells) {
+                assert_eq!(cell.coord(),other.coord());
+                if c.map().owned_at(cell.coord()).unwrap().0==1 {
+                    assert!(empty(cell));
+                    *cell=other;
+                } else {assert!(empty(&other));}
+            }
+            c.map().verify_observation(&combined).unwrap();
+            history.push(Observation{feet,cells:occupation(&combined)});
+        }
+        assert!(writes.iter().all(|&count|count>0),"one cohort never wrote to real Cells");
+        let last=&history.last().unwrap().feet;
+        assert!(last.iter().any(|s|s.id==left && s.physical_anchor()!=Some((6,8))));
+        assert!(last.iter().any(|s|s.id==right && s.physical_anchor()!=Some((26,24))));
+        history
+    }
+
+    #[test]
+    fn native_cohort_two_active_workers_match_serial_parallel_and_single_world_control(){
+        let serial=two_active(false);
+        assert_eq!(serial,two_active(true));
+        let (mut sim,rules,house,left,right,_)=bootstrap_at((6,8),(26,24));
+        for (i,expected) in serial.iter().enumerate(){
+            let commands=if i==0 {vec![
+                CommandEnvelope::new(house,1,Command::Move{entity_id:left,target_rx:9,target_ry:8}),
+                CommandEnvelope::new(house,1,Command::Move{entity_id:right,target_rx:29,target_ry:24}),
+            ]}else{vec![]};
+            sim.advance_app_frame(&commands,&rules,33,vera20k_core::sim::world::TickLane::Ordinary,
+                &mut FrameEffects::default()).unwrap();
+            let actual=sim.federation_capture_native_foot().unwrap();
+            assert_eq!(actual.states.len(),expected.feet.len());
+            assert_eq!(occupation(&sim.federation_capture_native_map().unwrap()),expected.cells,
+                "first dual-active raw/list divergence at tick {}",i+1);
+            for (a,b) in actual.states.iter().zip(&expected.feet){
+                assert_eq!((a.id,a.numeric_id,a.world,a.nav),(b.id,b.numeric_id,b.world,b.nav),
+                    "first dual-active pose/route divergence at tick {}",i+1);
+            }
+        }
     }
 
     /// The two workers really own distinct native worlds before the seam
@@ -590,7 +1072,8 @@ mod tests{
         assert!(coordinator.admit(plan.clone(),&[&a,&b]).is_err());
         assert_eq!(a.session().tick(),0);
         assert_eq!(b.session().tick(),0);
-        move_foot(&mut b,&mut a,right).unwrap();
+        let relocated=coordinator.rebalance_related_fixture(&plan,&mut [&mut a,&mut b]).unwrap();
+        assert_eq!(relocated.moved,vec![(right,1,0)]);
         assert!(b.entities().get(right).is_none());
         assert!(a.entities().get(right).is_some());
         let a=Mutex::new(a);
@@ -691,7 +1174,7 @@ mod tests{
 
     #[test]
     fn native_cohort_late_receipt_failure_poisoned_without_partial_publication(){
-        for fault in 0..3 {
+        for fault in 0..4 {
         let (mut a,rules,_,_,_,boot)=bootstrap_at((14,8),(18,8));
         let mut c=coordinator(&a,2,1);
         let mut b=receiver(&a,&rules,boot);
@@ -699,14 +1182,15 @@ mod tests{
         let another=coordinator(&a,2,1);
         assert!(c.admit(another.plan(&all_reach()).unwrap(),&[&a,&b]).is_err());
         let ticket=c.admit(plan,&[&a,&b]).unwrap();
-        let ra=advance_worker(&ticket,&mut a,&rules,&[],33).unwrap();
+        let mut ra=advance_worker(&ticket,&mut a,&rules,&[],33).unwrap();
         let mut rb=advance_worker(&ticket,&mut b,&rules,&[],33).unwrap();
         // Fault injection after real native advancement. A follower has no
         // writable scope; a receipt from a different ticket cannot substitute.
         match fault{
             0=>rb.map.tick+=1,
             1=>{rb.journal.access.writes.insert((14,8));},
-            _=>rb.turn=Arc::new(()),
+            2=>rb.turn=Arc::new(()),
+            _=>{ra.relationships.pop();},
         }
         assert!(c.commit(ticket,vec![ra,rb]).is_err());
         assert_eq!(c.map().frontier(),0);

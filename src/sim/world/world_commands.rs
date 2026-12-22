@@ -2531,6 +2531,16 @@ impl Simulation {
             ),
             _ => false,
         };
+        #[cfg(feature = "region-authority")]
+        if frame_effects.federation_effects_enabled() {
+            if let Command::LaunchSuperWeapon { sw_type_id, target_rx, target_ry } = command {
+                use super::native_region_effects::{NativeRegionEffectEvent, NativeSuperweaponLaunch};
+                let target_owner = frame_effects.federation_region_owner().expect("effect owner")(*target_rx, *target_ry);
+                frame_effects.federation_effect_event(NativeRegionEffectEvent::SuperweaponLaunch(
+                    NativeSuperweaponLaunch { house: owner, sw_type: *sw_type_id,
+                        target: (*target_rx, *target_ry), target_owner, applied }));
+            }
+        }
         if applied {
             return Ok(());
         }

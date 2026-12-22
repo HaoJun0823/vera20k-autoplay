@@ -125,18 +125,54 @@ pub(crate) fn compute_bullet_batch(
         bullet_ids.len(),
         || view.dummy.detach(),
         |detached, idx| {
-            let Some(projectile) = projectiles.get(bullet_ids[idx]) else {
-                return BulletPlan::Deferred;
-            };
-            let (plan, stamped) = detached.scope_stamps(|| {
-                compute_bullet_one(view, projectile, || {
-                    projectile.payload().projectile_type()
-                        .map_or(0, |kind| projectiles.scaled_spawn_delay(kind))
-                })
-            });
-            if stamped { BulletPlan::Deferred } else { plan }
+            compute_bullet_at(view, projectiles, bullet_ids[idx], detached)
         },
     )
+}
+
+fn compute_bullet_at(
+    view: &ParallelBulletView<'_>, projectiles: &ProjectileStore, id: u64,
+    detached: &mut crate::map::resolved_terrain::DetachedRun,
+) -> BulletPlan {
+    if view.module_flight_active { return BulletPlan::Deferred; }
+    let Some(projectile) = projectiles.get(id) else { return BulletPlan::Deferred; };
+    let (plan, stamped) = detached.scope_stamps(|| {
+        compute_bullet_one(view, projectile, || {
+            projectile.payload().projectile_type()
+                .map_or(0, |kind| projectiles.scaled_spawn_delay(kind))
+        })
+    });
+    if stamped { BulletPlan::Deferred } else { plan }
+}
+
+/// Canonical scheduling is independent of the optional projectile-storage
+/// lease grid. Preserve full-world reads and the native ordered pure-flight
+/// commit, including all prepared-flight revalidation at the later barrier.
+#[cfg(feature = "region-authority")]
+pub(crate) fn compute_canonical_bullet_batch(
+    view: &ParallelBulletView<'_>, projectiles: &ProjectileStore, bullet_ids: &[u64],
+    owner: &dyn Fn(u16, u16) -> Option<u16>,
+) -> (Vec<BulletPlan>, crate::sim::world::native_region_combat::NativeBulletPlans) {
+    use crate::sim::world::native_region_combat::{compute_by_region, projectile_owner,
+        NativeBulletDecision, NativeBulletPlanRow, NativeBulletPlans};
+    let owners: Vec<_> = bullet_ids.iter().map(|&id| projectiles.get(id)
+        .and_then(|p| projectile_owner(p.position(),owner))).collect();
+    let (plans, compute) = compute_by_region(&owners, 128, view.dummy, |detached,index| {
+        compute_bullet_at(view, projectiles, bullet_ids[index], detached)
+    });
+    let rows = bullet_ids.iter().zip(owners).zip(&plans).map(|((&id, flight_owner), plan)| {
+        let (decision, predicted_centers) = match plan {
+            BulletPlan::Waiting => (NativeBulletDecision::Waiting, Vec::new()),
+            BulletPlan::PureFlight(p) => (NativeBulletDecision::Pure {
+                destination: projectile_owner(p.position(),owner)
+            }, Vec::new()),
+            BulletPlan::PreparedTurn(p) => (NativeBulletDecision::Prepared,
+                p.predicted_detonations().iter().map(|det| projectile_owner(det.impact,owner)).collect()),
+            BulletPlan::Deferred => (NativeBulletDecision::Deferred, Vec::new()),
+        };
+        NativeBulletPlanRow { id, flight_owner, decision, predicted_centers }
+    }).collect();
+    (plans, NativeBulletPlans { compute, rows, terminal_mailboxes: Vec::new() })
 }
 
 fn compute_bullet_one(
@@ -301,6 +337,51 @@ pub(crate) fn advance_region_bullet_batch(
         projectiles.note_region_event_mailboxes(stats);
     }
     Some((remaining, route))
+}
+
+/// Publish pure flights through the original loop, then really route its
+/// terminal messages into canonical center mailboxes. The single receiver
+/// authority merges by original Logic ordinal, not by destination/arrival
+/// order. A predicted center never licenses an early blast or remote replay.
+#[cfg(feature = "region-authority")]
+pub(crate) fn apply_canonical_bullet_batch(
+    projectiles: &mut ProjectileStore, bullet_ids: &[u64], plans: Vec<BulletPlan>,
+    receipt: &mut crate::sim::world::native_region_combat::NativeBulletPlans,
+) -> Vec<BulletPostFlight> {
+    use crate::sim::world::native_region_combat::NativeCombatBatch;
+    use std::collections::BTreeMap;
+    assert_eq!(bullet_ids.len(), plans.len());
+    assert_eq!(bullet_ids.len(), receipt.rows.len());
+    let remaining = apply_pure_bullet_batch(projectiles, bullet_ids, plans);
+    let mut incoming = remaining.into_iter();
+    let mut mailboxes = BTreeMap::<Option<u16>,Vec<(usize,BulletPostFlight)>>::new();
+    for (order, row) in receipt.rows.iter().enumerate() {
+        assert_eq!(bullet_ids[order], row.id);
+        if let Some(mailbox) = row.terminal_mailbox() {
+            let message = incoming.next().expect("missing canonical projectile terminal");
+            assert_eq!(message.id(), row.id, "canonical terminal order mismatch");
+            mailboxes.entry(mailbox).or_default().push((order,message));
+        }
+    }
+    assert!(incoming.next().is_none(), "unexpected canonical projectile terminal");
+    receipt.terminal_mailboxes = mailboxes.iter().map(|(&owner,queue)| NativeCombatBatch {
+        owner, decisions: queue.len(),
+    }).collect();
+    let mut joined: Vec<_> = mailboxes.into_values().flatten().collect();
+    joined.sort_unstable_by_key(|(order,_)| *order);
+    joined.into_iter().map(|(_,message)| message).collect()
+}
+
+/// The ordinary storage-mode entrance, unchanged by canonical scheduling.
+pub(crate) fn advance_native_bullet_batch(
+    view: &ParallelBulletView<'_>, projectiles: &mut ProjectileStore, bullet_ids: &[u64],
+) -> (Vec<BulletPostFlight>, bool) {
+    if let Some(remaining) = advance_region_bullet_batch(view, projectiles, bullet_ids) {
+        remaining
+    } else {
+        let plans = compute_bullet_batch(view, projectiles, bullet_ids);
+        (apply_pure_bullet_batch(projectiles, bullet_ids, plans), false)
+    }
 }
 
 /// Commit all pure Phase 4a flight updates in exact `bullet_ids` order and
@@ -1088,6 +1169,123 @@ mod tests {
         assert_eq!(region_4t, (hashes_4t.clone(), survivors_4t));
         let mailbox_4t = pool_4t.install(|| run_scenario(true, true));
         assert_eq!(mailbox_4t, (hashes_4t, survivors_4t));
+    }
+
+    /// A two-region geometry on the authored 32x32 native fixture, not
+    /// the projectile store's internal 64x64 cache/lease coordinates.
+    #[cfg(feature = "region-authority")]
+    fn step_canonical_combat(sim: &mut Simulation, rules: &RuleSet)
+        -> crate::sim::world::native_region_combat::NativeRegionCombatReceipt
+    {
+        use crate::sim::world::{FrameEffects, TickLane,
+            native_region_phase::NativeRegionPhaseReceipt,
+            native_region_combat::NativeRegionCombatReceipt};
+        let owner = |rx: u16, ry: u16| (rx < 32 && ry < 32).then_some(u16::from(rx >= 16));
+        let mut phase = Vec::new();
+        let mut combat = Vec::new();
+        {
+            let mut region_tap = |event| phase.push(event);
+            let mut combat_tap = |event| combat.push(event);
+            let mut effects = FrameEffects::empty()
+                .with_federation_region_phase(&owner, &mut region_tap)
+                .with_federation_combat_audit(&mut combat_tap);
+            let out = sim.advance_app_frame(&[], rules, 33, TickLane::Ordinary, &mut effects).unwrap();
+            assert!(out.tick.frame_committed);
+        }
+        let phase = NativeRegionPhaseReceipt::from_events(&phase, 2).unwrap();
+        NativeRegionCombatReceipt::from_events(combat, 2, phase.movement.candidates).unwrap()
+    }
+
+    #[cfg(feature = "region-authority")]
+    #[test]
+    fn native_region_combat_canonical_thread_counts_and_native_control() {
+        use crate::sim::world::native_region_combat::{NativeRegionCombatReceipt, NativeRegionCombatEvent};
+        let rules = bullet_rules();
+        let run = |canonical: bool| -> (Vec<u64>, Vec<NativeRegionCombatReceipt>, usize) {
+            let mut sim = rival_arena(&rules, 0x7A);
+            sim.bind_shared_cell_dummy(SharedCellDummy::default());
+            sim.separate_turn_streams(true);
+            let mut attackers = Vec::new();
+            let mut defenders = Vec::new();
+            for row in 0..6u16 {
+                let kind = if row % 2 == 0 { "MTNK" } else { "SNIPER" };
+                attackers.push(sim.spawn_object(kind, "Americans", 12, 13+row, 0, &rules).unwrap());
+                let kind = if row % 3 == 0 { "SCOUT" } else { "MTNK" };
+                defenders.push(sim.spawn_object(kind, "Russians", 17, 13+row, 0, &rules).unwrap());
+            }
+            for (&attacker,&defender) in attackers.iter().zip(&defenders) {
+                sim.substrate.entities.attack_target_mut_for_test(attacker).unwrap()
+                    .set_for_test(Some(crate::sim::combat::TargetKind::Entity(defender)));
+                sim.substrate.entities.attack_target_mut_for_test(defender).unwrap()
+                    .set_for_test(Some(crate::sim::combat::TargetKind::Entity(attacker)));
+            }
+            let mut hashes = Vec::new();
+            let mut receipts = Vec::new();
+            for _ in 0..45 {
+                if canonical { receipts.push(step_canonical_combat(&mut sim, &rules)); }
+                else { step_one_frame(&mut sim, &rules); }
+                hashes.push(sim.state_hash());
+            }
+            let survivors = attackers.iter().chain(&defenders)
+                .filter(|&&id| sim.substrate.entities.get(id).is_some()).count();
+            (hashes, receipts, survivors)
+        };
+        let one = crate::sim::parallel::worker_pool().num_threads(1).build().unwrap();
+        let four = crate::sim::parallel::worker_pool().num_threads(4).build().unwrap();
+        let ordinary = one.install(|| run(false));
+        let a = one.install(|| run(true));
+        let b = four.install(|| run(true));
+        assert_eq!(a, b, "canonical compute and native continuations must not depend on thread scheduling");
+        assert_eq!(a.0, ordinary.0, "all native frame hashes must match ordinary mode");
+        assert_eq!(a.2, ordinary.2);
+        assert!(a.2 < 12, "fixture must have real kills");
+        let mut flight_owners = std::collections::BTreeSet::new();
+        for event in a.1.iter().flat_map(|receipt| &receipt.events) {
+            if let NativeRegionCombatEvent::FlightPlans(plans) = event {
+                flight_owners.extend(plans.rows.iter().filter_map(|row| row.flight_owner));
+            }
+        }
+        assert_eq!(flight_owners, std::collections::BTreeSet::from([0,1]));
+        assert!(a.1.iter().any(|receipt| receipt.cross_region_impacts > 0));
+    }
+
+    #[cfg(feature = "region-authority")]
+    #[test]
+    fn native_region_combat_target_expiry_does_not_deliver_a_second_prepared_impact() {
+        use crate::sim::world::native_region_combat::{NativeBulletDispatch, NativeRegionCombatEvent, NativeDamageTarget};
+        let rules = bullet_rules();
+        let setup = || {
+            let mut sim = rival_arena(&rules, 0x79);
+            sim.bind_shared_cell_dummy(SharedCellDummy::default());
+            sim.separate_turn_streams(true);
+            sim.interner.cover_types(&rules);
+            let scout = sim.spawn_object("SCOUT", "Russians", 16, 16, 0, &rules).unwrap();
+            let wh = sim.interner.intern("AP");
+            let cannon = sim.interner.intern("Cannon");
+            let impact = ProjectileCoord::new(16 * 256 + 128, 16 * 256 + 128, 0);
+            for id in [911,912] {
+                register_test_bullet(&mut sim, id, test_spawn(impact, ProjectileTarget::Entity(scout),
+                    impact, wh, cannon, Some(0)));
+            }
+            (sim, scout)
+        };
+        let (mut sim, scout) = setup();
+        let (mut ordinary, _) = setup();
+        let receipt = step_canonical_combat(&mut sim, &rules);
+        step_one_frame(&mut ordinary, &rules);
+        assert_eq!(sim.state_hash(), ordinary.state_hash());
+        assert!(sim.substrate.entities.get(scout).is_none());
+        assert!(sim.projectiles.get(911).is_none() && sim.projectiles.get(912).is_none());
+        let dispatch: Vec<_> = receipt.events.iter().filter_map(|event| match event {
+            NativeRegionCombatEvent::FlightDispatch { id, outcome } => Some((*id,*outcome)),
+            _ => None,
+        }).collect();
+        assert_eq!(dispatch.len(), 2);
+        assert_eq!(dispatch[0], (911, NativeBulletDispatch::ReusePrepared));
+        assert!(matches!(dispatch[1], (912, NativeBulletDispatch::ReplanPrepared | NativeBulletDispatch::Removed)));
+        let calls = receipt.events.iter().filter(|event| matches!(event,
+            NativeRegionCombatEvent::ReceiverBegin(route) if route.target == NativeDamageTarget::Entity(scout))).count();
+        assert_eq!(calls, 1, "retired target cannot be hit twice");
     }
 
     #[test]

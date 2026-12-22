@@ -63,6 +63,21 @@ const FALLBACK_BOUNDS: (u16, u16) = (
     crate::map::cell_index::CELL_ROW_STRIDE as u16,
 );
 
+#[cfg(feature = "region-authority")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRadiationSiteReceipt {
+    pub site: RadSiteId,
+    pub center_owner: Option<u16>,
+    pub phobos: bool,
+    pub compute: vera20k_sim_base::sim::region_compute::RegionComputeReceipt,
+    /// Native falloff/step produced without shared Dummy access.
+    pub pure: usize,
+    /// No Phobos slot (the original walk also does nothing).
+    pub skipped: usize,
+    /// The writer evaluates these rows, in original square order.
+    pub ordered: usize,
+}
+
 /// One radiation site. Sites are keyed by a stable identity, not by their
 /// center: Phobos creates a second site at the same center when its spread,
 /// bound radiation type or invoker differs, and each one keeps its own
@@ -1475,6 +1490,35 @@ impl RadiationState {
         terrain: Option<&ResolvedTerrainGrid>,
         light_deltas: &mut Vec<RadiationLightDelta>,
     ) {
+        self.tick_decay_inner(frame, rules, terrain, light_deltas,
+            |state, id, phobos, level_delay| state.decay_step(id, terrain, phobos, level_delay));
+    }
+
+    #[cfg(feature = "region-authority")]
+    pub fn tick_decay_regional(
+        &mut self, frame: u32, rules: &RuleSet, terrain: Option<&ResolvedTerrainGrid>,
+        light_deltas: &mut Vec<RadiationLightDelta>,
+        owner: &dyn Fn(u16, u16) -> Option<u16>,
+        dummy: &crate::map::resolved_terrain::SharedCellDummy,
+    ) -> (Vec<RadSiteId>, Vec<NativeRadiationSiteReceipt>) {
+        // Independently record every expired timer the native reverse walk
+        // sent to decay, even if its square contains zero cells.
+        let mut decayed = Vec::new();
+        let mut reports = Vec::new();
+        self.tick_decay_inner(frame, rules, terrain, light_deltas, |state, id, phobos, level_delay| {
+            decayed.push(id);
+            if let Some(report) = state.decay_step_regional(id, terrain, phobos, level_delay, owner, dummy) {
+                reports.push(report);
+            }
+        });
+        (decayed, reports)
+    }
+
+    fn tick_decay_inner(
+        &mut self, frame: u32, rules: &RuleSet, terrain: Option<&ResolvedTerrainGrid>,
+        light_deltas: &mut Vec<RadiationLightDelta>,
+        mut decay: impl FnMut(&mut Self, RadSiteId, bool, i32),
+    ) {
         if self.sites.is_empty() {
             return;
         }
@@ -1497,7 +1541,7 @@ impl RadiationState {
                 )
             };
             if expired {
-                self.decay_step(id, terrain, rules.phobos(), level_delay);
+                decay(self, id, rules.phobos(), level_delay);
                 if let Some(site) = self.sites.get_mut(&id) {
                     let effective = effective_radiation(rules, site.rad_type.as_deref());
                     site.level_timer = CdTimer::started(frame as i32, effective.level_delay);
@@ -1586,17 +1630,79 @@ impl RadiationState {
         } else {
             let cells = &mut self.cells;
             for_each_square_cell(site.center, site.spread, bounds, |cell| {
-                let falloff = falloff_at(&site, terrain, cell);
-                // 65BE25..65BE32: no intermediate binary64 falloff spill.
-                let amount = X87::div(falloff, X87::load_i32(site.level_steps));
-                sub_cell(
-                    cells,
-                    cell,
-                    f64::from_bits(X87::store_f64_masked_chop(amount).bits()),
-                );
+                sub_cell(cells, cell, stock_decay_amount(site, terrain, cell));
             });
         }
     }
+
+    /// The site walk and every write remain native. Only arithmetic on
+    /// independent cells is scheduled by physical Cell owner. A Dummy touch
+    /// is discarded and re-evaluated on the writer at its exact original turn.
+    #[cfg(feature = "region-authority")]
+    fn decay_step_regional(
+        &mut self, id: RadSiteId, terrain: Option<&ResolvedTerrainGrid>,
+        phobos: bool, level_delay: i32, owner: &dyn Fn(u16, u16) -> Option<u16>,
+        dummy: &crate::map::resolved_terrain::SharedCellDummy,
+    ) -> Option<NativeRadiationSiteReceipt> {
+        use vera20k_sim_base::sim::region_compute::compute_by_region;
+        enum CellPlan { Skip, Stock(f64), Phobos(i32), Ordered }
+
+        let site = self.sites.get(&id)?;
+        let bounds = terrain.map(|t| (t.width(), t.height())).unwrap_or(FALLBACK_BOUNDS);
+        let mut cells = Vec::new();
+        for_each_square_cell(site.center, site.spread, bounds, |cell| cells.push(cell));
+        let center_owner = owner(site.center.0, site.center.1);
+        let owners: Vec<_> = cells.iter().map(|&(x, y)| owner(x, y)).collect();
+        let steps = site.remaining / level_delay.max(1);
+        let site_cells = &self.site_cells;
+        let (plans, compute) = compute_by_region(&owners, 128, dummy, |detached, i| {
+            let cell = cells[i];
+            if phobos && !site_cells.get(&cell).is_some_and(|sites| sites.contains_key(&id)) {
+                return CellPlan::Skip;
+            }
+            if terrain.is_none() || center_owner.is_none() || owners[i].is_none() {
+                return CellPlan::Ordered;
+            }
+            let (plan, _, touched) = detached.scope_touches(|| {
+                if phobos { CellPlan::Phobos(phobos_cell_step(site, terrain, cell, steps)) }
+                else { CellPlan::Stock(stock_decay_amount(site, terrain, cell)) }
+            });
+            if touched { CellPlan::Ordered } else { plan }
+        });
+        let mut report = NativeRadiationSiteReceipt {
+            site: id, center_owner, phobos, compute, pure: 0, skipped: 0, ordered: 0,
+        };
+        for (cell, plan) in cells.into_iter().zip(plans) {
+            match plan {
+                CellPlan::Skip => report.skipped += 1,
+                CellPlan::Stock(amount) => {
+                    report.pure += 1;
+                    sub_cell(&mut self.cells, cell, amount);
+                }
+                CellPlan::Phobos(level) => {
+                    report.pure += 1;
+                    set_site_cell_level(&mut self.site_cells, cell, id, level);
+                }
+                CellPlan::Ordered => {
+                    report.ordered += 1;
+                    if phobos {
+                        let level = phobos_cell_step(site, terrain, cell, steps);
+                        set_site_cell_level(&mut self.site_cells, cell, id, level);
+                    } else {
+                        sub_cell(&mut self.cells, cell, stock_decay_amount(site, terrain, cell));
+                    }
+                }
+            }
+        }
+        Some(report)
+    }
+}
+
+fn stock_decay_amount(site: &RadSite, terrain: Option<&ResolvedTerrainGrid>, cell: (u16, u16)) -> f64 {
+    let falloff = falloff_at(site, terrain, cell);
+    // 65BE25..65BE32: no intermediate binary64 falloff spill.
+    let amount = X87::div(falloff, X87::load_i32(site.level_steps));
+    f64::from_bits(X87::store_f64_masked_chop(amount).bits())
 }
 
 /// The native CellClass F0 total of one stock cell.
@@ -1827,6 +1933,84 @@ mod tests {
             .expect("an active site's light")
             .tint;
         assert!(tint[0] > tint[1] && tint[1] > 0 && tint[2] == 0, "{tint:?}");
+    }
+
+    #[cfg(feature = "region-authority")]
+    #[test]
+    fn regional_radiation_decay_preserves_stock_and_phobos_native_writes() {
+        use std::collections::BTreeSet;
+        use std::hash::{DefaultHasher, Hasher};
+        use crate::rules::{ini_parser::IniFile, native_processing::RulesLayerStack};
+
+        fn digest(state: &RadiationState) -> u64 {
+            let mut h = DefaultHasher::new();
+            for (cell, level) in state.iter_cells() {
+                cell.hash(&mut h);
+                level.to_bits().hash(&mut h);
+            }
+            state.hash_site_cells(&mut h);
+            state.next_site_id().hash(&mut h);
+            for site in state.sites_in_update_order() { site.hash_into(&mut h); }
+            h.finish()
+        }
+        fn terrain() -> ResolvedTerrainGrid {
+            let mut terrain = ResolvedTerrainGrid::from_cells(8, 8,
+                (0..8).flat_map(|y| (0..8).map(move |x| terrain_cell(x, y, ((x+y)%3) as u8, 0))).collect());
+            let allocated: Vec<_> = (0..8).flat_map(|y| (0..8).map(move |x| (x, y)))
+                .filter(|&cell| cell != (4, 3) && cell != (5, 4)).collect();
+            terrain.test_set_native_allocated_cells(&allocated);
+            terrain.bind_shared_cell_dummy(crate::map::resolved_terrain::SharedCellDummy::fresh());
+            terrain
+        }
+        for phobos in [false, true] {
+            let ini = format!("{}[Radiation]\nRadDurationMultiple=3\nRadLevelDelay=2\nRadLightDelay=2\nRadLevelMax=1000\nRadLevelFactor=0.2\nRadSiteWarhead=RadSite\n",
+                if phobos { "[RadiationTypes]\n0=Radiation\n" } else { "" });
+            let processed = RulesLayerStack::new(IniFile::from_str(&ini)).process().unwrap();
+            let rules = RuleSet::from_processed_rules(&processed).unwrap();
+            assert_eq!(rules.phobos(), phobos);
+            let ordinary_map = terrain();
+            let regional_map = terrain();
+            let ordinary_dummy = ordinary_map.shared_cell_dummy();
+            let regional_dummy = regional_map.shared_cell_dummy();
+            let mut ordinary = RadiationState::default();
+            let mut regional = RadiationState::default();
+            for (x,y) in [(3,3),(5,3)] {
+                let det = || RadDetonation { rx:x, ry:y, rad_level:40, spread:3,
+                    rad_type:None, firing_house:None, invoker:None };
+                let mut a = Vec::new(); let mut b = Vec::new();
+                ordinary.apply_detonation(det(),0,"temperate",&rules,Some(&ordinary_map),&mut a);
+                regional.apply_detonation(det(),0,"temperate",&rules,Some(&regional_map),&mut b);
+                assert_eq!(a,b);
+            }
+            assert_eq!(digest(&ordinary),digest(&regional));
+            let mut regions=BTreeSet::new();
+            let mut pure=0;
+            let mut ordered=0;
+            let owner=|x:u16,y:u16| if (x,y)==(4,3) { None } else { Some(u16::from(x>=4)) };
+            // (5,4) deliberately names a region but has no native Cell:
+            // even then a detached Dummy touch must force ordered fallback.
+            for frame in 1..=130 {
+                let mut a=Vec::new(); let mut b=Vec::new();
+                let before:Vec<_>=regional.creation_order.iter().rev().copied().collect();
+                ordinary.tick_decay(frame,&rules,Some(&ordinary_map),&mut a);
+                let (decayed,reports)=regional.tick_decay_regional(frame,&rules,Some(&regional_map),&mut b,
+                    &owner,&regional_dummy);
+                let ids:Vec<_>=reports.iter().map(|r|r.site).collect();
+                assert_eq!(ids,decayed);
+                assert_eq!(ids,before.into_iter().filter(|id|ids.contains(id)).collect::<Vec<_>>());
+                for report in reports {
+                    pure+=report.pure; ordered+=report.ordered;
+                    regions.extend(report.compute.batches.iter().filter_map(|batch|batch.owner));
+                    assert_eq!(report.compute.candidates,report.pure+report.skipped+report.ordered);
+                }
+                assert_eq!(a,b,"lighting delta order at frame {frame}");
+                assert_eq!(digest(&ordinary),digest(&regional),"field state at frame {frame}");
+                assert_eq!(ordinary_dummy.state_words(),regional_dummy.state_words(),"Dummy at frame {frame}");
+            }
+            assert!(pure>0 && ordered>0);
+            assert_eq!(regions,BTreeSet::from([0,1]));
+            assert!(ordinary.sites.is_empty() && regional.sites.is_empty());
+        }
     }
 
     /// Square bounds clamp at the map edge without wrapping or panicking.
