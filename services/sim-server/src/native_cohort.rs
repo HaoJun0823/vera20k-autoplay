@@ -258,6 +258,15 @@ impl NativeCohortCoordinator {
     pub(crate) fn certify_planning_order(&self, workers:&[&Simulation])->Result<Vec<u64>,String>{
         Simulation::federation_certify_idle_planning_order(workers,self.planning_order.as_deref())
     }
+    /// Pin the single-source constructor order before a fixture moves tokens
+    /// outside the coordinator. Real relocation always carries a certificate;
+    /// a fixture migration must establish the same proof first.
+    #[cfg(test)]
+    pub(crate) fn pin_planning_order_for_test(&mut self,workers:&[&Simulation])->Result<Vec<u64>,String>{
+        let order=Simulation::federation_certify_idle_planning_order(workers,None)?;
+        self.planning_order=Some(order.clone());
+        Ok(order)
+    }
     pub fn poisoned(&self)->bool{self.poisoned}
     /// Explicit failure from a worker/channel after admission.
     pub fn abort(&mut self){self.in_flight=false;self.poisoned=true;}
@@ -1074,6 +1083,7 @@ mod tests{
         let (mut a,rules,house,left,right,boot)=bootstrap_at((14,8),(18,8));
         let mut coordinator=coordinator(&a,2,1);
         let mut b=receiver(&a,&rules,boot);
+        coordinator.pin_planning_order_for_test(&[&a,&b]).unwrap();
         move_foot(&mut a,&mut b,right).unwrap();
         // A tagged seam intent cannot be admitted while its actor is still
         // on another worker. Rejection happens before native execution.

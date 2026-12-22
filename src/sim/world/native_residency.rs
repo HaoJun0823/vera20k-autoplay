@@ -1133,6 +1133,11 @@ pub mod native_worker_tests {
         b.set_playfield_size_height_for_test(a.playfield_size_height());
         b.set_input_delay_ticks(0);
         b.houses=a.houses.clone();
+        // Per-House power state is derived from the same authored Houses and
+        // retained as global House input, like fog/RNG/houses. The receiver
+        // must carry the identical bootstrap census; otherwise the handoff
+        // shared-owner power digest diverges on lane 1.
+        *b.power_states_mut_for_test()=a.power_states().as_map().clone();
         b.resolve_type_handles(rules);
         b
     }
