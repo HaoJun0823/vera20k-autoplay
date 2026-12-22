@@ -124,6 +124,11 @@ impl Asset {
     }
 }
 
+/// AP109: one incremental ordinary combat product. A paid product still
+/// being delivered may keep this gap stock-only, never authorize a second.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct CapacityMuster { pub threshold:u32,pub purchase:bool }
+
 #[derive(Debug,Clone,Copy,Default)]
 pub struct Facts {
     pub scope:Scope,pub field_only:bool,pub opening:bool,pub emergency:bool,
@@ -153,6 +158,9 @@ pub struct Facts {
     pub offensive_preparation:bool,pub offensive_window:Option<Tick>,
     /// A positive, bounded L1 readiness purchase when no exact front exists.
     pub readiness_size:Option<u32>,
+    /// Independent, measured spare ground-production capacity. Host binding
+    /// and the exact portfolio remain mandatory; not an ongoing army quota.
+    pub capacity_muster:Option<CapacityMuster>,
     pub breach_target:Option<ActorId>,pub raid_target:Option<ActorId>,pub intercept_target:Option<ActorId>,
     pub protect_income:Option<(ActorId,u32)>,pub raid_stock_only:bool,
     pub ferry_target:Option<ActorId>,
@@ -379,6 +387,12 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
                 Purpose::ImmediateTask,f.existing_line,0,87,None,true));
         }
         if f.economy_stable&&!f.recovery&&!f.field_only {
+            // Above the ordinary readiness cap only one new physical unit
+            // may be requested from the explicit incremental investment.
+            let capacity=f.capacity_muster.filter(|p|f.scope.production&&f.scope.forces
+                &&f.existing_line.checked_add(1)==Some(p.threshold));
+            let readiness=capacity.or_else(||f.readiness_size.map(|n|CapacityMuster{
+                threshold:n.min(16),purchase:true}));
             if stock_front.is_none(){
                 if let Some(target)=f.breach_target {
                     // A bounded initial standoff tranche. Protection is
@@ -391,15 +405,14 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
                     goals.push(need(Goal::Attack(target),C::LineCombat,Area::Target(target),
                         Purpose::ImmediateTask,n,u32::from(f.scope.production&&f.offensive_preparation),
                         90,f.offensive_window.or(Some(2700)),true));
-                }else if f.existing_line>0||f.readiness_size.is_some(){
-                    // Existing stock may muster. A measured and bounded
-                    // readiness gap is the only reason to buy without a
-                    // concrete counter/assault target.
-                    let n=f.readiness_size.unwrap_or(0);
-                    // Stock-only assembly can only require stock that actually exists.
-                    let threshold=n.clamp(0,16).max(f.existing_line).max(1);
+                }else if f.existing_line>0||readiness.is_some(){
+                    // Existing stock may muster. Only a measured positive
+                    // readiness gap licenses a new first-step quote.
+                    let n=readiness.map_or(0,|p|p.threshold);
+                    let threshold=n.max(f.existing_line).max(1);
                     goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
-                        Purpose::ImmediateTask,threshold,u32::from(f.scope.production&&n>f.existing_line),
+                        Purpose::ImmediateTask,threshold,u32::from(f.scope.production
+                            &&n>f.existing_line&&readiness.is_some_and(|p|p.purchase)),
                         87,None,true));
                 }
             }
@@ -409,9 +422,9 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
             // the native portfolio still compares it against defense,
             // income recovery and exact siege investment.
             if (stock_front.is_some()||f.breach_target.is_some()||f.offensive_preparation&&f.offensive_target.is_some())
-                &&let Some(n)=f.readiness_size.filter(|&n|n>f.existing_line){
+                &&let Some(p)=readiness.filter(|p|p.threshold>f.existing_line){
                 goals.push(need(Goal::Muster,C::LineCombat,Area::Field,
-                    Purpose::ImmediateTask,n.clamp(1,16),u32::from(f.scope.production),87,None,true));
+                    Purpose::ImmediateTask,p.threshold,u32::from(f.scope.production&&p.purchase),87,None,true));
             }
             // A second base is a competing project, not an obligation once
             // a viable stock opportunity is observed. The portfolio still

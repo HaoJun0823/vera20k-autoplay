@@ -249,7 +249,9 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
             // per original candidate order. Preserve alternate active lines.
             let first=(p.need.goal,product.key);
             let incremental_readiness=matches!(p.need.goal,Goal::Muster|Goal::Reserve)
-                &&facts.readiness_size.is_some();
+                &&facts.readiness_size.is_some()
+                ||p.need.goal==Goal::Muster&&facts.capacity_muster.is_some_and(|r|
+                    r.purchase&&r.threshold==p.need.threshold);
             if product.price>funds||incremental_readiness
                 &&!vera20k_skylyn_core::knowledge::initiative::single_response_affordable(
                     funds,product.price,working_income,measured){
@@ -318,7 +320,7 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                         x.time=time;x.utility=plan.utility.min(2000);
                         x.conditional=true;
                     }
-                    let staged=!attack&&!(matches!(root,Goal::Muster|Goal::Reserve)&&facts.readiness_size.is_some())
+                    let staged=!attack&&!incremental_readiness
                         &&working_income&&measured&&quantity>1&&matches!(x.intent,Intent::Force|Intent::Protect);
                     full_costs.push(x.total_cost);phased.push(staged);
                     if staged{

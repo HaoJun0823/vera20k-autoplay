@@ -223,6 +223,26 @@ pub fn readiness(r:Readiness)->Option<u32>{
     (need>r.existing).then_some(need)
 }
 
+/// AP109: a one-product incremental capital opportunity, not a new
+/// absolute army-size goal. The old bounded local readiness policy still
+/// handles its original cases. Native L1 must supply a sustained idle-line
+/// witness and a current exact provider quote; the single portfolio and L2
+/// still own selection, actual coverage, funds, admission and delivery.
+pub fn capacity_increment(r:Readiness,product_cost:u64,idle_line:bool,
+    delivery_pending:bool)->Option<u32>{
+    if !r.working_income||!r.measured_income
+        ||r.funding.income_per_900.is_none_or(|n|n==0)
+        ||r.sites==0&&r.threats==0||r.unit_cost==0||product_cost==0
+        ||!idle_line||delivery_pending||readiness(r).is_some(){return None;}
+    // Preserve the existing three representative-unit liquidity cushion;
+    // spend at most half of the present surplus on this one candidate.
+    // Do not add the measured income to cash, or price all existing troops
+    // a second time. The portfolio independently protects actual recovery.
+    let surplus=r.funding.free.saturating_sub(r.unit_cost.saturating_mul(3));
+    if product_cost>surplus/2{return None;}
+    r.existing.checked_add(1)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -351,4 +371,34 @@ fn ap105_target_budget_preserves_value_order_and_nearby_chances(){
     assert_eq!(local_target_indices(&d,8,0,18),(0..8).collect::<Vec<_>>());
     assert_eq!(local_target_indices(&d,8,3,2),(0..8).collect::<Vec<_>>());
     assert_eq!(local_target_indices(&d[..2],8,3,18),vec![0,1]);
+}
+
+#[cfg(test)]
+#[test]
+fn ap109_incremental_capacity_uses_present_surplus_not_total_stock_or_future_cash(){
+    // AP106 / 20778 at 21600 had 27 spare line actors, free=26309
+    // and income=2760. 700 is an illustrative legal product price,
+    // not an inferred exact unit from the archived log.
+    let r=Readiness{sites:2,threats:3,existing:27,unit_cost:700,
+        working_income:true,measured_income:true,mobility_gap:false,
+        funding:Funding{free:26309,income_per_900:Some(2760)}};
+    assert_eq!(readiness(r),None);
+    assert_eq!(capacity_increment(r,700,true,false),Some(28));
+    assert_eq!(capacity_increment(Readiness{existing:85,..r},700,true,false),Some(86));
+    assert_eq!(capacity_increment(r,13000,true,false),None);
+    let constrained=Readiness{funding:Funding{free:3499,income_per_900:Some(90000)},..r};
+    assert_eq!(capacity_increment(constrained,700,true,false),None);
+    assert_eq!(capacity_increment(Readiness{funding:Funding{free:3500,..constrained.funding},..constrained},700,true,false),Some(28));
+    assert_eq!(capacity_increment(r,700,false,false),None);
+    assert_eq!(capacity_increment(r,700,true,true),None);
+    assert_eq!(capacity_increment(r,0,true,false),None);
+    assert_eq!(capacity_increment(Readiness{working_income:false,..r},700,true,false),None);
+    assert_eq!(capacity_increment(Readiness{measured_income:false,..r},700,true,false),None);
+    assert_eq!(capacity_increment(Readiness{funding:Funding{income_per_900:None,..r.funding},..r},700,true,false),None);
+    assert_eq!(capacity_increment(Readiness{sites:0,threats:0,..r},700,true,false),None);
+    assert_eq!(capacity_increment(Readiness{existing:u32::MAX,..r},700,true,false),None);
+    // Existing small local gaps still use the ordinary policy.
+    let ordinary=Readiness{existing:2,..r};
+    assert!(readiness(ordinary).is_some());
+    assert_eq!(capacity_increment(ordinary,700,true,false),None);
 }

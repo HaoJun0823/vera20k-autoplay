@@ -56,6 +56,8 @@ pub(super) struct State {
     council:Council<Provider>,
     opponent_forecast:super::opponent_forecast::State,
     quota_downshift:BTreeMap<Goal,QuotaDownshift>,
+    // The last L1 incremental Muster target, not a purchase/stock owner.
+    capacity_muster:Option<decision::CapacityMuster>,
     last:Option<u64>,
     signal:Option<(Scope,Objective,bool,bool,usize,usize,usize,usize)>,
     seen_public:BTreeSet<u64>,
@@ -1218,7 +1220,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let emergency=signals.core_at_risk;
     let recovery=!signals.field_without_builder&&(brain.director.recovering_income()||objective==Objective::RecoverYard
         ||brain.director.rebuilding_force());
-    if brain.director.l1.council.scope()!=scope {brain.director.l1.quota_downshift.clear();brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.home_contact_signal.clear();brain.director.l1.capture_risk_signal.clear();brain.director.l1.field_stock_signal.clear();brain.director.l1.owned_income_sites=None;
+    if brain.director.l1.council.scope()!=scope {brain.director.l1.quota_downshift.clear();brain.director.l1.capacity_muster=None;brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.home_contact_signal.clear();brain.director.l1.capture_risk_signal.clear();brain.director.l1.field_stock_signal.clear();brain.director.l1.owned_income_sites=None;
         brain.director.l1.front=None;brain.director.l1.exhausted_front=None;
         brain.director.l1.support.clear();brain.director.l1.income_guards.clear();brain.director.l1.pressure_plans.clear();brain.director.l1.support_purchase_window=None;}
     let lines=[ProductionCategory::Building,ProductionCategory::Defense,ProductionCategory::Infantry,
@@ -1595,12 +1597,55 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         other.then_some((line,remainder))
     });
     let gaps=if reserve_allowed{field_gaps(brain,rules,obs,visible)}else{Vec::new()};
-    let readiness_size=if reserve_allowed
+    let readiness_evidence=if reserve_allowed
         &&(preparing.is_none()||parallel.is_some())&&raid.is_none_or(|p|p.product.is_none()){
-        initiative_adapter::readiness(brain,rules,obs,signals,visible,&catalog,
+        initiative_adapter::readiness_evidence(brain,rules,obs,signals,visible,&catalog,
             parallel.map_or(free,|(_,remainder)|remainder),existing_line,
             vera20k_skylyn_core::knowledge::front_supply::extra_pressure(existing_line,count(gaps.len())),mix)
     }else{None};
+    let readiness_size=readiness_evidence.and_then(vera20k_skylyn_core::knowledge::initiative::readiness);
+    // A quote cannot replace its own real outstanding native product.
+    // Migrate no receipt or lease: retain only the current one-unit gap
+    // as stock-only until the ledger sees delivery/settlement.
+    let muster_record=brain.director.l1.council.records().find(|r|r.need.goal==Goal::Muster);
+    let muster_report=muster_record.and_then(|r|brain.director.l1.council.demand(now,Goal::Muster)
+        .and_then(|d|brain.procurement.supply_report(Goal::Muster).filter(|s|s.current(now,d,r.need))));
+    let delivery_pending=brain.procurement.muster_delivery_pending(obs);
+    let pending=delivery_pending||muster_report.is_some_and(|r|r.progress.pending>0||r.external>0);
+    let existing_spare=muster_report.is_some_and(|r|r.progress.unallocated>0);
+    let mut capacity_products=BTreeSet::new();
+    let previous_capacity=brain.director.l1.capacity_muster;
+    let capacity_muster=if reserve_allowed&&scope.forces{
+        let paid_hold=previous_capacity.map(|p|p.threshold).filter(|&n|delivery_pending
+            &&existing_line.checked_add(1)==Some(n)&&muster_record.is_some_and(|r|
+                r.need.threshold==n&&brain.director.l1.council.demand(now,Goal::Muster).is_some()));
+        if let Some(threshold)=paid_hold{
+            Some(decision::CapacityMuster{threshold,purchase:false})
+        }else if readiness_size.is_none()&&preparing.is_none()&&raid.is_none_or(|r|r.product.is_none())
+            &&!pending&&!existing_spare&&!brain.director.l1.goal_paused(now,Goal::Muster)
+            &&!brain.director.l1.replacement_paused(now,Goal::Muster){
+            if let Some(evidence)=readiness_evidence{
+                let (target,products)=initiative_adapter::capacity_products(brain,rules,obs,&catalog,evidence,pending);
+                capacity_products=products;
+                target.map(|threshold|decision::CapacityMuster{threshold,purchase:true})
+            }else{None}
+        }else{None}
+    }else{None};
+    brain.director.l1.capacity_muster=capacity_muster;
+    // Transition-only diagnostics rather than another per-review log stream.
+    if capacity_muster!=previous_capacity{
+        log::info!("auto play: ap109_capacity_muster {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"free":free,"income":signals.income_per_minute,
+            "existing":existing_line,"threshold":capacity_muster.map(|p|p.threshold),
+            "purchase_quote":capacity_muster.is_some_and(|p|p.purchase),
+            "pending":pending,"products":capacity_products.iter().map(|p|p.type_id.index()).collect::<Vec<_>>()
+        }));
+    }
+    // Preserve the common product ranking, but do not let a non-idle or
+    // unaffordable line overwrite the evidence for an optional increment.
+    let growth_catalog:Vec<_>=if capacity_products.is_empty(){Vec::new()}else{
+        catalog.iter().copied().filter(|r|capacity_products.contains(&r.key)).collect()
+    };
     let garrison_quote=if scope.forces&&!emergency&&!recovery{
         super::field_service::opportunity(brain,rules,obs,visible,
             scope.production&&economy_stable&&initiative_adapter::witnessed_income(brain,rules,obs,signals))
@@ -1628,7 +1673,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         offensive_size:brain.director.l1.front.as_ref().map_or_else(||count(brain.campaign.wanted()),|p|p.required),
         offensive_preparation:brain.director.l1.front.as_ref().is_some_and(|p|p.preparing()),
         offensive_window:brain.director.l1.front.as_ref().map(|p|p.window.until.saturating_sub(p.window.started).max(1)),
-        readiness_size,
+        readiness_size,capacity_muster,
         existing_engineers,existing_scouts,mobile_control:0,bridge_target,existing_line,existing_support,garrison,garrison_purchase,preferred_asset,
         committed_capture:committed_capture.filter(|(id,_)|!blocked(Goal::Capture(*id))),
         intercept_target:intercept_target.filter(|&id|!blocked(Goal::Intercept(id))),
@@ -1819,6 +1864,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         "working_income":initiative_adapter::witnessed_income(brain,rules,obs,signals),
         "emergency":emergency,"recovery":recovery,"harmful":harmful,"front":front_review,
         "breach":facts.breach_target,"existing_line":existing_line,"readiness_size":readiness_size,
+        "capacity_muster":capacity_muster.map(|p|(p.threshold,p.purchase)),
         "mobile_control":facts.mobile_control,"existing_scouts":existing_scouts,
         "mandates":goals.iter().filter(|n|matches!(n.goal,Goal::Attack(_)|Goal::Breach(_)|Goal::Muster|Goal::Reserve))
             .map(|n|serde_json::json!({"goal":format!("{:?}",n.goal),"threshold":n.threshold,"max_new":n.max_new})).collect::<Vec<_>>()
@@ -1902,7 +1948,9 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             Proposal{need,stock_hint:assets.iter().find(|a|a.target==site).map_or(0,|a|a.control_stock),products:Vec::new()}
         }else{
             Proposal{need,stock_hint:stock_hint(brain,rules,obs,need,visible),products:if scope.production&&need.max_new>0{
-                products(brain,rules,obs,need,facts.opening,free,&catalog,primary.map(|t|t.1),air.map(|t|t.1),&gaps,mix,pressure,measured_working_income)}
+                products(brain,rules,obs,need,facts.opening,free,
+                    if need.goal==Goal::Muster&&capacity_muster.is_some_and(|p|p.purchase){&growth_catalog}else{&catalog},
+                    primary.map(|t|t.1),air.map(|t|t.1),&gaps,mix,pressure,measured_working_income)}
                 else{Vec::new()}}
         };
         // If an observed aircraft is still on the producer's footprint,
@@ -2387,6 +2435,53 @@ mod tests {
         let mut funded=(*old).clone();
         funded.allowance=Some(vera20k_skylyn_core::demand::PurchaseAllowance{quantity:1,total_cost:100});
         assert!(!stock_downshift_eligible(20,scope,scope,&funded,demand,raw,8,Some(report),false));
+    }
+
+    #[test]
+    fn ap109_native_capacity_quote_uses_current_legal_product_and_single_gap(){
+        use vera20k_skylyn_core::{budget::Budget,knowledge::initiative::{Funding,Readiness as MarketReadiness}};
+        let rules=RuleSet::from_ini(&clear_ground_ini(
+            "[Countries]\n0=Americans\n1=Russians\n[VehicleTypes]\n0=TANK\n[BuildingTypes]\n0=FACTORY\n\
+            [FACTORY]\nStrength=1000\nWeaponsFactory=yes\nFactory=UnitType\nFoundation=3x3\nOwner=Americans\nTechLevel=1\n\
+            [TANK]\nCost=700\nStrength=300\nSpeed=5\nTechLevel=1\nOwner=Americans\nPrimary=Gun\nArmor=heavy\n\
+            Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+            [Gun]\nDamage=50\nROF=30\nRange=5\nWarhead=AP\nProjectile=Bullet\n\
+            [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+            [Bullet]\nAG=yes\nAA=no\nInviso=yes\n"
+        )).expect("ordinary ground production rules");
+        let mut sim=crate::sim::arena_fixture::rival_arena_known(&rules,0xA109);
+        sim.intern_rule_type_ids(&rules);sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        sim.houses_mut_for_test().get_mut(&owner).unwrap().set_country_for_test(Some(owner));
+        sim.houses_mut_for_test().get_mut(&owner).unwrap().economy_mut_for_test().add_credits(26309);
+        sim.spawn_object("FACTORY","Americans",10,10,255,&rules).expect("factory");
+        let type_id=sim.interner.intern("TANK");
+        let key=Provider{category:ObjectCategory::Vehicle,type_id};
+        let mut brain=AssistBrain::new(0xA109);
+        let evidence=MarketReadiness{sites:2,threats:3,existing:27,unit_cost:700,working_income:true,
+            measured_income:true,mobility_gap:false,funding:Funding{free:26309,income_per_900:Some(2760)}};
+        let budget=Budget{free:26309,committed:0,income:Some(2760)};
+        let ty=rules.object("TANK").unwrap();
+        let catalog=[Catalog{ty,key,traits:Traits::of(&rules,ty),price:700,reach:5}];
+        {
+            let obs=Observation::new(&sim,owner).with_work_scope(true,true,true);
+            assert!(native_ready(&rules,&obs,key,1).is_some());
+            assert!(fits(&rules,ty,catalog[0].traits,C::LineCombat));
+            brain.rebuild_census(&rules,&obs);
+            assert_eq!(initiative_adapter::capacity_products(&brain,&rules,&obs,&catalog,evidence,false).0,None);
+        }
+        for at in (0..=600).step_by(30){
+            sim.session_mut_for_test().set_tick_for_test(at);
+            let obs=Observation::new(&sim,owner).with_work_scope(true,true,true);
+            super::super::investment::observe(&mut brain,&rules,&obs,&budget);
+        }
+        let obs=Observation::new(&sim,owner).with_work_scope(true,true,true);
+        let (threshold,products)=initiative_adapter::capacity_products(&brain,&rules,&obs,&catalog,evidence,false);
+        assert_eq!(threshold,Some(28));
+        assert_eq!(products,BTreeSet::from([key]));
+        assert_eq!(initiative_adapter::capacity_products(&brain,&rules,&obs,&catalog,evidence,true).0,None);
+        let off=Observation::new(&sim,owner).with_work_scope(false,true,true);
+        assert_eq!(initiative_adapter::capacity_products(&brain,&rules,&off,&catalog,evidence,false).0,None);
     }
 
     #[test]

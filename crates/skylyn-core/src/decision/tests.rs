@@ -990,3 +990,68 @@ fn ap108_unready_or_changed_exact_product_cannot_spend_the_old_ceiling() {
     assert!(!c.allows_product(2,next,1,500));
     assert!(c.allows_product(2,next,2,550));
 }
+
+#[test]
+fn ap109_capacity_muster_is_one_increment_with_or_without_a_stock_front(){
+    let f=Facts{existing_line:27,capacity_muster:Some(CapacityMuster{threshold:28,purchase:true}),..base()};
+    for f in [f,Facts{offensive_target:Some(868),offensive_size:4,..f}]{
+        let rows=choose(f,&[]);
+        let muster=rows.iter().find(|n|n.goal==Goal::Muster).unwrap();
+        assert_eq!((muster.threshold,muster.max_new),(28,1));
+        assert_eq!(rows.iter().filter(|n|n.goal==Goal::Muster).count(),1);
+        let waiting=Facts{capacity_muster:Some(CapacityMuster{threshold:28,purchase:false}),..f};
+        assert!(choose(waiting,&[]).iter().any(|n|n.goal==Goal::Muster&&n.threshold==28&&n.max_new==0));
+    }
+    // Arbitrary force quotas, missing authority, emergency and recovery
+    // cannot use this path. No new movement from a production-only scope.
+    for f in [Facts{capacity_muster:Some(CapacityMuster{threshold:80,purchase:true}),..f},
+        Facts{scope:Scope{production:false,..full()},..f},Facts{scope:Scope{forces:false,..full()},..f},
+        Facts{emergency:true,..f},Facts{recovery:true,..f},Facts{field_only:true,..f}]{
+        assert!(!choose(f,&[]).iter().any(|n|n.goal==Goal::Muster&&n.max_new>0));
+    }
+}
+
+#[test]
+fn ap109_pending_increment_preserves_duty_and_requires_real_delivery_before_next(){
+    use crate::demand::{Attempt,PurchaseOutcome};
+    let f=Facts{existing_line:27,capacity_muster:Some(CapacityMuster{threshold:28,purchase:true}),..base()};
+    let muster=|facts:Facts|choose(facts,&[]).into_iter().find(|n|n.goal==Goal::Muster).unwrap();
+    let n=muster(f);
+    let p=proposal(n,27,vec![ready(1,700)]);
+    let selected=BTreeMap::from([(n.goal,1)]);
+    let mut c=Council::new(32);
+    c.reconcile_portfolio(0,full(),&[p],26309,&[],&BTreeMap::new(),&selected,&BTreeMap::new());
+    let d=c.demand(0,n.goal).unwrap();
+    let mut ledger=DemandBook::new(64);
+    let usable=BTreeSet::from_iter(1..=27);
+    for &actor in &usable{ledger.reserve_stock(0,c.mandates(),d,actor,n.key,true).unwrap();}
+    let lease=ledger.stock_lease(1).unwrap();
+    let mut budget=Budget{free:26309,committed:0,income:Some(2760)};
+    let id=ledger.propose_purchase(0,c.mandates(),d,&usable,n.key,700,true,&mut budget).unwrap();
+    let attempt=Attempt{id:1,issued_at:0};
+    ledger.admit(0,id,attempt).unwrap();
+    ledger.executed(0,id,attempt).unwrap();
+    let waiting=muster(Facts{capacity_muster:Some(CapacityMuster{threshold:28,purchase:false}),..f});
+    assert_eq!(waiting.threshold,n.threshold);
+    let usage=BTreeMap::from([(d.decision,ledger.approved_usage(d))]);
+    let progress=ledger.progress(30,c.mandates(),d,&usable).unwrap();
+    let report=SupplyReport{demand:d,key:n.key,observed_at:30,progress,external:0};
+    assert!(c.reconcile_portfolio(30,full(),&[proposal(waiting,27,vec![])],25609,&[],&usage,
+        &BTreeMap::new(),&BTreeMap::from([(n.goal,report)])).is_empty());
+    ledger.reconcile_mandates(30,c.mandates());
+    assert_eq!(ledger.stock_lease(1),Some(lease));
+    assert_eq!(ledger.approved_usage(d),(1,700));
+    assert_eq!(ledger.propose_purchase(30,c.mandates(),d,&usable,n.key,700,true,&mut budget),Err(DemandError::Unauthorized));
+    assert!(ledger.finish(120,id,Some(attempt),PurchaseOutcome::Delivered(28)).is_ok());
+    ledger.reserve_stock(120,c.mandates(),d,28,n.key,true).unwrap();
+    let fulfilled=muster(Facts{existing_line:28,capacity_muster:None,..f});
+    assert_eq!((fulfilled.threshold,fulfilled.max_new),(28,0));
+    assert!(c.reconcile_portfolio(120,full(),&[proposal(fulfilled,28,vec![])],25609,&[],&usage,
+        &BTreeMap::new(),&BTreeMap::new()).is_empty());
+    assert_eq!(c.demand(120,n.goal),Some(d));
+    let next=muster(Facts{existing_line:28,capacity_muster:Some(CapacityMuster{threshold:29,purchase:true}),..f});
+    assert_eq!((next.threshold,next.max_new),(29,1));
+    c.reconcile_portfolio(240,full(),&[proposal(next,28,vec![ready(1,700)])],25609,&[],&usage,&selected,&BTreeMap::new());
+    assert_ne!(c.demand(240,n.goal),Some(d));
+    assert!(!c.allows_product(240,d,1,700));
+}

@@ -30,6 +30,9 @@ pub(super) struct Demand {
 struct Sample {
     at:u64,
     active:bool,
+    /// Idle is a positive empty, unsuspended native line observation,
+    /// not simply the inverse of progressing.
+    idle:bool,
     product:Option<InternedId>,
     entity:Option<u64>,
     progress:u16,
@@ -44,7 +47,7 @@ impl LineWork {
         self.observe(s);
     }
     fn observe(&mut self,s:Sample) {
-        if self.samples.back().is_some_and(|last|s.at.saturating_sub(last.at)>SAMPLE*2) {
+        if self.samples.back().is_some_and(|last|s.at<=last.at||s.at-last.at>SAMPLE*2) {
             self.samples.clear();
         }
         self.samples.push_back(s);
@@ -73,6 +76,19 @@ impl LineWork {
         elapsed>=MIN_EVIDENCE && busy.saturating_mul(4)>=elapsed.saturating_mul(3)
             && progress>=2
     }
+    /// Sustained available capacity; a missing footprint, a held product,
+    /// stalled/paused queue or missing observation cannot establish it.
+    fn underused(&self,now:u64)->bool{
+        let Some(first)=self.samples.front()else{return false;};
+        let Some(last)=self.samples.back()else{return false;};
+        if self.footprint.is_none_or(|n|n==0)||!last.idle||now<last.at||now-last.at>SAMPLE*2{return false;}
+        let elapsed=last.at.saturating_sub(first.at);
+        if elapsed<MIN_EVIDENCE{return false;}
+        let idle=self.samples.iter().zip(self.samples.iter().skip(1))
+            .filter(|(a,b)|a.idle&&b.idle)
+            .fold(0u64,|sum,(a,b)|sum.saturating_add(b.at.saturating_sub(a.at)));
+        idle.saturating_mul(3)>=elapsed.saturating_mul(2)
+    }
     fn representative(&self)->Option<InternedId> {
         self.samples.iter().rev().find(|s|s.active).and_then(|s|s.product)
     }
@@ -90,12 +106,23 @@ pub(super) struct Survey {
     pub(super) matchup:super::composition::MatchupSurvey,
 }
 
+impl Survey {
+    pub(super) fn underused(&self,now:u64,line:ProductionCategory)->bool{
+        match line{
+            ProductionCategory::Infantry=>self.infantry.underused(now),
+            ProductionCategory::Vehicle=>self.vehicle.underused(now),
+            _=>false,
+        }
+    }
+}
 fn line_sample(obs:&Observation<'_>,rules:&RuleSet,category:ProductionCategory)->Sample {
     let line=obs.factory_line(category);
     let product=line.as_ref().and_then(|l|l.product);
     let progress=product.and_then(|id|obs.production_progress(rules,id)).unwrap_or(0);
     Sample{at:obs.tick(),active:line.as_ref().is_some_and(|l|
         l.product.is_some()&&!l.suspended&&progress<PRODUCTION_STEPS),
+        idle:line.as_ref().is_none_or(|l|l.product.is_none()&&l.product_entity.is_none()
+            &&!l.suspended&&l.queued==0),
         product,entity:line.and_then(|l|l.product_entity),progress}
 }
 
@@ -236,14 +263,24 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         &&obs.observed_object_cell(e.entity_id).is_some()
         &&obs.object_type(rules,e.type_id).is_some_and(|ty|
             super::mandates::fits(rules,ty,super::census::Traits::of(rules,ty),capability)))
-        .count().min(u32::MAX as usize) as u32;
+        .fold((0u32,false),|(n,ready),e|(n.saturating_add(1),ready
+            ||e.orderable&&!obs.building_under_construction(e.entity_id)&&!obs.owned_by_hand(e.entity_id)));
     use vera20k_skylyn_core::decision::Capability as C;
-    let mut d=Demand{barracks_observed:footprints(C::InfantryFactory),
-        weapons_observed:footprints(C::VehicleFactory),refineries:bays.max(1),barracks:infantry.max(1),
+    let (barracks_observed,barracks_ready)=footprints(C::InfantryFactory);
+    let (weapons_observed,weapons_ready)=footprints(C::VehicleFactory);
+    let mut d=Demand{barracks_observed,
+        weapons_observed,refineries:bays.max(1),barracks:infantry.max(1),
         weapons:vehicles.max(1),repair:repairs.max(1),aircraft:airports.max(1),
         ..Demand::default()};
-    s.infantry.observe_footprint(d.barracks_observed,line_sample(obs,rules,ProductionCategory::Infantry));
-    s.vehicle.observe_footprint(d.weapons_observed,line_sample(obs,rules,ProductionCategory::Vehicle));
+    // Keep the original footprint/workload for expansion. Idle evidence
+    // separately requires a finished, available producer and valid power.
+    let power_ready=!obs.power_blackout_active()&&obs.power_balance()>=0;
+    let mut infantry_sample=line_sample(obs,rules,ProductionCategory::Infantry);
+    infantry_sample.idle&=barracks_ready&&power_ready;
+    s.infantry.observe_footprint(d.barracks_observed,infantry_sample);
+    let mut vehicle_sample=line_sample(obs,rules,ProductionCategory::Vehicle);
+    vehicle_sample.idle&=weapons_ready&&power_ready;
+    s.vehicle.observe_footprint(d.weapons_observed,vehicle_sample);
     super::composition::refresh_matchup(&mut s.matchup,brain,rules,obs,budget.income);
     (d.infantry_floor,d.infantry_ceiling)=s.matchup.mix.unwrap_or((40,55));
     let queued=miner_queue(census,rules,obs);
@@ -370,18 +407,63 @@ mod tests {
     fn factory_footprint_change_discards_old_saturation(){
         let mut work=LineWork::default();
         for at in (0..=600).step_by(30){
-            work.observe_footprint(1,Sample{at,active:true,product:None,entity:Some(1),progress:(at/30) as u16});
+            work.observe_footprint(1,Sample{at,active:true,idle:false,product:None,entity:Some(1),progress:(at/30) as u16});
         }
         assert!(work.saturated());
-        work.observe_footprint(2,Sample{at:630,active:true,product:None,entity:Some(1),progress:21});
+        work.observe_footprint(2,Sample{at:630,active:true,idle:false,product:None,entity:Some(1),progress:21});
         assert_eq!(work.workload(),(0,0,0));
         assert!(!work.saturated());
     }
     #[test]
+    fn ap109_idle_capacity_requires_sustained_current_empty_line_and_live_footprint(){
+        let idle=|at|Sample{at,active:false,idle:true,product:None,entity:None,progress:0};
+        let mut line=LineWork::default();
+        for at in (0..=600).step_by(30){line.observe_footprint(2,idle(at));}
+        assert!(line.underused(600));
+        assert!(!line.underused(661));
+        assert!(!line.underused(599));
+        // A finished holder, a suspended unit, or lack of progress cannot
+        // be inferred to be empty merely from active=false.
+        line.observe_footprint(2,Sample{idle:false,entity:Some(9),..idle(630)});
+        assert!(!line.underused(630));
+        line.observe_footprint(3,idle(660)); // changed factory count resets evidence
+        assert!(!line.underused(660));
+        for at in (690..=960).step_by(30){line.observe_footprint(3,idle(at));}
+        assert!(line.underused(960));
+        line.observe_footprint(3,idle(1200)); // sample gap
+        assert!(!line.underused(1200));
+        for at in (1230..=1530).step_by(30){line.observe_footprint(0,idle(at));}
+        assert!(!line.underused(1530));
+    }
+
+    #[test]
+    fn ap109_native_empty_ground_line_can_form_capacity_evidence(){
+        use crate::sim::arena_fixture::{clear_ground_ini,rival_arena};
+        let rules=RuleSet::from_ini(&clear_ground_ini(
+            "[BuildingTypes]\n0=FACTORY\n[FACTORY]\nStrength=1000\nWeaponsFactory=yes\nFactory=UnitType\nFoundation=1x1\nOwner=Americans\nTechLevel=1\n"
+        )).expect("ground production rules");
+        let mut sim=rival_arena(&rules,0xA109);
+        sim.intern_rule_type_ids(&rules);sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        let factory=sim.spawn_object("FACTORY","Americans",10,10,255,&rules).expect("factory");
+        let mut survey=Survey::default();
+        for at in (0..=600).step_by(30){
+            sim.session_mut_for_test().set_tick_for_test(at);
+            let obs=Observation::new(&sim,owner).with_work_scope(true,true,true);
+            let footprint=u32::from(obs.owns_object(factory)&&obs.observed_object_cell(factory).is_some());
+            assert_eq!(footprint,1);
+            survey.vehicle.observe_footprint(footprint,line_sample(&obs,&rules,ProductionCategory::Vehicle));
+        }
+        assert!(survey.underused(600,ProductionCategory::Vehicle));
+        assert!(!survey.underused(600,ProductionCategory::Infantry));
+        assert!(!survey.underused(600,ProductionCategory::Ship));
+    }
+
+    #[test]
     fn cash_without_work_is_not_factory_demand() {
         let mut line=LineWork::default();
         for at in (0..=600).step_by(30) {
-            line.observe(Sample{at,active:false,product:None,entity:None,progress:0});
+            line.observe(Sample{at,active:false,idle:false,product:None,entity:None,progress:0});
         }
         assert!(!line.saturated());
     }
@@ -389,11 +471,11 @@ mod tests {
     fn progressing_work_is_distinguished_from_a_stalled_queue() {
         let mut line=LineWork::default();
         for at in (0..=600).step_by(30) {
-            line.observe(Sample{at,active:true,product:None,entity:Some(1),progress:5});
+            line.observe(Sample{at,active:true,idle:false,product:None,entity:Some(1),progress:5});
         }
         assert!(!line.saturated());
         for at in (630..=1230).step_by(30) {
-            line.observe(Sample{at,active:true,product:None,entity:Some(1),progress:((at-630)/30) as u16});
+            line.observe(Sample{at,active:true,idle:false,product:None,entity:Some(1),progress:((at-630)/30) as u16});
         }
         assert!(line.saturated());
     }

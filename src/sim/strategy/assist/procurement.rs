@@ -73,6 +73,16 @@ impl State{
     }
     pub(super) fn supply_reports(&self)->&BTreeMap<Goal,SupplyReport>{&self.reports}
     pub(super) fn supply_report(&self,goal:Goal)->Option<SupplyReport>{self.reports.get(&goal).copied()}
+    /// AP109: an outstanding ordinary field acquisition or a real native
+    /// handoff is a commitment, not new field stock. Match the logical
+    /// capability/area across revision changes; this only withholds new
+    /// optional purchases, never grants or transfers historical authority.
+    pub(super) fn muster_delivery_pending(&self,obs:&Observation<'_>)->bool{
+        let key=NeedKey{capability:decision::Capability::LineCombat,area:decision::Area::Field};
+        self.ledger.book().outstanding().any(|p|p.key==key)
+            ||self.arrivals.iter().any(|(&id,a)|a.key==key&&a.field_ready.is_none()
+                &&controlled_product(obs,id,a.product))
+    }
     pub(super) fn authorization_usage(&self)->BTreeMap<DecisionRef,(u32,u64)>{
         self.decisions.iter().map(|d|(d.decision,self.ledger.book().approved_usage(*d))).collect()
     }

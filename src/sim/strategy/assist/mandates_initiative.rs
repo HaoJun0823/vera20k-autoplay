@@ -421,8 +421,8 @@ pub(super) fn review(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,sign
 
 /// No viable exact front: allow a deliberate response reserve if there is
 /// an exposed income commitment and enough real measured cash/funding.
-pub(super) fn readiness(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals,
-    visible:&[EnemyEntity],catalog:&[Catalog<'_>],free:i32,existing:u32,front_threats:u32,mix:super::Mix)->Option<u32>{
+pub(super) fn readiness_evidence(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals,
+    visible:&[EnemyEntity],catalog:&[Catalog<'_>],free:i32,existing:u32,front_threats:u32,mix:super::Mix)->Option<model::Readiness>{
     let f=funding(brain,rules,obs,signals,free);
     let sites=count(obs.own_entities().filter(|e|e.health>0&&obs.observed_object_cell(e.entity_id).is_some()
         &&obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category==ObjectCategory::Building
@@ -444,6 +444,45 @@ pub(super) fn readiness(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,s
             &&fits(rules,r.ty,r.traits,C::LineCombat)&&obs.can_build(rules,r.ty,true)==CanBuild::Yes
             &&obs.current_producer(rules,r.ty).is_some()
     });
-    model::readiness(model::Readiness{sites,threats:threats.saturating_add(if f.income_per_900.is_some(){front_threats}else{0}).min(6),existing,unit_cost:price,
+    Some(model::Readiness{sites,threats:threats.saturating_add(if f.income_per_900.is_some(){front_threats}else{0}).min(6),existing,unit_cost:price,
         working_income:witnessed_income(brain,rules,obs,signals),measured_income:f.income_per_900.is_some(),funding:f,mobility_gap})
+}
+
+
+// AP109: only currently legal ordinary products on a witnessed spare
+// ground line may express a one-unit capital opportunity. L1 does not
+// assume per-factory mod capacity, speculative prerequisite chains, or
+// the success of any future command. Existing product ranking and producer
+// route/admission checks still run in the common portfolio and L2.
+pub(super) fn capacity_products(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    catalog:&[Catalog<'_>],evidence:model::Readiness,delivery_pending:bool)
+    ->(Option<u32>,BTreeSet<Provider>){
+    use crate::sim::production::{category_for_object,ProductionCategory};
+    let mut threshold=None;
+    let mut products=BTreeSet::new();
+    if rules.general.per_factory_queues||!obs.forces_enabled()||!obs.production_enabled()
+        ||obs.power_blackout_active()||obs.power_balance()<0||delivery_pending{return (None,products);}
+    let key=super::decision::NeedKey{capability:C::LineCombat,area:super::Area::Field};
+    let spare=|line|brain.investment.underused(obs.tick(),line)
+        &&super::super::procurement::line_available(&brain.procurement,obs,line);
+    let infantry=spare(ProductionCategory::Infantry);
+    let vehicle=spare(ProductionCategory::Vehicle);
+    if !infantry&&!vehicle{return (None,products);}
+    for r in catalog.iter().filter(|r|super::ordinary_profile(r.ty)&&fits(rules,r.ty,r.traits,C::LineCombat)){
+        let idle=match category_for_object(r.ty){
+            ProductionCategory::Infantry=>infantry,
+            ProductionCategory::Vehicle=>vehicle,
+            _=>false,
+        };
+        let Some(n)=model::capacity_increment(evidence,r.price,idle,delivery_pending)else{continue;};
+        if obs.in_production(rules,r.key.type_id)
+            ||!brain.procurement.retry_allowed(obs.tick(),key,r.key){continue;}
+        let Some(quote)=super::native_ready(rules,obs,r.key,1)else{continue;};
+        if quote.price!=r.price{continue;}
+        let (soft,hard,_)=super::response_profile(rules,r.ty);
+        if soft==0&&hard==0{continue;}
+        threshold=Some(n);
+        products.insert(r.key);
+    }
+    (threshold,products)
 }
