@@ -185,6 +185,20 @@ impl Outbox {
             &&self.orders.iter().any(|o|o.actor==actor&&o.goal==goal)
     }
 
+    /// Withdraw only a fresh, unopposed ask from its exact issuer.
+    /// Never resurrect a displaced ask when a cooperative launch fails.
+    pub(crate) fn withdraw_fresh_winner(&mut self,actor:u64,goal:Goal,owner:ProposalOwner)->bool {
+        if !self.winner_is(actor,goal,owner){return false;}
+        let Some((_,index))=self.wants.get(&actor).copied()else{return false;};
+        if !self.orders.get(index).is_some_and(|o|o.actor==actor&&o.goal==goal){return false;}
+        self.wants.remove(&actor);
+        self.orders.remove(index);
+        for (_,at) in self.wants.values_mut(){if *at>index{*at-=1;}}
+        self.proposal_owners.remove(&actor);
+        self.disengagements.remove(&actor);
+        true
+    }
+
     /// Final L3 reviewers run after `resolve` and can delete or replace a
     /// winning order without going back through the rank arbiter. Invalidate
     /// the old issuer on *every* deletion, even if a different reviewer later
@@ -471,6 +485,22 @@ mod tests {
         assert!(out.claim_winner(4,shot,ProposalOwner::Fallback));
         assert!(!out.winner_is(4,shot,ProposalOwner::Joint));
         assert!(out.winner_is(4,shot,ProposalOwner::Fallback));
+    }
+
+    #[test]
+    fn ap112_withdrawal_preserves_other_asks_and_releases_actor(){
+        let mut out=Outbox::default();
+        let shot=Goal::Attack{target:91};
+        assert!(out.want(4,6,shot));
+        assert!(out.claim_winner(4,shot,ProposalOwner::Duty(7)));
+        assert!(out.want(5,5,Goal::Stop));
+        assert!(!out.withdraw_fresh_winner(4,shot,ProposalOwner::Duty(8)));
+        assert!(out.withdraw_fresh_winner(4,shot,ProposalOwner::Duty(7)));
+        assert!(!out.ordered_this_frame(4));
+        assert!(out.want(4,0,Goal::Stop));
+        out.resolve();
+        assert_eq!(out.orders.len(),2);
+        assert!(out.orders.iter().all(|o|o.goal==Goal::Stop));
     }
 
     #[test]

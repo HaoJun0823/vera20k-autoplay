@@ -2673,6 +2673,25 @@ fn defense_responses(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,unit
     selected
 }
 
+/// Every remote actor needs a physical peer among actual participants
+/// or an observed nearby same-target ready native attack. Re-evaluate
+/// after L3 asks so a refused participant cannot authorize a lone advance.
+fn supported_launch(remote:&BTreeMap<u64,Cell>,standing:&BTreeMap<u64,Cell>)
+    ->(BTreeSet<u64>,BTreeSet<u64>){
+    let mut supported=BTreeSet::new();
+    let mut witnesses=BTreeSet::new();
+    for (&id,&at) in remote{
+        if remote.iter().any(|(&peer,&cell)|peer!=id&&cell_distance(at,cell)<=10){
+            supported.insert(id);
+        }else if let Some((&peer,_))=standing.iter().find(|&(&peer,&cell)|
+            peer!=id&&cell_distance(at,cell)<=10){
+            supported.insert(id);
+            witnesses.insert(peer);
+        }
+    }
+    (supported,witnesses)
+}
+
 fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,spec:Spec,units:&[Unit],visible:&[EnemyEntity],
     region_field:&super::regional_advantage::Field){
     let now=obs.tick();let Some(local)=spec.objective()else{return;};
@@ -2800,8 +2819,6 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
         &&attack_ok(brain,rules,obs,u,e)&&!locally_vetoed(brain,now,u.entity_id,e.entity_id)&&brain.tasking.approach_retry.get(&(u.entity_id,e.entity_id))
             .is_none_or(|&(_,until)|now>=until)&&brain.tasking.ineffective.get(&(u.entity_id,e.entity_id))
             .is_none_or(|&until|now>=until)).map(|u|u.entity_id).collect()).unwrap_or_default();
-    let remote:BTreeSet<_>=target.map(|e|route_qualified.iter().copied().filter(|&id|
-        !local_fire(rules,obs,id,e.entity_id)).collect()).unwrap_or_default();
     let real_progress=front_progress(brain,obs,&active_units)||advancing_progress;
     if let Some(e)=target{
         if let Some(hp)=obs.health(e.entity_id){sample_trend(brain,now,e.entity_id,hp);}
@@ -2950,12 +2967,9 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
         }
     }
     let remote_advantage=front_method==FrontMethod::Advance;
-    // Only members individually qualified in the current quote may be
-    // included in a remote batch. No unconditional Breach bypass.
-    let remote:BTreeSet<_>=remote.into_iter().filter(|id|
-        quote.as_ref().is_some_and(|q|q.eligible(*id))&&!brain.tasking.rotating(*id)).collect();
-    let mut batch=BTreeSet::new();
-    let mut standing_witnesses=BTreeSet::new();
+    // Collect actual same-target intents after higher priority local work.
+    let mut remote_intents=BTreeMap::new();
+    let mut standing_ready=BTreeMap::new();
     for u in units{
         let id=u.entity_id;
         if brain.tasking.book.get(id).is_some_and(|d|d.phase==Phase::AwaitReview){
@@ -3213,34 +3227,22 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
                         continue;
                     }
                 }
-                // Remote releases go in batches. Already standing attacks
-                // count as actual members, not speculative queue commands.
-                let peer=units.iter().any(|v|v.entity_id!=id&&released.contains(&v.entity_id)
-                    &&cell_distance(v.cell,u.cell)<=10&&(remote.contains(&v.entity_id)
-                        ||quote.as_ref().is_some_and(|q|q.eligible(v.entity_id))
-                            &&local_fire(rules,obs,v.entity_id,e.entity_id)));
-                let standing_support=units.iter().find(|v|v.entity_id!=id&&pod_members.contains(&v.entity_id)
-                    &&!brain.tasking.rotating(v.entity_id)&&!fire_plan.withdraw.contains(&v.entity_id)
-                    &&!diverted.contains(&v.entity_id)
-                    &&quote.as_ref().is_some_and(|q|q.eligible(v.entity_id))
-                    &&cell_distance(u.cell,v.cell)<=10&&obs.attack_target(v.entity_id)==Some(e.entity_id)
-                    &&local_fire(rules,obs,v.entity_id,e.entity_id));
-                if ready||remote_advantage&&(peer&&(remote.len()>=2||standing_support.is_some())||spec.threshold==1){
-                    if obs.attack_target(id)==Some(e.entity_id){
-                        if !ready{batch.insert(id);if let Some(v)=standing_support{standing_witnesses.insert(v.entity_id);}}
-                        continue;
+                let native=obs.attack_target(id)==Some(e.entity_id)
+                    &&u.mission.known()==Some(crate::sim::mission::MissionType::Attack);
+                if ready{
+                    // Independent local shots need no cohort. Only an
+                    // already standing, same-target ready attack is a witness.
+                    if native&&pod_members.contains(&id)&&route_qualified.contains(&id)
+                        &&quote.as_ref().is_some_and(|q|q.eligible(id)){
+                        standing_ready.insert(id,u.cell);
                     }
-                    if propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
-                        Goal::Attack{target:e.entity_id},step(Action::Attack,local,Method::Native))&&!ready{
-                        batch.insert(id);if let Some(v)=standing_support{standing_witnesses.insert(v.entity_id);}
-                        log::info!("auto play: ap043_advance_step {}",serde_json::json!({
-                            "tick":now,"house":obs.house().index(),"actor":id,"target":e.entity_id,
-                            "decision":spec.lease.demand.decision.id.0,"revision":spec.lease.demand.decision.revision,
-                            "method":format!("{front_method:?}"),"verdict":quote.as_ref().map(|q|format!("{:?}",q.verdict)),
-                            "eligible":quote.as_ref().is_some_and(|q|q.eligible(id)),"peer":peer,"threshold":spec.threshold,
-                            "pod":pod_members,"diverted":diverted,
-                            "goal":format!("{:?}",spec.goal)}));
+                    if obs.attack_target(id)!=Some(e.entity_id){
+                        let _=propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
+                            Goal::Attack{target:e.entity_id},step(Action::Attack,local,Method::Native));
                     }
+                }else if remote_advantage&&pod_members.contains(&id)&&route_qualified.contains(&id)
+                    &&quote.as_ref().is_some_and(|q|q.eligible(id)){
+                    remote_intents.insert(id,u.cell);
                 }else if !remote_advantage{
                     if let Some(contact)=best_local_fire(brain,rules,obs,u,visible.iter().copied(),Some(e.entity_id),false,region_field,visible){
                         if obs.attack_target(id)!=Some(contact.entity_id){
@@ -3266,26 +3268,85 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
             rally(brain,rules,obs,out,u,anchor,visible);
         }
     }
-    if let Some(e)=target{
-        if spec.threshold>1&&!batch.is_empty(){
-            let mut required=batch.clone();
-            required.extend(standing_witnesses.iter().copied());
-            // Board verifies even an already standing supporter (ownership,
-            // mission and same target). It must not become a fabricated order.
-            if required.len()>=2{
-                out.require_attack_cohort(e.entity_id,required.clone());
-            }else{
-                for &id in &batch{
-                    brain.tasking.planned.remove(&id);
-                    if let Some(u)=units.iter().find(|u|u.entity_id==id){
-                        if obs.attack_target(id)==Some(e.entity_id){cancel_front_attack(brain,rules,obs,out,u);}
+    // A side effect of another actor's local work may have reserved this
+    // actor in the same pass. Do not count it or replace its winner.
+    remote_intents.retain(|id,_|!out.ordered_this_frame(*id));
+    standing_ready.retain(|id,_|!out.ordered_this_frame(*id));
+    if let Some(e)=target.filter(|_|!remote_intents.is_empty()){
+        let goal=Goal::Attack{target:e.entity_id};
+        let (preflight,_)=if spec.threshold==1{
+            (remote_intents.keys().copied().collect(),BTreeSet::new())
+        }else{supported_launch(&remote_intents,&standing_ready)};
+        let mut actual=BTreeMap::new();
+        let mut new_asks=BTreeMap::new();
+        for &id in &preflight{
+            let Some(u)=units.iter().find(|u|u.entity_id==id)else{continue;};
+            if obs.attack_target(id)==Some(e.entity_id)
+                &&u.mission.known()==Some(crate::sim::mission::MissionType::Attack){
+                actual.insert(id,u.cell);
+            }else if propose(brain,rules,obs,out,id,TrackedKind::Attack,Some(e.entity_id),Some(e.cell),
+                goal,step(Action::Attack,local,Method::Native)){
+                if let Some(d)=brain.tasking.book.get(id){
+                    new_asks.insert(id,ProposalOwner::Duty(d.id.0));
+                    actual.insert(id,u.cell);
+                }
+            }
+        }
+        let (batch,standing_witnesses)=if spec.threshold==1{
+            (actual.keys().copied().collect(),BTreeSet::new())
+        }else{supported_launch(&actual,&standing_ready)};
+        let failed:Vec<_>=preflight.iter().copied().filter(|id|!actual.contains_key(id)).collect();
+        let waiting:Vec<_>=remote_intents.keys().copied().filter(|id|!batch.contains(id)).collect();
+        for &id in &waiting{
+            if let Some(&owner)=new_asks.get(&id){
+                let withdrawn=out.withdraw_fresh_winner(id,goal,owner);
+                debug_assert!(withdrawn,"fresh launch ask must be removable");
+                brain.tasking.planned.remove(&id);
+                brain.tracked.discard_unsubmitted(now,id,goal);
+                if !withdrawn{
+                    // Defensive fail-closed path for unexpected provenance
+                    // changes: the same-frame final filter must veto this shot.
+                    if let Some(task)=brain.tasking.book.get(id).map(|d|d.id){
+                        brain.tasking.front_veto.insert((id,e.entity_id),(task,now.saturating_add(1)));
                     }
                 }
             }
+            // No phantom launch and no needless rally bounce. Only
+            // interrupt an actual matching remote attack when unsupported.
+            if !out.ordered_this_frame(id)&&obs.attack_target(id)==Some(e.entity_id){
+                if let Some(u)=units.iter().find(|u|u.entity_id==id){
+                    hold_front(brain,rules,obs,out,u,u.cell,visible,Some(e.entity_id),false,region_field);
+                }
+            }
+        }
+        for &id in &batch{
+            if new_asks.contains_key(&id){
+                log::info!("auto play: ap043_advance_step {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"actor":id,"target":e.entity_id,
+                    "decision":spec.lease.demand.decision.id.0,"revision":spec.lease.demand.decision.revision,
+                    "method":format!("{front_method:?}"),"verdict":quote.as_ref().map(|q|format!("{:?}",q.verdict)),
+                    "eligible":quote.as_ref().is_some_and(|q|q.eligible(id)),"peer":spec.threshold>1,
+                    "threshold":spec.threshold,"pod":pod_members,"diverted":diverted,"goal":format!("{:?}",spec.goal)}));
+            }
+        }
+        if spec.threshold>1&&!batch.is_empty(){
+            let mut required=batch.clone();
+            required.extend(standing_witnesses.iter().copied());
+            // Board still verifies every final winner, native mission,
+            // control scope, target legality and atomic command budget.
+            out.require_attack_cohort(e.entity_id,required.clone());
             log::info!("auto play: ap067_entry {}",serde_json::json!({
                 "tick":now,"house":obs.house().index(),"target":e.entity_id,
-                "batch":batch,"standing":standing_witnesses,"required":required,
-                "authorized":required.len()>=2}));
+                "batch":batch,"standing":standing_witnesses,"required":required,"authorized":true}));
+        }
+        if now%60==0||!new_asks.is_empty()||!failed.is_empty(){
+            log::info!("auto play: ap112_cohort_launch {}",serde_json::json!({
+                "tick":now,"house":obs.house().index(),"target":e.entity_id,
+                "decision":spec.lease.demand.decision.id.0,"revision":spec.lease.demand.decision.revision,
+                "threshold":spec.threshold,"intents":remote_intents.keys().collect::<Vec<_>>(),
+                "preflight":preflight,"actual":actual.keys().collect::<Vec<_>>(),
+                "batch":batch,"standing":standing_witnesses,"waiting":waiting,
+                "ask_refused":failed,"new_asks":new_asks.keys().collect::<Vec<_>>() }));
         }
     }
 }
@@ -4547,5 +4608,27 @@ mod ap101_tests{
         state.pause_capture_access(420,actor,target);
         assert_eq!(state.book.get(actor).unwrap().id,task);
         assert!(state.recovery.contains_key(&actor));
+    }
+}
+
+#[cfg(all(test, tests_sim_p_s))]
+mod ap112_launch_tests{
+    use super::*;
+    #[test]
+    fn ap112_remote_peer_must_be_near_and_real(){
+        let remote=BTreeMap::from([(1,(10,10)),(2,(11,10)),(3,(30,30))]);
+        let (batch,standing)=supported_launch(&remote,&BTreeMap::new());
+        assert_eq!(batch,BTreeSet::from([1,2]));
+        assert!(standing.is_empty());
+        let after=BTreeMap::from([(1,(10,10)),(3,(30,30))]);
+        assert!(supported_launch(&after,&BTreeMap::new()).0.is_empty());
+    }
+    #[test]
+    fn ap112_native_ready_witness_has_to_be_nearby(){
+        let remote=BTreeMap::from([(1,(10,10)),(2,(40,40))]);
+        let ready=BTreeMap::from([(3,(20,10)),(4,(25,25))]);
+        let (batch,standing)=supported_launch(&remote,&ready);
+        assert_eq!(batch,BTreeSet::from([1]));
+        assert_eq!(standing,BTreeSet::from([3]));
     }
 }
