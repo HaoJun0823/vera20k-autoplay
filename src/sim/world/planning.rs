@@ -589,6 +589,52 @@ impl PlanningState {
         }
     }
 
+    /// 12O.2: only the constructor-owned idle token registry is relocatable.
+    /// Active paths, shared nodes, charges and pending publication require a
+    /// separate planning authority contract. Do not clear them to admit a move.
+    #[cfg(feature = "region-authority")]
+    pub(super) fn federation_idle_tokens(&self) -> Result<Vec<u64>, String> {
+        if !self.nodes.is_empty() || !self.locations.is_empty()
+            || !self.dynamic_nodes.is_empty() || !self.paths.is_empty()
+            || self.house_charges.iter().any(|&charge| charge != 0)
+            || !self.pending_publication.is_empty() || self.select_expanding
+            || self.unarmed_in_batch.is_some() || self.formation_batch
+        {
+            return Err("active planning graph requires exclusive planning authority".into());
+        }
+        let tokens: Vec<_> = self.token_slots.iter().flatten().copied().collect();
+        if tokens.len() != self.live_token_count || tokens.len() != self.token_positions.len()
+            || self.token_slots.iter().enumerate().any(|(slot, token)|
+                token.is_some_and(|id| self.token_positions.get(&id) != Some(&slot)))
+        {
+            return Err("invalid native planning token index".into());
+        }
+        Ok(tokens)
+    }
+
+    /// Shared part of the idle planner. Token order is certified separately,
+    /// not silently omitted from the ordinary authoritative world hash.
+    #[cfg(feature = "region-authority")]
+    pub(super) fn federation_idle_shared_digest(&self) -> Result<u64, String> {
+        self.federation_idle_tokens()?;
+        let mut h = crate::util::state_hasher::FrameHasher::new();
+        self.next_node.hash(&mut h);
+        Ok(h.finish())
+    }
+
+    /// Install preflighted local subsequence of the actual global token order.
+    /// No constructor, planner graph mutation or token allocation occurs.
+    #[cfg(feature = "region-authority")]
+    pub(super) fn federation_install_idle_tokens(&mut self, tokens: &[u64]) {
+        self.token_slots.clear();
+        self.token_positions.clear();
+        self.live_token_count = 0;
+        for &id in tokens {
+            self.register_token(id);
+        }
+        assert_eq!(self.live_token_count, tokens.len());
+    }
+
     fn register_token(&mut self, actor: u64) {
         if !self.token_positions.contains_key(&actor) {
             let idx = self.token_slots.len();

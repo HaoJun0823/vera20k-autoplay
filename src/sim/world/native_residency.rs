@@ -518,6 +518,8 @@ pub struct NativeRelocationReport {
     pub tick: u64,
     pub moved: Vec<(u64,u16,u16)>,
     pub cells: Vec<((u16,u16),u16,u16)>,
+    /// Original constructor registration order, checked as local subsequences.
+    pub planning_tokens: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -584,6 +586,56 @@ impl Simulation {
         Ok(result)
     }
 
+    /// Observe the idle token registry and reject a token without its native
+    /// actor. This is an actor-owned membership, not a shared replica.
+    pub fn federation_idle_planning_tokens(&self) -> Result<Vec<u64>, String> {
+        let tokens = self.planning.federation_idle_tokens()?;
+        if tokens.iter().any(|&id| self.substrate.entities.get(id).is_none()) {
+            return Err("planning token lacks resident actor".into());
+        }
+        Ok(tokens)
+    }
+
+    /// Check that every current lane holds exactly its subsequence of the
+    /// previously observed order. Without a prior order a bootstrap may
+    /// have tokens on only one lane: interleaving cannot be guessed.
+    pub fn federation_certify_idle_planning_order(
+        workers: &[&Simulation], prior: Option<&[u64]>,
+    ) -> Result<Vec<u64>, String> {
+        let local = workers.iter().map(|sim| sim.federation_idle_planning_tokens())
+            .collect::<Result<Vec<_>, _>>()?;
+        let order = match prior {
+            Some(prior) => prior.to_vec(),
+            None => {
+                if local.iter().filter(|tokens| !tokens.is_empty()).count() > 1 {
+                    return Err("split planning token order requires prior certificate".into());
+                }
+                local.iter().flatten().copied().collect()
+            }
+        };
+        let mut residents = BTreeMap::new();
+        for (lane, tokens) in local.iter().enumerate() {
+            for &id in tokens {
+                if residents.insert(id, lane).is_some() {
+                    return Err("duplicate native planning token across lanes".into());
+                }
+            }
+        }
+        let mut expected = vec![Vec::new(); workers.len()];
+        let mut unique = BTreeSet::new();
+        for &id in &order {
+            let lane = *residents.get(&id).ok_or("missing certified planning token")?;
+            if !unique.insert(id) {
+                return Err("duplicate certified planning token".into());
+            }
+            expected[lane].push(id);
+        }
+        if expected != local {
+            return Err("native planning token membership/order differs from certificate".into());
+        }
+        Ok(order)
+    }
+
     /// Common fail-closed registry gate for relocation, native admission and
     /// receipts. A non-empty unsupported global owner is significant even if
     /// no Foot row points to it (for example a team with no current member).
@@ -616,6 +668,7 @@ impl Simulation {
             || self.substrate.base_reservations.entries().next().is_some() {
             return Err("unsupported non-ground Cell registry".into());
         }
+        self.federation_idle_planning_tokens()?;
         self.substrate.occupancy.validate_memberships(&self.substrate.entities)?;
         if self.substrate.miners.records().keys().chain(self.substrate.spawn_managers.records().keys())
             .chain(self.substrate.slave_managers.records().keys()).chain(self.bombs.records().keys())
@@ -639,15 +692,23 @@ impl Simulation {
         workers: &mut [&mut Simulation], assignments: &BTreeMap<u64,u16>,
         cell_leaders: Option<&BTreeMap<(u16,u16),u16>>,
     ) -> Result<NativeRelocationReport,NativeRelocationError> {
+        Self::federation_relocate_related_foot_with_planning_order(workers, assignments, cell_leaders, None)
+    }
+
+    pub fn federation_relocate_related_foot_with_planning_order(
+        workers: &mut [&mut Simulation], assignments: &BTreeMap<u64,u16>,
+        cell_leaders: Option<&BTreeMap<(u16,u16),u16>>,
+        prior_planning_order: Option<&[u64]>,
+    ) -> Result<NativeRelocationReport, NativeRelocationError> {
         let mut committing=false;
-        Self::federation_relocate_related_foot_inner(workers,assignments,cell_leaders,&mut committing)
+        Self::federation_relocate_related_foot_inner(workers,assignments,cell_leaders,prior_planning_order,&mut committing)
             .map_err(|reason|if committing {NativeRelocationError::Terminal(reason)}
                 else {NativeRelocationError::Rejected(reason)})
     }
 
     fn federation_relocate_related_foot_inner(
         workers: &mut [&mut Simulation], assignments: &BTreeMap<u64,u16>,
-        cell_leaders: Option<&BTreeMap<(u16,u16),u16>>, committing:&mut bool,
+        cell_leaders: Option<&BTreeMap<(u16,u16),u16>>, prior_planning_order: Option<&[u64]>, committing:&mut bool,
     ) -> Result<NativeRelocationReport,String> {
         let first = workers.first().ok_or("no relocation workers")?;
         let tick = first.session().tick();
@@ -768,12 +829,19 @@ impl Simulation {
         }
         let graph = NativeRelationshipGraph::build(&references)?;
         graph.validate_assignments(assignments)?;
+        let planning_tokens = Self::federation_certify_idle_planning_order(
+            &workers.iter().map(|sim| &**sim).collect::<Vec<_>>(), prior_planning_order)?;
+        let mut next_tokens = vec![Vec::new(); workers.len()];
+        for &id in &planning_tokens {
+            let target = usize::from(*assignments.get(&id).ok_or("unassigned planning token")?);
+            next_tokens.get_mut(target).ok_or("invalid planning token destination")?.push(id);
+        }
         if moved.is_empty() {
             if !cells.is_empty() || references.iter().flat_map(|row|&row.references)
                 .any(|edge|edge.target_kind.as_deref()!=Some("Entity")) {
                 return Err("no-op relocation has unresolved local reference or Cell route".into());
             }
-            return Ok(NativeRelocationReport {tick,moved,cells});
+            return Ok(NativeRelocationReport {tick,moved,cells,planning_tokens});
         }
         // Prepare order structures independently of live storage. A failed
         // registration here cannot leave a partially transferred actor.
@@ -837,6 +905,10 @@ impl Simulation {
         for (index,((sim,next_logic),next_display)) in workers.iter_mut().zip(logic).zip(display).enumerate() {
             sim.substrate.logic=next_logic;
             sim.substrate.display=next_display;
+            sim.planning.federation_install_idle_tokens(&next_tokens[index]);
+            if sim.federation_idle_planning_tokens()? != next_tokens[index] {
+                return Err("terminal relocation planning token conservation failure".into());
+            }
             sim.substrate.occupancy.restore_memberships(&sim.substrate.entities)
                 .expect("preflighted unique native Cell pointers");
             // Derived slots and expiry listener indexes are local to the
@@ -879,7 +951,7 @@ impl Simulation {
         }
         moved.sort_unstable();
         cells.sort_unstable();
-        Ok(NativeRelocationReport {tick,moved,cells})
+        Ok(NativeRelocationReport {tick,moved,cells,planning_tokens})
     }
 }
 
@@ -964,6 +1036,13 @@ pub mod native_worker_tests {
         if coords.iter().any(|coord|!source_map.cells.iter().any(|cell|cell.coord()==*coord)) {
             return Err("fixture cell transfer targets nonallocated Cell".into());
         }
+        let mut source_tokens=source.federation_idle_planning_tokens()?;
+        let mut destination_tokens=destination.federation_idle_planning_tokens()?;
+        if let Some(index)=source_tokens.iter().position(|&token| token==id) {
+            source_tokens.remove(index);
+            if destination_tokens.contains(&id) { return Err("duplicate receiver planning token".into()); }
+            destination_tokens.push(id);
+        }
         let layer=source.substrate.display.layer_of(id).ok_or("source display layer missing")?;
         // Reserve Logic insertion before changing any storage. All additional
         // operations have been preflighted. Assertion failures abort the test,
@@ -980,6 +1059,8 @@ pub mod native_worker_tests {
         assert!(source.substrate.logic.remove_first(id));
         assert!(source.substrate.display.remove(id));
         assert!(destination.substrate.display.submit(id,Some(layer)));
+        source.planning.federation_install_idle_tokens(&source_tokens);
+        destination.planning.federation_install_idle_tokens(&destination_tokens);
         for sim in [&mut *source,&mut *destination] {
             sim.substrate.occupancy.restore_memberships(&sim.substrate.entities)?;
             sim.path_batch=None; // local immutable derived job cache; never move stale slots
@@ -1010,6 +1091,7 @@ pub mod native_worker_tests {
             "[VehicleTypes]\n0=TESTV\n[TESTV]\nStrength=400\nSpeed=5\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[Clear]\nBuildable=yes\nTrack=100%\nWheel=100%\n"
         )).unwrap();
         let mut a=Simulation::with_seed(17);
+        a.bind_shared_cell_dummy(SharedCellDummy::default());
         a.intern_rule_type_ids(&rules);
         let house=a.intern("Americans");
         let dictionary=NativeDictionary::from_interner(a.interner()).unwrap();
@@ -1045,6 +1127,10 @@ pub mod native_worker_tests {
         dummy.adopt_prepared_load_state(&a.effective_shared_cell_dummy());
         b.bind_shared_cell_dummy(dummy);
         b.session=a.session.clone();
+        // Playfield is stored on Simulation, not WorldMap. Both are native
+        // movement inputs; copying only the map omitted the Foot precheck.
+        b.set_playfield_bounds_for_test(a.playfield_bounds());
+        b.set_playfield_size_height_for_test(a.playfield_size_height());
         b.set_input_delay_ticks(0);
         b.houses=a.houses.clone();
         b.resolve_type_handles(rules);
@@ -1209,6 +1295,41 @@ pub mod native_worker_tests {
         assert!(b.entities().is_empty());
         assert_eq!(a.session().tick(),0);
         assert_eq!(b.session().tick(),0);
+    }
+
+    #[test]
+    fn native_planning_token_order_survives_split_merge_and_rejects_unproven_custody() {
+        let (mut a,rules,_,left,right,boot)=bootstrap_at((6,8),(26,24));
+        let mut b=receiver(&a,&rules,boot);
+        let original=a.federation_idle_planning_tokens().unwrap();
+        assert_eq!(original,vec![left,right],"both native constructors register their tokens");
+        assert!(b.federation_idle_planning_tokens().unwrap().is_empty());
+        assert_eq!(a.playfield_bounds(),b.playfield_bounds());
+        assert_eq!(a.playfield_size_height(),b.playfield_size_height());
+        // Move the FIRST registered token away; appending it on merge
+        // would incorrectly reverse the original constructor order.
+        let split=BTreeMap::from([(left,1),(right,0)]);
+        let report=Simulation::federation_relocate_related_foot(&mut [&mut a,&mut b],&split,None).unwrap();
+        assert_eq!(report.planning_tokens,original);
+        assert_eq!(a.federation_idle_planning_tokens().unwrap(),vec![right]);
+        assert_eq!(b.federation_idle_planning_tokens().unwrap(),vec![left]);
+        assert!(Simulation::federation_certify_idle_planning_order(&[&a,&b],None).is_err());
+        assert!(Simulation::federation_certify_idle_planning_order(&[&a,&b],Some(&[left,left])).is_err());
+        let prior=(a.state_hash(),b.state_hash());
+        let merge=BTreeMap::from([(left,0),(right,0)]);
+        assert!(Simulation::federation_relocate_related_foot_with_planning_order(
+            &mut [&mut a,&mut b],&merge,None,Some(&[left])).is_err());
+        assert_eq!((a.state_hash(),b.state_hash()),prior);
+        let report=Simulation::federation_relocate_related_foot_with_planning_order(
+            &mut [&mut a,&mut b],&merge,None,Some(&original)).unwrap();
+        assert_eq!(report.planning_tokens,original);
+        assert_eq!(a.federation_idle_planning_tokens().unwrap(),original);
+        assert!(b.federation_idle_planning_tokens().unwrap().is_empty());
+        super::super::planning::start_empty_planning_path_for_test(&mut a.planning,left);
+        let before=(a.state_hash(),b.state_hash());
+        assert!(Simulation::federation_relocate_related_foot_with_planning_order(
+            &mut [&mut a,&mut b],&split,None,Some(&original)).is_err());
+        assert_eq!((a.state_hash(),b.state_hash()),before,"active graph must not be cleared");
     }
 
     #[test]

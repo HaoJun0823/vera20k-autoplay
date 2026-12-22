@@ -126,6 +126,7 @@ pub struct CohortTicket {
     navigation:BTreeMap<u16,NativeNavigationInput>,
     world_hashes:BTreeMap<u16,u64>,
     worker_dummy:BTreeMap<u16,[u64;8]>,
+    planning_tokens:BTreeMap<u16,Vec<u64>>,
 }
 
 /// Constructed only by running the native worker wrapper; not accepted from
@@ -205,6 +206,9 @@ pub fn advance_worker(ticket:&CohortTicket,sim:&mut Simulation,rules:&RuleSet,
     if sim.federation_requires_global_turn(){
         return Err("executed movement worker entered global native scope; cannot publish".into());
     }
+    if ticket.planning_tokens.get(&lane)!=Some(&sim.federation_idle_planning_tokens()?) {
+        return Err("executed movement worker changed native planning token order or membership".into());
+    }
     let relationships=sim.federation_relationship_rows()?;
     let map=sim.federation_capture_native_map()?;
     let feet=sim.federation_capture_native_foot()?;
@@ -225,11 +229,12 @@ pub struct NativeCohortCoordinator {
     session:Option<u64>,
     dummy:Option<[u64;8]>,
     static_navigation:Option<NativeNavigationInput>,
+    planning_order:Option<Vec<u64>>,
 }
 
 impl NativeCohortCoordinator {
     pub fn new(map:NativeMapPartition)->Self{
-        Self{map,identity:Arc::new(()),in_flight:false,poisoned:false,identities:None,session:None,dummy:None,static_navigation:None}
+        Self{map,identity:Arc::new(()),in_flight:false,poisoned:false,identities:None,session:None,dummy:None,static_navigation:None,planning_order:None}
     }
     pub fn map(&self)->&NativeMapPartition{&self.map}
     pub(crate) fn plan_exclusive_lifecycle(&self)->Result<CohortPlan,String>{
@@ -246,9 +251,12 @@ impl NativeCohortCoordinator {
     /// census, session, Dummy and navigation authorities already certified
     /// at the same frontier. Never accept a fresh startup identity ledger.
     pub(crate) fn resume_lifecycle_map(map:NativeMapPartition,identities:BTreeMap<u64,i32>,
-        session:u64,dummy:[u64;8],navigation:NativeNavigationInput)->Self{
+        session:u64,dummy:[u64;8],navigation:NativeNavigationInput,planning_order:Vec<u64>)->Self{
         Self{map,identity:Arc::new(()),in_flight:false,poisoned:false,
-            identities:Some(identities),session:Some(session),dummy:Some(dummy),static_navigation:Some(navigation)}
+            identities:Some(identities),session:Some(session),dummy:Some(dummy),static_navigation:Some(navigation),planning_order:Some(planning_order)}
+    }
+    pub(crate) fn certify_planning_order(&self, workers:&[&Simulation])->Result<Vec<u64>,String>{
+        Simulation::federation_certify_idle_planning_order(workers,self.planning_order.as_deref())
     }
     pub fn poisoned(&self)->bool{self.poisoned}
     /// Explicit failure from a worker/channel after admission.
@@ -534,7 +542,8 @@ impl NativeCohortCoordinator {
         if plan.planned_feet.as_ref().is_some_and(|prior|prior!=&foot_census) {
             return Err("native Foot changed after geometric planning".into());
         }
-        let result=Simulation::federation_relocate_related_foot(workers,&assignments,Some(&cell_leaders));
+        let result=Simulation::federation_relocate_related_foot_with_planning_order(
+            workers,&assignments,Some(&cell_leaders),self.planning_order.as_deref());
         // The lower layer preflights ordinary errors. If it ever detects an
         // invariant failure after commit, never publish or execute a retry.
         if matches!(&result,Err(NativeRelocationError::Terminal(_))) {self.poisoned=true;}
@@ -545,6 +554,7 @@ impl NativeCohortCoordinator {
         self.session=session;
         if self.static_navigation.is_none(){self.static_navigation=navigation;}
         self.dummy=dummy;
+        self.planning_order=Some(report.planning_tokens.clone());
         Ok(report)
     }
 
@@ -614,6 +624,8 @@ impl NativeCohortCoordinator {
         if self.in_flight || workers.len()!=plan.leaders.len(){
             return Err("missing native cohort workers".into());
         }
+        let planning_order=self.certify_planning_order(workers)?;
+        let mut planning_tokens=BTreeMap::new();
         let mut lanes=BTreeSet::new();
         let mut actors=BTreeMap::new();
         let mut numbers=BTreeSet::new();
@@ -645,6 +657,7 @@ impl NativeCohortCoordinator {
             }
             navigation.insert(owner,input);
             world_hashes.insert(owner,sim.state_hash());
+            planning_tokens.insert(owner,sim.federation_idle_planning_tokens()?);
             let observed=sim.effective_shared_cell_dummy().state_words();
             worker_dummy.insert(owner,observed);
             if plan.leader(owner)==Some(owner){
@@ -702,8 +715,9 @@ impl NativeCohortCoordinator {
         self.session=Some(session);
         if self.static_navigation.is_none(){self.static_navigation=navigation.values().next().cloned();}
         self.dummy=dummy;
+        self.planning_order=Some(planning_order);
         self.in_flight=true;
-        Ok(CohortTicket{turn:Arc::new(()),plan,session,actors,live,relationships,foot_frames,commands,navigation,world_hashes,worker_dummy})
+        Ok(CohortTicket{turn:Arc::new(()),plan,session,actors,live,relationships,foot_frames,commands,navigation,world_hashes,worker_dummy,planning_tokens})
     }
 
     /// All frames have already run. Validate every receipt before touching

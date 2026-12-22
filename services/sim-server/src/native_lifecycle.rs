@@ -537,6 +537,7 @@ struct HandoffProof {
     registry:BTreeMap<u64,&'static str>,
     numeric_objects:BTreeMap<i32,&'static str>,
     ledger:NumericAuthority,
+    planning_tokens:Vec<u64>,
 }
 
 /// Shared nonactor identities must be identical replicas; actor identities
@@ -557,6 +558,7 @@ fn handoff_proof(c:&NativeMovementCustody)->Result<HandoffProof,String>{
         }
         Ok::<_,String>(s)
     }).collect::<Result<Vec<_>,String>>()?;
+    let planning_tokens=c.coordinator.certify_planning_order(&c.workers.iter().collect::<Vec<_>>())?;
     let shared=c.workers[0].federation_handoff_shared_state()?;
     let global=c.workers[0].federation_capture_native_global()?;
     for (index,sim) in c.workers.iter().enumerate().skip(1){
@@ -597,7 +599,7 @@ fn handoff_proof(c:&NativeMovementCustody)->Result<HandoffProof,String>{
             }
         }
     }
-    Ok(HandoffProof{snapshots,shared,global,entities,registry,numeric_objects,ledger})
+    Ok(HandoffProof{snapshots,shared,global,entities,registry,numeric_objects,ledger,planning_tokens})
 }
 
 impl NativeLifecycleBridge {
@@ -653,6 +655,10 @@ impl NativeLifecycleBridge {
                     ||sim.federation_handoff_shared_state()?!=proof.shared
                     ||sim.federation_capture_native_global()?!=proof.global {
                     return Err("coalescence changed clock, cursor or retained shared owner".into());
+                }
+                let expected_tokens=if index==0 {proof.planning_tokens.as_slice()} else {&[]};
+                if sim.federation_idle_planning_tokens()?.as_slice()!=expected_tokens {
+                    return Err("coalescence changed native planning token order or ownership".into());
                 }
                 if index==0{
                     if snapshot.entities!=proof.entities||snapshot.registry!=proof.registry
@@ -773,6 +779,7 @@ impl NativeLifecycleBridge {
             Ok(navigation)=>navigation,
             Err(reason)=>{self.terminal=true;return Err(reason);}
         };
+        let planning_order=a.simulation.federation_idle_planning_tokens()?;
         let identities=a.snapshot.entities.iter().map(|(&id,actor)|(id,actor.numeric_id)).collect();
         let session=a.snapshot.numeric.grant.session;
         let dummy=a.snapshot.shared_dummy;
@@ -783,7 +790,7 @@ impl NativeLifecycleBridge {
         // Fresh ticket identity invalidates every plan from prior custody;
         // canonical Cell revisions and halos remain in the same map.
         self.mode=Some(BridgeMode::Movement(NativeMovementCustody{
-            coordinator:NativeCohortCoordinator::resume_lifecycle_map(map,identities,session,dummy,navigation),workers,rules,numeric,
+            coordinator:NativeCohortCoordinator::resume_lifecycle_map(map,identities,session,dummy,navigation,planning_order),workers,rules,numeric,
         }));
         Ok(())
     }
@@ -1051,6 +1058,11 @@ pub(crate) mod tests {
             let actor=a.spawn_object("TESTM",owners[index],rx,ry,0,&rules).unwrap();
             if index==1{right=actor;}
         }
+        // These authored MCVs are the actual BaseUnit tracked in the short
+        // game elimination gate. The country belongs to a real noncivilian side.
+        assert!(rules.general.base_unit_types.iter().any(|id|id=="TESTM"));
+        assert!(rules.country_side_index("Americans").is_some());
+        assert_ne!(rules.country_side_index("Americans"),rules.side_index("Civilian"));
         let boot=a.federation_seal_numeric_bootstrap(71).unwrap();
         (a,rules,owners,right,boot)
     }
@@ -1469,16 +1481,21 @@ pub(crate) mod tests {
     // below are real native ingress through an ordinary frame.
     fn lifecycle_rules()->RuleSet{
         let rules_ini=vera20k_core::sim::arena_fixture::clear_ground_ini(
-            "[Countries]\n0=Americans\n[BuildingTypes]\n0=TESTY\n1=TESTB\n2=TESTF\n\
+            "[General]\nBaseUnit=TESTM\n[Countries]\n0=Americans\n[Sides]\nAllied=Americans\n[Americans]\nSide=Allied\n[BuildingTypes]\n0=TESTY\n1=TESTB\n2=TESTF\n\
              [VehicleTypes]\n0=TESTM\n\
              [TESTY]\nStrength=1000\nCost=100\nOwner=Americans\nTechLevel=1\n\
              Factory=BuildingType\nConstructionYard=yes\nAdjacent=8\n\
              [TESTB]\nStrength=500\nCost=10\nOwner=Americans\nTechLevel=1\nAdjacent=8\nPower=100\n\
-             [TESTF]\nStrength=1000\nCost=100\nOwner=Americans\nTechLevel=1\nFactory=UnitType\n\
+             [TESTF]\nStrength=1000\nCost=100\nOwner=Americans\nTechLevel=1\nFactory=UnitType\nWeaponsFactory=yes\nExitCoord=640,128,0\n\
              [TESTM]\nStrength=400\nCost=100\nSpeed=5\nOwner=Americans\nTechLevel=1\n\
              DeploysInto=TESTY\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n");
         let art=IniFile::from_str("[TESTY]\nFoundation=1x1\n[TESTB]\nFoundation=2x2\n[TESTF]\nFoundation=2x2\n");
-        RuleSet::from_ini_with_fixed_art_for_test(&rules_ini,&art).unwrap()
+        let mut rules=RuleSet::from_ini_with_fixed_art_for_test(&rules_ini,&art).unwrap();
+        // External SHP data is deliberately absent in this fixture. Supply
+        // the same asset-catalog construction control used by native sale tests.
+        rules.set_buildup_control_for_test("TESTB",[0,25,2]);
+        assert!(rules.has_buildup("TESTB"));
+        rules
     }
 
     fn fixture()->(NativeLifecycleAuthority,InternedId,InternedId,u64,u64){
@@ -1591,7 +1608,9 @@ pub(crate) mod tests {
         let numeric=a.snapshot().entities[&id].numeric_id;
         assert!(begin.delta.born.contains(&id));
         for _ in 0..1000 {
-            if a.snapshot().entities[&id].live {break;}
+            let retained=a.snapshot().entities.get(&id)
+                .expect("native vehicle was retired before successful factory output");
+            if retained.live {break;}
             if let Some(f)=a.snapshot().factories.iter().find(|f|f.product==Some((ty,id))) {
                 if f.complete {
                     turn(&mut a,house,Command::PlaceProducedMobile{category:ProductionCategory::Vehicle});

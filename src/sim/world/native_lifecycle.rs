@@ -81,7 +81,11 @@ impl Simulation {
         }
         let mut owners:BTreeMap<_,_>=self.state_hash_owners().into_iter()
             .filter(|(name,_)|!matches!(*name,"entities"|"raw_occupation"|"cell_memberships"|"object_order"|
-                "native_unique_ids"|"object_lifecycle")).collect();
+                "native_unique_ids"|"object_lifecycle"|"planning")).collect();
+        // The complete idle token registry is an actor-resident ordered
+        // membership, certified by the cohort and conserved through handoff.
+        // All non-token planner state must be idle; compare its actual cursor.
+        owners.insert("planning_shared_without_resident_tokens", self.planning.federation_idle_shared_digest()?);
         // object_lifecycle mixes the lane-specific stable cursor with global
         // state; keep the other retained parts instead of ignoring this owner.
         // Custom sound/auto-death/pending and temporal refresh are gated empty.
