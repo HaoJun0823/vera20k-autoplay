@@ -208,6 +208,18 @@ python -m tools.autoplay_benchmark run --suite dev --require-candidate AP-106 \
 - 因此提交本文档后，在 `target/autoplay-results/ap106-final` 做第三次运行，
   运行期间不改动任何受跟踪文件。
 
-**结论**：两次独立实测均为 0/120 胜，与 AP022 的 96/120 形成全局性翻转。
+第三次运行（`target/autoplay-results/ap106-final`，运行期间工作树保持干净）：
+
+- `ap106_acceptance.py` 给出 **`STRENGTH_BELOW_TARGET`**（证据有效，非 `INVALID_RUN_EVIDENCE`）：
+  - `expected_cases = 120`，`completed = 120`
+  - `verified_wins = 0`（门槛 61），`strength_threshold_met = false`
+  - `outcomes = {lost: 119, timeout: 1}`
+  - `missing_seeds / invalid_evidence_seeds / execution_error_seeds` 均为空
+  - `source_head = 5df2520bf3f5…`，`binary_sha256 = dfb72393e6b8…`
+- 这是三次独立运行一致的结果。
+
+**结论**：三次独立实测均为 0/120 胜，与 AP022 的 96/120 形成全局性翻转。
 AP100–AP106 补丁链未能恢复 AP022 强度，当前版本不具备实战可用性；
 需回到上游合并点重新定位退化来源（AP099 基线本身、上游 164 commit 或策略链）。
+`performance = NOT_ASSESSED`、`manual_observation = PENDING`：强度门失败，
+性能与肉眼观察未进入评估。
