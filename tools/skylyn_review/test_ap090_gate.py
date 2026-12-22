@@ -25,6 +25,9 @@ class GateTests(unittest.TestCase):
             result = ap090_gate.command(root, [sys.executable, "-c",
                 "print('test result: ok. 1 passed; 0 failed;')"], rust_tests=True)
             self.assertEqual(result["status"], "PASS")
+            result = ap090_gate.command(root,[sys.executable,"-c",
+                "print('test result: ok. 6 passed; 0 failed;')"],rust_tests=True,minimum_tests=7)
+            self.assertEqual(result["status"],"FAIL")
 
     def test_host_gate_uses_real_runtime_package_and_group(self):
         with patch.object(ap090_gate, "source_digest", return_value="same"), \
@@ -32,11 +35,20 @@ class GateTests(unittest.TestCase):
              patch.object(ap090_gate.shutil, "which", return_value="available"), \
              patch.object(ap090_gate, "command", return_value={"status": "PASS"}) as command:
             gate = ap090_gate.run_gate(Path("."))
-        args = command.call_args.args[1]
+        calls = command.call_args_list
+        assist, cohort = calls[-2:]
+        args = assist.args[1]
         self.assertEqual(args[args.index("-p") + 1], "vera20k-sim-runtime")
         self.assertEqual(args[args.index("--features") + 1], "tests-sim-p-s")
         self.assertEqual(args[-1], "sim::strategy::assist::")
-        self.assertTrue(command.call_args.kwargs["rust_tests"])
+        self.assertTrue(assist.kwargs["rust_tests"])
+        args = cohort.args[1]
+        self.assertEqual(args[args.index("-p")+1],"vera20k-sim-runtime")
+        self.assertEqual(args[args.index("--features")+1],"tests-sim-c-g")
+        self.assertEqual(args[-1],"ap114_")
+        self.assertTrue(cohort.kwargs["rust_tests"])
+        self.assertEqual(cohort.kwargs["minimum_tests"],7)
+        self.assertEqual(gate["stages"]["host_cohort_tests"]["status"],"PASS")
         self.assertEqual(gate["engineering"], "PASS")
 
     def test_source_hash_normalizes_checkout_line_endings_and_detects_edits(self):

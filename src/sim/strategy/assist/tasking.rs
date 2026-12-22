@@ -28,9 +28,32 @@ struct FrontLink{leader:u64,leader_task:TaskId,target:u64,anchor:Cell,target_cel
 // A watch is a local method of an existing duty, not a new task owner.
 #[derive(Debug,Clone,Copy)]
 struct WatchPost{task:TaskId,asset:u64,cell:Cell,motion:Option<Motion>}
+// Diagnostic only; records exact organization work not reconstructed.
+#[derive(Debug,Default)]
+struct SyncWork{frames:u64,unchanged_frames:u64,rebuild_frames:u64,unchanged_specs:u64,rebuild_specs:u64}
+impl SyncWork{
+    fn observe(&mut self,obs:&Observation<'_>,unchanged:bool,specs:usize){
+        if !obs.decision_profile_enabled(){return;}
+        self.frames=self.frames.saturating_add(1);
+        if unchanged{
+            self.unchanged_frames=self.unchanged_frames.saturating_add(1);
+            self.unchanged_specs=self.unchanged_specs.saturating_add(specs as u64);
+        }else{
+            self.rebuild_frames=self.rebuild_frames.saturating_add(1);
+            self.rebuild_specs=self.rebuild_specs.saturating_add(specs as u64);
+        }
+        if obs.tick()%600==0{
+            log::info!("auto play: ap115_organization_work {}",serde_json::json!({
+                "tick":obs.tick(),"house":obs.house().index(),"kind":"DutySync","frames":self.frames,
+                "unchanged_frames":self.unchanged_frames,"rebuild_frames":self.rebuild_frames,
+                "unchanged_specs":self.unchanged_specs,"rebuild_specs":self.rebuild_specs}));
+            *self=Self::default();
+        }
+    }
+}
 #[derive(Debug,Default)]
 pub(super) struct State{
-    book:Book,house:Option<InternedId>,
+    book:Book,house:Option<InternedId>,sync_work:SyncWork,
     ferry:Option<vera20k_skylyn_core::knowledge::transport::Journey>,
     planned:BTreeMap<u64,(u64,Goal,WorkStep)>,
     pending:BTreeMap<u64,(Goal,Request)>,
@@ -324,31 +347,40 @@ pub(super) fn sync(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>){
     state.coordinated=obs.forces_enabled()&&brain.director.l1.council().records().any(|r|
         matches!(r.need.goal,Strategic::Muster|Strategic::Attack(_)|Strategic::Breach(_)|Strategic::Contest(_)));
     state.pending.retain(|_,(_,r)|r.tick>=now);state.book.expire_requests(now);
+    // spec_for still reads current scope, exact leases, native actor validity
+    // and deadline each frame. An unchanged snapshot avoids reconstructing
+    // the same Book and looking up the same actors for potential transfers;
+    // all expiry, observation and local-state cleanup below still runs.
+    let scoped=obs.forces_enabled()||obs.production_enabled();
+    let unchanged=state.book.matches_current_snapshot(now,&desired,scoped);
+    state.sync_work.observe(obs,unchanged,desired.len());
     let mut continuation=BTreeMap::new();
     let mut stock_continuity=BTreeSet::new();
     let mut stock_before=BTreeMap::new();
     let mandates=brain.director.l1.council().mandates();
     let mut carry:BTreeMap<DemandRef,(DemandRef,u32,BTreeSet<u64>)>=BTreeMap::new();
-    for next in &desired{
-        if let Some(old)=state.book.get(next.lease.actor).filter(|d|
-            d.spec.goal==next.goal&&d.spec!=*next&&d.phase!=Phase::AwaitReview){
-            if vera20k_skylyn_core::assignment::stock_mission_continues(next.goal){
-                let actor=next.lease.actor;
-                if !obs.forces_enabled()||!obs.owns_object(actor)||obs.owned_by_hand(actor)
-                    ||brain.procurement.stock_lease(actor)!=Some(next.lease)
-                    ||old.spec.deadline!=next.deadline
-                    ||!mandates.stock_continues(now,old.spec.lease.demand,next.lease.demand){
-                    // Equal goal alone is not a continuity contract.
-                    continue;
+    if !unchanged{
+        for next in &desired{
+            if let Some(old)=state.book.get(next.lease.actor).filter(|d|
+                d.spec.goal==next.goal&&d.spec!=*next&&d.phase!=Phase::AwaitReview){
+                if vera20k_skylyn_core::assignment::stock_mission_continues(next.goal){
+                    let actor=next.lease.actor;
+                    if !obs.forces_enabled()||!obs.owns_object(actor)||obs.owned_by_hand(actor)
+                        ||brain.procurement.stock_lease(actor)!=Some(next.lease)
+                        ||old.spec.deadline!=next.deadline
+                        ||!mandates.stock_continues(now,old.spec.lease.demand,next.lease.demand){
+                        // Equal goal alone is not a continuity contract.
+                        continue;
+                    }
+                    stock_continuity.insert(actor);
+                    stock_before.insert(actor,(old.mission,old.id,old.spec.lease.id,old.phase,old.retry_at));
                 }
-                stock_continuity.insert(actor);
-                stock_before.insert(actor,(old.mission,old.id,old.spec.lease.id,old.phase,old.retry_at));
-            }
-            continuation.insert(next.lease.actor,next.goal);
-            if old.spec.lease.demand!=next.lease.demand{
-                let entry=carry.entry(next.lease.demand).or_insert_with(||
-                    (old.spec.lease.demand,next.threshold,BTreeSet::new()));
-                if entry.0==old.spec.lease.demand{entry.2.insert(next.lease.actor);}
+                continuation.insert(next.lease.actor,next.goal);
+                if old.spec.lease.demand!=next.lease.demand{
+                    let entry=carry.entry(next.lease.demand).or_insert_with(||
+                        (old.spec.lease.demand,next.threshold,BTreeSet::new()));
+                    if entry.0==old.spec.lease.demand{entry.2.insert(next.lease.actor);}
+                }
             }
         }
     }
@@ -363,8 +395,9 @@ pub(super) fn sync(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>){
             state.excluded_post.get(&actor).copied(),state.front_excluded.get(&actor).copied(),state.watch_posts.get(&actor).copied(),
             state.watch_excluded.get(&actor).copied(),d.mission))
     }).collect();
-    let changes=state.book.sync_continuing(now,desired,obs.forces_enabled()||obs.production_enabled(),
-        &stock_continuity);
+    let changes=if unchanged{Vec::new()}else{
+        state.book.sync_continuing(now,desired,scoped,&stock_continuity)
+    };
     for (actor,(mission,old,old_lease,phase,retry_at)) in stock_before{
         if let Some(next)=state.book.get(actor).filter(|d|d.mission==mission&&d.id!=old){
             log::info!("auto play: ap073_mission_continuity {}",serde_json::json!({
@@ -4627,6 +4660,32 @@ mod ap101_tests{
     use super::*;
     use vera20k_skylyn_core::{assignment::Disposition,contracts::{DecisionId,DecisionRef},
         demand::StockLease};
+
+    #[test]
+    fn ap115_unchanged_empty_snapshot_still_cleans_local_state(){
+        use crate::sim::arena_fixture::{clear_ground_ini,rival_arena};
+        let rules=RuleSet::from_ini(&clear_ground_ini(
+            "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=300\nSpeed=5\n"
+        )).expect("synthetic rules");
+        let mut sim=rival_arena(&rules,0xA115);
+        sim.intern_rule_type_ids(&rules);sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        let obs=Observation::new(&sim,owner).with_work_scope(true,true,true);
+        let mut brain=AssistBrain::new(0xA115);
+        let now=obs.tick();
+        brain.tasking.house=Some(owner);
+        assert!(brain.tasking.book.matches_current_snapshot(now,&[],true));
+        brain.tasking.shelter_stops.insert(7,now);
+        brain.tasking.capture_retry.insert((7,8),now);
+        brain.tasking.local_veto.insert((7,9),(TaskId(1),now));
+        brain.tasking.field_hold.insert(7,(now,9));
+        brain.tasking.planned.insert(7,(now,Goal::Stop,step(Action::Stop,Local::Shelter,Method::Safety)));
+        sync(&mut brain,&rules,&obs);
+        assert!(brain.tasking.book.matches_current_snapshot(now,&[],true));
+        assert!(brain.tasking.planned.is_empty()&&brain.tasking.shelter_stops.is_empty()
+            &&brain.tasking.capture_retry.is_empty()&&brain.tasking.local_veto.is_empty()
+            &&brain.tasking.field_hold.is_empty());
+    }
 
     #[test]
     fn ap102_negative_local_timing_only_rebinds_exact_observed_unexpired_rows(){

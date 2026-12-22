@@ -410,3 +410,74 @@ fn ap091_watch_is_a_local_method_not_a_new_capture_or_attack_mandate(){
     assert!(!d.allows(2,s.lease,false,watch));
     assert!(!d.allows(2,StockLease{id:12,..s.lease},true,watch));
 }
+
+#[test]
+fn ap115_exact_unchanged_snapshot_is_a_noop_even_with_pending_work(){
+    let a=spec(1,11,1,Goal::Capture(8));
+    let b=spec(2,12,1,Goal::Muster);
+    let mut original=Book::default();
+    let mut fast=Book::default();
+    for book in [&mut original,&mut fast]{
+        book.sync(1,[a,b],true);
+        book.propose(2,1,a.lease,true,step(Action::Capture,Local::Capture(8))).unwrap();
+        let id=book.get(2).unwrap().id;
+        assert!(book.conclude(2,2,id,EndReason::NoProgress,ReviewScope::Actor));
+    }
+    assert!(fast.matches_current_snapshot(2,&[a,b],true));
+    // The ordinary path would emit nothing and preserve the same exact
+    // task/mission, pending token, phase, retry and unconsumed review.
+    assert!(original.sync(2,[a,b],true).is_empty());
+    assert_eq!(format!("{original:?}"),format!("{fast:?}"));
+    let request=original.get(1).unwrap().pending.unwrap().0;
+    assert!(original.receipt(2,request,Receipt::Queued));
+    assert!(fast.receipt(2,request,Receipt::Queued));
+    assert_eq!(format!("{original:?}"),format!("{fast:?}"));
+}
+
+#[test]
+fn ap115_snapshot_never_skips_scope_lease_goal_threshold_or_expiry_changes(){
+    let a=spec(1,11,1,Goal::Capture(8));
+    let b=spec(2,12,1,Goal::Muster);
+    let mut book=Book::default();book.sync(1,[a,b],true);
+    assert!(book.matches_current_snapshot(999,&[a,b],true));
+    assert!(!book.matches_current_snapshot(1000,&[a,b],true));
+    assert!(!book.matches_current_snapshot(2,&[a,b],false));
+    assert!(!book.matches_current_snapshot(2,&[b,a],true));
+    assert!(!book.matches_current_snapshot(2,&[a,a],true));
+    assert!(!book.matches_current_snapshot(2,&[a],true));
+    for changed in [
+        Spec{lease:StockLease{id:99,..a.lease},..a},
+        spec(1,11,2,Goal::Capture(8)),
+        Spec{goal:Goal::Capture(9),..a},
+        Spec{threshold:1,..a},Spec{threshold:0,..a},
+        Spec{deadline:Some(999),..a},Spec{deadline:None,..a},
+        Spec{goal:Goal::Foundation(Capability::InfantryFactory),..a}
+    ]{
+        assert!(!book.matches_current_snapshot(2,&[changed,b],true));
+    }
+    assert_eq!(book.sync(2,[a,a,b],true).len(),1);
+    assert!(book.get(1).is_none()); // duplicate fails closed on full path
+    assert!(book.get(2).is_some());
+}
+
+#[test]
+fn ap115_exact_snapshot_fast_path_matches_full_sync_through_revisions_and_revocation(){
+    let a=spec(1,11,1,Goal::Muster);
+    let b=spec(2,12,1,Goal::Capture(8));
+    let next=spec(1,13,2,Goal::Muster);
+    let mut full=Book::default();let mut fast=Book::default();
+    let continuing=BTreeSet::from([1]);
+    for (now,desired,scoped) in [
+        (1,vec![a,b],true),(2,vec![a,b],true),(3,vec![next,b],true),
+        (4,vec![next,b],true),(5,vec![b,next],true),(6,vec![next,next,b],true),
+        (7,vec![next],true),(8,vec![next],false),(9,vec![next],true),
+        (1000,vec![next],true),(1001,vec![],true)
+    ]{
+        full.expire_requests(now);fast.expire_requests(now);
+        let expected=full.sync_continuing(now,desired.iter().copied(),scoped,&continuing);
+        let actual=if fast.matches_current_snapshot(now,&desired,scoped){Vec::new()}
+            else{fast.sync_continuing(now,desired,scoped,&continuing)};
+        assert_eq!(actual,expected,"tick {now}");
+        assert_eq!(format!("{full:?}"),format!("{fast:?}"),"tick {now}");
+    }
+}

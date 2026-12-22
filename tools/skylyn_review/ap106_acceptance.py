@@ -1,4 +1,6 @@
-"""Audit the complete, fixed 120-case AP106 strength run; not a performance pass."""
+"""Audit a complete, fixed 120-case SkyLyn strength run; not a performance pass.
+The historical AP106 default is retained. New versions require --candidate.
+"""
 from __future__ import annotations
 
 import argparse
@@ -17,7 +19,9 @@ TARGET = 61
 EXPECTED = 120
 
 
-def assess_rows(cases: list[dict], rows: dict) -> dict:
+def assess_rows(cases: list[dict], rows: dict, candidate: str = "AP-106") -> dict:
+    if not isinstance(candidate,str) or not re.fullmatch(r"AP-[0-9]{3}",candidate):
+        raise ValueError("invalid explicit candidate identity")
     seeds = {c["seed"] for c in cases}
     if len(cases) != EXPECTED or len(seeds) != EXPECTED or not rows.keys() <= seeds:
         raise ValueError("requires the exact 120 distinct suite seeds")
@@ -32,7 +36,7 @@ def assess_rows(cases: list[dict], rows: dict) -> dict:
         if outcome not in bench.OUTCOMES[:4]:
             execution_errors.append(seed)
             continue
-        if (row.get("skylyn_candidate") != "AP-106"
+        if (row.get("skylyn_candidate") != candidate
                 or row.get("profile_verified") is not True
                 or row.get("ai_profile_observed") != "original"
                 or row.get("opening_matches") is not True
@@ -57,10 +61,10 @@ def assess_rows(cases: list[dict], rows: dict) -> dict:
                 performance="NOT_ASSESSED", manual_observation="PENDING")
 
 
-def audit(run_dir: Path) -> dict:
+def audit(run_dir: Path,candidate: str = "AP-106") -> dict:
     data, cases = bench.load_manifest(bench.DEFAULT_MANIFEST, "dev")
     meta = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
-    required = dict(schema=1, suite="dev", required_candidate="AP-106",
+    required = dict(schema=1, suite="dev", required_candidate=candidate,
                     ai_profile="original", config=data["config"],
                     manifest_sha256=bench.sha(bench.DEFAULT_MANIFEST),
                     tracked_diff_sha256=hashlib.sha256(b"").hexdigest())
@@ -72,8 +76,8 @@ def audit(run_dir: Path) -> dict:
             or not meta.get("retail_inputs")):
         raise ValueError("missing source, binary or retail fingerprint")
     rows = bench.load_receipts(run_dir, cases, meta["run_id"])
-    result = assess_rows(cases, rows)
-    return dict(candidate="AP-106", run_id=meta["run_id"],
+    result = assess_rows(cases, rows,candidate)
+    return dict(candidate=candidate, run_id=meta["run_id"],
                 source_head=meta["source_head"], binary_sha256=meta["binary_sha256"],
                 **result)
 
@@ -82,9 +86,10 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run-dir", type=Path, required=True)
     p.add_argument("--report", type=Path)
+    p.add_argument("--candidate", default="AP-106",help="explicit native identity, e.g. AP-115 (historical default AP-106)")
     args = p.parse_args()
     try:
-        report = audit(args.run_dir)
+        report = audit(args.run_dir,args.candidate)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         report = dict(status="INVALID_RUN_EVIDENCE", detail=str(exc),
                       performance="NOT_ASSESSED", manual_observation="PENDING")

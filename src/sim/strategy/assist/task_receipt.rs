@@ -149,7 +149,8 @@ pub(super) fn history(brain:&AssistBrain,obs:&Observation<'_>,cursor:u64)->u64 {
             json!({"event":"history_gap","schema":1,"house_id":obs.house().index(),
                 "tick":obs.tick(),"after_sequence":cursor,"discarded_through":history.discarded()}));
     }
-    for entry in history.entries().filter(|e|e.sequence>cursor) {
+    if !log::log_enabled!(log::Level::Info){return history.sequence();}
+    for entry in history.entries_after(cursor) {
         let (kind,before,after,reason)=match entry.event {
             TaskEvent::Assigned(task)=>("assigned",None,Some(row(task)),None),
             TaskEvent::Replaced{previous,successor}=>("replaced",Some(row(previous)),Some(row(successor)),None),

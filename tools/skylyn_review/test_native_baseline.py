@@ -152,11 +152,11 @@ class NativeBaselineTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         module=(root/"src/sim/strategy/assist/mod.rs").read_text()
         integration=(root/"src/sim/strategy/assist/integration_review.rs").read_text()
-        self.assertIn('const SKYLYN_REVISION: &str = "AP-114";',module)
-        self.assertIn('const SKYLYN_PARENT: &str = "AP-113";',module)
+        self.assertIn('const SKYLYN_REVISION: &str = "AP-115";',module)
+        self.assertIn('const SKYLYN_PARENT: &str = "AP-114";',module)
         self.assertIn('"baseline":SKYLYN_REVISION',module)
         self.assertIn('"version":super::SKYLYN_REVISION',integration)
-        self.assertEqual(ap090_gate.current_revision(root),"AP-114")
+        self.assertEqual(ap090_gate.current_revision(root),"AP-115")
         self.assertNotIn("candidate=AP-073 parent=AP-072",module)
 
     def test_ap103_forecast_identity_and_receipts(self):
@@ -198,6 +198,32 @@ class NativeBaselineTests(unittest.TestCase):
         summary=nb.event_summary('auto play: ap105_target_review {"local_replacements":2,"selected":null}')
         self.assertEqual(summary["ap105_target_review"],1)
         self.assertIsNone(nb.event_summary("")["ap105_target_review"])
+
+    def test_ap115_identity_and_exact_work_accounting(self):
+        self.assertTrue(nb.assess(log("AP-115","AP-115"),CASE,V["AP-115"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-114","AP-114"),CASE,V["AP-115"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-115","AP-114"),CASE,V["AP-115"],0)["eligible"])
+        a={"kind":"DutySync","tick":600,"house":0,"frames":600,"unchanged_frames":570,
+           "rebuild_frames":30,"unchanged_specs":12000,"rebuild_specs":600}
+        b={"kind":"LedgerSuffix","tick":600,"house":0,"flushes":30,"previous_scan_rows":30000,
+           "suffix_rows":48,"gap_flushes":1}
+        c=dict(b,tick=1200,previous_scan_rows=0,suffix_rows=0,flushes=0,gap_flushes=0)
+        invalid=dict(b,tick=1800,suffix_rows=30001)
+        no_frames=dict(a,tick=1200,frames=0)
+        repeated=dict(a)
+        rows=[a,b,c,invalid,no_frames,repeated]
+        result=nb.event_summary("\n".join("auto play: ap115_organization_work "+json.dumps(row) for row in rows))
+        self.assertEqual(result["ap115_work"],{
+            "duty_sync":{"windows":1,"frames":600,"unchanged_frames":570,"rebuild_frames":30,
+                         "unchanged_specs":12000,"rebuild_specs":600},
+            "ledger_suffix":{"windows":2,"flushes":30,"previous_scan_rows":30000,
+                "suffix_rows":48,"gap_flushes":1,"prefix_rows_avoided":29952},
+            "invalid_samples":3})
+        self.assertIsNone(nb.event_summary("")["ap115_work"])
+        self.assertIsNone(nb.event_summary("auto play: ap115_organization_work "+json.dumps(a))["ap115_work"]["ledger_suffix"])
+        # Malformed type cannot crash or become a valid zero.
+        wrong=dict(a,kind=[])
+        self.assertEqual(nb.event_summary("auto play: ap115_organization_work "+json.dumps(wrong))["ap115_work"]["invalid_samples"],1)
 
     def test_ap114_identity_admission_and_filter_accounting(self):
         self.assertTrue(nb.assess(log("AP-114","AP-114"),CASE,V["AP-114"],0)["eligible"])

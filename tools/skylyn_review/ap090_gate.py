@@ -43,7 +43,7 @@ def source_digest(root: Path) -> str:
     return digest.hexdigest()
 
 
-def command(root: Path, args: list[str], *, rust_tests: bool = False) -> dict:
+def command(root: Path, args: list[str], *, rust_tests: bool = False, minimum_tests: int = 1) -> dict:
     print("+", " ".join(args), flush=True)
     try:
         run = subprocess.run(args, cwd=root, stdout=subprocess.PIPE,
@@ -56,8 +56,8 @@ def command(root: Path, args: list[str], *, rust_tests: bool = False) -> dict:
     if rust_tests:
         counts = [int(n) for n in re.findall(r"test result: ok\. (\d+) passed;", run.stdout)]
         result["tests_passed"] = sum(counts)
-        if run.returncode == 0 and not sum(counts):
-            result.update(status="FAIL", detail="no successful native tests observed")
+        if run.returncode == 0 and sum(counts)<minimum_tests:
+            result.update(status="FAIL", detail=f"expected at least {minimum_tests} successful native tests")
     if run.returncode != 0:
         result["output_tail"] = run.stdout[-8000:]
     return result
@@ -79,7 +79,7 @@ def run_gate(root: Path) -> dict:
     results = {}
     results["python_review"] = command(root, [sys.executable, "-m", "unittest", "discover",
                                               "-s", "tools/skylyn_review", "-p", "test*.py"])
-    native = ["native_check", "core_tests", "host_assist_tests"]
+    native = ["native_check", "core_tests", "host_assist_tests", "host_cohort_tests"]
     missing = [name for name in ("cargo", "rustc") if shutil.which(name) is None]
     if missing:
         for name in native:
@@ -94,6 +94,11 @@ def run_gate(root: Path) -> dict:
         results["host_assist_tests"] = command(root, prefix + ["test", "--locked", "-p", "vera20k-sim-runtime", "--lib",
                                                                "--features", "tests-sim-p-s",
                                                                "sim::strategy::assist::"], rust_tests=True)
+        # AP114's atomic Board and Outbox tests are in a different runtime
+        # group. An assist-only pass cannot substantiate cohort admission.
+        results["host_cohort_tests"] = command(root, prefix + ["test", "--locked", "-p", "vera20k-sim-runtime", "--lib",
+                                                               "--features", "tests-sim-c-g", "ap114_"],
+                                              rust_tests=True, minimum_tests=7)
     end = source_digest(root)
     results["source_stable"] = {"status": "PASS" if start == end else "FAIL"}
     return {"version": current_revision(root), "scope": "engineering checks, not game acceptance",

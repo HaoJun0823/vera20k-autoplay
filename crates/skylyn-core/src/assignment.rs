@@ -22,6 +22,9 @@ pub struct Spec {
     pub lease:StockLease,pub goal:Goal,pub deadline:Option<Tick>,pub threshold:u32,
 }
 impl Spec {
+    fn valid_at(self,now:Tick)->bool{
+        self.threshold!=0&&self.objective().is_some()&&self.deadline.is_none_or(|until|now<until)
+    }
     pub fn objective(self)->Option<Local>{
         Some(match self.goal{
             Goal::Capture(id)|Goal::BridgeRepair(id)=>Local::Capture(id),
@@ -239,6 +242,15 @@ impl Book {
         let d=self.rows.remove(&actor)?;
         Some(Change::Retired{spec:d.spec,id:d.id,reason})
     }
+    /// Read-only no-change witness for the host's freshly validated, ordered
+    /// physical snapshot. Exact identity AND the admission predicates of sync
+    /// must match. A duplicate, missing, reordered, expired or changed spec
+    /// takes the ordinary sync path. This never asserts native work progress.
+    pub fn matches_current_snapshot(&self, now:Tick, specs:&[Spec], scoped:bool)->bool{
+        scoped&&self.rows.len()==specs.len()&&self.rows.values().zip(specs).all(|(d,s)|
+            d.spec==*s&&s.valid_at(now))
+    }
+
     /// Live exact leases are the only assignment source. Duplicate actor
     /// evidence is ambiguous and fails closed. Revisions never inherit a binding.
     pub fn sync(&mut self,now:Tick,specs:impl IntoIterator<Item=Spec>,scoped:bool)->Vec<Change>{
@@ -254,7 +266,7 @@ impl Book {
         let mut desired=BTreeMap::new();let mut ambiguous=BTreeSet::new();
         if scoped{
             for s in specs{
-                if s.threshold==0||s.objective().is_none()||s.deadline.is_some_and(|t|now>=t){continue;}
+                if !s.valid_at(now){continue;}
                 if desired.insert(s.lease.actor,s).is_some(){ambiguous.insert(s.lease.actor);}
             }
         }

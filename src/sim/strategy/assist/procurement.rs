@@ -40,6 +40,8 @@ fn controlled_product(obs:&Observation<'_>,actor:u64,product:Provider)->bool{
     present_product(obs,actor,product)&&!obs.owned_by_hand(actor)
 }
 #[derive(Debug,Default)]
+struct HistoryWork{flushes:u64,previous_scan_rows:u64,suffix_rows:u64,gap_flushes:u64}
+#[derive(Debug,Default)]
 pub(super) struct State{
     ledger:Ledger,
     owner:Option<InternedId>,
@@ -59,6 +61,7 @@ pub(super) struct State{
     repair_proposal:Option<(u64,u64)>, // frame, exact actor
     repair_attempt:Option<(Attempt,u64)>,
     history_cursor:u64,
+    history_work:HistoryWork,
     warned_mod:bool,
 }
 
@@ -374,13 +377,27 @@ impl State{
         self.primary_next.retain(|_,until|now<*until);
     }
 
-    fn trace(&mut self,now:u64){
+    fn trace(&mut self,now:u64,profile:bool){
         let history=self.ledger.book().history();
         if self.history_cursor==history.sequence(){return;}
-        if self.history_cursor<history.discarded(){
+        let gap=self.history_cursor<history.discarded();
+        if gap{
             log::warn!("auto play: ap032_ledger_gap tick={now} after={} discarded={}",self.history_cursor,history.discarded());
         }
-        for row in history.entries().filter(|e|e.sequence>self.history_cursor){
+        let suffix=history.entries_after(self.history_cursor);
+        if profile{
+            self.history_work.flushes=self.history_work.flushes.saturating_add(1);
+            self.history_work.previous_scan_rows=self.history_work.previous_scan_rows.saturating_add(history.len() as u64);
+            self.history_work.suffix_rows=self.history_work.suffix_rows.saturating_add(suffix.len() as u64);
+            self.history_work.gap_flushes=self.history_work.gap_flushes.saturating_add(u64::from(gap));
+        }
+        // Same cursor advancement (even if INFO is off), same gap warning,
+        // and the same ordered full event payload for every retained row.
+        // Do not allocate JSON for diagnostics that the logger discards.
+        if !log::log_enabled!(log::Level::Info){
+            self.history_cursor=history.sequence();return;
+        }
+        for row in suffix{
             // Bounded structured lineage, independent of L3 task traces.
             let detail=match row.event{
                 demand::Event::StockReserved(l)=>serde_json::json!({
@@ -401,6 +418,14 @@ impl State{
                 "tick":row.tick,"house":self.owner.map(|id|id.index()),"seq":row.sequence,"event":detail}));
         }
         self.history_cursor=history.sequence();
+    }
+    fn trace_report(&mut self,obs:&Observation<'_>){
+        if !obs.decision_profile_enabled()||obs.tick()%600!=0{return;}
+        let work=std::mem::take(&mut self.history_work);
+        log::info!("auto play: ap115_organization_work {}",serde_json::json!({
+            "tick":obs.tick(),"house":obs.house().index(),"kind":"LedgerSuffix",
+            "flushes":work.flushes,"previous_scan_rows":work.previous_scan_rows,
+            "suffix_rows":work.suffix_rows,"gap_flushes":work.gap_flushes}));
     }
 }
 fn purchase_event(kind:&str,p:demand::Purchase<NeedKey>,extra:Option<serde_json::Value>)->serde_json::Value{
@@ -1198,7 +1223,7 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                 rows.len(),state.ledger.book().stock_leases().count(),state.ledger.tickets().count(),budget.free,budget.committed);
         }
     }
-    state.trace(now);
+    state.trace(now,obs.decision_profile_enabled());
     brain.procurement=state;
     budget
 }
@@ -1255,7 +1280,8 @@ pub(super) fn filter_output(brain:&mut AssistBrain,obs:&Observation<'_>,out:&mut
             }else{false},
         _=>true,
     });
-    state.trace(now);
+    state.trace(now,obs.decision_profile_enabled());
+    state.trace_report(obs);
 }
 
 #[cfg(all(test, tests_sim_p_s))]
@@ -1265,6 +1291,35 @@ mod tests {
         command_feedback::{Attempt as NativeAttempt,AttemptId}};
     use vera20k_skylyn_core::decision::{Area,Capability};
     use vera20k_skylyn_core::demand::{DecisionCause,Mandates,PurchaseAllowance,Purpose,Requirement};
+
+    #[test]
+    fn ap115_history_cursor_reads_only_new_rows_and_reports_gap(){
+        let owner=InternedId::from_index(1);
+        let key=NeedKey{capability:Capability::LineCombat,area:Area::Field};
+        let mut mandates=Mandates::new(16);
+        let decision=mandates.publish(0,DecisionCause::StrategicChoice,&[Requirement{
+            slot:0,key,threshold:2,deadline:None,purpose:Purpose::StrategicReserve,production:None
+        }]).unwrap();
+        let demand=DemandRef{decision,slot:0};
+        let mut state=State{owner:Some(owner),ledger:Ledger::new(4),..State::default()};
+        let lease=state.ledger.reserve_stock(1,&mandates,demand,7,key,true).unwrap();
+        state.trace(1,true);
+        assert_eq!((state.history_cursor,state.history_work.flushes,
+            state.history_work.previous_scan_rows,state.history_work.suffix_rows),(1,1,1,1));
+        state.trace(1,true);
+        assert_eq!(state.history_work.flushes,1);
+        assert!(state.ledger.release_stock(2,lease,StockRelease::Reassigned));
+        state.trace(2,true);
+        assert_eq!((state.history_cursor,state.history_work.flushes,
+            state.history_work.previous_scan_rows,state.history_work.suffix_rows),(2,2,3,2));
+        for tick in 3..=6{
+            let next=state.ledger.reserve_stock(tick,&mandates,demand,7,key,true).unwrap();
+            assert!(state.ledger.release_stock(tick,next,StockRelease::Reassigned));
+        }
+        state.trace(6,true);
+        assert_eq!((state.history_cursor,state.history_work.flushes,state.history_work.previous_scan_rows,
+            state.history_work.suffix_rows,state.history_work.gap_flushes),(10,3,7,6,1));
+    }
 
     #[test]
     fn ap090_arrival_requires_exact_live_controlled_product() {

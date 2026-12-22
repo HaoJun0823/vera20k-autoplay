@@ -94,6 +94,9 @@ def event_summary(text):
     cohort_blockers = Counter()
     cohort_filter_stages = Counter()
     cohort_invalid = Counter()
+    organization = {"DutySync": Counter(), "LedgerSuffix": Counter()}
+    organization_invalid = 0
+    organization_seen = set()
     for line in text.splitlines():
         m = re.search(r"auto play: (\w+) (.*)", line)
         if not m:
@@ -103,9 +106,9 @@ def event_summary(text):
             counts["capture_queued_engineer"] += 1
         elif kind in ("ap020_capture_end", "ap052_capture_backoff", "ap026_asset_owned",
                       "ap072_duty_replace", "ap092_watch_transfer", "ap101_capture_access_wait",
-                      "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter"):
+                      "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter", "ap115_organization_work"):
             counts[kind] += 1
-        if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot", "ap103_opponent_forecast", "ap103_forecast_plan", "ap043_offensive_review", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter"):
+        if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot", "ap103_opponent_forecast", "ap103_forecast_plan", "ap043_offensive_review", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter", "ap115_organization_work"):
             continue
         try:
             obj = json.loads(payload)
@@ -206,6 +209,32 @@ def event_summary(text):
             else:
                 cohort_admission["blocked"]+=1
                 cohort_blockers[blocker]+=1
+        elif kind == "ap115_organization_work":
+            family = obj.get("kind")
+            fields = {
+                "DutySync": ("frames","unchanged_frames","rebuild_frames","unchanged_specs","rebuild_specs"),
+                "LedgerSuffix": ("flushes","previous_scan_rows","suffix_rows","gap_flushes"),
+            }
+            seat, tick = obj.get("house"), obj.get("tick")
+            valid = (isinstance(family,str) and family in fields
+                     and type(seat) is int and seat>=0 and type(tick) is int and tick>=0
+                     and (family,seat,tick) not in organization_seen
+                     and all(type(obj.get(k)) is int and obj[k]>=0 for k in fields[family]))
+            if valid and family == "DutySync":
+                valid = (obj["frames"]>0 and obj["frames"]==obj["unchanged_frames"]+obj["rebuild_frames"]
+                         and (obj["unchanged_frames"]>0 or obj["unchanged_specs"]==0)
+                         and (obj["rebuild_frames"]>0 or obj["rebuild_specs"]==0))
+            if valid and family == "LedgerSuffix":
+                valid = (obj["suffix_rows"]<=obj["previous_scan_rows"] and obj["gap_flushes"]<=obj["flushes"]
+                         and (obj["flushes"]>0 or obj["previous_scan_rows"]==0))
+            if not valid:
+                organization_invalid += 1
+                continue
+            organization_seen.add((family,seat,tick))
+            row=organization[family]
+            row["windows"]+=1
+            for k in fields[family]:
+                row[k]+=obj[k]
         elif kind == "ap114_cohort_filter":
             stages={"RankResolution","ContinuityAutonomy","Safety","LateReview","FallbackStrike","CounterintelCrush","DutyGate","BoardManualScope","BoardGroupScope"}
             stage,lost=obj.get("stage"),obj.get("lost")
@@ -258,7 +287,7 @@ def event_summary(text):
     # Older versions do not emit many of these event families. Absence is not
     # evidence of zero events; preserve null, not an invented improvement.
     keys = ("capture_queued_engineer", "ap020_capture_end", "ap052_capture_backoff",
-            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter")
+            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter", "ap115_organization_work")
     result = {key: counts.get(key) for key in keys}
     timing_keys = ("first_visible_armed_air_tick", "first_home_air_tick",
                    "first_observed_air_preparation_tick", "first_early_aa_portfolio_selection_tick")
@@ -290,6 +319,12 @@ def event_summary(text):
                   ap114_filter={ "lost_requests_by_stage":dict(cohort_filter_stages),
                       "invalid_samples":cohort_invalid["filter"]}
                       if cohort_filter_stages or cohort_invalid["filter"] else None,
+                  ap115_work={"duty_sync":dict(organization["DutySync"]) or None,
+                      "ledger_suffix":(dict(organization["LedgerSuffix"]) | {
+                          "prefix_rows_avoided":organization["LedgerSuffix"]["previous_scan_rows"]-
+                          organization["LedgerSuffix"]["suffix_rows"]}) if organization["LedgerSuffix"] else None,
+                      "invalid_samples":organization_invalid}
+                      if any(organization.values()) or organization_invalid else None,
                   malformed_json=counts["malformed_json"],
                   note="diagnostic events, not proven effects; absent families are null; AP103 timing is seat-level, not matched aircraft or native purchase receipt")
     return result

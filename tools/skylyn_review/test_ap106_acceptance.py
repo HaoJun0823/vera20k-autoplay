@@ -42,6 +42,17 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(result["status"], "RECEIPT_OR_EXECUTION_ERRORS")
         self.assertTrue(result["strength_threshold_met"])
 
+    def test_explicit_candidate_is_required_and_verified_for_new_run(self):
+        rows=self.rows()
+        for row in rows.values():
+            row["skylyn_candidate"]="AP-115"
+        self.assertEqual(assess_rows(self.cases,rows)["verified_wins"],0)
+        self.assertEqual(assess_rows(self.cases,rows,"AP-115")["verified_wins"],61)
+        rows[0]["skylyn_candidate"]="AP-114"
+        self.assertEqual(assess_rows(self.cases,rows,"AP-115")["verified_wins"],60)
+        with self.assertRaises(ValueError):
+            assess_rows(self.cases,rows,"latest")
+
     def test_timeout_and_wallclock_not_wins(self):
         rows = self.rows()
         rows[0]["outcome"] = "timeout"
