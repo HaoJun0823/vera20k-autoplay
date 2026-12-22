@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from collections import deque
 from dataclasses import dataclass, field
 import hashlib
 import itertools
@@ -208,12 +209,17 @@ def validate_start(row):
     require(active == seats and len(seats) == 1, "not single active local stock seat")
     for i in range(1, source["computers"] + 1):
         h = by_name.get(f"Computer{i}", {})
-        require(h.get("human") is False and h.get("profile") == "Original" and h.get("difficulty") == 0,
+        require(h.get("human") is False and h.get("passive") is False and h.get("bot") is False
+                and h.get("profile") == "Original" and h.get("difficulty") == 0,
                 f"Computer{i}: not an actual Original Hard AI controller")
+    require({h["name"] for h in houses if not h["passive"] and not h["human"]}
+            == {f"Computer{i}" for i in range(1, source["computers"] + 1)},
+            "unexpected active nonhuman House roster")
     tick = boundary(row["boundary"])
     require(tick + row["requested"] <= MAX_FRAMES, "run exceeds maximum absolute frontier")
     if tick == 0:
-        require(row["boundary"]["native"] == ident["initial"], "start differs from actual boot")
+        require(row["boundary"]["native"] == ident["initial"] and row["boundary"]["pending"] == 0,
+                "start differs from actual boot or contains pending orders")
     require(row["boundary"]["native"]["session"] == ident["initial"]["session"], "start session changed")
     sample(row["sample"], row, initial=True)
 
@@ -400,21 +406,114 @@ def parse_schedule(data):
     return operations
 
 
-def verify_management(tick, receipts, operations, known):
-    expected = operations.get(tick,[])
+class ScheduleLedger:
+    """Reconstruct native C+2 reservation status independently of trace equality.
+
+    The server still owns admission, payload validation, gameplay and journal.
+    This ledger models only the observable ticket/status/pending contract.
+    """
+    def __init__(self):
+        self.recent = {}
+        self.pending = {}
+        self.last_sequence = {}
+        self.finished = deque()
+
+    @staticmethod
+    def receipt(key, frame, status):
+        return {"ticket": {"key": {"owner": key[0], "sequence": key[1]},
+                           "frame": frame}, "status": status}
+
+    def finish(self, key, status):
+        frame = self.pending.pop(key)
+        self.recent[key] = (frame, status)
+        self.finished.append(key)
+        if len(self.finished) > 4096:  # native_server::MAX_RECEIPTS
+            del self.recent[self.finished.popleft()]
+        return self.receipt(key, frame, status)
+
+    def manage(self, tick, operations):
+        result = []
+        for op, owner, sequence in operations:
+            key = (owner, sequence)
+            old = self.recent.get(key)
+            if op == "order":
+                if old is None:
+                    require(sequence == self.last_sequence.get(owner, 0) + 1,
+                            f"frontier {tick}: expired or out-of-order sequence {key}")
+                    frame = tick + 2
+                    require(len(self.pending) < 4096 and
+                            sum(f == frame for f in self.pending.values()) < 128,
+                            f"frontier {tick}: pending reservation/frame full")
+                    self.last_sequence[owner] = sequence
+                    self.pending[key] = frame
+                    self.recent[key] = old = (frame, "Reserved")
+                result.append(self.receipt(key, *old))
+            else:
+                require(old is not None and old[1] in ("Reserved", "Cancelled"),
+                        f"frontier {tick}: cannot cancel non-pending reservation {key}")
+                if old[1] == "Reserved":
+                    result.append(self.finish(key, "Cancelled"))
+                else:
+                    result.append(self.receipt(key, *old))
+        return result
+
+    def due_keys(self, tick):
+        return [key for key, frame in self.pending.items() if frame == tick]
+
+    def commit(self, tick):
+        require(all(frame >= tick for frame in self.pending.values()),
+                f"tick {tick}: stale pending reservation")
+        return [self.finish(key, "FrameCommitted") for key in self.due_keys(tick)]
+
+    def advance_through(self, frontier):
+        # Used only for offline schedule preflight. Skip empty frontiers.
+        for tick in sorted({frame for frame in self.pending.values() if frame <= frontier}):
+            self.commit(tick)
+
+    def terminal(self, frontier):
+        # End attempts the next frame without committing it. Native shutdown
+        # cancels ALL pending tickets, including ones due at later frames.
+        due = [{"owner": owner, "sequence": sequence}
+               for owner, sequence in self.due_keys(frontier + 1)]
+        for key in list(self.pending):
+            self.finish(key, "Cancelled")
+        return due
+
+
+def validate_schedule_plan(data, frames, split=None):
+    """Reject impossible C+2 operations before launching a process.
+
+    The native server must still validate actual seats, actors and payloads;
+    idempotent payload equality is not inferred from the schedule key.
+    """
+    operations = parse_schedule(data)
+    require(all(tick < frames for tick in operations), "schedule beyond frame budget")
+    ledger = ScheduleLedger()
+    for frontier, batch in operations.items():
+        ledger.advance_through(frontier)
+        ledger.manage(frontier, batch)
+    ledger.advance_through(frames)
+    result = {"operations": sum(map(len, operations.values())),
+              "pending_at_limit": len(ledger.pending)}
+    if split is not None:
+        # A segment ending at C has committed frame C; operations dispatched
+        # at C belong to the resumed segment, not the checkpoint.
+        require(0 < split < frames, "split must be an interior committed frontier")
+        ledger = ScheduleLedger()
+        for frontier, batch in operations.items():
+            if frontier >= split:
+                break
+            ledger.advance_through(frontier)
+            ledger.manage(frontier, batch)
+        ledger.advance_through(split)
+        result["pending_at_split"] = len(ledger.pending)
+    return result
+
+
+def verify_management(tick, receipts, operations, ledger):
+    expected = ledger.manage(tick, operations.get(tick, []))
     require(len(receipts) == len(expected), f"tick {tick}: scheduled management count mismatch")
-    for r,(op,owner,sequence) in zip(receipts,expected):
-        ticket = r["ticket"]; key = ticket["key"]
-        require((key["owner"],key["sequence"]) == (owner,sequence), f"tick {tick}: scheduled management key mismatch")
-        previous = known.get((owner,sequence))
-        if previous is None:
-            require(op == "order" and r["status"] == "Reserved" and ticket["frame"] == tick+2,
-                    f"tick {tick}: initial reservation did not use C+2")
-            known[(owner,sequence)] = ticket["frame"]
-        else:
-            require(ticket["frame"] == previous, f"tick {tick}: retry changed reservation")
-        if op == "cancel":
-            require(r["status"] == "Cancelled", f"tick {tick}: cancellation not acknowledged")
+    require(receipts == expected, f"tick {tick}: scheduled management receipt/status mismatch")
 
 
 class Run:
@@ -425,6 +524,7 @@ class Run:
         self.header, self.catalog, registered = self.open_start(self.dirs[0])
         self.stats = Stats(registered)
         self.finish = None
+        self.segments = []
         require(bytes(self.header["schedule"]) == hashlib.sha256(schedule_data).digest(),
                 "schedule digest mismatch; supply the exact schedule file")
         self.operations = parse_schedule(schedule_data)
@@ -442,7 +542,7 @@ class Run:
     def frames(self):
         prior = self.header["boundary"]
         prior_sample = None
-        known = {}
+        ledger = ScheduleLedger()
         for index, root in enumerate(self.dirs):
             h, catalog, _ = self.open_start(root)
             for key in ("identity", "regional", "diagnostic", "schedule", "houses"):
@@ -465,16 +565,25 @@ class Run:
                         require(read_row(f) is None, "trailing records after finish")
                         require(index + 1 == len(self.dirs) or row["reason"] == "Limit", "terminal session restarted")
                         if row["reason"] == "MatchEnded":
-                            verify_management(row["tick"],row["management"],self.operations,known)
+                            verify_management(row["tick"], row["management"], self.operations, ledger)
+                            require(row["terminal"]["order_keys"] == ledger.terminal(row["tick"]),
+                                    "terminal attempted orders differ from due reservations")
+                        require(row["boundary"]["pending"] == len(ledger.pending),
+                                "finish pending reservation census mismatch")
                         prior = row["boundary"]
                         self.finish = row
+                        self.segments.append({"start_tick": h["boundary"]["native"]["tick"],
+                                              "start_pending": h["boundary"]["pending"],
+                                              "finish_tick": row["tick"],
+                                              "finish_pending": row["boundary"]["pending"],
+                                              "reason": row["reason"]})
                         break
                     validate_commit(row, h, prior)
-                    verify_management(row["tick"]-1,row["management"],self.operations,known)
-                    for r in row["receipts"]:
-                        key = r["ticket"]["key"]
-                        require(known.get((key["owner"],key["sequence"])) == row["tick"],
-                                "committed order has no scheduled reservation")
+                    verify_management(row["tick"]-1, row["management"], self.operations, ledger)
+                    require(row["receipts"] == ledger.commit(row["tick"]),
+                            f"tick {row['tick']}: due reservation commit receipts mismatch")
+                    require(row["boundary"]["pending"] == len(ledger.pending),
+                            f"tick {row['tick']}: pending reservation census mismatch")
                     prior = row["boundary"]
                     prior_sample = row["sample"]
                     frames += 1
@@ -517,7 +626,22 @@ def compare(left_dirs, right_dirs, *, allow_early_end=False, allow_timing_pair=F
     if not allow_early_end:
         require(left.finish["reason"] == "Limit", "native match ended early; not a full pressure budget")
     return {"equivalent": True, "both_diagnostic": both_diagnostic, "stop": left.finish["reason"],
-            "left": left.stats.report(), "right": right.stats.report()}
+            "left": left.stats.report(), "right": right.stats.report(),
+            "left_segments": left.segments, "right_segments": right.segments}
+
+
+def audit(dirs, *, schedule_data=b"", allow_early_end=False):
+    run = Run(dirs, schedule_data)
+    for _ in run.frames():
+        pass
+    require(run.finish is not None, "missing final receipt")
+    if not allow_early_end:
+        require(run.finish["reason"] == "Limit", "native match ended early; not a full pressure budget")
+    return {"validated": True, "equivalence_checked": False,
+            "regional": run.header["regional"], "diagnostic": run.header["diagnostic"],
+            "source": run.header["identity"]["source"], "houses": run.header["houses"],
+            "stop": run.finish["reason"], "pending_at_finish": run.finish["boundary"]["pending"],
+            "segments": run.segments, "stats": run.stats.report()}
 
 
 def check_activity(report, *, require_cross=0, require_balanced=0, states=(), activity=(), rules=()):
@@ -568,11 +692,18 @@ def matrix(args):
         plans[name] = [(args.out / (name+"-a"), base + ["--frames", str(args.split), "--acceptance-dir", str(args.out / (name+"-a"))]),
                        (args.out / (name+"-b"), base + ["--resume", "--workers", str(args.workers), "--frames", str(args.frames-args.split),
                                                        "--acceptance-dir", str(args.out / (name+"-b"))])]
+    if getattr(args, "coverage_first", False):
+        plans = {"parallel-audit": plans["parallel-audit"], **plans}
     return plans
 
 
 def execute(args):
     plans = matrix(args)
+    schedule_bytes = args.schedule.read_bytes() if args.schedule else b""
+    schedule_plan = validate_schedule_plan(schedule_bytes, args.frames, args.split)
+    require(not getattr(args, "require_restart_pending", False) or
+            schedule_plan.get("pending_at_split", 0) > 0,
+            "restart pending gate: no reservation survives the planned committed split")
     if args.plan:
         print(json.dumps({k:[cmd for _,cmd in rows] for k,rows in plans.items()}, indent=2))
         return
@@ -580,18 +711,16 @@ def execute(args):
     require(args.cpus is not None, "explicit CPU allocation required on real runs")
     cpus = [int(s) for s in args.cpus.split(",")]
     require(len(cpus) == len(set(cpus)) and min(cpus) >= 0 and args.workers <= len(cpus), "invalid CPU mask")
-    if args.schedule:
-        # Freeze the exact file across runs; cannot pass a plan whose last
-        # action is beyond the requested absolute frontier.
-        schedule_bytes = args.schedule.read_bytes()
-        require(all(tick < args.frames for tick in parse_schedule(schedule_bytes)), "schedule beyond frame budget")
-    else:
-        schedule_bytes = b""
     actual = pin(cpus)
     args.out.mkdir()
     report = {"schema": SCHEMA, "server_sha256": sha256(args.server),
               "schedule_sha256": hashlib.sha256(schedule_bytes).hexdigest(),
-              "launcher_affinity": actual, "platform": platform.platform(), "runs": {}, "checks": {}}
+              "launcher_affinity": actual, "platform": platform.platform(), "runs": {}, "checks": {},
+              "schedule_plan": schedule_plan, "coverage_first": getattr(args, "coverage_first", False),
+              "require_restart_pending": getattr(args, "require_restart_pending", False),
+              "required_coverage": {"cross_receivers": args.require_cross, "balanced": args.require_balanced,
+                                    "states": args.require_state, "activity": args.require_activity,
+                                    "rules": args.require_rule}}
     try:
         for case, segments in plans.items():
             report["runs"][case] = []
@@ -617,6 +746,11 @@ def execute(args):
                          args.numeric_demand,args.cols*args.rows,args.halo), "native bootstrap differs from requested case")
                 require(bytes(h["identity"]["source"]["build"]).hex() == report["server_sha256"] and
                         bytes(h["schedule"]).hex() == report["schedule_sha256"], "actual startup executable/schedule differs")
+            if case == "parallel-audit" and getattr(args, "coverage_first", False):
+                report["parallel_preflight"] = audit([p for p, _ in segments], schedule_data=schedule_bytes)
+                check_activity(report["parallel_preflight"]["stats"],
+                               require_cross=args.require_cross, require_balanced=args.require_balanced,
+                               states=args.require_state, activity=args.require_activity, rules=args.require_rule)
         paths = lambda case: [p for p,_ in plans[case]]
         for name in ("serial-audit", "parallel-audit", "restart-audit"):
             if name in plans:
@@ -626,6 +760,11 @@ def execute(args):
         if "restart-audit" in plans:
             report["checks"]["restart-parallel-audit"] = compare(paths("parallel-audit"),paths("restart-audit"),
                                                                  schedule_data=schedule_bytes)
+            if getattr(args, "require_restart_pending", False):
+                first, second = report["checks"]["restart-audit"]["right_segments"]
+                require(first["finish_tick"] == second["start_tick"] == args.split and
+                        first["finish_pending"] == second["start_pending"] == schedule_plan["pending_at_split"] > 0,
+                        "restart pending gate: durable split did not retain the planned reservations")
         for label in ("ordinary", "serial", "parallel"):
             name = label + "-timing"
             if name in plans:
@@ -667,6 +806,12 @@ def main():
     c.add_argument("--allow-timing-pair", action="store_true")
     c.add_argument("--require-cross", type=int, default=0)
     c.add_argument("--require-balanced", type=int, default=0)
+    a = sub.add_parser("audit", help="validate existing single-run evidence, not equivalence")
+    a.add_argument("--run", nargs="+", type=Path, required=True)
+    a.add_argument("--allow-early-end", action="store_true")
+    a.add_argument("--schedule", type=Path)
+    a.add_argument("--require-cross", type=int, default=0)
+    a.add_argument("--require-balanced", type=int, default=0)
     r = sub.add_parser("matrix")
     for key in ("server", "ra2-dir", "out"):
         r.add_argument("--"+key, required=True, type=Path)
@@ -680,7 +825,11 @@ def main():
     r.add_argument("--split", type=int)
     r.add_argument("--audit-only", action="store_true")
     r.add_argument("--plan", action="store_true")
-    for parser in (c,r):
+    r.add_argument("--require-restart-pending", action="store_true",
+                   help="require actual retained C+2 reservations at the planned restart boundary")
+    r.add_argument("--coverage-first", action="store_true",
+                   help="validate parallel-audit coverage before other matrix cases")
+    for parser in (c,a,r):
         parser.add_argument("--require-state",action="append",choices=sorted(ASSOCIATIONS),default=[])
         parser.add_argument("--require-activity",action="append",default=[])
         parser.add_argument("--require-rule",action="append",default=[],metavar="REGISTRY:NAME")
@@ -696,6 +845,13 @@ def main():
                 check_activity(report["right"],require_cross=args.require_cross,require_balanced=args.require_balanced,
                                states=args.require_state,activity=args.require_activity,rules=args.require_rule)
             print(json.dumps(report,indent=2))
+        elif args.command == "audit":
+            report = audit(args.run, schedule_data=args.schedule.read_bytes() if args.schedule else b"",
+                           allow_early_end=args.allow_early_end)
+            print(json.dumps(report, indent=2))
+            if args.require_cross or args.require_balanced or args.require_state or args.require_activity or args.require_rule:
+                check_activity(report["stats"], require_cross=args.require_cross, require_balanced=args.require_balanced,
+                               states=args.require_state, activity=args.require_activity, rules=args.require_rule)
         else:
             for limit in (args.max_p95_ms,args.max_p99_ms):
                 require(limit is None or (math.isfinite(limit) and limit>0 and not args.audit_only),
