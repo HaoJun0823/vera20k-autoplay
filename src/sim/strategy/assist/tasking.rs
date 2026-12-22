@@ -6,7 +6,7 @@ use crate::{rules::ruleset::RuleSet,sim::{control::{Goal,brain::{Outbox,Proposal
     observation::{EnemyEntity,Engage,Observation}},intern::InternedId}};
 use vera20k_skylyn_core::{assignment::{Action,Book,Change,Cohort,Local,Method,Phase,Receipt,Request,Spec,ReviewScope},
     autonomy::{Risk,Step},contracts::{DemandRef,EndReason,TaskId},decision::{Capability,Goal as Strategic},
-    execution::{AttackHandoff,HandoffStatus,ApproachWatch,FrontEvidence,FrontMethod,FrontPolicy,FrontWatch,Motion,Progress},
+    execution::{AdvancePolicy,AttackHandoff,HandoffStatus,ApproachWatch,FrontEvidence,FrontMethod,FrontPolicy,FrontWatch,Motion,Progress},
     knowledge::{time::TickRange,region::{HealthTrend,Verdict},initiative::{Assembly,AssemblyWatch},formation,
         cohort as continuity_group,deployment::{self,Leg,Status as FieldStatus},effects::{Activity,Assessment,Policy,Sample,Watch}}};
 use super::{AssistBrain,advance::cell_distance,census::{Slot,Unit},orders,safety,
@@ -1173,7 +1173,7 @@ fn raid(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outb
     if eligible&&!waiting&&obs.attack_target(id)==Some(target)
         &&obs.object_type(rules,u.type_id).is_some_and(|ty|!super::advantage::parasite_stock(rules,ty,u.traits)){
         if let Some(e)=visible.iter().find(|e|e.entity_id==target).copied(){
-            observe_approaches(brain,rules,obs,std::slice::from_ref(u),e);
+            let _=observe_approaches(brain,rules,obs,std::slice::from_ref(u),e,false);
         }
     }
     let stalled=brain.tasking.approach_retry.get(&(id,target)).is_some_and(|&(t,until)|t==task&&now<until);
@@ -1591,12 +1591,14 @@ fn front_progress(brain:&mut AssistBrain,obs:&Observation<'_>,units:&[Unit])->bo
 
 /// An already matching native remote attack has to close distance. Do not
 /// continually issue the same unproductive approach because its quote is good.
-fn observe_approaches(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,units:&[Unit],target:EnemyEntity)->bool{
-    let now=obs.tick();let mut progressed=false;
+fn observe_approaches(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,units:&[Unit],target:EnemyEntity,native_only:bool)->BTreeSet<u64>{
+    let now=obs.tick();let mut progressed=BTreeSet::new();
     for u in units{
         let id=u.entity_id;
         let Some(task)=brain.tasking.book.get(id).map(|d|d.id)else{continue;};
-        if obs.attack_target(id)!=Some(target.entity_id)||local_fire(rules,obs,id,target.entity_id){
+        if obs.attack_target(id)!=Some(target.entity_id)
+            ||native_only&&u.mission.known()!=Some(crate::sim::mission::MissionType::Attack)
+            ||local_fire(rules,obs,id,target.entity_id){
             brain.tasking.approaches.remove(&id);continue;
         }
         let d=cell_distance(u.cell,target.cell).max(0) as u32;
@@ -1604,8 +1606,11 @@ fn observe_approaches(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         if watch.task!=task||watch.target!=target.entity_id{
             *watch=ApproachWatch::new(task,target.entity_id,now,u.cell,d);
         }
-        match watch.observe(now,u.cell,d,false,u.in_service()||brain.tracked.held(now,id)){
-            Progress::Moving=>{progressed=true;}
+        let paused=u.in_service()||brain.tracked.held(now,id);
+        let progress=if native_only{watch.observe_native(now,u.cell,target.cell,false,paused)}
+            else{watch.observe(now,u.cell,d,false,paused)};
+        match progress{
+            Progress::Moving=>{progressed.insert(id);}
             Progress::Stalled=>{
                 brain.tasking.approaches.remove(&id);
                 brain.tasking.approach_retry.insert((id,target.entity_id),(task,now.saturating_add(120)));
@@ -1681,6 +1686,10 @@ fn stage_front(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&m
 }
 
 const FRONT_POLICY:FrontPolicy=FrontPolicy{confirmation:30,idle_limit:180,recovery_limit:600,lost_limit:120};
+// At least the existing native approach grace (up to 300 ticks) and
+// direct-fire observation window (450). Do not shorten an active front's
+// firing window just because it momentarily leaves range.
+const ADVANCE_POLICY:AdvancePolicy=AdvancePolicy{idle_limit:450,ready_limit:600,sample_gap:60};
 
 /// Keep the original objective; MobileStandby never gets a Rally lease.
 fn field_objective(goal:Strategic)->Option<Local>{
@@ -2801,7 +2810,7 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
     // A real home threat may be answered immediately. Otherwise no long
     // attack until the authorized cohort is physically gathered.
     let active_units:Vec<_>=units.iter().copied().filter(|u|live_members.contains(&u.entity_id)).collect();
-    let advancing_progress=target.is_some_and(|e|observe_approaches(brain,rules,obs,&active_units,e));
+    let advancing_progress=target.map(|e|observe_approaches(brain,rules,obs,&active_units,e,matches!(spec.goal,Strategic::Attack(_)))).unwrap_or_default();
     let coordinated_fire=matches!(spec.goal,Strategic::Attack(_)|Strategic::Defense|Strategic::AirDefense);
     let fire_plan=if coordinated_fire{group_fire(brain,rules,obs,out,units,visible,
         target.map(|e|e.entity_id),&released,local==Local::Defense,false,region_field)}else{GroupFirePlan::default()};
@@ -2819,7 +2828,7 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
         &&attack_ok(brain,rules,obs,u,e)&&!locally_vetoed(brain,now,u.entity_id,e.entity_id)&&brain.tasking.approach_retry.get(&(u.entity_id,e.entity_id))
             .is_none_or(|&(_,until)|now>=until)&&brain.tasking.ineffective.get(&(u.entity_id,e.entity_id))
             .is_none_or(|&until|now>=until)).map(|u|u.entity_id).collect()).unwrap_or_default();
-    let real_progress=front_progress(brain,obs,&active_units)||advancing_progress;
+    let real_progress=front_progress(brain,obs,&active_units)||!advancing_progress.is_empty();
     if let Some(e)=target{
         if let Some(hp)=obs.health(e.entity_id){sample_trend(brain,now,e.entity_id,hp);}
     }
@@ -2917,13 +2926,60 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
     }else{None};
     let front_method=if let Some(evidence)=evidence{
         let watch_target=target.map_or_else(||match local{Local::Assault(id)|Local::Contest(id)=>id,_=>0},|e|e.entity_id);
+        // The ordinary Assault budget belongs to this exact selected pod.
+        // Detached, assembling, redirected and paused actors may move, but
+        // their motion does not prove this front is closing on its target.
+        let ordinary_attack=matches!(spec.goal,Strategic::Attack(_));
+        let mut native_approaching=0usize;
+        let mut native_ready=0usize;
+        let mut closing=0usize;
+        if ordinary_attack{
+            if let Some(e)=target{
+                for u in units{
+                    let id=u.entity_id;
+                    if !released.contains(&id)||!pod_members.contains(&id)||!route_qualified.contains(&id)
+                        ||!quote.as_ref().is_some_and(|q|q.eligible(id))
+                        ||brain.tracked.held(now,id)
+                        ||obs.attack_target(id)!=Some(e.entity_id){continue;}
+                    // Native guard fire can also affect this exact target;
+                    // no remote order authority follows from this witness.
+                    if local_fire(rules,obs,id,e.entity_id){native_ready+=1;}
+                    else if u.mission.known()==Some(crate::sim::mission::MissionType::Attack){
+                        native_approaching+=1;
+                        if advancing_progress.contains(&id){closing+=1;}
+                    }
+                }
+            }
+        }
         let watch=brain.tasking.fronts.entry(spec.lease.demand).or_insert_with(||FrontWatch::new(watch_target,now));
         if watch.target!=watch_target{*watch=FrontWatch::new(watch_target,now);}
-        let target_progress=target.and_then(|e|obs.health(e.entity_id)).filter(|&hp|hp>0)
-            .is_some_and(|hp|watch.observe_hp(hp as u64*1000))
-            &&target.is_some_and(|e|units.iter().any(|u|obs.attack_target(u.entity_id)==Some(e.entity_id)
-                &&local_fire(rules,obs,u.entity_id,e.entity_id)));
-        let method=watch.observe(now,evidence,stage_anchor.is_some(),real_progress||target_progress,FRONT_POLICY);
+        let hp=target.and_then(|e|obs.health(e.entity_id)).filter(|&hp|hp>0).map(|hp|hp as u64*1000);
+        let target_progress=if ordinary_attack{
+            watch.observe_native_hp(now,hp,native_ready>0,ADVANCE_POLICY.sample_gap)
+        }else{
+            hp.is_some_and(|hp|watch.observe_hp(hp))
+                &&target.is_some_and(|e|units.iter().any(|u|obs.attack_target(u.entity_id)==Some(e.entity_id)
+                    &&local_fire(rules,obs,u.entity_id,e.entity_id)))
+        };
+        let mut method=watch.observe(now,evidence,stage_anchor.is_some(),real_progress||target_progress,FRONT_POLICY);
+        let mut execution_review=false;
+        if ordinary_attack{
+            let execution_progress=closing>0||target_progress;
+            let status=watch.observe_advance(now,method,execution_progress,native_ready>0,ADVANCE_POLICY);
+            execution_review=status.review;
+            if now%60==0||execution_review{
+                log::info!("auto play: ap113_front_execution {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"target":watch_target,
+                    "decision":spec.lease.demand.decision.id.0,"revision":spec.lease.demand.decision.revision,
+                    "slot":spec.lease.demand.slot,"base_method":format!("{method:?}"),
+                    "evidence":format!("{evidence:?}"),"native_approaching":native_approaching,
+                    "native_ready":native_ready,"closing":closing,"target_progress":target_progress,
+                    "idle_ticks":status.idle,"idle_limit":status.limit,"warning":status.idle>=300,
+                    "execution_review":execution_review
+                }));
+            }
+            if execution_review{method=FrontMethod::Review;}
+        }
         if now%60==0||method==FrontMethod::Review{
             log::info!("auto play: ap043_front {}",serde_json::json!({
                 "tick":now,"house":obs.house().index(),"decision":spec.lease.demand.decision.id.0,
@@ -2951,10 +3007,21 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
                 }else{shelter(brain,rules,obs,out,u,visible,true);}
                 brain.tasking.front_moves.remove(&u.entity_id);
             }
+            // All participating duties now await the existing exact L1/L2
+            // review. Only a new authorized episode may start another budget.
+            if execution_review{brain.tasking.fronts.remove(&spec.lease.demand);}
             return;
         }
         method
-    }else{FrontMethod::Hold};
+    }else{
+        if matches!(spec.goal,Strategic::Attack(_)){
+            if let Some(watch)=brain.tasking.fronts.get_mut(&spec.lease.demand){
+                watch.observe_native_hp(now,None,false,ADVANCE_POLICY.sample_gap);
+                watch.observe_advance(now,FrontMethod::Hold,false,false,ADVANCE_POLICY);
+            }
+        }
+        FrontMethod::Hold
+    };
     if let Some(e)=target{
         for u in units{
             if let Some(task)=brain.tasking.book.get(u.entity_id).map(|d|d.id){
@@ -3020,7 +3087,7 @@ fn group(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Out
                 let next=defense_targets.get(&id).and_then(|&target|home_contacts().find(|e|e.entity_id==target));
                 let mut staged=false;
                 if let Some(e)=next{
-                    let _=observe_approaches(brain,rules,obs,std::slice::from_ref(u),e);
+                    let _=observe_approaches(brain,rules,obs,std::slice::from_ref(u),e,false);
                     let retry=brain.tasking.approach_retry.get(&(id,e.entity_id))
                         .is_some_and(|&(_,until)|now<until);
                     let peers:Vec<_>=units.iter().copied().filter(|v|cell_distance(u.cell,v.cell)<=10

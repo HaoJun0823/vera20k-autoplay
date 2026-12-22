@@ -87,6 +87,9 @@ def event_summary(text):
     screen_access = Counter()
     screen_rows = 0
     screen_invalid = 0
+    front_execution = Counter()
+    front_idle_max = 0
+    front_invalid = 0
     for line in text.splitlines():
         m = re.search(r"auto play: (\w+) (.*)", line)
         if not m:
@@ -96,9 +99,9 @@ def event_summary(text):
             counts["capture_queued_engineer"] += 1
         elif kind in ("ap020_capture_end", "ap052_capture_backoff", "ap026_asset_owned",
                       "ap072_duty_replace", "ap092_watch_transfer", "ap101_capture_access_wait",
-                      "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch"):
+                      "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution"):
             counts[kind] += 1
-        if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot", "ap103_opponent_forecast", "ap103_forecast_plan", "ap043_offensive_review"):
+        if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot", "ap103_opponent_forecast", "ap103_forecast_plan", "ap043_offensive_review", "ap113_front_execution"):
             continue
         try:
             obj = json.loads(payload)
@@ -134,6 +137,32 @@ def event_summary(text):
             screen_rows += 1
             screen_rejections.update(reasons)
             screen_access.update({k: screen[k] for k in ("ready_stock", "approach_stock")})
+        elif kind == "ap113_front_execution":
+            integers = ("native_approaching", "native_ready", "closing", "idle_ticks", "idle_limit")
+            flags = ("target_progress", "warning", "execution_review")
+            valid = (all(type(obj.get(k)) is int and obj[k] >= 0 for k in integers)
+                     and all(type(obj.get(k)) is bool for k in flags)
+                     and obj["closing"] <= obj["native_approaching"]
+                     and obj["idle_limit"] > 0
+                     and obj["warning"] == (obj["idle_ticks"] >= 300)
+                     and obj.get("base_method") in ("Advance", "Hold", "Stage", "Review")
+                     and obj["execution_review"] == (obj["base_method"] == "Advance"
+                                                     and obj["idle_ticks"] >= obj["idle_limit"]))
+            if not valid:
+                front_invalid += 1
+                continue
+            front_execution["samples"] += 1
+            if obj["base_method"] == "Advance":
+                front_execution["advance_samples"] += 1
+                if obj["closing"] or obj["target_progress"]:
+                    front_execution["progress_samples"] += 1
+                elif not obj["native_approaching"] and not obj["native_ready"]:
+                    front_execution["without_native_attack"] += 1
+                else:
+                    front_execution["native_without_progress"] += 1
+            if obj["warning"]: front_execution["warning_samples"] += 1
+            if obj["execution_review"]: front_execution["execution_reviews"] += 1
+            front_idle_max = max(front_idle_max, obj["idle_ticks"])
         elif kind in ("ap103_opponent_forecast", "ap103_forecast_plan"):
             seat, tick = obj.get("house"), obj.get("tick")
             if type(seat) is not int or type(tick) is not int or tick < 0:
@@ -175,7 +204,7 @@ def event_summary(text):
     # Older versions do not emit many of these event families. Absence is not
     # evidence of zero events; preserve null, not an invented improvement.
     keys = ("capture_queued_engineer", "ap020_capture_end", "ap052_capture_backoff",
-            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch")
+            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution")
     result = {key: counts.get(key) for key in keys}
     timing_keys = ("first_visible_armed_air_tick", "first_home_air_tick",
                    "first_observed_air_preparation_tick", "first_early_aa_portfolio_selection_tick")
@@ -195,6 +224,11 @@ def event_summary(text):
                   ap111_attack_screen={"reviews":screen_rows,"rejections":dict(screen_rejections),
                       "stock_access":dict(screen_access),"invalid_reviews":screen_invalid}
                       if screen_rows or screen_invalid else None,
+                  ap113_execution={**{k:front_execution[k] for k in (
+                      "samples","advance_samples","progress_samples","without_native_attack",
+                      "native_without_progress","warning_samples","execution_reviews")},
+                      "max_idle_ticks":front_idle_max,"invalid_samples":front_invalid}
+                      if front_execution or front_invalid else None,
                   malformed_json=counts["malformed_json"],
                   note="diagnostic events, not proven effects; absent families are null; AP103 timing is seat-level, not matched aircraft or native purchase receipt")
     return result

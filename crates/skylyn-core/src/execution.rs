@@ -115,6 +115,50 @@ pub struct FrontPolicy{
     pub recovery_limit:Tick,
     pub lost_limit:Tick,
 }
+/// AP113: favorable forecast is not execution. Keep a separate budget
+/// for observed Advance intervals, excluding safety holds and missing
+/// samples. Only attributable closing or net target effect renews it.
+#[derive(Debug,Clone,Copy)]
+pub struct AdvancePolicy{
+    pub idle_limit:Tick,
+    pub ready_limit:Tick,
+    pub sample_gap:Tick,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct AdvanceStatus{
+    pub idle:Tick,
+    pub limit:Tick,
+    pub review:bool,
+}
+#[derive(Debug,Clone,Copy,Default)]
+struct AdvanceWatch{
+    last:Option<Tick>,
+    advancing:bool,
+    idle:Tick,
+    ready_seen:bool,
+}
+impl AdvanceWatch{
+    fn observe(&mut self,now:Tick,advancing:bool,progress:bool,ready_native:bool,
+        policy:AdvancePolicy)->AdvanceStatus{
+        if self.last.is_some_and(|last|now<last){*self=Self::default();}
+        if progress{
+            self.idle=0;
+            self.ready_seen=ready_native;
+        }else if advancing&&self.advancing{
+            if let Some(gap)=self.last.map(|last|now.saturating_sub(last)).filter(|&n|n<=policy.sample_gap){
+                self.idle=self.idle.saturating_add(gap);
+            }
+        }
+        self.ready_seen|=ready_native;
+        self.last=Some(now);
+        self.advancing=advancing;
+        // Firing position earns a longer effect window once, not a fresh
+        // timeout on every shot, receipt, readiness change, or positive quote.
+        let limit=if self.ready_seen{policy.ready_limit.max(policy.idle_limit)}else{policy.idle_limit};
+        AdvanceStatus{idle:self.idle,limit,review:advancing&&self.idle>=limit}
+    }
+}
+
 #[derive(Debug,Clone,Copy)]
 pub struct FrontWatch{
     pub target:u64,
@@ -124,10 +168,13 @@ pub struct FrontWatch{
     last:Tick,
     lost_since:Option<Tick>,
     best_hp:Option<u64>,
+    native_ready_at:Option<Tick>,
+    advance:AdvanceWatch,
 }
 impl FrontWatch{
     pub fn new(target:u64,now:Tick)->Self{
-        Self{target,since:None,progress:now,positive:None,last:now,lost_since:None,best_hp:None}
+        Self{target,since:None,progress:now,positive:None,last:now,lost_since:None,best_hp:None,
+            native_ready_at:None,advance:AdvanceWatch::default()}
     }
     /// Net improvement against the previous low-water mark, not gross
     /// damage followed by the same amount of recovery.
@@ -136,6 +183,24 @@ impl FrontWatch{
         if best.saturating_sub(hp)>=(best/20).max(1000){
             self.best_hp=Some(hp);true
         }else{false}
+    }
+    /// Health changes outside a continuous observed native firing window
+    /// are baselines, not evidence that this front inflicted damage.
+    /// Preserve the historical low-water mark across healing/interruption.
+    pub fn observe_native_hp(&mut self,now:Tick,hp:Option<u64>,ready_native:bool,sample_gap:Tick)->bool{
+        let continuous=ready_native&&self.native_ready_at.is_some_and(|at|
+            now>at&&now.saturating_sub(at)<=sample_gap);
+        let Some(hp)=hp.filter(|&n|n>0)else{self.native_ready_at=None;return false;};
+        self.native_ready_at=ready_native.then_some(now);
+        if !continuous{
+            self.best_hp=Some(self.best_hp.map_or(hp,|best|best.min(hp)));
+            return false;
+        }
+        self.observe_hp(hp)
+    }
+    pub fn observe_advance(&mut self,now:Tick,method:FrontMethod,progress:bool,ready_native:bool,
+        policy:AdvancePolicy)->AdvanceStatus{
+        self.advance.observe(now,method==FrontMethod::Advance,progress,ready_native,policy)
     }
     pub fn observe(&mut self,now:Tick,evidence:FrontEvidence,stage_available:bool,real_progress:bool,
         policy:FrontPolicy)->FrontMethod{
@@ -215,12 +280,12 @@ mod front_tests{
 pub struct ApproachWatch{
     pub task:TaskId,
     pub target:u64,
-    last:Tick,best:u32,position:Cell,grace:Tick,
+    last:Tick,best:u32,position:Cell,grace:Tick,native_sample_at:Option<Tick>,native_active:bool,
 }
 impl ApproachWatch{
     pub fn new(task:TaskId,target:u64,now:Tick,position:Cell,distance:u32)->Self{
         Self{task,target,last:now,best:distance,position,
-            grace:u64::from(distance).saturating_mul(24).saturating_add(30).clamp(90,300)}
+            grace:u64::from(distance).saturating_mul(24).saturating_add(30).clamp(90,300),native_sample_at:None,native_active:false}
     }
     pub fn observe(&mut self,now:Tick,position:Cell,distance:u32,ready:bool,paused:bool)->Progress{
         if ready{return Progress::Reached;}
@@ -229,6 +294,38 @@ impl ApproachWatch{
         if moved&&distance<self.best{self.best=distance;self.last=now;return Progress::Moving;}
         if paused{return Progress::Waiting;}
         if now.saturating_sub(self.last)>=self.grace{Progress::Stalled}else{Progress::Waiting}
+    }
+    /// An ordinary coordinated Attack cannot credit movement under a
+    /// safety interruption to its native approach. Other consumers keep
+    /// their existing approach policy.
+    pub fn observe_native(&mut self,now:Tick,position:Cell,target_cell:Cell,ready:bool,paused:bool)->Progress{
+        // Same Chebyshev cell metric as the host. A moving enemy plus our
+        // sideways movement may reduce separation without our actor closing.
+        let separation=|at:Cell|u32::from(at.0.abs_diff(target_cell.0).max(at.1.abs_diff(target_cell.1)));
+        let distance=separation(position);
+        let previous=self.native_sample_at;
+        let continuous=!paused&&self.native_active&&previous.is_some_and(|at|
+            now>at&&now.saturating_sub(at)<=60);
+        self.native_sample_at=Some(now);
+        self.native_active=!paused;
+        if !continuous{
+            // Suspend the existing grace clock across absence/retreat.
+            // Do not grant a new full grace period on reacquisition.
+            if let Some(at)=previous{
+                if now<at{self.last=now;self.best=distance;}
+                else{self.last=self.last.saturating_add(now-at).min(now);}
+            }
+            self.position=position;
+            self.best=self.best.min(distance);
+            return if ready&&!paused{Progress::Reached}else{Progress::Waiting};
+        }
+        if ready{return Progress::Reached;}
+        if separation(self.position)<=distance{
+            self.position=position;
+            self.best=self.best.min(distance);
+            return if now.saturating_sub(self.last)>=self.grace{Progress::Stalled}else{Progress::Waiting};
+        }
+        self.observe(now,position,distance,false,false)
     }
 }
 #[cfg(test)]
@@ -310,4 +407,94 @@ fn native_handoff_requires_real_change_or_current_exact_authority(){
     assert_eq!(h.observe(true,Some(21),false),HandoffStatus::NativeChanged);
     assert_eq!(h.observe(true,Some(20),true),HandoffStatus::Reauthorized);
     assert_eq!(h.observe(false,Some(20),true),HandoffStatus::ScopeReleased);
+}
+
+#[cfg(test)]
+mod ap113_tests{
+    use super::*;
+    fn policy()->AdvancePolicy{AdvancePolicy{idle_limit:450,ready_limit:600,sample_gap:60}}
+    fn sample(w:&mut FrontWatch,t:Tick,method:FrontMethod,progress:bool,ready:bool)->AdvanceStatus{
+        w.observe_advance(t,method,progress,ready,policy())
+    }
+    #[test]
+    fn ap113_favorable_without_execution_cannot_run_forever(){
+        let mut w=FrontWatch::new(8,0);
+        let fp=FrontPolicy{confirmation:30,idle_limit:180,recovery_limit:600,lost_limit:120};
+        for t in (0..450).step_by(15){
+            let method=w.observe(t,FrontEvidence::Viable,false,false,fp);
+            assert_eq!(method,FrontMethod::Advance);
+            assert!(!sample(&mut w,t,method,false,false).review);
+        }
+        let method=w.observe(450,FrontEvidence::Viable,false,false,fp);
+        assert!(sample(&mut w,450,method,false,false).review);
+    }
+    #[test]
+    fn ap113_real_closing_renews_but_positive_samples_do_not(){
+        let mut w=FrontWatch::new(8,0);
+        for t in (0..420).step_by(15){sample(&mut w,t,FrontMethod::Advance,false,false);}
+        assert_eq!(sample(&mut w,420,FrontMethod::Advance,true,false).idle,0);
+        for t in (435..870).step_by(15){
+            assert!(!sample(&mut w,t,FrontMethod::Advance,false,false).review);
+        }
+        assert!(sample(&mut w,870,FrontMethod::Advance,false,false).review);
+    }
+    #[test]
+    fn ap113_holds_and_missing_samples_neither_age_nor_reset_budget(){
+        let mut w=FrontWatch::new(8,0);
+        for t in (0..=300).step_by(15){sample(&mut w,t,FrontMethod::Advance,false,false);}
+        assert_eq!(sample(&mut w,315,FrontMethod::Hold,false,false).idle,300);
+        assert_eq!(sample(&mut w,500,FrontMethod::Advance,false,false).idle,300);
+        assert_eq!(sample(&mut w,700,FrontMethod::Advance,false,false).idle,300);
+        for t in (715..850).step_by(15){sample(&mut w,t,FrontMethod::Advance,false,false);}
+        assert!(sample(&mut w,850,FrontMethod::Advance,false,false).review);
+    }
+    #[test]
+    fn ap113_native_ready_earns_one_longer_effect_window_not_unlimited_grace(){
+        let mut w=FrontWatch::new(8,0);
+        for t in (0..600).step_by(15){
+            let a=sample(&mut w,t,FrontMethod::Advance,false,t%30==0);
+            assert_eq!(a.limit,600);
+            assert!(!a.review);
+        }
+        assert!(sample(&mut w,600,FrontMethod::Advance,false,true).review);
+    }
+    #[test]
+    fn ap113_health_before_native_fire_and_reacquisition_are_baselines(){
+        let mut w=FrontWatch::new(8,0);
+        assert!(!w.observe_native_hp(0,Some(100_000),false,60));
+        assert!(!w.observe_native_hp(15,Some(85_000),true,60));
+        assert!(w.observe_native_hp(30,Some(75_000),true,60));
+        assert!(!w.observe_native_hp(45,Some(90_000),false,60));
+        assert!(!w.observe_native_hp(60,Some(75_000),true,60));
+        assert!(!w.observe_native_hp(1200,Some(60_000),true,60));
+        assert!(w.observe_native_hp(1215,Some(50_000),true,60));
+    }
+    #[test]
+    fn ap113_enemy_closing_does_not_renew_sideways_native_motion(){
+        let mut w=ApproachWatch::new(TaskId(1),8,0,(10,10),8);
+        assert_eq!(w.observe_native(0,(10,10),(18,10),false,false),Progress::Waiting);
+        assert_eq!(w.observe_native(15,(10,11),(14,10),false,false),Progress::Waiting);
+        assert_eq!(w.observe_native(30,(11,11),(14,10),false,false),Progress::Moving);
+    }
+    #[test]
+    fn ap113_approach_pause_does_not_expire_or_reset_active_grace(){
+        let mut w=ApproachWatch::new(TaskId(1),8,0,(10,10),3);
+        assert_eq!(w.observe_native(0,(10,10),(13,10),false,false),Progress::Waiting);
+        for t in (15..=75).step_by(15){
+            assert_eq!(w.observe_native(t,(10,10),(13,10),false,false),Progress::Waiting);
+        }
+        assert_eq!(w.observe_native(90,(10,10),(13,10),false,true),Progress::Waiting);
+        assert_eq!(w.observe_native(600,(10,10),(13,10),false,false),Progress::Waiting);
+        assert_eq!(w.observe_native(615,(10,10),(13,10),false,false),Progress::Waiting);
+        assert_eq!(w.observe_native(630,(10,10),(13,10),false,false),Progress::Stalled);
+    }
+    #[test]
+    fn ap113_paused_approach_never_reports_closing(){
+        let mut w=ApproachWatch::new(TaskId(1),8,0,(10,10),8);
+        assert_eq!(w.observe_native(15,(11,10),(18,10),false,true),Progress::Waiting);
+        assert_eq!(w.observe_native(30,(11,10),(18,10),false,false),Progress::Waiting);
+        assert_eq!(w.observe_native(45,(12,10),(18,10),false,false),Progress::Moving);
+        assert_eq!(w.observe_native(300,(15,10),(18,10),false,false),Progress::Waiting);
+        assert_eq!(w.observe_native(315,(16,10),(18,10),false,false),Progress::Moving);
+    }
 }

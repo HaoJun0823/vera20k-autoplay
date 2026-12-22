@@ -152,11 +152,11 @@ class NativeBaselineTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         module=(root/"src/sim/strategy/assist/mod.rs").read_text()
         integration=(root/"src/sim/strategy/assist/integration_review.rs").read_text()
-        self.assertIn('const SKYLYN_REVISION: &str = "AP-112";',module)
-        self.assertIn('const SKYLYN_PARENT: &str = "AP-111";',module)
+        self.assertIn('const SKYLYN_REVISION: &str = "AP-113";',module)
+        self.assertIn('const SKYLYN_PARENT: &str = "AP-112";',module)
         self.assertIn('"baseline":SKYLYN_REVISION',module)
         self.assertIn('"version":super::SKYLYN_REVISION',integration)
-        self.assertEqual(ap090_gate.current_revision(root),"AP-112")
+        self.assertEqual(ap090_gate.current_revision(root),"AP-113")
         self.assertNotIn("candidate=AP-073 parent=AP-072",module)
 
     def test_ap103_forecast_identity_and_receipts(self):
@@ -198,6 +198,24 @@ class NativeBaselineTests(unittest.TestCase):
         summary=nb.event_summary('auto play: ap105_target_review {"local_replacements":2,"selected":null}')
         self.assertEqual(summary["ap105_target_review"],1)
         self.assertIsNone(nb.event_summary("")["ap105_target_review"])
+
+    def test_ap113_execution_identity_and_sample_accounting(self):
+        self.assertTrue(nb.assess(log("AP-113","AP-113"),CASE,V["AP-113"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-112","AP-112"),CASE,V["AP-113"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-113","AP-112"),CASE,V["AP-113"],0)["eligible"])
+        prefix = 'auto play: ap113_front_execution '
+        base = {"base_method":"Advance","native_approaching":0,"native_ready":0,"closing":0,
+                "target_progress":False,"idle_ticks":450,"idle_limit":450,"warning":True,"execution_review":True}
+        progressed = dict(base,native_approaching=1,closing=1,idle_ticks=0,warning=False,execution_review=False)
+        native_idle = dict(base,native_ready=1,idle_ticks=300,idle_limit=600,execution_review=False)
+        invalid = dict(base,closing=2)
+        rows = "\n".join(prefix+json.dumps(row) for row in (base,progressed,native_idle,invalid))
+        result = nb.event_summary(rows)
+        self.assertEqual(result["ap113_front_execution"],4)
+        self.assertEqual(result["ap113_execution"],{"samples":3,"advance_samples":3,"progress_samples":1,
+            "without_native_attack":1,"native_without_progress":1,"warning_samples":2,"execution_reviews":1,
+            "max_idle_ticks":450,"invalid_samples":1})
+        self.assertIsNone(nb.event_summary("")["ap113_execution"])
 
     def test_ap112_launch_identity_and_receipt(self):
         self.assertTrue(nb.assess(log("AP-112","AP-112"),CASE,V["AP-112"],0)["eligible"])
