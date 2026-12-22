@@ -149,6 +149,8 @@ pub struct Facts {
     /// response price, present free capital (not forecast income).
     pub expansion_followup:Option<(u64,u64,u64,u64)>,
     pub expansion_bay:bool,
+    /// A real secondary berth with no incoming or local compatible worker.
+    pub expansion_worker:bool,
     pub existing_engineers:u32,pub existing_scouts:u32,pub mobile_control:u32,pub bridge_target:Option<ActorId>,
     pub existing_line:u32,pub existing_support:u32,pub garrison:Option<(ActorId,u32)>,
     /// A native producer and a real missing-seat investment, not generic
@@ -221,8 +223,9 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
                 let mut bay=foundation(C::Refinery,bays,108);bay.max_new=u32::from(f.refineries==0||expand_bays);
                 goals.push(bay);
                 if f.refineries>0 {
-                    let extra=f.economy_stable&&!f.emergency&&!f.recovery&&!f.mining_stalled
-                        &&f.miner_growth_ready&&!f.refinery_pressure&&f.mining_capacity.is_some_and(|n|n>f.active_miners);
+                    let extra=f.economy_stable&&!f.emergency&&!f.recovery
+                        &&(f.expansion_worker||!f.mining_stalled&&f.miner_growth_ready
+                            &&!f.refinery_pressure&&f.mining_capacity.is_some_and(|n|n>f.active_miners));
                     let desired=f.active_miners.max(1).saturating_add(u32::from(extra&&f.active_miners>0));
                     let mut work=foundation(C::Harvester,desired,108);
                     work.max_new=u32::from(f.active_miners==0||extra);

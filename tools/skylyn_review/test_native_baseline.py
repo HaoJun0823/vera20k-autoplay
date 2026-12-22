@@ -152,11 +152,11 @@ class NativeBaselineTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         module=(root/"src/sim/strategy/assist/mod.rs").read_text()
         integration=(root/"src/sim/strategy/assist/integration_review.rs").read_text()
-        self.assertIn('const SKYLYN_REVISION: &str = "AP-118";',module)
-        self.assertIn('const SKYLYN_PARENT: &str = "AP-117";',module)
+        self.assertIn('const SKYLYN_REVISION: &str = "AP-119";',module)
+        self.assertIn('const SKYLYN_PARENT: &str = "AP-118";',module)
         self.assertIn('"baseline":SKYLYN_REVISION',module)
         self.assertIn('"version":super::SKYLYN_REVISION',integration)
-        self.assertEqual(ap090_gate.current_revision(root),"AP-118")
+        self.assertEqual(ap090_gate.current_revision(root),"AP-119")
         self.assertNotIn("candidate=AP-073 parent=AP-072",module)
 
     def test_ap103_forecast_identity_and_receipts(self):

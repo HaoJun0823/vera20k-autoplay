@@ -1086,3 +1086,14 @@ fn ap118_capacity_not_four_and_expansion_coexists_with_pressure(){
     let bay=choose(Facts{expansion_bay:true,mining_stalled:true,active_miners:2,..f},&[]);
     assert!(bay.iter().any(|n|n.goal==Goal::Foundation(Capability::Refinery)&&n.threshold==2&&n.max_new==1));
 }
+
+#[test]
+fn ap119_secondary_worker_requires_explicit_safe_berth(){
+    let f=Facts{expansion_worker:true,mining_stalled:true,miner_growth_ready:false,
+        mining_capacity:None,refinery_pressure:false,..base()};
+    let n=choose(f,&[]).into_iter().find(|n|n.goal==Goal::Foundation(Capability::Harvester)).unwrap();
+    assert_eq!(n.threshold,f.active_miners+1);
+    assert_eq!(n.max_new,1);
+    let blocked=choose(Facts{emergency:true,..f},&[]);
+    assert!(!blocked.iter().any(|n|n.goal==Goal::Foundation(Capability::Harvester)&&n.max_new>0));
+}

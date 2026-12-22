@@ -102,6 +102,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let state=&mut brain.advantage;
     let receipts=state.managed.observe(now,obs.earned(),obs.own_managed_miners(rules));
     for master in receipts {
+        brain.procurement.capital.managed_witness(obs,master);
         log::info!("auto play: ap107_managed_income_witness tick={now} master={master} house={}",obs.house().index());
     }
     if now%600==0&&!state.managed.rows.is_empty(){

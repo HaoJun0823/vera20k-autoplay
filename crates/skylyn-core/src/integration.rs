@@ -93,6 +93,66 @@ pub fn garrison_capacity_entry(installed:usize,room:usize,staged:usize,mobile:us
     (tranche>0&&installed.saturating_add(tranche)>=minimum).then_some((tranche,GarrisonEntry::Cohort))
 }
 
+/// AP119: an unactivated neutral structure has option value in its unused
+/// seats. Activating it is irreversible for this quote: it can attract
+/// clearance fire. This is a conservative opportunity cost, not a prediction
+/// of an opponent's knowledge or an extra source of native stock.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct GarrisonOption {
+    pub filled:usize,pub unused:usize,pub realized:u64,pub latent:u64,
+    pub activation_cost:u64,pub net:i128,
+}
+pub fn garrison_option(capacity:usize,installed:usize,commit:usize,
+    per_seat:u64,neutral:bool,prospective:bool)->GarrisonOption{
+    let filled=installed.saturating_add(commit).min(capacity);
+    let unused=capacity.saturating_sub(filled);
+    let actual=per_seat.saturating_mul(installed.min(filled) as u64);
+    let additional=per_seat.saturating_mul(filled.saturating_sub(installed) as u64);
+    // Discount only speculative new stock, not installed native occupants.
+    let realized=actual.saturating_add(if prospective{
+        (u128::from(additional)*3/4) as u64
+    }else{additional});
+    let latent=per_seat.saturating_mul(unused as u64);
+    // Convex unused-capacity exposure penalty, zero on occupied/owned sites.
+    let activation_cost=if neutral&&installed==0&&capacity>0&&commit>0{
+        ((u128::from(latent)*(unused as u128))/(2*(capacity as u128))) as u64
+    }else{0};
+    GarrisonOption{filled,unused,realized,latent,activation_cost,
+        net:i128::from(realized)-i128::from(activation_cost)}
+}
+
+/// Final quiet order filter: allow valid multi-seat batches on a site
+/// that does not require an atomic initial opening.
+pub fn quiet_garrison_batch(room:usize,installed:usize,requests:usize,neutral:bool)->bool{
+    requests>0&&requests<=room&&!(neutral&&installed==0
+        &&garrison_option(room,0,1,100,true,false).net<=0)
+}
+
+#[cfg(test)]
+mod ap119_option_tests{
+    use super::*;
+    #[test]fn preserve_large_neutral_option_until_stock_exists(){
+        let small=garrison_option(3,0,1,600,true,false);
+        let large=garrison_option(10,0,1,600,true,false);
+        assert!(small.net>0&&large.net<0);
+        assert!(garrison_option(10,0,8,600,true,false).net>
+            garrison_option(3,0,3,600,true,false).net);
+        assert_eq!(garrison_option(10,1,1,600,true,false).activation_cost,0);
+        assert_eq!(garrison_option(10,0,1,600,false,false).activation_cost,0);
+        assert_eq!(garrison_option(1,0,100,600,true,false).filled,1);
+        assert_eq!(garrison_option(0,0,1,600,true,false).net,0);
+        assert!(garrison_option(10,0,1,600,true,true).net<large.net);
+        assert!(garrison_option(3,0,1,600,true,true).net>0);
+    }
+    #[test]fn quiet_batch_final_gate_matches_native_room_and_option(){
+        assert!(quiet_garrison_batch(3,0,2,true));
+        assert!(!quiet_garrison_batch(10,0,8,true));
+        assert!(quiet_garrison_batch(7,3,5,true));
+        assert!(!quiet_garrison_batch(2,3,3,true));
+        assert!(!quiet_garrison_batch(3,0,0,false));
+    }
+}
+
 #[cfg(test)]
 mod ap118_capacity_tests{
     use super::*;

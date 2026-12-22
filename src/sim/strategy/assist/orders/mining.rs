@@ -15,6 +15,10 @@ pub(in crate::sim::strategy::assist) struct Director {
     pending:BTreeMap<u64,(u64,Goal,Option<Cell>,Option<u64>)>,
     fleet:Fleet,
     last_sample:Option<u64>,
+    earned_sample:Option<(u64,i32)>,
+    dock_samples:BTreeMap<u64,u64>,
+    bay_seen:BTreeMap<u64,u64>,
+    bay_income:BTreeSet<u64>,
     bay_customers:BTreeMap<u64,u32>,
     bay_queue_since:BTreeMap<u64,u64>,
     spare_route_at:Option<u64>,
@@ -47,6 +51,10 @@ fn clear_witness(old:Option<(u64,u64)>,now:u64,clear:bool)->(Option<(u64,u64)>,b
 }
 
 impl Director {
+    pub(in crate::sim::strategy::assist) fn startup_bay_unserved(&self,bay:u64,now:u64)->bool{
+        !self.bay_income.contains(&bay)&&self.bay_seen.get(&bay)
+            .is_some_and(|at|now.saturating_sub(*at)>=450)
+    }
     /// Read-only current route demand for L0; no second owner of expeditions.
     pub(in crate::sim::strategy::assist) fn route_demands(&self)
         ->impl Iterator<Item=(u64,Cell)>+'_ {
@@ -358,7 +366,22 @@ pub(in crate::sim::strategy::assist) fn observe_mining(brain:&mut AssistBrain,
         brain.mining.bay_queue_since.clear();
         brain.mining.spare_route_at=None;
     }
+    let paid=brain.mining.earned_sample.is_some_and(|(at,old)|now.saturating_sub(at)==15
+        &&obs.earned().wrapping_sub(old)>0);
+    brain.mining.earned_sample=Some((now,obs.earned()));
+    if brain.mining.last_sample.is_none_or(|at|now.saturating_sub(at)!=15){
+        brain.mining.dock_samples.clear();
+        brain.mining.bay_seen.clear();
+    }
     brain.mining.last_sample=Some(now);
+    brain.mining.bay_seen.retain(|bay,_|obs.own_mining_bay(rules,*bay).is_some());
+    brain.mining.bay_income.retain(|bay|obs.own_mining_bay(rules,*bay).is_some());
+    for e in brain.census.units.iter().filter(|e|e.traits.refinery){
+        if obs.own_mining_bay(rules,e.entity_id).is_some(){
+            brain.mining.bay_seen.entry(e.entity_id).or_insert(now);
+        }
+    }
+    let previous_docks=std::mem::take(&mut brain.mining.dock_samples);
     let mut rows=Vec::new();
     let mut customers:BTreeMap<u64,u32>=BTreeMap::new();
     for u in &brain.census.units{
@@ -434,7 +457,25 @@ pub(in crate::sim::strategy::assist) fn observe_mining(brain:&mut AssistBrain,
         let sample=Sample{tick:now,cell:u.cell,cargo,activity,target};
         let w=brain.mining.native_watch.entry(id).or_insert_with(||Watch::new(sample));
         let prior=w.diagnosis(w.sample().tick);
+        let unload_before=w.totals().1;
         w.observe(sample);
+        if docking{
+            if let Some(b)=bay{brain.mining.dock_samples.insert(id,b);}
+        }
+        // A contiguous dock-linked unload and positive gross house income
+        // is a witness, not attribution of the house's exact credit change.
+        if paid&&w.totals().1>unload_before{
+            let previous=previous_docks.get(&id).copied();
+            let current=bay.filter(|_|docking);
+            let receipt=match (previous,current){
+                (Some(a),Some(b)) if a!=b=>None,
+                (a,b)=>b.or(a),
+            };
+            if let Some(b)=receipt.filter(|&b|obs.own_mining_bay(rules,b).is_some()){
+                brain.mining.bay_income.insert(b);
+                brain.procurement.capital.mining_witness(obs,id,b);
+            }
+        }
         let diagnosis=w.diagnosis(now);
         if prior!=diagnosis||now%600==0{
             let (collected,unload_candidate,unexplained)=w.totals();
@@ -596,10 +637,15 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             }else if let Some(w)=brain.mining.native_watch.get_mut(&id){w.refused(now);}
             continue;
         }
+        let intended_bay=brain.procurement.capital.worker_destination(id)
+            .filter(|&bay|cargo==0&&obs.own_mining_bay(rules,bay).is_some()
+                &&brain.mining.startup_bay_unserved(bay,now));
+        let intended_at=intended_bay.and_then(|bay|obs.own_mining_bay(rules,bay));
         let mut native_scan=None;
         let scan_bay=projected_bay(u.cell).map(|b|b.id).filter(|&b|
             brain.mining.native_watch.get(&id).is_some_and(|w|w.scan_available_for(b)));
         let target=if cargo==0&&diagnosis==Diagnosis::Idle&&scan_bay.is_some()
+            &&intended_bay.is_none_or(|bay|scan_bay==Some(bay))
             &&safe(u.cell)&&return_distance(u.cell).is_some()
             &&!brain.mining.raid_at(u.cell)
             &&brain.mining.native_watch.get(&id).is_some_and(|w|!w.failed_near(now,u.cell)){
@@ -620,7 +666,9 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                 }).collect();
             // Bound costly route checks; reserve some of the shortlist for
             // richer seams rather than sorting solely on nearest distance.
-            candidates.sort_by_key(|&(d,at,stage)|(d.saturating_sub(i32::from(stage.min(15))*2),at));
+            candidates.sort_by_key(|&(d,at,stage)|(
+                intended_at.is_some_and(|bay|cell_distance(bay,at)>15),
+                d.saturating_sub(i32::from(stage.min(15))*2),at));
             let fields:Vec<_>=candidates.into_iter().take(128).filter_map(|(distance,at,stage)|{
                 if !super::super::ore::at(rules,obs,at)||!safe(at)
                     ||failed.is_some_and(|bad|cell_distance(bad,at)<=2)
@@ -633,7 +681,11 @@ fn native_harvesters(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                     **actor!=id&&cell_distance(**field,at)<=3).count().min(8) as u32;
                 Some(MiningField{cell:at,stage,outbound:distance as u32,returning:Some(returning),competitors})
             }).collect();
-            let chosen=actions::choose_mining(&fields);
+            let intended:Vec<_>=if let Some(bay)=intended_bay{
+                fields.iter().filter(|q|intended_at.is_some_and(|at|cell_distance(at,q.cell)<=15)
+                    &&projected_bay(q.cell).is_some_and(|b|b.id==bay)).copied().collect()
+            }else{Vec::new()};
+            let chosen=actions::choose_mining(&intended).or_else(||actions::choose_mining(&fields));
             if let Some(q)=fields.iter().find(|q|Some(q.cell)==chosen){
                 log::info!("auto play: ap042_mining_choice tick={now} house={} actor={id} field={:?} stage={} outbound={} return={:?} crowd={} options={} score={:?}",
                     obs.house().index(),q.cell,q.stage,q.outbound,q.returning,q.competitors,fields.len(),actions::mining_score(q));

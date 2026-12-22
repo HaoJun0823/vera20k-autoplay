@@ -48,7 +48,7 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
     let mut net=None;
     let (intent,utility)=match root{
         Goal::Foundation(C::Refinery)=>{
-            if facts.active_miners==0{
+            if facts.active_miners==0||facts.expansion_bay{
                 let (price,time)=worker_follows(rules,obs,catalog,row)?;
                 cost=cost.saturating_add(price);ticks=ticks.saturating_add(time);
             }
@@ -63,7 +63,7 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
             if facts.refineries==0{return None;}
             renewable=true;
             (if facts.active_miners==0{Intent::RestoreIncome}else{Intent::ExpandIncome},
-                if facts.active_miners==0{1300}else if facts.income_strained{900}else{350})
+                if facts.active_miners==0{1300}else if facts.expansion_worker{1500}else if facts.income_strained{900}else{350})
         }
         Goal::Capture(id)=>{
             let asset=assets.iter().find(|a|a.target==id&&!a.remembered&&a.entry_candidate&&a.risk_known_acceptable)?;

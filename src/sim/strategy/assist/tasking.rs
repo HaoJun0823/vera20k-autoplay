@@ -3980,7 +3980,7 @@ fn protect_income(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out
 /// installed own occupants are observed, not inferred from commands.
 fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
     spec:Spec,units:&[Unit],target:u64,visible:&[EnemyEntity]){
-    use vera20k_skylyn_core::integration::{GarrisonEntry,garrison_capacity_entry};
+    use vera20k_skylyn_core::integration::{GarrisonEntry,garrison_capacity_entry,garrison_option};
     let now=obs.tick();
     let Some(b)=obs.occupiable_buildings(rules).find(|b|b.building_id==target
         &&obs.is_cell_visible(b.cell.0,b.cell.1))else{return;};
@@ -3996,12 +3996,27 @@ fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut 
     let contacts=super::field_service::contacts(rules,obs,&ready,target,b.cell,visible);
     let quiet=super::field_service::quiet_value(brain,rules,obs,&ready,target,b.cell,visible);
     let screen=if contacts>0{super::field_service::local_screen(brain,rules,obs,&ready,b.cell,visible)}else{0};
-    let Some((required,mode))=garrison_capacity_entry(installed,b.room as usize,ready.len(),mobile_before,contacts,
+    let Some((mut required,mode))=garrison_capacity_entry(installed,b.room as usize,ready.len(),mobile_before,contacts,
         quiet.is_some_and(|q|q.mineral.meaningful()),quiet.map_or(0,|q|q.protected_assets),
         quiet.map_or(0,|q|q.traffic),screen)else{return;};
     // A truncated exposed cohort is not authorized by a lower threshold.
     if required>spec.threshold as usize{return;}
+    let neutral=obs.visible_passive_structure(target)&&!obs.owns_object(target);
+    let option=garrison_option(installed.saturating_add(b.room as usize),installed,required,
+        quiet.map_or(100,|q|q.score().max(100)),neutral,false);
+    let opening=neutral&&installed==0&&contacts==0
+        &&!ready.iter().any(|u|safety::native_capture_target(obs,u)==Some(target));
+    if opening&&option.net<=0{return;}
+    let atomic_option=opening&&garrison_option(b.room as usize,0,1,100,true,false).net<=0;
+    if atomic_option{
+        // The native cohort gate requires at least three (or full smaller
+        // capacity). Submit a viable opening tranche, not a 10-order monolith.
+        let Some(first)=(3..=required).find(|&n|
+            garrison_option(b.room as usize,0,n,100,true,false).net>0)else{return;};
+        required=first;
+    }
     ready.truncate(required);
+    let intended:BTreeSet<_>=ready.iter().map(|u|u.entity_id).collect();
     let mobile=mobile_before.saturating_sub(ready.len());
     let mut cohort=BTreeSet::new();
     let mut standing=0usize;
@@ -4022,13 +4037,15 @@ fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut 
         "protected_assets":quiet.map(|q|q.protected_assets),"traffic":quiet.map_or(0,|q|q.traffic),
         "mobile_after":mobile,"mode":format!("{:?}",mode)
     }));
-    if cohort.len()==required||mode==GarrisonEntry::QuietBatch&&!cohort.is_empty(){
+    // An option that needs a group cannot be opened with an arbitrary
+    // single-order remainder when the admission budget is exhausted.
+    if cohort.len()==required||!atomic_option&&mode==GarrisonEntry::QuietBatch&&!cohort.is_empty(){
         log::info!("auto play: ap081_garrison_request {}",serde_json::json!({
             "tick":now,"house":obs.house().index(),"site":target,"actors":cohort,
             "asset_only":contacts==0&&quiet.is_some_and(|q|!q.mineral.meaningful()&&q.protected_assets>0),
             "installed":installed}));
         let members=cohort.len();
-        if mode==GarrisonEntry::Cohort{
+        if mode==GarrisonEntry::Cohort||atomic_option{
             out.require_garrison_cohort(target,cohort);
         }
         // Quiet entries use normal native Capture independently; a
@@ -4046,6 +4063,9 @@ fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut 
         }));
     }else{
         // No partial approach after losing an individual arbiter request.
+        if atomic_option||mode==GarrisonEntry::Cohort{
+            out.require_garrison_cohort(target,intended);
+        }
         for id in cohort{brain.tasking.planned.remove(&id);}
     }
 }
@@ -4431,6 +4451,10 @@ pub(super) fn filter(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
             }
         }
     }
+    let quiet_rooms:BTreeMap<_,_>=if singles.is_empty(){BTreeMap::new()}else{
+        obs.occupiable_buildings(rules).filter(|b|singles.contains_key(&b.building_id))
+            .map(|b|(b.building_id,b.room as usize)).collect()
+    };
     out.review_retain_orders(|o|{
         let actor=o.actor;
         if obs.owned_by_hand(actor)||!obs.owns_object(actor){return false;}
@@ -4521,10 +4545,16 @@ pub(super) fn filter(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                         if target!=site||!verified.contains(&actor)||work.local_goal!=Local::Garrison(site)
                             ||!super::field_service::can_stage(brain,rules,obs,u,site,at,visible){return false;}
                         if !cohorts.contains(&site){
-                            // Recheck the one genuine quiet seat at the final
-                            // task door; no uncohorted exposed entry.
+                            // AP119: AP118's quiet batch must survive this
+                            // final gate. Recheck total room and each member.
+                            // Empty high-option neutral sites still require
+                            // a real cohort, never arbitrary partial admission.
                             let Some(ty)=obs.entity_type(rules,actor)else{return false;};
-                            if singles.get(&site)!=Some(&1)
+                            let Some(&room)=quiet_rooms.get(&site)else{return false;};
+                            let installed=obs.own_occupants(site).len();
+                            if !vera20k_skylyn_core::integration::quiet_garrison_batch(
+                                room,installed,singles.get(&site).copied().unwrap_or(0),
+                                obs.visible_passive_structure(site))
                                 ||super::field_service::quiet_for(brain,rules,obs,site,at,ty,visible).is_none()
                                 ||super::combat_value::occupied_contacts(rules,obs,site,at,ty,
                                     obs.own_elite(actor),visible)>0{return false;}

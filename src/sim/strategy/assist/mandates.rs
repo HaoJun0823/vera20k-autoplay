@@ -81,6 +81,7 @@ pub(super) struct State {
     selected_purchases:BTreeSet<(Goal,Provider)>,
     plans:BTreeMap<Goal,portfolio_adapter::Plan>,
     tail_hold:u64,
+    expansion_worker_bay:Option<u64>,
     available_lines:Option<[bool;6]>,
     field_stock_signal:BTreeSet<u64>,
     front:Option<initiative_adapter::Front>,
@@ -200,6 +201,15 @@ impl State {
             _=>false
         };
         from!=to&&!former&&next
+    }
+    pub(super) fn expansion_worker_bay(&self)->Option<u64>{self.expansion_worker_bay}
+    /// The current exact selected chain, never a historical or same-type substitute.
+    pub(super) fn capital_selection(&self,goal:Goal,product:Provider,demand:DemandRef)
+        ->Option<(Goal,u64,u64,u64)>{
+        let mut matching=self.plans.iter().filter(|(_,p)|p.first==(goal,product)&&p.demand==Some(demand)
+            &&self.selected_purchases.contains(&p.first));
+        let (&root,p)=matching.next()?;
+        matching.next().is_none().then_some((root,p.since,p.until,p.tail))
     }
     pub(super) fn approved_producer(&self,demand:DemandRef,product:Provider)->Option<u64>{
         self.producers.get(&(demand.decision,product)).copied()
@@ -1342,7 +1352,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     let emergency=signals.core_at_risk;
     let recovery=!signals.field_without_builder&&(brain.director.recovering_income()||objective==Objective::RecoverYard
         ||brain.director.rebuilding_force());
-    if brain.director.l1.council.scope()!=scope {brain.director.l1.quota_downshift.clear();brain.director.l1.capacity_muster=None;brain.director.l1.plans.clear();brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.home_contact_signal.clear();brain.director.l1.capture_risk_signal.clear();brain.director.l1.field_stock_signal.clear();brain.director.l1.owned_income_sites=None;
+    if brain.director.l1.council.scope()!=scope {brain.director.l1.quota_downshift.clear();brain.director.l1.capacity_muster=None;brain.director.l1.plans.clear();brain.director.l1.expansion_worker_bay=None;brain.director.l1.tail_hold=0;brain.director.l1.income_threats.clear();brain.director.l1.pressure_contacts.clear();brain.director.l1.home_contact_signal.clear();brain.director.l1.capture_risk_signal.clear();brain.director.l1.field_stock_signal.clear();brain.director.l1.owned_income_sites=None;
         brain.director.l1.front=None;brain.director.l1.exhausted_front=None;
         brain.director.l1.support.clear();brain.director.l1.income_guards.clear();brain.director.l1.pressure_plans.clear();brain.director.l1.support_purchase_window=None;}
     let lines=[ProductionCategory::Building,ProductionCategory::Defense,ProductionCategory::Infantry,
@@ -1790,7 +1800,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         infantry_factory:factory(FactoryType::InfantryType),vehicle_factory:factory(FactoryType::UnitType),
         home_raiders:count(harmful),air_threats:air_count,forecast_air,forecast_ground,economy_stable,
         survey_needed:scope.forces&&harmful==0&&(visible.is_empty()||brain.asset_ops.recon_request(obs).is_some()),
-        expand:false,expansion_followup:None,expansion_bay:false,rebuild_force:brain.director.rebuilding_force(),
+        expand:false,expansion_followup:None,expansion_bay:false,expansion_worker:false,rebuild_force:brain.director.rebuilding_force(),
         offensive_target:offensive.filter(|&id|!blocked(Goal::Attack(id))),
         offensive_size:brain.director.l1.front.as_ref().map_or_else(||count(brain.campaign.wanted()),|p|p.required),
         offensive_preparation:brain.director.l1.front.as_ref().is_some_and(|p|p.preparing()),
@@ -1806,7 +1816,16 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     // by an active front. Existing paid/physical makers are not bought twice.
     let existing_expansion=brain.director.l1.council.demand(now,Goal::Expansion).is_some();
     facts.expansion_bay=super::expand::unserved_yard(brain,rules,obs).is_some();
-    let expansion_quote=if !facts.expansion_bay&&scope.production&&scope.forces&&economy_stable&&!emergency&&!recovery
+    let worker_bay=if scope.production&&scope.forces&&economy_stable&&!emergency&&!recovery&&!facts.alternate_income
+        &&harmful==0&&!facts.power_short{
+        super::expand::unserved_worker_bay(brain,rules,obs)
+    }else{None};
+    let worker_bay=worker_bay.filter(|&bay|catalog.iter().filter(|r|r.traits.harvester&&obs.can_build(rules,r.ty,true)==CanBuild::Yes)
+        .take(8).any(|r|obs.current_producer(rules,r.ty).is_some_and(|producer|
+            super::expand::worker_service_route(brain,rules,obs,r.ty,bay,producer,visible).is_some())));
+    brain.director.l1.expansion_worker_bay=worker_bay;
+    facts.expansion_worker=worker_bay.is_some();
+    let expansion_quote=if !facts.expansion_bay&&!facts.expansion_worker&&scope.production&&scope.forces&&economy_stable&&!emergency&&!recovery
         &&harmful==0&&!facts.power_short&&!obs.power_blackout_active()
         &&signals.can_expand()&&signals.yard_makers==0
         &&initiative_adapter::cash_backed_income(brain,rules,obs,signals){
@@ -2093,6 +2112,19 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         if p.need.goal==Goal::AirDefense&&facts.forecast_only(p.need.goal)&&scope.production
             &&p.need.max_new>0&&air.is_some()&&!p.products.iter().any(|r|r.readiness==Readiness::Ready){
             p.products=products(brain,rules,obs,p.need,facts.opening,free,&catalog,None,None,&gaps,mix,pressure,measured_working_income);
+        }
+        if p.need.goal==Goal::Foundation(C::Harvester){
+            if let Some(bay)=worker_bay{
+                p.products.retain_mut(|p|{
+                    let Some(ty)=super::supply::exact_type(rules,obs,p.key)else{return false;};
+                    let Some(producer)=obs.current_producer(rules,ty)else{return false;};
+                    let Some(travel)=super::expand::worker_service_route(brain,rules,obs,ty,bay,producer,visible)else{return false;};
+                    // Capital horizon includes first route, but native queue
+                    // deadlines still quote the actual base build duration.
+                    p.base_ticks=p.base_ticks.map(|t|t.saturating_add(travel));
+                    true
+                });
+            }
         }
         if p.need.goal==Goal::Expansion{
             p.products.retain(|p|expansion_quote.is_some_and(|(key,_)|p.key==key));

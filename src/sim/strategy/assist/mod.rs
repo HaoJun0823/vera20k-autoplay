@@ -373,6 +373,7 @@ pub(super) mod strategy;
 mod strategic_board;
 mod mandates;
 mod procurement;
+mod capital;
 mod tasking;
 mod ferry_work;
 mod field_service;
@@ -400,8 +401,8 @@ pub(super) mod unstuck;
 pub(super) mod walls;
 
 // One candidate identity for all current native diagnostic receipts.
-const SKYLYN_REVISION: &str = "AP-118";
-const SKYLYN_PARENT: &str = "AP-117";
+const SKYLYN_REVISION: &str = "AP-119";
+const SKYLYN_PARENT: &str = "AP-118";
 
 use std::collections::{BTreeMap, BTreeSet};
 

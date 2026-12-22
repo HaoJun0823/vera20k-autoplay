@@ -929,6 +929,66 @@ pub(super) fn unserved_yard(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'
         }).max().map(|(_,std::cmp::Reverse(at))|at)
 }
 
+/// AP119: a finished secondary refinery is not an income source yet.
+/// Allow free native workers time to appear. Count a compatible nearby or
+/// incoming truck as a commitment; never siphon a healthy primary truck.
+pub(super) fn unserved_worker_bay(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>)->Option<u64>{
+    if brain.census.yard_cells.len()<2||!obs.has_zone_grid(){return None;}
+    let home=brain.census.base_cell?;
+    brain.census.units.iter().filter(|u|u.traits.refinery)
+        .filter_map(|u|{
+            let bay=u.entity_id;
+            let at=obs.own_mining_bay(rules,bay)?;
+            let ty=obs.entity_type(rules,bay)?;
+            if ty.enslaves.is_some()||ty.produce_cash_amount>0
+                ||!brain.mining.startup_bay_unserved(bay,obs.tick())
+                ||brain.procurement.capital.worker_pending(bay,obs.tick())
+                ||!brain.census.yard_cells.iter().any(|&yard|
+                    cell_distance(home,yard)>=18&&cell_distance(yard,at)<=15
+                    &&!super::orders::hostile_mining_ground(brain,yard))
+                ||super::orders::hostile_mining_ground(brain,at)
+                ||!brain.ore_known.range((at.0.saturating_sub(15),0)..=(at.0.saturating_add(15),u16::MAX))
+                    .any(|(&p,_)|cell_distance(at,p)<=15&&obs.is_cell_visible(p.0,p.1)
+                        &&super::ore::at(rules,obs,p)&&!super::orders::hostile_mining_ground(brain,p)){
+                return None;
+            }
+            let incoming=brain.census.units.iter().any(|truck|truck.traits.harvester
+                &&obs.owns_object(truck.entity_id)
+                &&obs.entity_type(rules,truck.entity_id).is_some_and(|t|
+                    t.dock.iter().any(|id|id.eq_ignore_ascii_case(&ty.id)))
+                &&(cell_distance(at,truck.cell)<=18||obs.own_miner_service(rules,truck.entity_id).0==Some(bay)));
+            (!incoming).then_some((cell_distance(home,at),bay))
+        }).min().map(|(_,bay)|bay)
+}
+
+/// Native producer-to-visible-ore-to-compatible-berth route, not a
+/// capability-only purchase. Bounded candidate and threat evaluation.
+pub(super) fn worker_service_route(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    ty:&ObjectType,bay:u64,producer:u64,visible:&[crate::sim::control::observation::EnemyEntity])->Option<u64>{
+    if !obs.has_zone_grid()||visible.len()>512||!obs.owns_object(producer)
+        ||obs.owned_by_hand(producer)||!ty.resource_gatherer{return None;}
+    let at=obs.own_mining_bay(rules,bay)?;
+    let berth=obs.entity_type(rules,bay)?;
+    if !ty.dock.iter().any(|id|id.eq_ignore_ascii_case(&berth.id)){return None;}
+    let mut posts=super::orders::building_perimeter(rules,obs,producer);
+    posts.sort_unstable_by_key(|&p|(cell_distance(p,at),p));
+    posts.truncate(8);
+    let mut fields:Vec<_>=brain.ore_known.range((at.0.saturating_sub(15),0)..=(at.0.saturating_add(15),u16::MAX))
+        .filter_map(|(&p,_)|(cell_distance(at,p)<=15&&obs.is_cell_visible(p.0,p.1)
+            &&obs.is_ground_walkable(p.0,p.1)&&super::ore::at(rules,obs,p)
+            &&!super::orders::hostile_mining_ground(brain,p)).then_some(p)).collect();
+    fields.sort_unstable_by_key(|&p|(cell_distance(at,p),p));
+    fields.into_iter().take(8).filter_map(|p|{
+        if !super::orders::building_perimeter_reachable(rules,obs,ty.movement_zone,p,bay)
+            ||!super::site_risk::prospective_ground_leg(rules,obs,ty,visible,p,at){return None;}
+        posts.iter().copied().filter(|&from|cell_distance(from,p)<=40
+            &&obs.is_ground_walkable(from.0,from.1)&&obs.can_reach(ty.movement_zone,from,p))
+            .filter(|&from|super::site_risk::prospective_ground_leg(rules,obs,ty,visible,from,p))
+            .map(|from|u64::try_from(cell_distance(from,p)+cell_distance(p,at)).unwrap_or(u64::MAX))
+            .min()
+    }).min().map(|distance|distance.saturating_mul(20))
+}
+
 /// What a second base costs before it produces anything: the maker plus the
 /// first structure that follows it out of the new yard.
 pub(super) fn expansion_price(rules: &RuleSet, obs: &Observation<'_>) -> i32 {

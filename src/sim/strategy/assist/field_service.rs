@@ -3,7 +3,7 @@
 use crate::{rules::{ruleset::RuleSet,object_type::{ObjectType,ObjectCategory}},
     sim::{control::observation::{EnemyEntity,Observation},production::CanBuild}};
 use vera20k_skylyn_core::{decision::Goal,combat_value::Verdict,
-    integration::{garrison_capacity_entry,GarrisonEntry}};
+    integration::{garrison_capacity_entry,garrison_option,GarrisonEntry}};
 use super::{AssistBrain,advance::cell_distance,census::Unit,orders,safety};
 type Cell=(u16,u16);
 const SITE_LIMIT:usize=24;
@@ -135,6 +135,7 @@ pub(super) fn opportunity(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 .unwrap_or(b.cell),b.cell),b.building_id)
     });
     let mut best=None;
+    let mut deferred=None;
     for b in sites.into_iter().take(SITE_LIMIT){
         let id=b.building_id;
         let installed=obs.own_occupants(id).len();
@@ -166,8 +167,25 @@ pub(super) fn opportunity(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let shortage=need.saturating_sub(ready.len());
         let distance=ready.iter().take(need).map(|u|cell_distance(u.cell,b.cell)).sum::<i32>();
         let continuing=ready.iter().any(|u|safety::native_capture_target(obs,u)==Some(id));
-        let rank=(std::cmp::Reverse(continuing),std::cmp::Reverse(contacts>0),
-            std::cmp::Reverse(cover.map_or(0,|q|q.score())),std::cmp::Reverse(screen),
+        let neutral=obs.visible_passive_structure(id)&&!obs.owns_object(id);
+        let per_seat=cover.map_or(100,|q|q.score().max(100));
+        let option=garrison_option(installed.saturating_add(b.room as usize),installed,need,
+            per_seat,neutral,shortage>0);
+        // Actual contact and existing native movement remain higher priority.
+        // Do not burn a quiet neutral option for a token presence.
+        if neutral&&installed==0&&contacts==0&&!continuing&&option.net<=0{
+            if deferred.as_ref().is_none_or(|(value,_)|option.latent>*value){
+                deferred=Some((option.latent,serde_json::json!({
+                    "tick":obs.tick(),"house":obs.house().index(),"site":id,
+                    "capacity":installed.saturating_add(b.room as usize),"ready":ready.len(),
+                    "required":need,"shortage":shortage,"latent":option.latent,
+                    "activation_cost":option.activation_cost,"net":option.net.to_string()
+                })));
+            }
+            continue;
+        }
+        let rank=(std::cmp::Reverse(continuing),std::cmp::Reverse(contacts>0),shortage>0,
+            std::cmp::Reverse(option.net),std::cmp::Reverse(cover.map_or(0,|q|q.score())),std::cmp::Reverse(screen),
             shortage, distance,installed,id);
         if best.as_ref().is_none_or(|(old,_,_)|rank<*old){
             best=Some((rank,(id,need as u32,shortage>0&&allow_buy),serde_json::json!({
@@ -176,11 +194,17 @@ pub(super) fn opportunity(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 "mode":format!("{:?}",mode),"quiet_control":cover.is_some(),
                 "quiet_cells":cover.map(|q|q.mineral.cells),"ore_weight":cover.map(|q|q.mineral.known_weight),
                 "protected_assets":cover.map(|q|q.protected_assets),"traffic":cover.map_or(0,|q|q.traffic),
-                "free_mobile":free_mobile,"purchase_considered":shortage>0&&allow_buy
+                "free_mobile":free_mobile,"purchase_considered":shortage>0&&allow_buy,
+                "neutral":neutral,"ready":ready.len(),"realized":option.realized,"latent":option.latent,
+                "activation_cost":option.activation_cost,"net":option.net.to_string()
             })));
         }
     }
+    if let Some((_,evidence))=deferred{
+        log::info!("auto play: ap119_neutral_reserve {}",evidence);
+    }
     best.map(|(_,goal,evidence)|{
+        log::info!("auto play: ap119_neutral_option {}",evidence);
         log::info!("auto play: ap070_garrison_choice {}",evidence);
         log::info!("auto play: ap097_garrison_choice {}",evidence);
         log::info!("auto play: ap118_garrison_capacity {}",evidence);

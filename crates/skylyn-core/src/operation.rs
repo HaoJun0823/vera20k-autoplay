@@ -81,3 +81,37 @@ mod tests{
         assert!(optional_trip((1,0),(0,0),4,None)<optional_trip((20,0),(0,0),10,None));
     }
 }
+
+/// AP119: exact native queue milestones. Unknown L1 selection is not a
+/// fabricated zero delay. Delivery and first effective service are separate.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct ProductionClock{
+    pub selected:Option<Tick>,pub proposed:Tick,pub admitted:Tick,
+    pub executed:Tick,pub delivered:Tick,pub service:Option<Tick>,
+}
+impl ProductionClock{
+    pub fn new(selected:Option<Tick>,proposed:Tick,admitted:Tick,executed:Tick,
+        delivered:Tick)->Option<Self>{
+        if selected.is_some_and(|at|at>proposed)||proposed>admitted||admitted>executed
+            ||executed>delivered{return None;}
+        Some(Self{selected,proposed,admitted,executed,delivered,service:None})
+    }
+    pub fn first_service(&mut self,at:Tick)->bool{
+        if at<self.delivered||self.service.is_some(){return false;}
+        self.service=Some(at);true
+    }
+}
+#[cfg(test)]
+mod ap119_clock_tests{
+    use super::*;
+    #[test]fn only_exact_monotone_first_service(){
+        let mut c=ProductionClock::new(Some(1),3,5,6,20).unwrap();
+        assert!(!c.first_service(19));
+        assert!(c.first_service(24));
+        assert!(!c.first_service(30));
+        assert_eq!(c.service,Some(24));
+        assert!(ProductionClock::new(Some(4),3,5,6,20).is_none());
+        assert!(ProductionClock::new(None,3,5,4,20).is_none());
+        assert_eq!(ProductionClock::new(None,3,5,6,20).unwrap().selected,None);
+    }
+}

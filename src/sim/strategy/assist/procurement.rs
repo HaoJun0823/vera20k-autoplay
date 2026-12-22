@@ -58,6 +58,7 @@ pub(super) struct State{
     arrivals:BTreeMap<u64,Arrival>,
     // Independent of the short handoff/arrival grace. Never creates supply,
     // a task or a purchase. Only the exact native delivery establishes it.
+    pub(super) capital:super::capital::Book,
     proposed_purposes:BTreeMap<PurchaseId,vera20k_skylyn_core::operation::ProductionPurpose>,
     production_purposes:BTreeMap<u64,vera20k_skylyn_core::operation::ProductionPurpose>,
     recent_delivery:BTreeMap<(DemandRef,Provider),(u64,u64)>,
@@ -269,6 +270,9 @@ impl State{
     pub(super) fn admitted(&mut self,r:&Admission){
         if self.owner!=Some(r.attempt.owner){return;}
         let a=Attempt{id:r.attempt.id.0,issued_at:r.attempt.issued_at};
+        if let Command::DeployMcv{entity_id}=r.command{
+            self.capital.deploy_admitted(entity_id,r.attempt.id,a.issued_at);
+        }
         if let Command::ToggleRepair{entity_id}=r.command{
             if self.repair_proposal==Some((a.issued_at,entity_id)){
                 self.repair_attempt=Some((a,entity_id));
@@ -353,6 +357,7 @@ impl State{
                             // we originally chose to produce this actor.
                             if let std::collections::btree_map::Entry::Vacant(entry)=self.production_purposes.entry(actor){
                                 entry.insert(origin);
+                                self.capital.delivered(rules,obs,actor,t,origin);
                                 log::info!("auto play: ap117_production_purpose {}",serde_json::json!({
                                     "tick":now,"house":obs.house().index(),"actor":actor,"purchase":origin.purchase.0,
                                     "goal":format!("{:?}",origin.goal),"key":format!("{:?}",origin.key),"priority":origin.priority,
@@ -387,6 +392,8 @@ impl State{
             }
         }
         self.proposed_purposes.retain(|id,_|self.ledger.ticket(*id).is_some());
+        self.capital.retain_quotes(|id|self.ledger.ticket(id).is_some());
+        self.capital.observe(rules,obs);
         let mut primary_updated=false;
         self.primary_pending.retain(|line,s|{
             let selected=supply::exact_type(rules,obs,s.product)
@@ -919,6 +926,7 @@ fn report_supply(state:&mut State,brain:&AssistBrain,now:u64,rows:&[Row],complet
 }
 fn outcome(state:&mut State,obs:&Observation<'_>,row:&Row,status:&'static str,free:i32){
     let now=obs.tick();let id=row.demand.decision;
+    let wait_ticks=state.capital.wait(obs,row.goal(),row.demand,status);
     if state.outcomes.get(&row.goal()).is_some_and(|&(old,reason,at)|
         old==id&&reason==status&&now.saturating_sub(at)<600){return;}
     state.outcomes.insert(row.goal(),(id,status,now));
@@ -931,7 +939,9 @@ fn outcome(state:&mut State,obs:&Observation<'_>,row:&Row,status:&'static str,fr
         "external":r.external,"unallocated":r.progress.unallocated,"uncovered":r.uncovered(),
         "policy_max_new":row.record.need.max_new,"free":free,
         "allowance":row.record.allowance.map(|a|(a.quantity,a.total_cost)),
-        "used":[u64::from(used),cost],"status":status
+        "used":[u64::from(used),cost],"status":status,"observed_status_ticks":wait_ticks,
+        "native_idle_lines":LINES.iter().filter(|&&line|supply::idle_line(obs,line)
+            &&obs.factory_line(line).is_some()).map(|line|format!("{line:?}")).collect::<Vec<_>>()
     }));
 }
 
@@ -1051,7 +1061,18 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
                 }
                 route_blocked=true;continue;
             }
+            let worker_bay=if row.goal()==Goal::Foundation(decision::Capability::Harvester){
+                brain.director.l1.expansion_worker_bay()
+            }else{None};
+            if let Some(bay)=worker_bay{
+                if state.capital.worker_pending(bay,now)
+                    ||super::expand::unserved_worker_bay(brain,rules,obs)!=Some(bay)
+                    ||super::expand::worker_service_route(brain,rules,obs,ty,bay,producer,visible).is_none(){
+                    route_blocked=true;continue;
+                }
+            }
             let mut branch=None;
+            let mut capital_focus=None;
             if ty.category==ObjectCategory::Building{
                 if !super::investment::capacity_current(brain,rules,obs,row.record.need,sub.product.type_id,budget){
                     native_blocked=true;continue;
@@ -1069,6 +1090,7 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
                     if !build::preflight_site(brain,rules,obs,ty,sub.product.type_id,&mut focus){
                         placement=true;continue;
                     }
+                    if ty.resource_destination{capital_focus=focus;}
                 }
             }
             let quote=Quote{product:sub.product,line,producer,cost:price};
@@ -1076,6 +1098,10 @@ fn procure(state:&mut State,brain:&mut AssistBrain,rules:&RuleSet,obs:&Observati
                 &row.usable,row.key(),quote,obs.production_enabled(),row.external,budget);
             match result{
                 Ok(id)=>{
+                    state.capital.propose(obs,id,super::capital::Intent{
+                        selection:brain.director.l1.capital_selection(row.goal(),sub.product,row.demand),
+                        estimated_ticks:finish.saturating_sub(now),focus:capital_focus,worker_bay
+                    });
                     state.proposed_purposes.insert(id,vera20k_skylyn_core::operation::ProductionPurpose{
                         purchase:id,demand:row.demand,goal:row.goal(),key:row.key(),
                         priority:row.record.need.priority,quoted_cost:price,proposed_at:now,
@@ -1217,6 +1243,33 @@ pub(super) fn run(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         }
     }
     state.observe(rules,obs);
+    if now%120==0{
+        use crate::rules::object_type::FactoryType;
+        let mut producers=BTreeMap::<ProductionCategory,usize>::new();
+        for u in brain.census.units.iter().filter(|u|u.slot==super::census::Slot::Building){
+            let Some(ty)=obs.entity_type(rules,u.entity_id)else{continue;};
+            if !obs.owns_object(u.entity_id)||obs.building_under_construction(u.entity_id){continue;}
+            let Some(kind)=ty.factory_type()else{continue;};
+            let lines:&[ProductionCategory]=match kind{
+                FactoryType::BuildingType=>&[ProductionCategory::Building,ProductionCategory::Defense],
+                FactoryType::InfantryType=>&[ProductionCategory::Infantry],
+                FactoryType::UnitType if ty.naval=>&[ProductionCategory::Ship],
+                FactoryType::UnitType=>&[ProductionCategory::Vehicle],
+                FactoryType::AircraftType=>&[ProductionCategory::Aircraft],
+            };
+            for &line in lines{*producers.entry(line).or_default()+=1;}
+        }
+        log::info!("auto play: ap119_line_sample {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"cash":obs.credits(),"free":budget.free,
+            "production_enabled":obs.production_enabled(),"lines":LINES.iter().map(|&line|{
+                let native=obs.factory_line(line);
+                serde_json::json!({"line":format!("{line:?}"),"native_record":native.is_some(),
+                    "producer_count":producers.get(&line).copied().unwrap_or(0),
+                    "idle":(producers.get(&line).copied().unwrap_or(0)>0).then(||supply::idle_line(obs,line)),
+                    "pending":state.ledger.line_pending(line),"switch_pending":state.primary_pending.contains_key(&line)})
+            }).collect::<Vec<_>>()
+        }));
+    }
     state.field_ready(brain,rules,obs);
     let ids:Vec<_>=brain.director.l1.council().records().filter_map(|r|
         brain.director.l1.council().demand(now,r.need.goal)).collect();
