@@ -120,23 +120,21 @@ fn valid_owner(owner: Option<u16>, regions: usize) -> bool {
     owner.is_none_or(|o| usize::from(o) < regions)
 }
 
-impl NativeCombatPlans {
-    fn validated_counts(&self, regions: usize) -> Result<BTreeMap<Option<u16>, usize>, String> {
-        let mut counts = BTreeMap::<Option<u16>, usize>::new();
-        let mut total = 0usize;
-        for batch in &self.batches {
-            if batch.decisions == 0 || !valid_owner(batch.owner, regions) {
-                return Err("invalid canonical combat batch".into());
-            }
-            total = total.checked_add(batch.decisions).ok_or("combat count overflow")?;
-            let count = counts.entry(batch.owner).or_default();
-            *count = count.checked_add(batch.decisions).ok_or("combat owner count overflow")?;
+fn validated_counts(report: &NativeCombatPlans, regions: usize) -> Result<BTreeMap<Option<u16>, usize>, String> {
+    let mut counts = BTreeMap::<Option<u16>, usize>::new();
+    let mut total = 0usize;
+    for batch in &report.batches {
+        if batch.decisions == 0 || !valid_owner(batch.owner, regions) {
+            return Err("invalid canonical combat batch".into());
         }
-        if total != self.candidates {
-            return Err("canonical combat decision coverage mismatch".into());
-        }
-        Ok(counts)
+        total = total.checked_add(batch.decisions).ok_or("combat count overflow")?;
+        let count = counts.entry(batch.owner).or_default();
+        *count = count.checked_add(batch.decisions).ok_or("combat owner count overflow")?;
     }
+    if total != report.candidates {
+        return Err("canonical combat decision coverage mismatch".into());
+    }
+    Ok(counts)
 }
 
 impl NativeRegionCombatReceipt {
@@ -160,7 +158,7 @@ impl NativeRegionCombatReceipt {
                     if seen_fire || seen_flight || plans.candidates != movement || movement == 0 {
                         return Err("unexpected native regional fire phase".into());
                     }
-                    plans.validated_counts(regions)?;
+                    validated_counts(plans, regions)?;
                     seen_fire = true;
                 }
                 FlightPlans(plans) => {
@@ -168,7 +166,7 @@ impl NativeRegionCombatReceipt {
                         || plans.rows.len() != plans.compute.candidates {
                         return Err("unexpected native regional flight phase".into());
                     }
-                    let counts = plans.compute.validated_counts(regions)?;
+                    let counts = validated_counts(&plans.compute, regions)?;
                     let mut observed = BTreeMap::new();
                     let mut mailboxes = BTreeMap::new();
                     for row in &plans.rows {
@@ -193,7 +191,7 @@ impl NativeRegionCombatReceipt {
                     }
                     if counts != observed { return Err("canonical projectile owner coverage mismatch".into()); }
                     let joined = NativeCombatPlans { candidates: pending.len(), batches: plans.terminal_mailboxes.clone() };
-                    if joined.validated_counts(regions)? != mailboxes {
+                    if validated_counts(&joined, regions)? != mailboxes {
                         return Err("canonical projectile mailbox coverage mismatch".into());
                     }
                     seen_flight = true;
@@ -281,6 +279,27 @@ mod tests {
     }
 
     #[test]
+    fn native_region_combat_receipt_counts_reject_bad_external_receipts() {
+        let accepted = plans(&[(None, 1), (Some(0), 2), (Some(0), 3)]);
+        let counts = validated_counts(&accepted, 1).unwrap();
+        assert_eq!(counts.get(&None), Some(&1));
+        assert_eq!(counts.get(&Some(0)), Some(&5));
+        assert!(validated_counts(&plans(&[(Some(1), 1)]), 1).is_err());
+        assert!(validated_counts(&plans(&[(None, 0)]), 1).is_err());
+        let mut missing = accepted;
+        missing.candidates += 1;
+        assert!(validated_counts(&missing, 1).is_err());
+        let overflow = NativeCombatPlans {
+            candidates: usize::MAX,
+            batches: vec![
+                NativeCombatBatch { owner: None, decisions: usize::MAX },
+                NativeCombatBatch { owner: None, decisions: 1 },
+            ],
+        };
+        assert!(validated_counts(&overflow, 1).is_err());
+    }
+
+    #[test]
     fn native_region_combat_jobs_restore_original_indices_and_bound_dummy() {
         let dummy=SharedCellDummy::default();
         dummy.stamp_coord(8,8);
@@ -299,7 +318,7 @@ mod tests {
         assert_eq!(dummy.state_words(),before);
         assert_eq!(receipt.candidates,len);
         assert!(receipt.batches.iter().all(|b|b.decisions<=128));
-        let counts=receipt.validated_counts(2).unwrap();
+        let counts=validated_counts(&receipt, 2).unwrap();
         for owner in [None,Some(0),Some(1)]{
             assert_eq!(counts[&owner],owners.iter().filter(|&&x|x==owner).count());
         }

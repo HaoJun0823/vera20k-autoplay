@@ -259,9 +259,9 @@ pub struct OverlayGrid {
     /// before the authoritative hash. Not part of game state; never serialized.
     #[serde(skip, default)]
     dirty_cells: Vec<(u16, u16)>,
-    /// Test-only epoch bumped by mutators that can change overlay identity or
+    /// Test/region-authority epoch bumped by mutators that can change overlay identity or
     /// retained neighbor bytes at the public and wall-transaction entry points.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
     #[serde(skip)]
     mutation_epoch: u64,
     /// Projectile work stays valid across ore growth and foot traffic.
@@ -310,7 +310,7 @@ impl OverlayGrid {
             retained_neighbor_counts: vec![0; count].into(),
             presence: Some(Box::default()),
             dirty_cells: Vec::new(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
             mutation_epoch: 0,
             wall_plane_epoch: 0,
             removed_render_cells: Vec::new(),
@@ -358,7 +358,7 @@ impl OverlayGrid {
             retained_neighbor_counts: retained_neighbor_counts.into(),
             presence: Some(presence),
             dirty_cells: Vec::new(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
             mutation_epoch: 0,
             wall_plane_epoch: 0,
             removed_render_cells: Vec::new(),
@@ -563,15 +563,15 @@ impl OverlayGrid {
     }
 
     /// Epoch of mutating entry points; see the field note.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
     pub fn mutation_epoch(&self) -> u64 {
         self.mutation_epoch
     }
 
-    /// Bump the test-only `mutation_epoch`; a no-op in other builds.
+    /// Bump the audit `mutation_epoch`; a no-op outside test/region-authority builds.
     #[inline]
     fn bump_mutation_epoch(&mut self) {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
         {
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         }
@@ -2405,7 +2405,7 @@ impl OverlayGrid {
             cells,
             retained_neighbor_counts,
             dirty_cells,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
             mutation_epoch,
             wall_plane_epoch,
             removed_render_cells,
@@ -2418,7 +2418,7 @@ impl OverlayGrid {
         retained_neighbor_counts.sync_into(&mut mirror.retained_neighbor_counts);
         mirror.dirty_cells.clone_from(dirty_cells);
         mirror.presence.clone_from(presence);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
         {
             mirror.mutation_epoch = *mutation_epoch;
         }
@@ -2450,6 +2450,22 @@ mod tests {
         assert_eq!(cell.overlay_id, Some(2));
         assert_eq!(cell.overlay_data, 0x18);
         assert_eq!(cell.wall_owner, None);
+    }
+
+    #[test]
+    fn region_authority_overlay_epoch_tracks_mutators_and_sync() {
+        let mut grid = OverlayGrid::new(2, 2);
+        let mut mirror = OverlayGrid::new(2, 2);
+        let start = grid.mutation_epoch();
+        grid.place_overlay(1, 1, 2, 3);
+        assert_eq!(grid.mutation_epoch(), start + 1);
+        grid.set_overlay_data(1, 1, 4);
+        assert_eq!(grid.mutation_epoch(), start + 2);
+        assert_eq!(grid.clear_overlay(1, 1), Some(2));
+        assert_eq!(grid.mutation_epoch(), start + 3);
+        grid.sync_into(&mut mirror);
+        assert_eq!(mirror.mutation_epoch(), grid.mutation_epoch());
+        assert_eq!(mirror.cell(1, 1), grid.cell(1, 1));
     }
 
     #[test]

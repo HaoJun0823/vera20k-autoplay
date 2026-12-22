@@ -23,6 +23,8 @@ sim-bridge = ["sim"]
 sim-bridge = ["vera20k-sim-pathfinding"]
 
 [features]
+# Read-only overlay mutation audit used by native regional authority.
+region-authority = []
 wasm = [
     "vera20k-util/wasm",
     "vera20k-rules/wasm",

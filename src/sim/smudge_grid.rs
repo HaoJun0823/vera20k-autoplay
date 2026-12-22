@@ -35,7 +35,7 @@ impl SmudgeObject {
     pub fn stable_id(&self) -> u64 {
         self.stable_id
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
     pub fn native_unique_id(&self) -> i32 {
         self.native_unique_id
     }

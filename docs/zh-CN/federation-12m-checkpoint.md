@@ -47,7 +47,7 @@ server=$(python -m tools.cargo_run --resolve vera20k-native-server --profile fas
 - Python federation regression：206 通过。
 - 12D inventory：44 owners / 853 members / 436 unclassified / 10 lifecycle hooks / 853 transfer-unverified；未添加 Simulation 或 GameSnapshot 持久字段。
 - Rust runner 在 ZIP 恢复工作区缺少真实 Git checkout 的前置检查失败；当前环境无 rustc/cargo。待真实仓库执行：
-  - `python -m tools.cargo_run -- test -p vera20k-authority native_server`
+  - `python -m tools.cargo_run -- test -p vera20k-authority --lib native_server`
   - `python -m tools.cargo_run -- build --profile fast -p vera20k-authority --bin vera20k-native-server`
 - 增量与累计补丁按 LF 规范化的独立合成 baseline 检查及双向应用，未推送真实仓库。
 

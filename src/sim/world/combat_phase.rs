@@ -29,7 +29,7 @@ impl Simulation {
                 let receipt = crate::sim::combat::parallel_fire::compute_post_move_and_turn_regional_into(
                     &post_view, candidates, changes, owner);
                 object_ctx.effects.federation_combat_event(
-                    super::native_region_combat::NativeRegionCombatEvent::FirePlans(receipt));
+                    crate::sim::world::native_region_combat::NativeRegionCombatEvent::FirePlans(receipt));
             } else {
                 crate::sim::combat::parallel_fire::compute_post_move_and_turn_batch_into(
                     &post_view, candidates, changes);

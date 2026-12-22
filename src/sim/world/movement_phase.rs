@@ -109,7 +109,7 @@ impl Simulation {
         if let Some(owner) = object_ctx.effects.federation_region_owner() {
             let report = scratch.plan_regional(&view, candidates, owner);
             object_ctx.effects.federation_region_event(
-                super::native_region_phase::NativeRegionPhaseEvent::MovementComputed(report));
+                crate::sim::world::native_region_phase::NativeRegionPhaseEvent::MovementComputed(report));
         } else {
             scratch.plan(&view, candidates);
         }

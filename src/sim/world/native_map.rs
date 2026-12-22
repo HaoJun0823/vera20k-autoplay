@@ -168,7 +168,8 @@ pub struct NativeMapCell {
     pub air_slot:Option<u64>,
     pub base_reservation_mask:u128,
     pub path: Option<PathCell>,
-    /// Reduced PathGrid zone labels; NOT native GetZoneID on a high bridge.
+    /// Reduced Normal movement-zone labels (ground/deck), NOT native GetZoneID on a high bridge.
+    /// An absent grid stays None; a present grid must contain the Normal row.
     pub reduced_zones: Option<(u32, u32)>,
     /// Native nonbridge movement-zone rows in original matrix order. Missing
     /// entries remain None; never convert them to a locally reachable zone.
@@ -245,6 +246,8 @@ impl Simulation {
         let smudges = self.smudge_grid();
         let paths = self.path_grid();
         let zones = self.zone_grid();
+        let reduced_zone_row = zones.map(|g| g.map_for(MovementZone::Normal)
+            .ok_or("native ZoneGrid missing Normal movement row")).transpose()?;
         // Do not silently synthesize missing cells if the current projections
         // have incompatible dimensions. A missing optional plane stays missing.
         if overlays.is_some_and(|g| (g.width(), g.height()) != (width, height))
@@ -278,7 +281,7 @@ impl Simulation {
                 air_slot:self.air_slots().holder(x,y),
                 base_reservation_mask:reservations.get(&(x,y)).copied().unwrap_or(0),
                 path:paths.and_then(|g|g.cell(x,y)).copied(),
-                reduced_zones:zones.map(|g|(g.zone_at(x,y,MovementLayer::Ground),g.zone_at(x,y,MovementLayer::Bridge))),
+                reduced_zones:reduced_zone_row.map(|row|(row.zone_at(x,y,MovementLayer::Ground),row.zone_at(x,y,MovementLayer::Bridge))),
                 native_nonbridge_zones,
             });
         }
@@ -331,6 +334,31 @@ mod tests {
     use super::*;
     use crate::{map::resolved_terrain::test_retail_clear_grid,
         sim::{overlay_grid::OverlayGrid,smudge_grid::SmudgeGrid,occupancy::RawCellKey}};
+
+    #[test]
+    fn native_map_reduced_zones_use_normal_row_and_preserve_missing_grid() {
+        use crate::sim::pathfinding::{PathGrid, zone_map::ZoneGrid};
+        let terrain = test_retail_clear_grid(4, 4);
+        let path = PathGrid::from_resolved_terrain(&terrain);
+        let zones = ZoneGrid::build_with_terrain(&path, &terrain, &[], 4, 4);
+        let mut sim = Simulation::with_seed(7);
+        sim.install_resolved_terrain_for_new_map(terrain);
+        sim.map.zone_grid = None;
+        let absent = sim.federation_capture_native_map().unwrap();
+        assert!(absent.cells.iter().all(|cell| cell.reduced_zones.is_none()));
+        sim.map.zone_grid = Some(zones);
+        let row = sim.map.zone_grid.as_ref().unwrap()
+            .map_for(MovementZone::Normal).unwrap();
+        let captured = sim.federation_capture_native_map().unwrap();
+        assert!(!captured.cells.is_empty());
+        for cell in captured.cells {
+            let (x, y) = cell.coord();
+            assert_eq!(cell.reduced_zones, Some((
+                row.zone_at(x, y, MovementLayer::Ground),
+                row.zone_at(x, y, MovementLayer::Bridge),
+            )));
+        }
+    }
 
     #[test]
     fn captures_real_sparse_map_planes_without_dummy_stamp_or_slot_reconstruction(){

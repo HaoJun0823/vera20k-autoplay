@@ -12,6 +12,8 @@ for setup, recovery options, local stdin control, and validation limits.
 
 For 12N evidence and matched correctness/pressure matrices, see
 [12N native acceptance contract](../../docs/zh-CN/federation-12n-checkpoint.md).
+See [12O.1 compile-gate repairs](../../docs/zh-CN/federation-12o1-checkpoint.md)
+for production feature checks and focused Rust retests.
 The evidence option is separate from ordinary usage, and diagnostic census
 is separate from matched timing runs. No original-rules or performance
 acceptance claim is made until the real 12O runs pass these gates.
@@ -71,7 +73,7 @@ API is implemented yet.
 Focused tests (no retail assets required for the fake-driver host tests):
 
 ```sh
-python -m tools.cargo_run -- test -p vera20k-authority
+python -m tools.cargo_run -- test -p vera20k-authority --lib
 ```
 
 Add `--region-flights` to enable the optional production Phase 4a experiment.

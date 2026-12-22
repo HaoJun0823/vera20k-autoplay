@@ -715,9 +715,10 @@ impl SharedCellDummy {
         Ok(())
     }
 
-    /// Every modeled byte, as [`Self::fork_query_identity`] copies them: a test
-    /// fixture keys a cache on the Dummy state its cached work starts from.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Every modeled byte, as [`Self::fork_query_identity`] copies them. A
+    /// read-only cache/authority audit of the retained Dummy state, without
+    /// recording a new query or changing any modeled bytes.
+    #[cfg(any(test, feature = "test-support", feature = "region-authority"))]
     pub fn state_words(&self) -> [u64; 8] {
         [
             self.cell_word(),

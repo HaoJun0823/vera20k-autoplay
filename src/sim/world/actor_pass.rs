@@ -284,7 +284,7 @@ impl Simulation {
         overlay_registry: Option<&OverlayTypeRegistry>,
     ) {
         let mut plans = Batch::default();
-        self.prepare_actor_pass(rules, overlay_registry, None, &mut plans, &mut super::FrameEffects::empty());
+        self.prepare_actor_pass(rules, overlay_registry, None, &mut plans, &mut crate::sim::world::FrameEffects::empty());
     }
 
     pub(super) fn prepare_actor_pass(
@@ -293,7 +293,7 @@ impl Simulation {
         overlay_registry: Option<&OverlayTypeRegistry>,
         admission: Option<(&SharedCellDummy, bool)>,
         plans: &mut Batch,
-        _effects: &mut super::FrameEffects<'_>,
+        _effects: &mut crate::sim::world::FrameEffects<'_>,
     ) {
         let entities = &self.substrate.entities;
         self.substrate
@@ -388,7 +388,7 @@ impl Simulation {
                 if canonical {
                     let receipt = plans.canonical_receipt(objects);
                     _effects.federation_region_event(
-                        super::native_region_phase::NativeRegionPhaseEvent::AdmissionComputed(receipt));
+                        crate::sim::world::native_region_phase::NativeRegionPhaseEvent::AdmissionComputed(receipt));
                 }
                 spatial_stats = Some(plans.finish_region_jobs(objects));
                 result
@@ -719,7 +719,7 @@ mod tests {
             &sim.map.shared_cell_dummy,
         );
         let mut plans = Batch::default();
-        sim.prepare_actor_pass(rules, None, Some((&dummy, true)), &mut plans, &mut super::super::FrameEffects::empty());
+        sim.prepare_actor_pass(rules, None, Some((&dummy, true)), &mut plans, &mut crate::sim::world::FrameEffects::empty());
         let expected = parallel_ai::compute_pre_move_batch(
             &parallel_ai::make_view(&sim, rules, &dummy),
             sim.substrate.logic.as_slice(),

@@ -47,8 +47,8 @@
 使用已有工作区约定的 cargo runner。先完成真实 Git checkout 编译及基础测试；使用与 stock loader 相容的 Retail build（按项目要求关闭扩展/修正），真实合法原始资源与具备足够出生点的地图。（一 local human + 119 Original Hard AI = 120 席；不能将其描述为 120 AI。）
 
 ```sh
-python -m tools.cargo_run -- test -p vera20k-authority native_acceptance
-python -m tools.cargo_run -- test -p vera20k-authority native_server
+python -m tools.cargo_run -- test -p vera20k-authority --lib native_acceptance
+python -m tools.cargo_run -- test -p vera20k-authority --lib native_server
 python -m tools.cargo_run -- build --profile fast -p vera20k-authority --bin vera20k-native-server
 server=$(python -m tools.cargo_run --resolve vera20k-native-server --profile fast)
 ```
