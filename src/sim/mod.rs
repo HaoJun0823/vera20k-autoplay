@@ -229,6 +229,7 @@ pub mod passenger;
 pub(crate) mod passenger_deletion;
 pub(crate) mod slave_deposit;
 pub mod slave_manager;
+pub use vera20k_sim_world::sim::slave_manager_state;
 pub mod spawn_manager;
 pub mod transport_unload;
 
