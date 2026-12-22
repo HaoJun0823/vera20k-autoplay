@@ -90,6 +90,10 @@ def event_summary(text):
     front_execution = Counter()
     front_idle_max = 0
     front_invalid = 0
+    cohort_admission = Counter()
+    cohort_blockers = Counter()
+    cohort_filter_stages = Counter()
+    cohort_invalid = Counter()
     for line in text.splitlines():
         m = re.search(r"auto play: (\w+) (.*)", line)
         if not m:
@@ -99,9 +103,9 @@ def event_summary(text):
             counts["capture_queued_engineer"] += 1
         elif kind in ("ap020_capture_end", "ap052_capture_backoff", "ap026_asset_owned",
                       "ap072_duty_replace", "ap092_watch_transfer", "ap101_capture_access_wait",
-                      "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution"):
+                      "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter"):
             counts[kind] += 1
-        if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot", "ap103_opponent_forecast", "ap103_forecast_plan", "ap043_offensive_review", "ap113_front_execution"):
+        if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot", "ap103_opponent_forecast", "ap103_forecast_plan", "ap043_offensive_review", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter"):
             continue
         try:
             obj = json.loads(payload)
@@ -163,6 +167,56 @@ def event_summary(text):
             if obj["warning"]: front_execution["warning_samples"] += 1
             if obj["execution_review"]: front_execution["execution_reviews"] += 1
             front_idle_max = max(front_idle_max, obj["idle_ticks"])
+        elif kind == "ap114_cohort_admission":
+            members, explicit = obj.get("members"), obj.get("explicit")
+            blockers = {"ConflictingCohort","InvalidGoal","GarrisonCapacity","FinalGoalChanged",
+                        "ManagedActor","AlreadyIssued","ActorScope","CommandGate","ManualPriority",
+                        "NativeIneligible","MissingFinalRequest","RecentDuplicate","FunnelNotReady",
+                        "FunnelRefused","BatchExceedsBudget","BoardBudget","NativeCapacity","NativeBatchRejected"}
+            status, blocker = obj.get("status"), obj.get("blocker")
+            integers = ("new_queued","standing_members","budget_max","component","target","tick","house")
+            valid = (isinstance(members,list) and len(members)>=2
+                     and all(type(n) is int and n>=0 for n in members) and len(set(members))==len(members)
+                     and isinstance(explicit,list) and bool(explicit)
+                     and all(type(n) is int and n in members for n in explicit) and len(set(explicit))==len(explicit)
+                     and all(type(obj.get(k)) is int and obj[k]>=0 for k in integers)
+                     and obj["component"]==min(members)
+                     and (obj.get("blocking_actor") is None or
+                          type(obj["blocking_actor"]) is int and obj["blocking_actor"] in members)
+                     and (obj.get("new_required") is None or
+                          type(obj["new_required"]) is int and 0<=obj["new_required"]<=len(explicit)))
+            if valid and status=="Admitted":
+                valid=(blocker is None and obj.get("blocking_actor") is None and obj.get("receipt") is None
+                       and obj.get("new_required")==obj["new_queued"]
+                       and obj["new_queued"]+obj["standing_members"]==len(members)
+                       and obj["new_queued"]<=len(explicit) and obj["new_queued"]<=obj["budget_max"])
+            elif valid and status=="Blocked":
+                valid=(isinstance(blocker,str) and blocker in blockers and isinstance(obj.get("receipt"),str)
+                       and obj["new_queued"]==0 and obj["standing_members"]==0)
+            else:valid=False
+            if not valid:
+                cohort_invalid["admission"]+=1
+                continue
+            cohort_admission["attempts"]+=1
+            cohort_admission["explicit_requests"]+=len(explicit)
+            if status=="Admitted":
+                cohort_admission["admitted"]+=1
+                cohort_admission["new_queued"]+=obj["new_queued"]
+                cohort_admission["standing_members"]+=obj["standing_members"]
+            else:
+                cohort_admission["blocked"]+=1
+                cohort_blockers[blocker]+=1
+        elif kind == "ap114_cohort_filter":
+            stages={"RankResolution","ContinuityAutonomy","Safety","LateReview","FallbackStrike","CounterintelCrush","DutyGate","BoardManualScope","BoardGroupScope"}
+            stage,lost=obj.get("stage"),obj.get("lost")
+            if not (isinstance(stage,str) and stage in stages and isinstance(lost,list) and lost
+                    and all(isinstance(r,dict) and type(r.get("actor")) is int and r["actor"]>=0
+                        and type(r.get("target")) is int and r["target"]>=0
+                        and (r.get("replacement") is None or isinstance(r["replacement"],str)) for r in lost)
+                    and len({(r["target"],r["actor"]) for r in lost})==len(lost)):
+                cohort_invalid["filter"]+=1
+                continue
+            cohort_filter_stages[stage]+=len(lost)
         elif kind in ("ap103_opponent_forecast", "ap103_forecast_plan"):
             seat, tick = obj.get("house"), obj.get("tick")
             if type(seat) is not int or type(tick) is not int or tick < 0:
@@ -204,7 +258,7 @@ def event_summary(text):
     # Older versions do not emit many of these event families. Absence is not
     # evidence of zero events; preserve null, not an invented improvement.
     keys = ("capture_queued_engineer", "ap020_capture_end", "ap052_capture_backoff",
-            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution")
+            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter")
     result = {key: counts.get(key) for key in keys}
     timing_keys = ("first_visible_armed_air_tick", "first_home_air_tick",
                    "first_observed_air_preparation_tick", "first_early_aa_portfolio_selection_tick")
@@ -229,6 +283,13 @@ def event_summary(text):
                       "native_without_progress","warning_samples","execution_reviews")},
                       "max_idle_ticks":front_idle_max,"invalid_samples":front_invalid}
                       if front_execution or front_invalid else None,
+                  ap114_admission={**{k:cohort_admission[k] for k in (
+                      "attempts","explicit_requests","admitted","blocked","new_queued","standing_members")},
+                      "blockers":dict(cohort_blockers),"invalid_samples":cohort_invalid["admission"]}
+                      if cohort_admission or cohort_invalid["admission"] else None,
+                  ap114_filter={ "lost_requests_by_stage":dict(cohort_filter_stages),
+                      "invalid_samples":cohort_invalid["filter"]}
+                      if cohort_filter_stages or cohort_invalid["filter"] else None,
                   malformed_json=counts["malformed_json"],
                   note="diagnostic events, not proven effects; absent families are null; AP103 timing is seat-level, not matched aircraft or native purchase receipt")
     return result

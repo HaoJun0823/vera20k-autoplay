@@ -152,11 +152,11 @@ class NativeBaselineTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         module=(root/"src/sim/strategy/assist/mod.rs").read_text()
         integration=(root/"src/sim/strategy/assist/integration_review.rs").read_text()
-        self.assertIn('const SKYLYN_REVISION: &str = "AP-113";',module)
-        self.assertIn('const SKYLYN_PARENT: &str = "AP-112";',module)
+        self.assertIn('const SKYLYN_REVISION: &str = "AP-114";',module)
+        self.assertIn('const SKYLYN_PARENT: &str = "AP-113";',module)
         self.assertIn('"baseline":SKYLYN_REVISION',module)
         self.assertIn('"version":super::SKYLYN_REVISION',integration)
-        self.assertEqual(ap090_gate.current_revision(root),"AP-113")
+        self.assertEqual(ap090_gate.current_revision(root),"AP-114")
         self.assertNotIn("candidate=AP-073 parent=AP-072",module)
 
     def test_ap103_forecast_identity_and_receipts(self):
@@ -198,6 +198,28 @@ class NativeBaselineTests(unittest.TestCase):
         summary=nb.event_summary('auto play: ap105_target_review {"local_replacements":2,"selected":null}')
         self.assertEqual(summary["ap105_target_review"],1)
         self.assertIsNone(nb.event_summary("")["ap105_target_review"])
+
+    def test_ap114_identity_admission_and_filter_accounting(self):
+        self.assertTrue(nb.assess(log("AP-114","AP-114"),CASE,V["AP-114"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-113","AP-113"),CASE,V["AP-114"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-114","AP-113"),CASE,V["AP-114"],0)["eligible"])
+        prefix='auto play: ap114_cohort_admission '
+        first={"tick":15,"house":0,"target":91,"component":1,"members":[1,2],"explicit":[1],
+            "status":"Blocked","blocker":"MissingFinalRequest","blocking_actor":2,"receipt":"Deferred",
+            "new_required":None,"new_queued":0,"standing_members":0,"budget_max":2}
+        second=dict(first,component=3,members=[3,4],explicit=[3,4],status="Admitted",
+            blocker=None,blocking_actor=None,receipt=None,new_required=2,new_queued=2,standing_members=0)
+        standing=dict(second,explicit=[3],new_required=1,new_queued=1,standing_members=1)
+        invalid=dict(first,new_queued=1)
+        trace='auto play: ap114_cohort_filter '+json.dumps({
+            "stage":"Safety","lost":[{"actor":2,"target":91,"replacement":None}]})
+        bad_trace='auto play: ap114_cohort_filter '+json.dumps({"stage":"DutyGate","lost":[{"actor":2,"target":91},{"actor":2,"target":91}]})
+        result=nb.event_summary("\n".join([prefix+json.dumps(row) for row in (first,second,standing,invalid)]+[trace,bad_trace]))
+        self.assertEqual(result["ap114_admission"],{"attempts":3,"explicit_requests":4,"admitted":2,"blocked":1,
+            "new_queued":3,"standing_members":1,"blockers":{"MissingFinalRequest":1},"invalid_samples":1})
+        self.assertEqual(result["ap114_filter"],{"lost_requests_by_stage":{"Safety":1},"invalid_samples":1})
+        self.assertIsNone(nb.event_summary("")["ap114_admission"])
+        self.assertIsNone(nb.event_summary("")["ap114_filter"])
 
     def test_ap113_execution_identity_and_sample_accounting(self):
         self.assertTrue(nb.assess(log("AP-113","AP-113"),CASE,V["AP-113"],0)["eligible"])

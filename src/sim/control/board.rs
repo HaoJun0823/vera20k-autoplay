@@ -377,6 +377,31 @@ enum OrderAdmission {
     Waiting(ApplyOutcome),
     Refused(ApplyOutcome),
 }
+/// Board preflight detail, not a new receipt or an authorization.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum CohortBlocker {
+    ConflictingCohort, InvalidGoal, GarrisonCapacity, FinalGoalChanged,
+    ManagedActor, AlreadyIssued, ActorScope, CommandGate, ManualPriority,
+    NativeIneligible, MissingFinalRequest, RecentDuplicate, FunnelNotReady,
+    FunnelRefused, BatchExceedsBudget, BoardBudget, NativeCapacity, NativeBatchRejected,
+}
+#[derive(Clone,Copy,Debug)]
+struct CohortFailure {
+    actor:Option<u64>,
+    admission:OrderAdmission,
+    blocker:CohortBlocker,
+    /// Complete preflight command count, present only after all members
+    /// passed their individual gates.
+    new_required:Option<usize>,
+}
+impl CohortFailure{
+    fn member(actor:u64,blocker:CohortBlocker,admission:OrderAdmission)->Self{
+        Self{actor:Some(actor),admission,blocker,new_required:None}
+    }
+    fn batch(blocker:CohortBlocker,admission:OrderAdmission,new_required:Option<usize>)->Self{
+        Self{actor:None,admission,blocker,new_required}
+    }
+}
 impl OrderAdmission {
     fn remembers_attempt(self)->bool{
         matches!(self,Self::Queued|Self::Standing|Self::Refused(_))
@@ -704,11 +729,16 @@ impl ControlBoard {
             }
         }
         let tick = sim.session().tick();
+        let mut cohort_requests=if !out.attack_cohorts.is_empty()&&log::log_enabled!(log::Level::Info){
+            out.attack_cohort_requests()
+        }else{BTreeSet::new()};
         let (mut suppressed, deferred, waiting) = filter_manual_scope(
             &mut out, self.player_authority.active(), self.domains, effective,
         );
+        out.trace_attack_cohort_stage(&mut cohort_requests,tick,owner.index(),"BoardManualScope");
         let (group_orders, group_intents) =
             filter_group_scope(&mut out, self.domains, &self.player_groups);
+        out.trace_attack_cohort_stage(&mut cohort_requests,tick,owner.index(),"BoardGroupScope");
         suppressed.extend(group_orders);
         if !deferred.is_empty() {
             let receipts: Vec<_> = deferred.iter().map(|&(actor, goal)| OrderReceipt {
@@ -835,35 +865,43 @@ impl ControlBoard {
         // The cohort never mutates recent_orders during preflight. The same
         // frozen history is valid for all its members until this loop ends.
         let cohort_history = if extended_order_index { recent_index.as_ref() } else { None };
-        let mut cohort_by_actor=BTreeMap::<u64,(bool,u64)>::new();
-        let mut conflicting=BTreeSet::new();
-        for (capture,cohorts) in [(false,&out.attack_cohorts),(true,&out.garrison_cohorts)]{
-            for (&target,members) in cohorts{
-                let key=(capture,target);
-                for &actor in members{
-                    if let Some(other)=cohort_by_actor.insert(actor,key)&&other!=key{
-                        conflicting.insert(other);conflicting.insert(key);
-                    }
+        // A cohort is an atomic dependency component, not all requests
+        // aimed at one target. Keep an exact target/actor lookup as well as
+        // the cross-target conflict map: conflicting membership must never
+        // cause an order to fall through as an independent click.
+        type CohortKey=(bool,u64,u64); // capture, target, component
+        let mut cohort_by_actor=BTreeMap::<u64,CohortKey>::new();
+        let mut cohort_lookup=BTreeMap::<(bool,u64,u64),CohortKey>::new();
+        let mut conflicting=BTreeMap::<CohortKey,u64>::new();
+        for (key,members) in out.attack_cohorts.iter().map(|(&(target,anchor),members)|
+            ((false,target,anchor),members)).chain(out.garrison_cohorts.iter().map(|(&target,members)|
+            ((true,target,0),members))){
+            for &actor in members{
+                cohort_lookup.insert((key.0,key.1,actor),key);
+                if let Some(other)=cohort_by_actor.insert(actor,key)&&other!=key{
+                    conflicting.entry(other).and_modify(|id|*id=(*id).min(actor)).or_insert(actor);
+                    conflicting.entry(key).and_modify(|id|*id=(*id).min(actor)).or_insert(actor);
                 }
             }
         }
-        let final_goals:BTreeMap<_,_>=if out.attack_cohorts.is_empty()&&out.garrison_cohorts.is_empty(){
+        let final_goals:BTreeMap<_,_>=if cohort_lookup.is_empty(){
             BTreeMap::new()
         }else{
             out.orders.iter().map(|o|(o.actor,o.goal)).collect()
         };
         let mut handled_cohorts=BTreeSet::new();
         for order in &out.orders {
-            let cohort=match order.goal{
-                Goal::Attack{target}=>out.attack_cohorts.get(&target).map(|m|(false,target,m)),
-                Goal::Capture{target}=>out.garrison_cohorts.get(&target).map(|m|(true,target,m)),
+            let key=match order.goal{
+                Goal::Attack{target}=>cohort_lookup.get(&(false,target,order.actor)).copied(),
+                Goal::Capture{target}=>cohort_lookup.get(&(true,target,order.actor)).copied(),
                 _=>None,
             };
-            if let Some((capture,target,members))=cohort.filter(|(_,_,m)|m.contains(&order.actor)){
-                let key=(capture,target);
+            if let Some(key @ (capture,target,anchor))=key{
+                let members=if capture{&out.garrison_cohorts[&target]}
+                    else{&out.attack_cohorts[&(target,anchor)]};
                 if handled_cohorts.insert(key){
-                    let result=if conflicting.contains(&key){
-                        Err((None,OrderAdmission::Deferred))
+                    let result=if let Some(&actor)=conflicting.get(&key){
+                        Err(CohortFailure::member(actor,CohortBlocker::ConflictingCohort,OrderAdmission::Deferred))
                     }else{
                         self.admit_cohort(sim,rules,&owner_name,order.goal,target,members,
                             &final_goals,tick,&mut issued,cohort_history,extended_order_index)
@@ -871,15 +909,33 @@ impl ControlBoard {
                     // All explicit requests receive exactly one receipt.
                     // A standing supporter with no new request is not
                     // fabricated as a new admission.
-                    if let Err((actor,reason))=&result{
-                        log::debug!("auto play: ap006_cohort_wait tick={tick} target={target} members={} blocker={actor:?} reason={reason:?}",members.len());
+                    if let Err(failure)=&result{
+                        log::debug!("auto play: ap006_cohort_wait tick={tick} target={target} members={} blocker={:?} reason={:?}",members.len(),failure.actor,failure.admission);
+                    }
+                    if !capture&&log::log_enabled!(log::Level::Info){
+                        let explicit:Vec<_>=members.iter().copied().filter(|id|
+                            final_goals.get(id)==Some(&order.goal)).collect();
+                        let (queued_n,standing_n,failure)=match &result{
+                            Ok(receipts)=>(receipts.values().filter(|&&r|r==OrderAdmission::Queued).count(),
+                                receipts.values().filter(|&&r|r==OrderAdmission::Standing).count(),None),
+                            Err(failure)=>(0,0,Some(*failure)),
+                        };
+                        log::info!("auto play: ap114_cohort_admission {}",serde_json::json!({
+                            "tick":tick,"house":self.owner.index(),"target":target,"component":anchor,
+                            "members":members,"explicit":explicit,"status":if failure.is_some(){"Blocked"}else{"Admitted"},
+                            "blocker":failure.map(|f|format!("{:?}",f.blocker)),
+                            "blocking_actor":failure.and_then(|f|f.actor),
+                            "receipt":failure.map(|f|format!("{:?}",f.admission)),
+                            "new_required":if let Some(f)=failure{f.new_required}else{Some(queued_n)},
+                            "new_queued":queued_n,"standing_members":standing_n,"budget_max":self.budget.max_commands()
+                        }));
                     }
                     for &actor in members{
                         let goal=order.goal;
                         if final_goals.get(&actor)!=Some(&goal){continue;}
                         let receipt=match &result{
                             Ok(receipts)=>receipts.get(&actor).copied().unwrap_or(OrderAdmission::Deferred),
-                            Err((Some(failed),reason)) if *failed==actor=>*reason,
+                            Err(failure) if failure.actor==Some(actor)=>failure.admission,
                             Err(_)=>OrderAdmission::Deferred,
                         };
                         if receipt.remembers_attempt(){asked_orders.push((actor,goal,tick));}
@@ -1192,10 +1248,10 @@ impl ControlBoard {
         owner_name:&str,goal:Goal,target:u64,members:&BTreeSet<u64>,
         goals:&BTreeMap<u64,Goal>,tick:u64,issued:&mut Vec<Command>,
         recent_index:Option<&BTreeMap<u64,Goal>>, extended_order_index:bool)
-        ->Result<BTreeMap<u64,OrderAdmission>,(Option<u64>,OrderAdmission)>{
+        ->Result<BTreeMap<u64,OrderAdmission>,CohortFailure>{
         let capture=matches!(goal,Goal::Capture{target:id} if id==target);
         if !capture&&goal!=(Goal::Attack{target}){
-            return Err((None,OrderAdmission::Deferred));
+            return Err(CohortFailure::batch(CohortBlocker::InvalidGoal,OrderAdmission::Deferred,None));
         }
         if capture {
             let obs=Observation::new(sim,self.owner);
@@ -1203,7 +1259,7 @@ impl ControlBoard {
             let legal=obs.occupiable_buildings(rules).any(|b|b.building_id==target
                 &&obs.is_cell_visible(b.cell.0,b.cell.1)&&(b.room as usize)>=members.len());
             if !legal||installed.saturating_add(members.len())<3{
-                return Err((None,OrderAdmission::Deferred));
+                return Err(CohortFailure::batch(CohortBlocker::GarrisonCapacity,OrderAdmission::Deferred,None));
             }
         }
         let mut receipts=BTreeMap::new();
@@ -1216,17 +1272,24 @@ impl ControlBoard {
             Some(issued_actor_index(issued))
         } else { None };
         for &actor in members{
-            if goals.get(&actor).is_some_and(|g|*g!=goal)
-                ||self.micro.is_managed(actor)
-                ||issued_actor_lookup(issued,issued_index.as_ref(),actor){
-                return Err((Some(actor),OrderAdmission::Deferred));
+            if goals.get(&actor).is_some_and(|g|*g!=goal){
+                return Err(CohortFailure::member(actor,CohortBlocker::FinalGoalChanged,OrderAdmission::Deferred));
+            }
+            if self.micro.is_managed(actor){
+                return Err(CohortFailure::member(actor,CohortBlocker::ManagedActor,OrderAdmission::Deferred));
+            }
+            if issued_actor_lookup(issued,issued_index.as_ref(),actor){
+                return Err(CohortFailure::member(actor,CohortBlocker::AlreadyIssued,OrderAdmission::Deferred));
             }
             let command=goal.command(actor);
+            if self.player_authority.active().contains(&actor){
+                return Err(CohortFailure::member(actor,CohortBlocker::ManualPriority,OrderAdmission::Deferred));
+            }
             if !self.actor_authorized(actor) || !self.effective_domains().admits(&command) {
-                return Err((Some(actor),OrderAdmission::Deferred));
+                return Err(CohortFailure::member(actor,CohortBlocker::ActorScope,OrderAdmission::Deferred));
             }
             if !self.command_gate(sim,rules,owner_name,&command){
-                return Err((Some(actor),OrderAdmission::Refused(ApplyOutcome::Rejected)));
+                return Err(CohortFailure::member(actor,CohortBlocker::CommandGate,OrderAdmission::Refused(ApplyOutcome::Rejected)));
             }
             // Require a currently legal hostile target and a controllable
             // actor. In particular, a dead target's old Attack pointer
@@ -1235,7 +1298,7 @@ impl ControlBoard {
                 let obs=Observation::new(sim,self.owner)
                     .with_control_scope(&self.player_groups,self.domains.grouped_only)
                     .with_manual_scope(self.player_authority.active());
-                if obs.owned_by_hand(actor){return Err((Some(actor),OrderAdmission::Deferred));}
+                if obs.owned_by_hand(actor){return Err(CohortFailure::member(actor,CohortBlocker::ManualPriority,OrderAdmission::Deferred));}
                 let legal=if capture{
                     obs.can_garrison(rules,actor,target)
                 }else{
@@ -1243,7 +1306,7 @@ impl ControlBoard {
                         &&!obs.visible_enemy_invulnerable(target)&&obs.can_engage(rules,actor,target)
                         &&obs.can_contribute_attack(rules,actor,target)
                 };
-                if !legal{return Err((Some(actor),OrderAdmission::Deferred));}
+                if !legal{return Err(CohortFailure::member(actor,CohortBlocker::NativeIneligible,OrderAdmission::Deferred));}
             }
             let stands=if capture{
                 let obs=Observation::new(sim,self.owner);
@@ -1251,9 +1314,11 @@ impl ControlBoard {
                     &&obs.own_destination_object(actor).or_else(||obs.attack_target(actor))==Some(target)
             }else{order_stands(sim,rules,self.owner,actor,&goal)==Some("on that target")};
             if stands{receipts.insert(actor,OrderAdmission::Standing);continue;}
-            if goals.get(&actor)!=Some(&goal)
-                ||order_history_lookup(&self.recent_orders,tick,recent_index,actor,&goal){
-                return Err((Some(actor),OrderAdmission::Deferred));
+            if goals.get(&actor)!=Some(&goal){
+                return Err(CohortFailure::member(actor,CohortBlocker::MissingFinalRequest,OrderAdmission::Deferred));
+            }
+            if order_history_lookup(&self.recent_orders,tick,recent_index,actor,&goal){
+                return Err(CohortFailure::member(actor,CohortBlocker::RecentDuplicate,OrderAdmission::Deferred));
             }
             match Funnel::new(sim,rules,self.owner).prepare(actor,goal){
                 Ok(command)=>{commands.push(command);receipts.insert(actor,OrderAdmission::Queued);}
@@ -1264,14 +1329,18 @@ impl ControlBoard {
                     }else{
                         self.rejected+=1;OrderAdmission::Refused(outcome)
                     };
-                    return Err((Some(actor),reason));
+                    let blocker=if outcome==ApplyOutcome::NotReady{CohortBlocker::FunnelNotReady}
+                        else{CohortBlocker::FunnelRefused};
+                    return Err(CohortFailure::member(actor,blocker,reason));
                 }
             }
         }
         if commands.is_empty(){return Ok(receipts);}
         if !self.budget.can_commands(commands.len()){
             self.budget_waits=self.budget_waits.saturating_add(1);
-            return Err((None,OrderAdmission::Waiting(ApplyOutcome::Rejected)));
+            let blocker=if commands.len()>self.budget.max_commands(){CohortBlocker::BatchExceedsBudget}
+                else{CohortBlocker::BoardBudget};
+            return Err(CohortFailure::batch(blocker,OrderAdmission::Waiting(ApplyOutcome::Rejected),Some(commands.len())));
         }
         let envelopes=commands.iter().cloned()
             .map(|command|CommandEnvelope::new(self.owner,sim.session().tick(),command))
@@ -1289,13 +1358,13 @@ impl ControlBoard {
             }
             LocalCommandAdmission::Capacity=>{
                 self.native_capacity_waits=self.native_capacity_waits.saturating_add(1);
-                Err((None,OrderAdmission::Waiting(ApplyOutcome::Rejected)))
+                Err(CohortFailure::batch(CohortBlocker::NativeCapacity,OrderAdmission::Waiting(ApplyOutcome::Rejected),Some(commands.len())))
             }
             LocalCommandAdmission::Rejected=>{
                 // Native batch does not identify a failing actor. Don't
                 // invent one or send its partners through a single-click path.
                 self.rejected+=1;
-                Err((None,OrderAdmission::Refused(ApplyOutcome::Rejected)))
+                Err(CohortFailure::batch(CohortBlocker::NativeBatchRejected,OrderAdmission::Refused(ApplyOutcome::Rejected),Some(commands.len())))
             }
         }
     }
@@ -1728,6 +1797,139 @@ mod tests {
         assert_eq!(admitted.iter().filter(|cmd|matches!(cmd,Command::Attack{..})).count(),2);
     }
 
+    fn ap114_scene()->(Simulation,RuleSet,InternedId,[u64;4],[u64;2]){
+        use crate::sim::arena_fixture::{clear_ground_ini,rival_arena_known};
+        let rules=RuleSet::from_ini(&clear_ground_ini(
+            "[VehicleTypes]\n0=TANK\n[BuildingTypes]\n0=PRIZE\n\
+             [TANK]\nStrength=300\nSpeed=5\nArmor=heavy\nPrimary=Gun\n\
+             Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+             [PRIZE]\nStrength=500\nFoundation=1x1\nArmor=concrete\n\
+             [Gun]\nDamage=30\nROF=20\nRange=6\nWarhead=Hit\nProjectile=Bullet\n\
+             [Bullet]\nAG=yes\nAA=no\nInviso=yes\n\
+             [Hit]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n"
+        )).expect("AP114 cohort fixture");
+        let mut sim=rival_arena_known(&rules,0xA114);
+        sim.intern_rule_type_ids(&rules);sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        let actors=[(20,20),(20,21),(21,20),(21,21)].map(|(x,y)|
+            sim.spawn_object("TANK","Americans",x,y,255,&rules).unwrap());
+        let targets=[(23,20),(23,22)].map(|(x,y)|
+            sim.spawn_object("PRIZE","Russians",x,y,255,&rules).unwrap());
+        (sim,rules,owner,actors,targets)
+    }
+
+    struct Ap114Script{
+        groups:Vec<(u64,BTreeSet<u64>)>,
+        requests:Vec<(u64,u64)>,
+        filtered:BTreeSet<u64>,
+        receipts:std::rc::Rc<std::cell::RefCell<Vec<OrderReceipt>>>,
+    }
+    impl Brain for Ap114Script{
+        fn name(&self)->&'static str{"ap114-cohort-fixture"}
+        fn think(&mut self,_:&RuleSet,_:&Observation<'_>,out:&mut Outbox){
+            for &(actor,target) in &self.requests{out.order(actor,Goal::Attack{target});}
+            for (target,members) in &self.groups{out.require_attack_cohort(*target,members.clone());}
+            out.resolve();
+            out.review_retain_orders(|o|!self.filtered.contains(&o.actor));
+        }
+        fn order_receipts(&mut self,receipts:&[OrderReceipt]){
+            self.receipts.borrow_mut().extend_from_slice(receipts);
+        }
+    }
+    fn ap114_attackers(commands:&[Command])->BTreeSet<u64>{
+        commands.iter().filter_map(|c|if let Command::Attack{attacker_id,..}=c{Some(*attacker_id)}else{None}).collect()
+    }
+    fn ap114_receipts(rows:&std::cell::RefCell<Vec<OrderReceipt>>)->BTreeMap<u64,OrderStatus>{
+        let rows=rows.borrow();
+        let result:BTreeMap<_,_>=rows.iter().map(|r|(r.order.actor,r.status)).collect();
+        assert_eq!(result.len(),rows.len(),"one receipt per surviving explicit order");
+        result
+    }
+
+    #[test]
+    fn ap114_independent_same_target_batch_survives_late_veto(){
+        let (mut sim,rules,owner,[a,b,c,d],[target,_])=ap114_scene();
+        let receipts=std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let script=Ap114Script{groups:vec![(target,BTreeSet::from([a,b])),(target,BTreeSet::from([c,d]))],
+            requests:vec![(a,target),(b,target),(c,target),(d,target)],
+            filtered:BTreeSet::from([b]),receipts:receipts.clone()};
+        let mut board=ControlBoard::new(Box::new(script),owner,2);
+        let commands=board.step(&mut sim,&rules);
+        assert_eq!(ap114_attackers(&commands),BTreeSet::from([c,d]));
+        assert_eq!(ap114_receipts(&receipts),BTreeMap::from([
+            (a,OrderStatus::Deferred),(c,OrderStatus::Queued),(d,OrderStatus::Queued)]));
+    }
+
+    #[test]
+    fn ap114_same_target_independent_batches_spend_budget_atomically(){
+        let (mut sim,rules,owner,[a,b,c,d],[target,_])=ap114_scene();
+        let receipts=std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let script=Ap114Script{groups:vec![(target,BTreeSet::from([a,b])),(target,BTreeSet::from([c,d]))],
+            requests:vec![(a,target),(b,target),(c,target),(d,target)],
+            filtered:BTreeSet::new(),receipts:receipts.clone()};
+        let mut board=ControlBoard::new(Box::new(script),owner,2);
+        let commands=board.step(&mut sim,&rules);
+        assert_eq!(ap114_attackers(&commands),BTreeSet::from([a,b]));
+        assert_eq!(ap114_receipts(&receipts),BTreeMap::from([
+            (a,OrderStatus::Queued),(b,OrderStatus::Queued),(c,OrderStatus::Deferred),(d,OrderStatus::Deferred)]));
+    }
+
+    #[test]
+    fn ap114_overlapping_forecasts_cannot_be_split_after_veto(){
+        let (mut sim,rules,owner,[a,b,c,d],[target,_])=ap114_scene();
+        let receipts=std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let script=Ap114Script{groups:vec![(target,BTreeSet::from([a,b])),(target,BTreeSet::from([b,c,d]))],
+            requests:vec![(a,target),(b,target),(c,target),(d,target)],
+            filtered:BTreeSet::from([b]),receipts:receipts.clone()};
+        let mut board=ControlBoard::new(Box::new(script),owner,4);
+        assert!(ap114_attackers(&board.step(&mut sim,&rules)).is_empty());
+        assert_eq!(ap114_receipts(&receipts),BTreeMap::from([
+            (a,OrderStatus::Deferred),(c,OrderStatus::Deferred),(d,OrderStatus::Deferred)]));
+    }
+
+    #[test]
+    fn ap114_cross_target_conflict_never_falls_through_to_single_attack(){
+        let (mut sim,rules,owner,[a,b,c,_],[t,u])=ap114_scene();
+        let receipts=std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let script=Ap114Script{groups:vec![(t,BTreeSet::from([a,b])),(u,BTreeSet::from([b,c]))],
+            requests:vec![(a,t),(b,t),(c,u)],filtered:BTreeSet::new(),receipts:receipts.clone()};
+        let mut board=ControlBoard::new(Box::new(script),owner,4);
+        assert!(ap114_attackers(&board.step(&mut sim,&rules)).is_empty());
+        assert_eq!(ap114_receipts(&receipts),BTreeMap::from([
+            (a,OrderStatus::Deferred),(b,OrderStatus::Deferred),(c,OrderStatus::Deferred)]));
+    }
+
+    #[test]
+    fn ap114_missing_request_and_budget_have_distinct_preflight_details(){
+        let (mut sim,rules,owner,[a,b,_,_],[target,_])=ap114_scene();
+        let script=Ap114Script{groups:vec![],requests:vec![],filtered:BTreeSet::new(),
+            receipts:std::rc::Rc::new(std::cell::RefCell::new(Vec::new()))};
+        let mut board=ControlBoard::new(Box::new(script),owner,1);
+        let goal=Goal::Attack{target};
+        let members=BTreeSet::from([a,b]);
+        let tick=sim.session().tick();
+        let mut issued=Vec::new();
+        let missing=board.admit_cohort(&mut sim,&rules,"Americans",goal,target,&members,
+            &BTreeMap::from([(a,goal)]),tick,&mut issued,None,false).unwrap_err();
+        assert_eq!(missing.blocker,CohortBlocker::MissingFinalRequest);
+        assert_eq!(missing.actor,Some(b));
+        assert_eq!(missing.admission,OrderAdmission::Deferred);
+        assert!(issued.is_empty());
+        let goals=BTreeMap::from([(a,goal),(b,goal)]);
+        let oversized=board.admit_cohort(&mut sim,&rules,"Americans",goal,target,&members,
+            &goals,tick,&mut issued,None,false).unwrap_err();
+        assert_eq!(oversized.blocker,CohortBlocker::BatchExceedsBudget);
+        assert_eq!(oversized.new_required,Some(2));
+        assert!(issued.is_empty());
+        board.budget=Budget::new(2);
+        assert!(board.budget.try_command());
+        let residual=board.admit_cohort(&mut sim,&rules,"Americans",goal,target,&members,
+            &goals,tick,&mut issued,None,false).unwrap_err();
+        assert_eq!(residual.blocker,CohortBlocker::BoardBudget);
+        assert_eq!(residual.new_required,Some(2));
+        assert!(issued.is_empty());
+    }
+
     #[test]
     fn ap034_garrison_group_is_not_split_by_native_budget(){
         use crate::sim::arena_fixture::{clear_ground_ini,rival_arena_known};
@@ -1765,7 +1967,7 @@ mod tests {
         out.require_attack_cohort(42,BTreeSet::from([7,8]));
         out.order(7,Goal::Attack{target:42});
         out.resolve();
-        assert_eq!(out.attack_cohorts[&42],BTreeSet::from([7,8]));
+        assert_eq!(out.attack_cohorts[&(42,7)],BTreeSet::from([7,8]));
         assert_eq!(out.orders.len(),1);
     }
 
@@ -1779,7 +1981,7 @@ mod tests {
         let (suppressed, suppressed_intents) = filter_group_scope(&mut out, AutoPlayDomains::ALL, &BTreeSet::from([8]));
         assert!(suppressed_intents.is_empty());
         assert_eq!(suppressed,vec![(8,Goal::Attack{target:42})]);
-        assert_eq!(out.attack_cohorts[&42],BTreeSet::from([7,8]));
+        assert_eq!(out.attack_cohorts[&(42,7)],BTreeSet::from([7,8]));
         assert_eq!(out.orders.len(),1);
     }
 
@@ -2280,7 +2482,7 @@ mod ap018_tests {
         assert_eq!(waiting, vec![Intent::SellBuilding { entity_id: 7 }]);
         assert!(out.attachments.is_empty());
         assert_eq!(out.orders.len(), 1);
-        assert_eq!(out.attack_cohorts[&20], BTreeSet::from([7, 8]));
+        assert_eq!(out.attack_cohorts[&(20,7)], BTreeSet::from([7, 8]));
         assert!(matches!(&out.commands[0], Command::SetRally { producer_ids, .. }
             if producer_ids == &vec![8]));
     }

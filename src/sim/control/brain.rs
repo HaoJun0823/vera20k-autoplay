@@ -87,7 +87,10 @@ pub struct Outbox {
     /// A reviewed simultaneous attack needs all of these members. Some
     /// may already stand on the native Attack; the others need admission.
     /// No new command/permission is created by this metadata.
-    pub(crate) attack_cohorts:BTreeMap<u64,BTreeSet<u64>>,
+    /// (target, least member) identifies a connected dependency component.
+    /// Disjoint declarations at the same target are independent; any
+    /// overlapping declarations must still commit together.
+    pub(crate) attack_cohorts:BTreeMap<(u64,u64),BTreeSet<u64>>,
     /// Exact voluntary garrison entrants; the board preflights all or none.
     pub(crate) garrison_cohorts:BTreeMap<u64,BTreeSet<u64>>,
 }
@@ -114,12 +117,51 @@ impl Outbox {
     /// Record the actual reviewed cohort before any later output changes.
     /// Board rechecks the final target and actor scope; a changed or missing
     /// necessary order fails closed. Metadata does not authorize an attack.
-    pub(crate) fn require_attack_cohort(&mut self,target:u64,members:BTreeSet<u64>){
+    pub(crate) fn require_attack_cohort(&mut self,target:u64,mut members:BTreeSet<u64>){
         if members.len()<2{return;}
         // A reviewer can synthesize a necessary Attack after binding the
-        // forecast. Keep the membership even if no current proposal uses
-        // it yet; Board acts only on a matching final request.
-        self.attack_cohorts.entry(target).or_default().extend(members);
+        // forecast. Keep all declared members through later vetoes.
+        // Existing components for this target are disjoint. Therefore one
+        // pass over intersecting components also closes transitive overlap.
+        let overlapping:Vec<_>=self.attack_cohorts.range((target,0)..=(target,u64::MAX))
+            .filter(|(_,prior)|!prior.is_disjoint(&members)).map(|(&key,_)|key).collect();
+        for key in overlapping{
+            if let Some(prior)=self.attack_cohorts.remove(&key){members.extend(prior);}
+        }
+        let anchor=*members.first().expect("cohort has at least two members");
+        self.attack_cohorts.insert((target,anchor),members);
+    }
+
+    /// Diagnostic snapshot of explicit cohort Attack asks only. A member
+    /// with no ask may be native standing support, not a filtered request.
+    pub(crate) fn attack_cohort_requests(&self)->BTreeSet<(u64,u64)>{
+        if self.attack_cohorts.is_empty(){return BTreeSet::new();}
+        self.orders.iter().filter_map(|o|{
+            let Goal::Attack{target}=o.goal else{return None;};
+            self.attack_cohorts.range((target,0)..=(target,u64::MAX))
+                .any(|(_,members)|members.contains(&o.actor)).then_some((target,o.actor))
+        }).collect()
+    }
+
+    /// Report the first observed phase that removes an explicit request.
+    /// Read only: never synthesize a replacement or shrink the dependency.
+    pub(crate) fn trace_attack_cohort_stage(&self,previous:&mut BTreeSet<(u64,u64)>,
+        tick:u64,house:u32,stage:&'static str){
+        if previous.is_empty()&&self.attack_cohorts.is_empty(){return;}
+        if !log::log_enabled!(log::Level::Info){previous.clear();return;}
+        let current=self.attack_cohort_requests();
+        if !previous.is_empty(){
+            let lost:Vec<_>=previous.difference(&current).map(|&(target,actor)|{
+                let replacement=self.orders.iter().find(|o|o.actor==actor).map(|o|format!("{:?}",o.goal));
+                serde_json::json!({"actor":actor,"target":target,"replacement":replacement})
+            }).collect();
+            if !lost.is_empty(){
+                log::info!("auto play: ap114_cohort_filter {}",serde_json::json!({
+                    "tick":tick,"house":house,"stage":stage,"lost":lost
+                }));
+            }
+        }
+        *previous=current;
     }
 
     /// Explicit garrison cohort. A single reinforcement is legal only when
@@ -485,6 +527,45 @@ mod tests {
         assert!(out.claim_winner(4,shot,ProposalOwner::Fallback));
         assert!(!out.winner_is(4,shot,ProposalOwner::Joint));
         assert!(out.winner_is(4,shot,ProposalOwner::Fallback));
+    }
+
+    #[test]
+    fn ap114_disjoint_and_transitively_overlapping_attack_dependencies(){
+        let mut out=Outbox::default();
+        out.require_attack_cohort(91,BTreeSet::from([1,2]));
+        out.require_attack_cohort(91,BTreeSet::from([3,4]));
+        out.require_attack_cohort(92,BTreeSet::from([2,3]));
+        assert_eq!(out.attack_cohorts[&(91,1)],BTreeSet::from([1,2]));
+        assert_eq!(out.attack_cohorts[&(91,3)],BTreeSet::from([3,4]));
+        // A third declaration shares one member with each earlier group.
+        out.require_attack_cohort(91,BTreeSet::from([2,3,5]));
+        assert_eq!(out.attack_cohorts.len(),2);
+        assert_eq!(out.attack_cohorts[&(91,1)],BTreeSet::from([1,2,3,4,5]));
+        assert_eq!(out.attack_cohorts[&(92,2)],BTreeSet::from([2,3]));
+        // Repeating a declaration or adding one in another insertion order
+        // must not change the deterministic component identity.
+        out.require_attack_cohort(91,BTreeSet::from([4,5]));
+        let mut reversed=Outbox::default();
+        reversed.require_attack_cohort(91,BTreeSet::from([2,3,5]));
+        reversed.require_attack_cohort(91,BTreeSet::from([3,4]));
+        reversed.require_attack_cohort(91,BTreeSet::from([1,2]));
+        reversed.require_attack_cohort(92,BTreeSet::from([2,3]));
+        assert_eq!(out.attack_cohorts,reversed.attack_cohorts);
+    }
+
+    #[test]
+    fn ap114_filter_snapshot_does_not_delete_a_forecast_dependency(){
+        let mut out=Outbox::default();
+        out.require_attack_cohort(91,BTreeSet::from([1,2]));
+        out.require_attack_cohort(91,BTreeSet::from([3,4]));
+        for actor in [1,2,3,4]{out.order(actor,Goal::Attack{target:91});}
+        out.resolve();
+        let before=out.attack_cohort_requests();
+        out.review_retain_orders(|o|o.actor!=2);
+        let after=out.attack_cohort_requests();
+        assert_eq!(before.difference(&after).copied().collect::<Vec<_>>(),vec![(91,2)]);
+        assert_eq!(out.attack_cohorts[&(91,1)],BTreeSet::from([1,2]));
+        assert_eq!(out.attack_cohorts[&(91,3)],BTreeSet::from([3,4]));
     }
 
     #[test]

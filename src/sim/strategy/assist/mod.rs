@@ -400,8 +400,8 @@ pub(super) mod unstuck;
 pub(super) mod walls;
 
 // One candidate identity for all current native diagnostic receipts.
-const SKYLYN_REVISION: &str = "AP-113";
-const SKYLYN_PARENT: &str = "AP-112";
+const SKYLYN_REVISION: &str = "AP-114";
+const SKYLYN_PARENT: &str = "AP-113";
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1998,7 +1998,10 @@ impl Brain for AssistBrain {
         // survives. Losing requests are not L2 refusals: another accepted
         // request owns that actor, and reporting the loser by Goal alone would
         // revoke the winner's Tracker record (both may encode as Move).
+        let mut cohort_requests=if !out.attack_cohorts.is_empty()&&log::log_enabled!(log::Level::Info){out.attack_cohort_requests()}
+            else{BTreeSet::new()};
         self.finish_orders(out);
+        out.trace_attack_cohort_stage(&mut cohort_requests,obs.tick(),obs.house().index(),"RankResolution");
         // Existing single-actor trace: read only, no command ownership or replay state.
         let trace_winner=self.trace.map(|id|out.orders.iter().find(|o|o.actor==id)
             .map(|o|o.goal));
@@ -2014,6 +2017,7 @@ impl Brain for AssistBrain {
         if obs.forces_enabled() && commitment_enabled() {
             autonomy::review(self,rules,obs,out);
         }
+        out.trace_attack_cohort_stage(&mut cohort_requests,obs.tick(),obs.house().index(),"ContinuityAutonomy");
         let before_review: BTreeMap<u64,Goal>=out.orders.iter()
             .filter(|o|out.backup_attacks.contains_key(&o.actor))
             .map(|o|(o.actor,o.goal)).collect();
@@ -2022,6 +2026,7 @@ impl Brain for AssistBrain {
             safety::recall_orphans(self,rules,obs,out);
             safety::review(self,rules,obs,out)
         }else{None};
+        out.trace_attack_cohort_stage(&mut cohort_requests,obs.tick(),obs.house().index(),"Safety");
         let trace_review=self.trace.map(|id|out.orders.iter().find(|o|o.actor==id)
             .map(|o|o.goal));
         // Expansion can be enabled even when ordinary force automation is off.
@@ -2076,6 +2081,7 @@ impl Brain for AssistBrain {
             self.chrono_trip=None;
             super_ops::release_muster(self);
         }
+        out.trace_attack_cohort_stage(&mut cohort_requests,obs.tick(),obs.house().index(),"LateReview");
         // Last chance only for previously evaluated, already-fireable
         // alternative attacks whose winner was removed. This deliberately
         // happens *after* final safety/prize/native-transit filtering and
@@ -2109,9 +2115,12 @@ impl Brain for AssistBrain {
                 }
             }
         }
+        out.trace_attack_cohort_stage(&mut cohort_requests,obs.tick(),obs.house().index(),"FallbackStrike");
         if obs.forces_enabled(){counterintel::review(self,rules,obs,&sightings,out);}
         if obs.forces_enabled(){crush_response::review(self,obs,out);}
+        out.trace_attack_cohort_stage(&mut cohort_requests,obs.tick(),obs.house().index(),"CounterintelCrush");
         tasking::filter(self,rules,obs,&sightings,out);
+        out.trace_attack_cohort_stage(&mut cohort_requests,obs.tick(),obs.house().index(),"DutyGate");
         self.recon.reconcile_proposals(obs.tick(),out);
         self.joint_ops.reconcile_proposals(obs.tick(),out);
         let mut lost=self.tracked.reconcile_proposals(obs.tick(),out);
