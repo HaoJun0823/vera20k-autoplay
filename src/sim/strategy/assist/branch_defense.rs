@@ -47,22 +47,23 @@ pub(super) fn covers(rules:&RuleSet,obs:&Observation<'_>,actor:u64,anchor:(u16,u
 pub(super) fn has_cover(rules:&RuleSet,obs:&Observation<'_>,anchor:(u16,u16),air:bool)->bool{
     obs.own_entities().any(|e|e.health>0&&cell_distance(e.cell,anchor)<=8&&covers(rules,obs,e.entity_id,anchor,air))
 }
-pub(super) fn sites(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity],mature:bool)
+pub(super) fn sites(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,visible:&[EnemyEntity])
     ->Vec<(u64,(u16,u16),bool,bool)>{
     // Actual, completed property only. Capped site/contact work, no fog claims.
-    if visible.len()>512{return Vec::new();}
+    if visible.is_empty()||visible.len()>512{return Vec::new();}
     let mut rows=Vec::new();
     for e in obs.own_entities().filter(|e|subject(brain,rules,obs,e.entity_id).is_some()).take(24){
         let Some(at)=subject(brain,rules,obs,e.entity_id)else{continue;};
         let ground=visible.iter().any(|v|obs.visible_enemy_contains(v.entity_id)&&obs.is_hostile(v.entity_id)
             &&cell_distance(at,v.cell)<=20&&super::convergence::mobile_threat(rules,obs,v)
+            &&obs.can_hurt(rules,v.entity_id,e.entity_id)
             &&obs.object_type(rules,v.type_id).is_some_and(|t|t.category!=ObjectCategory::Aircraft&&!t.jumpjet&&!t.balloon_hover));
         let air=visible.iter().any(|v|obs.visible_enemy_contains(v.entity_id)&&obs.is_hostile(v.entity_id)
-            &&cell_distance(at,v.cell)<=24&&obs.object_type(rules,v.type_id).is_some_and(|t|
+            &&cell_distance(at,v.cell)<=24&&obs.can_hurt(rules,v.entity_id,e.entity_id)&&obs.object_type(rules,v.type_id).is_some_and(|t|
             t.category==ObjectCategory::Aircraft||t.jumpjet||t.balloon_hover));
         let priority=obs.object_type(rules,e.type_id).map_or(0,|t|if t.resource_destination||t.produce_cash_amount>0{2}else{1});
-        if !has_cover(rules,obs,at,false){rows.push((!ground,std::cmp::Reverse(priority),false,e.entity_id,at));}
-        if (air||mature)&&!has_cover(rules,obs,at,true){rows.push((!air,std::cmp::Reverse(priority),true,e.entity_id,at));}
+        if ground&&!has_cover(rules,obs,at,false){rows.push((!ground,std::cmp::Reverse(priority),false,e.entity_id,at));}
+        if air&&!has_cover(rules,obs,at,true){rows.push((!air,std::cmp::Reverse(priority),true,e.entity_id,at));}
     }
     rows.sort_unstable();
     rows.truncate(4);

@@ -925,7 +925,7 @@ fn assets(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
 struct Chain { first:Proposal<Provider>, parent:Goal, root:Product<Provider>, cost:u64, ticks:u64 }
 fn support(rules:&RuleSet,obs:&Observation<'_>,p:&Proposal<Provider>,funds:u64)->Option<Chain>{
     let foundation=matches!(p.need.goal,Goal::Foundation(_));
-    if !matches!(p.need.goal,Goal::Breach(_)|Goal::Foundation(_)|Goal::Capture(_)|Goal::SurveyAsset(_)|Goal::Survey|Goal::Defense|Goal::AirDefense)
+    if !matches!(p.need.goal,Goal::Breach(_)|Goal::Foundation(_)|Goal::Capture(_)|Goal::SurveyAsset(_)|Goal::Survey|Goal::Defense|Goal::AirDefense|Goal::Expansion)
         ||p.need.max_new==0||p.stock_hint>=p.need.threshold
         ||!foundation&&p.products.iter().any(|x|x.readiness==Readiness::Ready){return None;}
     let max_roots=if foundation{MAX_PRODUCTS}else{2};
@@ -1032,8 +1032,8 @@ fn branch_proposal(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,facts:
     if !facts.scope.production||!facts.economy_stable||facts.recovery||facts.power_short
         ||obs.power_blackout_active()||funds<1800
         ||!super::procurement::line_available(&brain.procurement,obs,ProductionCategory::Defense){return None;}
-    let mature=funds>=5000&&facts.refineries>=2;
-    for (asset,anchor,air,threat) in super::branch_defense::sites(brain,rules,obs,visible,mature){
+    // AP118: uncovered quiet property is not a demand for a new gun.
+    for (asset,anchor,air,threat) in super::branch_defense::sites(brain,rules,obs,visible){
         let Some(goal)=super::branch_defense::goal(asset,air)else{continue;};
         if facts.emergency&&!threat{continue;}
         let mut candidates:Vec<_>=catalog.iter().filter(|r|r.ty.category==ObjectCategory::Building
@@ -1096,73 +1096,195 @@ fn capacity_proposals(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,fac
 /// Optional technology has an exact purchase root, independently of the
 /// current infantry/vehicle line. Only a complete, single missing building
 /// witness is allowed; multi-step uncertain routes remain unselected.
+/// AP118: price the missing refinery/worker and travel before authorizing
+/// a maker. The native site probe uses only witnessed ore and reachable land.
+fn expansion_investment(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,catalog:&[Catalog<'_>],
+    free:i32,ordinary:Option<u64>)->Option<(Provider,(u64,u64,u64,u64))>{
+    let free=u64::try_from(free).ok()?;
+    let ordinary=ordinary.or_else(||{
+        let mut prices:Vec<_>=catalog.iter().filter(|r|r.price>0&&ordinary_profile(r.ty)
+            &&fits(rules,r.ty,r.traits,C::LineCombat)&&obs.can_build(rules,r.ty,true)==CanBuild::Yes)
+            .map(|r|r.price).collect();
+        prices.sort_unstable();prices.get(prices.len()/2).copied()
+    })?;
+    let (maker,id)=super::expand::yard_maker(rules,obs)?;
+    let key=Provider{category:maker.category,type_id:id};
+    let row=catalog.iter().find(|r|r.key==key)?;
+    if obs.in_production(rules,id)||free<row.price.saturating_add(ordinary.saturating_mul(3)){return None;}
+    let yard=maker.deploys_into.as_deref().and_then(|name|rules.object(name))?;
+    let factory=obs.current_producer(rules,maker).or_else(||obs.conditional_producer(rules,maker))?;
+    if obs.owned_by_hand(factory){return None;}
+    let origin=obs.observed_object_cell(factory)?;
+    let from=super::census::rally_near(obs,origin,&brain.census.home_cells)?;
+    let site=super::expand::expansion_site(brain,rules,obs,yard,None)?;
+    if !obs.can_reach(maker.movement_zone,from,site){return None;}
+    let travel=super::action_tools::travel_time(maker,from,site)?.latest();
+    let (follow_cost,follow_ticks)=catalog.iter().filter(|r|r.traits.refinery&&r.ty.category==ObjectCategory::Building
+        &&obs.power_balance().saturating_add(r.ty.power)>=0)
+        .filter_map(|r|{
+            let product=native_ready(rules,obs,r.key,1)?;
+            let (worker_cost,worker_ticks)=portfolio_adapter::worker_follows(rules,obs,catalog,r)?;
+            Some((product.price.checked_add(worker_cost)?,product.base_ticks?.checked_add(worker_ticks)?))
+        }).min_by_key(|(cost,ticks)|cost.saturating_add(*ticks/4))?;
+    // Native route estimate + conservative deployment/first collection
+    // allowance; the observed receipt, not this estimate, is future income.
+    let follow_ticks=follow_ticks.checked_add(travel)?.checked_add(180)?;
+    let mut query=Query::new(obs,rules,QueryBudget::new(24));
+    let q=query.prerequisites_for(key).value?;
+    let root=read_product(key,1,&q);
+    if !matches!(root.readiness,Readiness::Ready|Readiness::Prerequisites){return None;}
+    if root.readiness==Readiness::Prerequisites&&(!q.ordinary.providers_complete()
+        ||q.negatives.iter().any(|c|c.observed!=Condition::Missing)){return None;}
+    let maker_ticks=root.base_ticks?;
+    if !vera20k_skylyn_core::knowledge::economic_advantage::expansion_time_affordable(
+        free,row.price.checked_add(follow_cost)?,maker_ticks.checked_add(follow_ticks)?,ordinary){return None;}
+    log::info!("auto play: ap118_expansion_time {}",serde_json::json!({
+        "tick":obs.tick(),"house":obs.house().index(),"maker":id.index(),"site":site,
+        "travel":travel,"follow_cost":follow_cost,"follow_ticks":follow_ticks,"maker_ticks":maker_ticks,
+        "cash":free,"ordinary_reserve":ordinary.saturating_mul(3),"conditional":true
+    }));
+    Some((key,(follow_cost,follow_ticks,ordinary,free)))
+}
+
 fn development(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,signals:Signals,
     catalog:&[Catalog<'_>],funds:u64,total:u32)->Option<Chain>{
-    use vera20k_skylyn_core::{demand::Purpose,knowledge::economic_advantage::development_gain};
+    use vera20k_skylyn_core::{demand::Purpose,knowledge::economic_advantage::{timed_development,DevelopmentTime}};
     if !facts.scope.production||!facts.economy_stable||facts.emergency||facts.recovery
         ||facts.field_only||facts.power_short||obs.power_blackout_active()||rules.general.per_factory_queues
         ||facts.home_raiders>0||total<3||!facts.vehicle_factory
-        ||(facts.readiness_size.is_none()&&facts.offensive_target.is_none()&&facts.breach_target.is_none())
-        ||!initiative_adapter::witnessed_income(brain,rules,obs,signals)
-        ||!signals.income_per_minute.is_some_and(|v|v>0){return None;}
+        ||!initiative_adapter::cash_backed_income(brain,rules,obs,signals){return None;}
     let quality=|r:&Catalog<'_>|{
         let (soft,hard,structure)=response_profile(rules,r.ty);
         vera20k_skylyn_core::knowledge::continuity::response_value(soft,hard,structure,
             r.ty.strength.max(0) as u64,r.reach.max(0) as u64,r.ty.speed.max(0) as u64,0,0)
     };
-    let usable=|r:&&Catalog<'_>| r.ty.category==ObjectCategory::Vehicle&&r.price>0
+    let usable=|r:&&Catalog<'_>|r.ty.category==ObjectCategory::Vehicle&&r.price>0
         &&fits(rules,r.ty,r.traits,C::LineCombat)
         &&!r.ty.spawns.as_deref().is_some_and(|name|rules.missile_spawn.family_of(name).is_some());
     let (mut reference,mut candidates)=(None,Vec::new());
     for r in catalog.iter().filter(usable){
         let score=quality(r);
-        if native_ready(rules,obs,r.key,score).is_some(){
-            let row=(score,Reverse(r.price),Reverse(r.key));
-            if reference.is_none_or(|old|row>old){reference=Some(row);}
+        if let Some(product)=native_ready(rules,obs,r.key,score){
+            if let Some(ticks)=product.base_ticks.filter(|&t|t>0){
+                let row=(score,Reverse(r.price),Reverse(ticks),Reverse(r.key));
+                if reference.is_none_or(|old|row>old){reference=Some(row);}
+            }
         }else{candidates.push((r,score));}
     }
-    let (base,Reverse(ordinary),_)=reference?;
-    candidates.retain(|(_,score)|*score>=base.saturating_add(base.div_ceil(2)));
+    let (base,Reverse(ordinary),Reverse(ordinary_ticks),_)=reference?;
+    if funds<ordinary.saturating_mul(5){return None;}
+    candidates.retain(|(_,score)|*score>base);
     candidates.sort_by_key(|(r,score)|(Reverse(*score),r.price,r.key));
-    let mut query=Query::new(obs,rules,QueryBudget::new(192));
-    let mut best:Option<(u64,u64,Provider,Chain)>=None;
-    for (r,score) in candidates.into_iter().take(8){
+    let mut best:Option<(DevelopmentTime,Provider,Chain)>=None;
+    for (r,score) in candidates.into_iter().take(4){
+        let mut query=Query::new(obs,rules,QueryBudget::new(128));
         let Some(q)=query.prerequisites_for(r.key).value else{continue;};
         if q.negatives.iter().any(|c|c.observed!=Condition::Missing)
             ||!q.ordinary.providers_complete(){continue;}
         let root=read_product(r.key,score,&q);
         if root.readiness!=Readiness::Prerequisites||root.price!=r.price{continue;}
         let Some(root_ticks)=root.base_ticks.filter(|&n|n>0)else{continue;};
-        let steps:BTreeSet<_>=q.ordinary.witnessed_missing_branches().iter()
+        let alternatives=q.ordinary.witnessed_missing_branches();
+        if alternatives.is_empty(){continue;}
+        let mut paths=Vec::new();
+        // A directly witnessed complete branch remains valid even if some
+        // unrelated alternative is unknown. Never relax native readiness.
+        let steps:BTreeSet<_>=alternatives.iter()
             .flat_map(|branch|vera20k_skylyn_core::knowledge::bootstrap::common_provider(branch)).collect();
         for step in steps{
+            if let Some(p)=native_ready(rules,obs,step,1){
+                if let (Some(cost),Some(ticks))=(p.price.checked_add(root.price),
+                    p.base_ticks.and_then(|t|t.checked_add(root_ticks))){
+                    paths.push((cost,ticks,vec![step,root.key],p));
+                }
+            }
+        }
+        // Bounded exact multistep graph. Future buildings are conditional;
+        // only the first currently legal, placeable structure is published.
+        let recipe=Recipe{alternatives,price:root.price,serial_ticks:root_ticks};
+        let mut budget=QueryBudget::new(128);
+        let mut cache:BTreeMap<Provider,Acquisition<Provider>>=BTreeMap::new();
+        let search=routes(&[root.key],&mut budget,4,|key|{
+            if key==root.key{return Acquisition::Modeled(recipe.clone());}
+            if let Some(old)=cache.get(&key){return old.clone();}
+            let candidate=(||{
+                let ty=super::supply::exact_type(rules,obs,key)?;
+                if ty.category!=ObjectCategory::Building||!build::house_owns(rules,obs,ty)
+                    ||obs.own_entities().any(|e|e.health>0&&e.type_id==key.type_id){return None;}
+                if let Some(p)=native_ready(rules,obs,key,1){
+                    return Some(Acquisition::Modeled(Recipe{alternatives:vec![vec![]],
+                        price:p.price,serial_ticks:p.base_ticks?}));
+                }
+                let q=query.prerequisites_for(key).value?;
+                if q.negatives.iter().any(|c|c.observed!=Condition::Missing)
+                    ||!q.ordinary.providers_complete(){return None;}
+                let alternatives=q.ordinary.witnessed_missing_branches();
+                if alternatives.is_empty(){return None;}
+                Some(Acquisition::Modeled(Recipe{alternatives,price:u64::try_from(q.build.price).ok()?,
+                    serial_ticks:q.base_build_ticks?}))
+            })().unwrap_or(Acquisition::Unknown);
+            cache.insert(key,candidate.clone());candidate
+        });
+        for path in search.affordable_witnesses(root.key,funds,None).filter(|_|search.coverage==Coverage::Complete){
+            let Some(&step)=path.steps.first()else{continue;};
+            if step==root.key{continue;}
+            if let Some(p)=native_ready(rules,obs,step,1){
+                paths.push((path.quoted_cost,path.serial_ticks,path.steps.clone(),p));
+            }
+        }
+        for (mut cost,mut ticks,steps,mut product) in paths{
+            let step=product.key;
             let Some(ty)=super::supply::exact_type(rules,obs,step)else{continue;};
-            if ty.category!=ObjectCategory::Building||obs.power_balance().saturating_add(ty.power)<0
+            if ty.category!=ObjectCategory::Building
                 ||obs.own_entities().any(|e|e.health>0&&e.type_id==step.type_id)
                 ||!build::available_structure(brain,rules,obs,ty,step.type_id){continue;}
-            let Some(product)=native_ready(rules,obs,step,1)else{continue;};
-            let Some(gain)=development_gain(funds,product.price,root.price,ordinary,base,score)else{continue;};
-            let Some(cost)=product.price.checked_add(root.price)else{continue;};
-            let Some(ticks)=product.base_ticks.and_then(|t|t.checked_add(root_ticks))else{continue;};
+            let mut power=obs.power_balance();
+            let mut lowest=power;
+            let safe=steps.iter().filter(|&&k|k!=root.key).all(|&k|{
+                let Some(t)=super::supply::exact_type(rules,obs,k)else{return false;};
+                if t.category!=ObjectCategory::Building{return false;}
+                power=power.saturating_add(t.power);lowest=lowest.min(power);true
+            });
+            if !safe{continue;}
+            if lowest<0{
+                // Power is a real prerequisite resource even when it is not
+                // in Prerequisite=. A legal generator becomes the first
+                // exact action, never a speculative powered lab purchase.
+                let Some(generator)=catalog.iter().filter(|r|
+                    r.ty.category==ObjectCategory::Building&&r.ty.power>=lowest.saturating_neg()
+                    &&!steps.contains(&r.key)&&build::available_structure(brain,rules,obs,r.ty,r.key.type_id))
+                    .filter_map(|r|native_ready(rules,obs,r.key,1))
+                    .filter(|p|p.base_ticks.is_some_and(|t|t>0))
+                    .min_by_key(|p|(p.price.saturating_add(p.base_ticks.unwrap_or(0)/4),p.key))else{continue;};
+                let (Some(c),Some(t))=(cost.checked_add(generator.price),generator.base_ticks.and_then(|t|ticks.checked_add(t)))else{continue;};
+                cost=c;ticks=t;product=generator;
+            }
+            let step=product.key;
+            let (Some(step_cost),Some(step_ticks))=(cost.checked_sub(root.price),ticks.checked_sub(root_ticks))else{continue;};
+            let Some(quote)=timed_development(funds,step_cost,root.price,ordinary,base,score,
+                step_ticks,root_ticks,ordinary_ticks)else{continue;};
             let step_id=super::supply::provider_step(step);
             let goal=Goal::Infrastructure{capability:C::LineCombat,step:step_id};
             let need=Need{goal,key:decision::NeedKey{capability:C::Technology,
                 area:Area::Infrastructure{capability:C::LineCombat,step:step_id}},
                 purpose:Purpose::Economy,threshold:1,max_new:1,priority:84,window:None,requires_forces:false};
-            let density=gain.saturating_mul(4096)/ticks.saturating_add(cost/4).max(1);
             let chain=Chain{first:Proposal{need,stock_hint:0,products:vec![product]},
-                parent:goal,root:Product{suitability:gain,..root},cost,ticks};
-            let rank=(density,gain,step);
-            if best.as_ref().is_none_or(|(d,g,k,_)|rank.0> *d||rank.0==*d&&(rank.1,Reverse(rank.2))>(*g,Reverse(*k))){
-                best=Some((density,gain,step,chain));
-            }
+                parent:goal,root:Product{suitability:quote.value,..root},cost,ticks};
+            if best.as_ref().is_none_or(|(old,k,_)|(quote.density,quote.value,Reverse(step))>
+                (old.density,old.value,Reverse(*k))){best=Some((quote,step,chain));}
         }
     }
-    let (_,gain,step,chain)=best?;
+    let (quote,step,chain)=best?;
     log::info!("auto play: ap082_development_offer {}",serde_json::json!({
         "tick":obs.tick(),"house":obs.house().index(),"step":step.type_id.index(),
-        "root":chain.root.key.type_id.index(),"current_quality":base,"gain":gain,
+        "root":chain.root.key.type_id.index(),"current_quality":base,"gain":quote.value,
         "chain_cost":chain.cost,"ticks":chain.ticks,"free":funds,"conditional":true
+    }));
+    log::info!("auto play: ap118_time_investment {}",serde_json::json!({
+        "tick":obs.tick(),"house":obs.house().index(),"step":step.type_id.index(),
+        "root":chain.root.key.type_id.index(),"current_quality":base,"value":quote.value,
+        "chain_cost":chain.cost,"ticks":chain.ticks,"first_effect":quote.first_effect,
+        "horizon":quote.horizon,"conditional_cycles":quote.cycles,"free":funds,"conditional":true
     }));
     Some(chain)
 }
@@ -1621,7 +1743,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 r.need.threshold==n&&brain.director.l1.council.demand(now,Goal::Muster).is_some()));
         if let Some(threshold)=paid_hold{
             Some(decision::CapacityMuster{threshold,purchase:false})
-        }else if readiness_size.is_none()&&preparing.is_none()&&raid.is_none_or(|r|r.product.is_none())
+        }else if readiness_size.is_none()&&(preparing.is_none()||parallel.is_some())&&raid.is_none_or(|r|r.product.is_none())
             &&!pending&&!existing_spare&&!brain.director.l1.goal_paused(now,Goal::Muster)
             &&!brain.director.l1.replacement_paused(now,Goal::Muster){
             if let Some(evidence)=readiness_evidence{
@@ -1668,7 +1790,7 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         infantry_factory:factory(FactoryType::InfantryType),vehicle_factory:factory(FactoryType::UnitType),
         home_raiders:count(harmful),air_threats:air_count,forecast_air,forecast_ground,economy_stable,
         survey_needed:scope.forces&&harmful==0&&(visible.is_empty()||brain.asset_ops.recon_request(obs).is_some()),
-        expand:objective==Objective::ExpandOre,rebuild_force:brain.director.rebuilding_force(),
+        expand:false,expansion_followup:None,expansion_bay:false,rebuild_force:brain.director.rebuilding_force(),
         offensive_target:offensive.filter(|&id|!blocked(Goal::Attack(id))),
         offensive_size:brain.director.l1.front.as_ref().map_or_else(||count(brain.campaign.wanted()),|p|p.required),
         offensive_preparation:brain.director.l1.front.as_ref().is_some_and(|p|p.preparing()),
@@ -1680,6 +1802,18 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         breach_target:breach.filter(|&id|!blocked(Goal::Breach(id))),
         raid_target:raid_target.filter(|&id|!blocked(Goal::Raid(id))),
         raid_stock_only,protect_income,ferry_target:None,regional_survey:None,committed_contest:committed_contest.filter(|(id,_)|!blocked(Goal::Contest(*id)))};
+    // AP118: the second base is an independent investment, not forbidden
+    // by an active front. Existing paid/physical makers are not bought twice.
+    let existing_expansion=brain.director.l1.council.demand(now,Goal::Expansion).is_some();
+    facts.expansion_bay=super::expand::unserved_yard(brain,rules,obs).is_some();
+    let expansion_quote=if !facts.expansion_bay&&scope.production&&scope.forces&&economy_stable&&!emergency&&!recovery
+        &&harmful==0&&!facts.power_short&&!obs.power_blackout_active()
+        &&signals.can_expand()&&signals.yard_makers==0
+        &&initiative_adapter::cash_backed_income(brain,rules,obs,signals){
+        expansion_investment(brain,rules,obs,&catalog,free,readiness_evidence.map(|r|r.unit_cost))
+    }else{None};
+    if let Some((_,followup))=expansion_quote{facts.expansion_followup=Some(followup);}
+    facts.expand=expansion_quote.is_some()||signals.yard_makers>0&&(existing_expansion||objective==Objective::ExpandOre);
     // Maintain L0 evidence even during a home defense. Only L1 decides
     // whether it can act on it, never the memory itself.
     brain.asset_intel.refresh_map(obs);
@@ -1960,6 +2094,9 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             &&p.need.max_new>0&&air.is_some()&&!p.products.iter().any(|r|r.readiness==Readiness::Ready){
             p.products=products(brain,rules,obs,p.need,facts.opening,free,&catalog,None,None,&gaps,mix,pressure,measured_working_income);
         }
+        if p.need.goal==Goal::Expansion{
+            p.products.retain(|p|expansion_quote.is_some_and(|(key,_)|p.key==key));
+        }
         if p.need.goal==Goal::Muster{
             p.stock_hint=facts.existing_line;
             if let Some((front_line,remainder))=parallel{
@@ -2049,7 +2186,8 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     for (&goal,plan) in &brain.director.l1.plans{
         let technology=matches!(goal,Goal::Infrastructure{capability:C::LineCombat,..});
         let branch=super::branch_defense::goal_target(goal).is_some();
-        if !scope.production||(!technology&&!branch&&!matches!(goal,Goal::Foundation(C::InfantryFactory|C::VehicleFactory))){continue;}
+        let expansion=matches!(goal,Goal::Expansion|Goal::Infrastructure{capability:C::YardMaker,..});
+        if !scope.production||(!technology&&!branch&&!expansion&&!matches!(goal,Goal::Foundation(C::InfantryFactory|C::VehicleFactory))){continue;}
         let (flight,delivered)=plan.demand.map_or((false,false),|d|
             brain.procurement.purchase_progress(d,plan.first.1,plan.since,obs));
         if !flight||delivered{continue;}

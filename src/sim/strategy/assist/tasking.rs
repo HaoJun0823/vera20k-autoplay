@@ -2181,7 +2181,10 @@ fn field_actor(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&m
         let mut contacts:Vec<_>=visible.iter().copied().filter_map(|e|{
             if existing==Some(e.entity_id){return None;}
             let kind=pressure_kind(brain,rules,obs,u,e)?;
-            if !routine_ready&&kind!=Contact::Protect{return None;}
+            let fleeting=existing.is_none()&&matches!(kind,Contact::Assist|Contact::Economy)
+                &&brain.tasking.field_legs.get(&id).is_none_or(|l|l.support.is_none()&&!l.maneuver)
+                &&obs.destination(id).is_none();
+            if !routine_ready&&kind!=Contact::Protect&&!fleeting{return None;}
             let assigned=brain.tasking.field_legs.iter().filter(|(other,l)|**other!=id
                 &&l.contact==Some(e.entity_id)&&brain.tasking.book.get(**other)
                     .is_some_and(|d|d.id==l.task&&d.phase!=Phase::AwaitReview)).count();
@@ -2206,6 +2209,11 @@ fn field_actor(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&m
             if propose(brain,rules,obs,out,id,TrackedKind::Move,None,Some(at),
                 Goal::Move{cell:at},step(Action::Move,local,Method::Local)){
                 let distance=cell_distance(u.cell,at).max(0) as u32;
+                if !routine_ready&&matches!(kind,Contact::Assist|Contact::Economy){
+                    log::info!("auto play: ap118_pressure_window {}",serde_json::json!({
+                        "tick":now,"house":obs.house().index(),"actor":id,"target":e.entity_id,
+                        "kind":format!("{kind:?}"),"post":at}));
+                }
                 if let Some(p)=brain.tasking.watch_posts.get_mut(&id){p.motion=None;}
                 brain.tasking.field_legs.insert(id,FieldLeg{task,post:at,started:now,
                     initial_distance:distance,progress:Leg::new(now,distance),
@@ -3972,7 +3980,7 @@ fn protect_income(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out
 /// installed own occupants are observed, not inferred from commands.
 fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut Outbox,
     spec:Spec,units:&[Unit],target:u64,visible:&[EnemyEntity]){
-    use vera20k_skylyn_core::integration::{GarrisonEntry,garrison_entry};
+    use vera20k_skylyn_core::integration::{GarrisonEntry,garrison_capacity_entry};
     let now=obs.tick();
     let Some(b)=obs.occupiable_buildings(rules).find(|b|b.building_id==target
         &&obs.is_cell_visible(b.cell.0,b.cell.1))else{return;};
@@ -3983,11 +3991,12 @@ fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut 
         &&!brain.tracked.held(now,u.entity_id)).collect();
     ready.sort_by_key(|u|(safety::native_capture_target(obs,u)!=Some(target),
         cell_distance(u.cell,b.cell),u.entity_id));
+    ready.truncate(spec.threshold as usize);
     let mobile_before=super::field_service::mobile_before(brain,rules,obs,&ready);
     let contacts=super::field_service::contacts(rules,obs,&ready,target,b.cell,visible);
     let quiet=super::field_service::quiet_value(brain,rules,obs,&ready,target,b.cell,visible);
     let screen=if contacts>0{super::field_service::local_screen(brain,rules,obs,&ready,b.cell,visible)}else{0};
-    let Some((required,mode))=garrison_entry(installed,b.room as usize,ready.len(),mobile_before,contacts,
+    let Some((required,mode))=garrison_capacity_entry(installed,b.room as usize,ready.len(),mobile_before,contacts,
         quiet.is_some_and(|q|q.mineral.meaningful()),quiet.map_or(0,|q|q.protected_assets),
         quiet.map_or(0,|q|q.traffic),screen)else{return;};
     // A truncated exposed cohort is not authorized by a lower threshold.
@@ -4009,23 +4018,30 @@ fn garrison(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut 
     }
     log::info!("auto play: ap049_garrison {}",serde_json::json!({
         "tick":now,"house":obs.house().index(),"site":target,"installed":installed,
-        "required":required,"cohort":cohort.len(),"contacts":contacts,"quiet_control":quiet.is_some(),"quiet_cells":quiet.map(|q|q.mineral.cells),"quiet_value":quiet.map(|q|q.mineral.known_weight),
+        "capacity":installed.saturating_add(b.room as usize),"room":b.room,"required":required,"cohort":cohort.len(),"contacts":contacts,"quiet_control":quiet.is_some(),"quiet_cells":quiet.map(|q|q.mineral.cells),"quiet_value":quiet.map(|q|q.mineral.known_weight),
         "protected_assets":quiet.map(|q|q.protected_assets),"traffic":quiet.map_or(0,|q|q.traffic),
         "mobile_after":mobile,"mode":format!("{:?}",mode)
     }));
-    if cohort.len()==required{
+    if cohort.len()==required||mode==GarrisonEntry::QuietBatch&&!cohort.is_empty(){
         log::info!("auto play: ap081_garrison_request {}",serde_json::json!({
             "tick":now,"house":obs.house().index(),"site":target,"actors":cohort,
             "asset_only":contacts==0&&quiet.is_some_and(|q|!q.mineral.meaningful()&&q.protected_assets>0),
             "installed":installed}));
+        let members=cohort.len();
         if mode==GarrisonEntry::Cohort{
             out.require_garrison_cohort(target,cohort);
         }
-        // QuietSingle deliberately uses the normal single native Capture
-        // door: the board's exposed cohort minimum must not reject it.
+        // Quiet entries use normal native Capture independently; a
+        // board budget smaller than building capacity can make progress.
+        log::info!("auto play: ap118_garrison_entry {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"site":target,"mode":format!("{mode:?}"),
+            "capacity":installed.saturating_add(b.room as usize),"room":b.room,
+            "installed":installed,"planned":required,"members":members,"standing":standing,"proposed":proposed
+        }));
         log::info!("auto play: ap097_garrison_entry {}",serde_json::json!({
             "tick":now,"house":obs.house().index(),"site":target,"mode":format!("{:?}",mode),
-            "installed":installed,"members":required,"standing":standing,"proposed":proposed,
+            "installed":installed,"members":members,"standing":standing,"proposed":proposed,
+            "capacity":installed.saturating_add(b.room as usize),"room":b.room,
             "mobile_after":mobile,"contacts":contacts
         }));
     }else{

@@ -32,6 +32,20 @@ class GarrisonAudit(unittest.TestCase):
         self.assertEqual(r["status"], "recorded")
         self.assertEqual(r["counts"]["native_standing_members"], 1)
 
+    def test_ap118_native_capacity_and_quiet_batch(self):
+        rows = [
+            line("ap097_garrison_choice", mode="QuietBatch", capacity=10, room=10,
+                 required=10, installed=0, contacts=0, traffic=0),
+            line("ap097_garrison_entry", mode="QuietBatch", capacity=10, room=10,
+                 members=5, installed=0, contacts=0, proposed=5, standing=0, mobile_after=4),
+            line("ap097_garrison_entry", mode="Cohort", capacity=1, room=1,
+                 members=1, installed=0, contacts=1, proposed=1, standing=0, mobile_after=2),
+        ]
+        self.assertEqual(summarize(rows)["status"], "recorded")
+        bad = line("ap097_garrison_choice", mode="QuietBatch", capacity=5, room=4,
+                   required=5, installed=1, contacts=0, traffic=0)
+        self.assertEqual(summarize([bad])["status"], "invalid")
+
     def test_invalid_single_cohort_release(self):
         r = summarize([
             line("ap097_garrison_choice", mode="QuietSingle", required=1, installed=0, contacts=1, traffic=0),

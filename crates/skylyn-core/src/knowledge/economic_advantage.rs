@@ -140,6 +140,53 @@ pub fn development_gain(free:u64,step:u64,unit:u64,ordinary:u64,base:u64,unlocke
     Some(gain)
 }
 
+/// AP118 time capital: an unlock must leave present operating cash and
+/// have enough useful production time after its entire prerequisite chain.
+/// Cycles are conditional opportunities, not delivered stock or forecast cash.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct DevelopmentTime{
+    pub first_effect:u64,pub horizon:u64,pub cycles:u64,pub value:u64,pub density:u64,
+}
+pub fn timed_development(free:u64,step:u64,unit:u64,ordinary:u64,base:u64,unlocked:u64,
+    step_ticks:u64,unit_ticks:u64,ordinary_ticks:u64)->Option<DevelopmentTime>{
+    if step==0||unit==0||ordinary==0||base==0||step_ticks==0||unit_ticks==0||ordinary_ticks==0{return None;}
+    let gain=unlocked.checked_sub(base).filter(|&n|n>0)?;
+    let cost=step.checked_add(unit)?;
+    if free<cost.saturating_add(ordinary.saturating_mul(3)){return None;}
+    let first_effect=step_ticks.checked_add(unit_ticks)?;
+    let horizon=ordinary_ticks.saturating_mul(8).clamp(5400,10800);
+    // Use the same conservative upper time margin as the host portfolio.
+    let latest=first_effect.saturating_mul(3)/2+1;
+    let cycle=unit_ticks.saturating_mul(3)/2+1;
+    let cycles=1+horizon.checked_sub(latest)?/cycle;
+    if cycles<2{return None;}
+    let value=gain.saturating_mul(cycles.min(6));
+    let density=value.saturating_mul(4096)/latest.saturating_add(cost/4).max(1);
+    Some(DevelopmentTime{first_effect,horizon,cycles,value,density})
+}
+
+/// AP118 expansion is a complete conditional project, not an MCV alone.
+/// Keep three ordinary responses and a finite time-to-first-income window.
+pub fn expansion_time_affordable(free:u64,cost:u64,ticks:u64,ordinary:u64)->bool{
+    cost>0&&ticks>0&&ordinary>0&&ticks.saturating_mul(3)/2+1<=7200
+        &&free>=cost.saturating_add(ordinary.saturating_mul(3))
+}
+#[cfg(test)]
+mod ap118_time_tests{
+    use super::*;
+    #[test]fn full_chain_time_and_cash_are_independent_resources(){
+        let quote=|free,step_ticks,unit_ticks|timed_development(free,2000,1000,500,1000,1200,step_ticks,unit_ticks,200);
+        let quick=quote(5000,300,200).unwrap();
+        assert!(quick.density>quote(5000,900,200).unwrap().density);
+        assert!(quote(4499,300,200).is_none());
+        assert!(quote(5000,5000,200).is_none());
+        assert!(quote(5000,300,3000).is_none());
+        assert!(expansion_time_affordable(8000,5500,2200,700));
+        assert!(!expansion_time_affordable(7599,5500,2200,700));
+        assert!(!expansion_time_affordable(20000,5500,6000,700));
+    }
+}
+
 /// The capacity sample identifies an exact legal plant; the host counts
 /// existing qualifying buildings independently, including captured stock.
 /// AP099 optional capacity only. First producers and reconstruction are

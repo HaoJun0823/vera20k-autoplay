@@ -537,8 +537,11 @@ pub(super) fn preflight_site(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observat
         let service=service_structure(ty).then(||
             super::site_risk::YardSurvey::read(rules,obs,ty,None));
         let safe_yards=service.as_ref().map_or_else(Vec::new,|risk|safe_service_yards(brain,risk));
+        let expansion_bay=if ty.resource_destination&&brain.census.refineries>0{
+            super::expand::unserved_yard(brain,rules,obs).filter(|at|safe_yards.contains(at))
+        }else{None};
         *focused=if protected_core_structure(rules,ty){None}else{
-            (*focused).filter(|anchor|service.is_none() || safe_yards.contains(anchor))
+            expansion_bay.or((*focused).filter(|anchor|service.is_none() || safe_yards.contains(anchor)))
         };
         if let Some(anchor) = *focused {
             placement = placement.preferring(anchor);
@@ -565,6 +568,7 @@ pub(super) fn preflight_site(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observat
         placement=placement.exit_scan_from(brain.site_exit_page.get(&type_id).copied().unwrap_or(0));
         let site=placement.cell_for_where(type_id,0,|cell|
             space.ground_at(cell).buildable()
+                && expansion_bay.is_none_or(|at|super::advance::cell_distance(at,cell)<=15)
                 && core.as_ref().is_none_or(|risk|core_plot(brain.census.base_cell,cell)
                     && risk.settled_site(&brain.census,None,cell,4))
                 && service.as_ref().is_none_or(|risk|service_plot(&brain.census,cell,&safe_yards)
@@ -1383,6 +1387,10 @@ fn place_finished(
         let service=obs.object_type(rules,type_id).filter(|ty|service_structure(ty))
             .map(|ty|super::site_risk::YardSurvey::read(rules,obs,ty,None));
         let safe_yards=service.as_ref().map_or_else(Vec::new,|risk|safe_service_yards(brain,risk));
+        let expansion_bay=if brain.census.refineries>0&&job.attempt<4&&job.exhausted_since.is_none_or(|at|now.saturating_sub(at)<600)
+            &&obs.object_type(rules,type_id).is_some_and(|ty|ty.resource_destination){
+            super::expand::unserved_yard(brain,rules,obs).filter(|at|safe_yards.contains(at))
+        }else{None};
         let asset_radius=brain.branch_defense_roles.get(&type_id).and_then(|&air|
             obs.object_type(rules,type_id).map(|ty|super::branch_defense::range(rules,ty,air))).unwrap_or(8);
         let allowed = |cell, census: &Census| space.as_ref().is_none_or(|space| space.ground_at(cell).buildable())
@@ -1392,6 +1400,7 @@ fn place_finished(
                 && risk.settled_site(census,None,cell,4))
             && service.as_ref().is_none_or(|risk|service_plot(census,cell,&safe_yards)
                 && risk.settled_site(census,None,cell,4))
+            &&expansion_bay.is_none_or(|at|super::advance::cell_distance(at,cell)<=15)
             &&fortification_survey.as_ref().is_none_or(|survey|survey.useful(cell));
         let mut placement = Placement::new(obs, rules).reserving(reserved.clone())
             .infrastructure_layout(brain.census.refineries>=2&&brain.census.harvesters>=3);
@@ -1399,7 +1408,7 @@ fn place_finished(
             brain.outpost_builds.get(&type_id).copied().filter(|anchor|
                 service.is_none() || (job.attempt<4 && safe_yards.contains(anchor)))
         };
-        if let Some(anchor) = outpost {
+        if let Some(anchor) = expansion_bay.or(outpost) {
             placement = placement.preferring(anchor);
         }
         if let Some((home, threat)) = observed_defense_front(
@@ -1554,6 +1563,11 @@ fn place_finished(
                 job.advance(now);
             }
         } else {
+            if let Some(anchor)=expansion_bay{
+                log::info!("auto play: ap118_expansion_bay {}",serde_json::json!({
+                    "tick":now,"house":obs.house().index(),"type":type_id.index(),"yard":anchor,"site":cell,
+                    "event":"placement_proposed"}));
+            }
             if let Some(plot)=pinned{
                 log::info!("auto play: stable_u17_fortification_place tick={now} type={type_id} planned={plot:?} submitted={cell:?}");
             }

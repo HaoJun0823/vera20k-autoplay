@@ -1246,6 +1246,14 @@ impl<'a> Observation<'a> {
         }else{scan()}
     }
 
+    /// AP118: native factory-family geometry for a *conditional* recipe.
+    /// No CanBuild bypass for purchases: this is used only to estimate
+    /// where a product could emerge once witnessed prerequisites are met.
+    pub(crate) fn conditional_producer(&self,rules:&RuleSet,ty:&ObjectType)->Option<u64>{
+        crate::sim::world::autoplay_compat::find_factory_sim(self.sim,rules,self.house,ty,false,true,false)
+            .filter(|&id|self.owns_object(id)&&!self.owned_by_hand(id)&&self.observed_object_cell(id).is_some())
+    }
+
     /// All currently eligible own producers, in native house order. Used
     /// only for strategic output-location choice, not to create extra lines.
     pub(crate) fn eligible_producers(&self,rules:&RuleSet,ty:&ObjectType)->Vec<u64>{

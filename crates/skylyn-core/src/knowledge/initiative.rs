@@ -243,6 +243,35 @@ pub fn capacity_increment(r:Readiness,product_cost:u64,idle_line:bool,
     r.existing.checked_add(1)
 }
 
+/// AP118: a real idle production cycle is perishable. An observed working
+/// economy with large cash reserves can replace an unavailable rate sample,
+/// but cannot replace the real line, exact delivery time or receipt.
+pub fn idle_production_increment(r:Readiness,product_cost:u64,native_ticks:u64,
+    idle_line:bool,delivery_pending:bool)->Option<u32>{
+    if !r.working_income||r.sites==0&&r.threats==0||r.unit_cost==0||product_cost==0
+        ||native_ticks==0||native_ticks.saturating_mul(3)/2+1>3600
+        ||!idle_line||delivery_pending||readiness(r).is_some(){return None;}
+    let cushion=if r.measured_income{3}else{6};
+    let surplus=r.funding.free.saturating_sub(r.unit_cost.saturating_mul(cushion));
+    // Require two more equivalents of present cash after the cushion.
+    if product_cost>surplus/2{return None;}
+    r.existing.checked_add(1)
+}
+#[cfg(test)]
+mod ap118_idle_tests{
+    use super::*;
+    #[test]fn real_cash_without_rate_can_use_an_idle_cycle(){
+        let r=Readiness{sites:2,threats:0,existing:25,unit_cost:700,working_income:true,
+            measured_income:false,funding:Funding{free:10000,income_per_900:None},mobility_gap:false};
+        assert_eq!(idle_production_increment(r,800,300,true,false),Some(26));
+        assert_eq!(idle_production_increment(r,800,300,false,false),None);
+        assert_eq!(idle_production_increment(r,800,300,true,true),None);
+        assert_eq!(idle_production_increment(r,800,3000,true,false),None);
+        let poor=Readiness{funding:Funding{free:5000,..r.funding},..r};
+        assert_eq!(idle_production_increment(poor,800,300,true,false),None);
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;

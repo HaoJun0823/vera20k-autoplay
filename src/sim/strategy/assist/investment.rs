@@ -89,6 +89,12 @@ impl LineWork {
             .fold(0u64,|sum,(a,b)|sum.saturating_add(b.at.saturating_sub(a.at)));
         idle.saturating_mul(3)>=elapsed.saturating_mul(2)
     }
+    // AP118: a very recent positive empty-line sample is enough for
+    // a cash-backed one-cycle quote; never infer it from missing telemetry.
+    fn observed_idle(&self,now:u64)->bool{
+        self.footprint.is_some_and(|n|n>0)&&self.samples.back().is_some_and(|s|
+            s.idle&&now>=s.at&&now-s.at<=SAMPLE*2)
+    }
     fn representative(&self)->Option<InternedId> {
         self.samples.iter().rev().find(|s|s.active).and_then(|s|s.product)
     }
@@ -107,6 +113,13 @@ pub(super) struct Survey {
 }
 
 impl Survey {
+    pub(super) fn observed_idle(&self,now:u64,line:ProductionCategory)->bool{
+        match line{
+            ProductionCategory::Infantry=>self.infantry.observed_idle(now),
+            ProductionCategory::Vehicle=>self.vehicle.observed_idle(now),
+            _=>false,
+        }
+    }
     pub(super) fn underused(&self,now:u64,line:ProductionCategory)->bool{
         match line{
             ProductionCategory::Infantry=>self.infantry.underused(now),

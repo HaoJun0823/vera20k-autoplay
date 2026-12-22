@@ -11,7 +11,7 @@ type Choice=(Goal,Provider);
 pub(super) type Plan=portfolio::Sequence<Choice,DemandRef>;
 type ChainRow=(Goal,Provider,Goal,Product<Provider>,u64,u64);
 
-fn worker_follows(rules:&RuleSet,obs:&Observation<'_>,catalog:&[Catalog<'_>],bay:&Catalog<'_>)
+pub(super) fn worker_follows(rules:&RuleSet,obs:&Observation<'_>,catalog:&[Catalog<'_>],bay:&Catalog<'_>)
     -> Option<(u64,u64)>{
     // FreeUnit/Enslaves is a rule declaration; verify that it supplies a
     // worker, not just a free scout or infantry in an arbitrary mod.
@@ -57,7 +57,7 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
             // not a synthetic cash forecast; avoid valuing an extra bay as a
             // first revenue channel.
             (if facts.refineries==0||facts.active_miners==0{Intent::RestoreIncome}else{Intent::ExpandIncome},
-                if facts.refineries==0{1500}else if facts.refinery_pressure{750}else{400})
+                if facts.refineries==0{1500}else if facts.expansion_bay{1600}else if facts.refinery_pressure{750}else{400})
         }
         Goal::Foundation(C::Harvester)=>{
             if facts.refineries==0{return None;}
@@ -123,8 +123,15 @@ fn project(rules:&RuleSet,obs:&Observation<'_>,facts:&Facts,assets:&[Asset],cata
             // Treat as discretionary so the existing income contingency stays.
             (Intent::Force,650u64.saturating_add(product.suitability.min(1600)))
         }
-        Goal::Muster|Goal::Rebuild=>(Intent::Force,if facts.rebuild_force{850}else{500}),
-        Goal::Expansion=>(Intent::ExpandIncome,300),
+        Goal::Muster|Goal::Rebuild=>(Intent::Force,if facts.rebuild_force{850}else if facts.offensive_target.is_some()||facts.raid_target.is_some()||facts.breach_target.is_some(){900}else{500}),
+        Goal::Expansion=>{
+            let (follow_cost,follow_ticks,ordinary,free)=facts.expansion_followup?;
+            cost=cost.checked_add(follow_cost)?;
+            ticks=ticks.checked_add(follow_ticks)?;
+            if !vera20k_skylyn_core::knowledge::economic_advantage::expansion_time_affordable(free,cost,ticks,ordinary){return None;}
+            conditional=true;renewable=true;
+            (Intent::ExpandIncome,2400)
+        },
         Goal::Reserve=>(Intent::Force,250),
         _=>(Intent::Service,200),
     };
@@ -166,7 +173,7 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
     proposals:&mut Vec<Proposal<Provider>>){
     let now=obs.tick();
     let measured=signals.income_per_minute.is_some_and(|v|v>0);
-    let working_income=initiative_adapter::witnessed_income(brain,rules,obs,signals);
+    let working_income=initiative_adapter::cash_backed_income(brain,rules,obs,signals);
     // Advance prior projects only on exact L2 receipts. The root must still
     // be demanded, and a delivered step is re-quoted, not charged twice.
     let mut plans=std::mem::take(&mut brain.director.l1.plans);
@@ -286,7 +293,9 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
                         // Quality is a bounded broad-response estimate, not
                         // cash or guaranteed combat outcome. Preserve capital
                         // and build-time costs in the portfolio denominator.
-                        product.suitability.max(1).min(4000)
+                        product.suitability.max(1).saturating_add(if p.need.goal==Goal::Muster
+                            &&(facts.offensive_target.is_some()||facts.raid_target.is_some()||facts.breach_target.is_some()){
+                            450}else{0}).min(4000)
                     }else{x.utility.saturating_add(product.suitability.min(240))};
                     if forecast_only{x.conditional=true;}
                     let root=p.need.goal;
@@ -371,6 +380,18 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
     }
     let measured_rate=signals.income_per_minute.and_then(|v|u64::try_from(v).ok()).map(|v|(v,900));
     let (worker_risk,bay_risk,contingency)=income_contingency(brain,rules,obs,facts,catalog,working_income);
+    let expansion_hold=if !facts.emergency&&!facts.recovery&&(facts.expand&&facts.yard_maker||facts.expansion_bay){
+        catalog.iter().filter(|r|r.traits.refinery&&native_ready(rules,obs,r.key,1).is_some()
+            &&!obs.in_production(rules,r.key.type_id))
+            .filter_map(|r|worker_follows(rules,obs,catalog,r).map(|(worker,_)|r.price.saturating_add(worker)))
+            .min().unwrap_or(0)
+    }else{0};
+    let contingency=Some(contingency.unwrap_or(0).saturating_add(expansion_hold)).filter(|&n|n>0);
+    if expansion_hold>0&&now%600<REVIEW_TICKS{
+        log::info!("auto play: ap118_expansion_hold {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"hold":expansion_hold,
+            "maker":facts.yard_maker,"unserved_yard":facts.expansion_bay}));
+    }
     let result=portfolio::select_batch_with_contingency(Situation{free:funds,working_income,core_danger:facts.emergency,measured_rate},
         &projects,portfolio::Commitment{tail:tail_hold,recovery_in_flight},contingency.unwrap_or(0),6);
     let protected=result.held.saturating_add(contingency.unwrap_or(0));

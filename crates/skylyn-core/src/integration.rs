@@ -46,7 +46,7 @@ pub fn garrison_control_additions(installed:usize,room:usize,staged:usize,mobile
 /// AP097: quiet cover opens one seat at a time. An exposed commitment
 /// remains a cohort, while surplus seats cannot consume the mobile reserve.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum GarrisonEntry { QuietSingle, Cohort }
+pub enum GarrisonEntry { QuietSingle, QuietBatch, Cohort }
 pub fn garrison_entry(installed:usize,room:usize,staged:usize,mobile:usize,
     contacts:usize,mineral:bool,assets:usize,traffic:usize,local_screen:usize)
     ->Option<(usize,GarrisonEntry)>{
@@ -61,6 +61,51 @@ pub fn garrison_entry(installed:usize,room:usize,staged:usize,mobile:usize,
     let mut n=garrison_additions(installed,room,staged,budget,contacts);
     if local_screen==0{n=n.min(MIN_GARRISON.saturating_sub(installed));}
     (n>0&&installed.saturating_add(n)>=MIN_GARRISON).then_some((n,GarrisonEntry::Cohort))
+}
+
+/// AP118: capacity is a native building property, not a global quota.
+/// Only valuable cover consumes mobile stock; keep a field reserve. Small
+/// exposed buildings can be filled atomically without an impossible trio.
+pub fn garrison_capacity_entry(installed:usize,room:usize,staged:usize,mobile:usize,
+    contacts:usize,mineral:bool,assets:usize,traffic:usize,local_screen:usize)
+    ->Option<(usize,GarrisonEntry)>{
+    let capacity=installed.saturating_add(room);
+    let reserve=mobile.div_ceil(4).max(2);
+    let free=staged.min(room).min(mobile.saturating_sub(reserve));
+    if free==0{return None;}
+    let minimum=capacity.min(3);
+    if contacts==0{
+        let desired=if mineral{capacity}else if assets>0||traffic>=2{
+            assets.saturating_mul(2).max(traffic/2).max(1).min(capacity)
+        }else{0};
+        let n=desired.saturating_sub(installed).min(free);
+        if n==0{return None;}
+        return Some((n,if n==1{GarrisonEntry::QuietSingle}else{GarrisonEntry::QuietBatch}));
+    }
+    let desired=if local_screen==0{minimum}else{
+        minimum.max(contacts.saturating_mul(2).saturating_add(1)).min(capacity)
+    };
+    let n=desired.saturating_sub(installed).min(free);
+    // Commit only the necessary initial exposed cohort as one atomic
+    // batch, then reinforce against actual installed seats. A ten-seat
+    // fort never requires ten new native orders in a single frame.
+    let tranche=n.min(minimum.saturating_sub(installed).max(1));
+    (tranche>0&&installed.saturating_add(tranche)>=minimum).then_some((tranche,GarrisonEntry::Cohort))
+}
+
+#[cfg(test)]
+mod ap118_capacity_tests{
+    use super::*;
+    #[test]fn native_capacity_and_mobile_reserve(){
+        for room in [1,5,10]{
+            let (n,_)=garrison_capacity_entry(0,room,12,20,0,true,0,0,0).unwrap();
+            assert_eq!(n,room);
+        }
+        assert_eq!(garrison_capacity_entry(0,1,1,4,1,false,0,0,0),Some((1,GarrisonEntry::Cohort)));
+        assert_eq!(garrison_capacity_entry(0,10,10,4,2,false,0,0,2),None);
+        assert_eq!(garrison_capacity_entry(0,10,10,20,0,false,0,0,0),None);
+        assert_eq!(garrison_capacity_entry(4,1,8,12,0,true,0,0,0),Some((1,GarrisonEntry::QuietSingle)));
+    }
 }
 
 /// A quiet reserve recall is not an order or permission to exit into fire.

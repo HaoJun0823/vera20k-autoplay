@@ -106,7 +106,7 @@ def event_summary(text):
             counts["capture_queued_engineer"] += 1
         elif kind in ("ap020_capture_end", "ap052_capture_backoff", "ap026_asset_owned",
                       "ap072_duty_replace", "ap092_watch_transfer", "ap101_capture_access_wait",
-                      "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter", "ap115_organization_work"):
+                      "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter", "ap115_organization_work", "ap118_time_investment", "ap118_expansion_time", "ap118_expansion_bay", "ap118_expansion_hold", "ap118_garrison_capacity", "ap118_garrison_entry", "ap118_pressure_window"):
             counts[kind] += 1
         if kind not in ("ap072_capture_veto", "ap072_duty_replace", "ap068_snapshot", "ap103_opponent_forecast", "ap103_forecast_plan", "ap043_offensive_review", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter", "ap115_organization_work"):
             continue
@@ -287,7 +287,7 @@ def event_summary(text):
     # Older versions do not emit many of these event families. Absence is not
     # evidence of zero events; preserve null, not an invented improvement.
     keys = ("capture_queued_engineer", "ap020_capture_end", "ap052_capture_backoff",
-            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter", "ap115_organization_work")
+            "ap026_asset_owned", "ap072_duty_replace", "ap092_watch_transfer", "ap072_capture_veto", "snapshots", "ap101_capture_access_wait", "ap102_quota_hold", "ap102_veto_transfer", "ap103_opponent_forecast", "ap103_forecast_plan", "ap104_incremental_quote", "ap105_target_review", "ap106_field_cache", "ap110_capture_native_continue", "ap111_ready_stock_access", "ap112_cohort_launch", "ap113_front_execution", "ap114_cohort_admission", "ap114_cohort_filter", "ap115_organization_work", "ap118_time_investment", "ap118_expansion_time", "ap118_expansion_bay", "ap118_expansion_hold", "ap118_garrison_capacity", "ap118_garrison_entry", "ap118_pressure_window")
     result = {key: counts.get(key) for key in keys}
     timing_keys = ("first_visible_armed_air_tick", "first_home_air_tick",
                    "first_observed_air_preparation_tick", "first_early_aa_portfolio_selection_tick")

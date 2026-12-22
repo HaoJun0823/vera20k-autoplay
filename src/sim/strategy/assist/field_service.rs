@@ -3,7 +3,7 @@
 use crate::{rules::{ruleset::RuleSet,object_type::{ObjectType,ObjectCategory}},
     sim::{control::observation::{EnemyEntity,Observation},production::CanBuild}};
 use vera20k_skylyn_core::{decision::Goal,combat_value::Verdict,
-    integration::{garrison_entry,GarrisonEntry}};
+    integration::{garrison_capacity_entry,GarrisonEntry}};
 use super::{AssistBrain,advance::cell_distance,census::Unit,orders,safety};
 type Cell=(u16,u16);
 const SITE_LIMIT:usize=24;
@@ -151,10 +151,10 @@ pub(super) fn opportunity(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let contacts=contacts(rules,obs,&ready,id,b.cell,visible);
         let screen=if contacts>0{local_screen(brain,rules,obs,&ready,b.cell,visible)}else{0};
         let mut cover=quiet_value(brain,rules,obs,&ready,id,b.cell,visible);
-        let mut plan=garrison_entry(installed,b.room as usize,ready.len(),mobile,contacts,
+        let mut plan=garrison_capacity_entry(installed,b.room as usize,ready.len(),mobile,contacts,
             cover.is_some_and(|q|q.mineral.meaningful()),cover.map_or(0,|q|q.protected_assets),
             cover.map_or(0,|q|q.traffic),screen);
-        if plan.is_none()&&allow_buy&&contacts==0&&installed<3&&ready.is_empty()
+        if plan.is_none()&&allow_buy&&contacts==0&&b.room>0&&ready.is_empty()
             &&mobile>=mobile.div_ceil(4).max(2){
             let prospective=super::build::all_class_types(rules,obs,ObjectCategory::Infantry)
                 .filter(|(ty,_)|ty.occupier)
@@ -172,7 +172,7 @@ pub(super) fn opportunity(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         if best.as_ref().is_none_or(|(old,_,_)|rank<*old){
             best=Some((rank,(id,need as u32,shortage>0&&allow_buy),serde_json::json!({
                 "tick":obs.tick(),"house":obs.house().index(),"site":id,"installed":installed,
-                "required":need,"shortage":shortage,"contacts":contacts,"screen":screen,
+                "capacity":installed.saturating_add(b.room as usize),"room":b.room,"required":need,"shortage":shortage,"contacts":contacts,"screen":screen,
                 "mode":format!("{:?}",mode),"quiet_control":cover.is_some(),
                 "quiet_cells":cover.map(|q|q.mineral.cells),"ore_weight":cover.map(|q|q.mineral.known_weight),
                 "protected_assets":cover.map(|q|q.protected_assets),"traffic":cover.map_or(0,|q|q.traffic),
@@ -183,6 +183,7 @@ pub(super) fn opportunity(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     best.map(|(_,goal,evidence)|{
         log::info!("auto play: ap070_garrison_choice {}",evidence);
         log::info!("auto play: ap097_garrison_choice {}",evidence);
+        log::info!("auto play: ap118_garrison_capacity {}",evidence);
         goal
     })
 }

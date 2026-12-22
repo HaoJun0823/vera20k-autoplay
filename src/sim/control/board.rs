@@ -1256,9 +1256,10 @@ impl ControlBoard {
         if capture {
             let obs=Observation::new(sim,self.owner);
             let installed=obs.own_occupants(target).len();
-            let legal=obs.occupiable_buildings(rules).any(|b|b.building_id==target
-                &&obs.is_cell_visible(b.cell.0,b.cell.1)&&(b.room as usize)>=members.len());
-            if !legal||installed.saturating_add(members.len())<3{
+            let legal=!members.is_empty()&&obs.occupiable_buildings(rules).any(|b|b.building_id==target
+                &&obs.is_cell_visible(b.cell.0,b.cell.1)&&(b.room as usize)>=members.len()
+                &&installed.saturating_add(members.len())>=3usize.min(installed.saturating_add(b.room as usize)));
+            if !legal{
                 return Err(CohortFailure::batch(CohortBlocker::GarrisonCapacity,OrderAdmission::Deferred,None));
             }
         }
@@ -1959,6 +1960,34 @@ mod tests {
         board.budget=Budget::new(3);
         assert_eq!(board.step(&mut sim,&rules).iter().filter(|cmd|
             matches!(cmd,Command::CaptureBuilding{..})).count(),3);
+    }
+
+    #[test]
+    fn ap118_garrison_cohort_respects_native_small_and_large_capacity(){
+        use crate::sim::arena_fixture::{clear_ground_ini,rival_arena_known};
+        struct Entrants{actors:Vec<u64>,target:u64}
+        impl Brain for Entrants{
+            fn name(&self)->&'static str{"ap118-garrison-test"}
+            fn think(&mut self,_:&RuleSet,_:&Observation<'_>,out:&mut Outbox){
+                for &actor in &self.actors{out.order(actor,Goal::Capture{target:self.target});}
+                out.resolve();
+                out.require_garrison_cohort(self.target,self.actors.iter().copied().collect());
+            }
+        }
+        for (capacity,count,expected) in [(1,1,1),(5,5,5),(10,10,10),(1,2,0)]{
+            let ini=format!("[InfantryTypes]\n0=GI\n[BuildingTypes]\n0=SHACK\n[GI]\nStrength=100\nSpeed=4\nOccupier=yes\nLocomotor={{4A582744-9839-11D1-B709-00A024DDAFD1}}\n[SHACK]\nStrength=500\nFoundation=2x2\nCanBeOccupied=yes\nMaxNumberOccupants={capacity}\n");
+            let rules=RuleSet::from_ini(&clear_ground_ini(&ini)).expect("garrison rules");
+            let mut sim=rival_arena_known(&rules,0xA118);
+            sim.intern_rule_type_ids(&rules);sim.resolve_type_handles(&rules);
+            let owner=sim.interner.intern("Americans");
+            let cells=[(10,12),(10,13),(11,11),(10,11),(11,10),(12,10),(13,10),(14,11),(14,12),(14,13)];
+            let actors=cells.into_iter().take(count).map(|(x,y)|
+                sim.spawn_object("GI","Americans",x,y,64,&rules).unwrap()).collect();
+            let target=sim.spawn_object("SHACK","Americans",12,12,64,&rules).unwrap();
+            let mut board=ControlBoard::new(Box::new(Entrants{actors,target}),owner,16);
+            assert_eq!(board.step(&mut sim,&rules).iter().filter(|cmd|
+                matches!(cmd,Command::CaptureBuilding{..})).count(),expected);
+        }
     }
 
     #[test]

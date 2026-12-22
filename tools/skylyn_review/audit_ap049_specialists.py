@@ -53,7 +53,13 @@ def analyze(lines):
                         reason = "unsupported_specialist_escort"
                 elif label == "ap049_garrison":
                     quiet = r.get("quiet_control") is True and (r.get("quiet_cells") or 0) >= 4
-                    if (r["cohort"] > r["required"] or r["mobile_after"] < 2 or (not r["contacts"] and not quiet)
+                    if "capacity" in r:
+                        cap, room = r["capacity"], r["room"]
+                        if (cap != r["installed"] + room or not 0 <= r["cohort"] <= r["required"] <= room
+                            or r["mobile_after"] < 2 or not r["contacts"] and not r["quiet_control"]
+                            or r["contacts"] and r["installed"] + r["required"] < min(3, cap)):
+                            reason = "invalid_native_garrison_capacity"
+                    elif (r["cohort"] > r["required"] or r["mobile_after"] < 2 or (not r["contacts"] and not quiet)
                             or r["required"] + r["installed"] < 3
                             or r["required"] + r["installed"] > 4
                             or (r["required"] + r["installed"] == 4 and (r["contacts"] < 2 or r["mobile_after"] < 3))):

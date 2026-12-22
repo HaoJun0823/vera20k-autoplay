@@ -56,6 +56,14 @@ pub(super) fn witnessed_income(brain:&AssistBrain,rules:&RuleSet,obs:&Observatio
         &&obs.object_type(rules,e.type_id).is_some_and(|t|t.produce_cash_amount>0&&t.produce_cash_delay>0));
     recurring||signals.refineries>0&&witnessed
 }
+/// AP118: positive completed collection is distinct from a usable rate
+/// estimate. Keep witnessed_income's historical measured-rate contract;
+/// only cash-backed capital reviews use this stronger receipt fallback.
+pub(super) fn cash_backed_income(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals)->bool{
+    witnessed_income(brain,rules,obs,signals)
+        ||super::super::advantage::managed_income_witness(brain,rules,obs)
+        ||signals.refineries>0&&super::super::advantage::ordinary_income_witness(brain)==Some(true)
+}
 fn funding(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals,free:i32)->Funding{
     Funding{free:u64::try_from(free.max(0)).unwrap_or(0),income_per_900:
         witnessed_income(brain,rules,obs,signals).then_some(signals.income_per_minute)
@@ -469,7 +477,7 @@ pub(super) fn readiness_evidence(brain:&AssistBrain,rules:&RuleSet,obs:&Observat
             &&obs.current_producer(rules,r.ty).is_some()
     });
     Some(model::Readiness{sites,threats:threats.saturating_add(if f.income_per_900.is_some(){front_threats}else{0}).min(6),existing,unit_cost:price,
-        working_income:witnessed_income(brain,rules,obs,signals),measured_income:f.income_per_900.is_some(),funding:f,mobility_gap})
+        working_income:cash_backed_income(brain,rules,obs,signals),measured_income:f.income_per_900.is_some(),funding:f,mobility_gap})
 }
 
 
@@ -487,7 +495,7 @@ pub(super) fn capacity_products(brain:&AssistBrain,rules:&RuleSet,obs:&Observati
     if rules.general.per_factory_queues||!obs.forces_enabled()||!obs.production_enabled()
         ||obs.power_blackout_active()||obs.power_balance()<0||delivery_pending{return (None,products);}
     let key=super::decision::NeedKey{capability:C::LineCombat,area:super::Area::Field};
-    let spare=|line|brain.investment.underused(obs.tick(),line)
+    let spare=|line|brain.investment.observed_idle(obs.tick(),line)
         &&super::super::procurement::line_available(&brain.procurement,obs,line);
     let infantry=spare(ProductionCategory::Infantry);
     let vehicle=spare(ProductionCategory::Vehicle);
@@ -498,11 +506,15 @@ pub(super) fn capacity_products(brain:&AssistBrain,rules:&RuleSet,obs:&Observati
             ProductionCategory::Vehicle=>vehicle,
             _=>false,
         };
-        let Some(n)=model::capacity_increment(evidence,r.price,idle,delivery_pending)else{continue;};
+        if !idle{continue;}
         if obs.in_production(rules,r.key.type_id)
             ||!brain.procurement.retry_allowed(obs.tick(),key,r.key){continue;}
         let Some(quote)=super::native_ready(rules,obs,r.key,1)else{continue;};
         if quote.price!=r.price{continue;}
+        let Some(ticks)=quote.base_ticks else{continue;};
+        let line=category_for_object(r.ty);
+        let Some(n)=model::capacity_increment(evidence,r.price,brain.investment.underused(obs.tick(),line),delivery_pending)
+            .or_else(||model::idle_production_increment(evidence,r.price,ticks,idle,delivery_pending))else{continue;};
         let (soft,hard,_)=super::response_profile(rules,r.ty);
         if soft==0&&hard==0{continue;}
         threshold=Some(n);

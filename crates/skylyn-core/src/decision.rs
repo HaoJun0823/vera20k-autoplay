@@ -145,6 +145,10 @@ pub struct Facts {
     /// AP103 bounded readiness, separate from actual home contact/emergency.
     pub forecast_air:u32,pub forecast_ground:u32,
     pub survey_needed:bool,pub expand:bool,pub rebuild_force:bool,
+    /// AP118 native expansion quote: downstream cost, time, ordinary
+    /// response price, present free capital (not forecast income).
+    pub expansion_followup:Option<(u64,u64,u64,u64)>,
+    pub expansion_bay:bool,
     pub existing_engineers:u32,pub existing_scouts:u32,pub mobile_control:u32,pub bridge_target:Option<ActorId>,
     pub existing_line:u32,pub existing_support:u32,pub garrison:Option<(ActorId,u32)>,
     /// A native producer and a real missing-seat investment, not generic
@@ -210,9 +214,9 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
             if !f.infantry_factory {goals.push(foundation(C::InfantryFactory,1,108));}
             if !f.vehicle_factory {goals.push(foundation(C::VehicleFactory,1,108));}
             if !f.alternate_income {
-                let expand_bays=f.refineries>0&&f.refinery_pressure&&f.economy_stable&&!f.emergency&&!f.recovery
-                    &&!f.mining_stalled&&f.active_miners>=2
-                    &&f.refinery_capacity.is_some_and(|n|n>f.refineries);
+                let expand_bays=f.refineries>0&&f.economy_stable&&!f.emergency&&!f.recovery
+                    &&(f.expansion_bay||f.refinery_pressure&&!f.mining_stalled&&f.active_miners>=2
+                    &&f.refinery_capacity.is_some_and(|n|n>f.refineries));
                 let bays=f.refineries.max(1).saturating_add(u32::from(expand_bays));
                 let mut bay=foundation(C::Refinery,bays,108);bay.max_new=u32::from(f.refineries==0||expand_bays);
                 goals.push(bay);
@@ -428,10 +432,10 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
             }
             // A second base is a competing project, not an obligation once
             // a viable stock opportunity is observed. The portfolio still
-            // judges optional expansion when no immediate front is ready.
-            if f.expand&&f.scope.production&&stock_front.is_none() {
+            // compares the full expansion cost/time alongside a live front.
+            if f.expand&&f.scope.production {
                 goals.push(need(Goal::Expansion,C::YardMaker,Area::Field,
-                    Purpose::Economy,1,1,85,Some(3600),true));
+                    Purpose::Economy,1,u32::from(!f.yard_maker),85,Some(7200),true));
             }
         }
         // An exact front or siege does not consume unrelated physical stock.
@@ -464,7 +468,7 @@ pub fn choose_with_commitments(f:Facts,assets:&[Asset],commitments:&[(ActorId,u3
         if !f.emergency&&!f.recovery {
             if let Some((site,count))=f.garrison.filter(|(_,n)|*n>0){
                 goals.push(need(Goal::Garrison(site),C::Occupier,Area::Target(site),
-                    Purpose::ImmediateTask,count.min(4),u32::from(f.scope.production&&f.economy_stable&&f.garrison_purchase),
+                    Purpose::ImmediateTask,count,u32::from(f.scope.production&&f.economy_stable&&f.garrison_purchase),
                     88,Some(1800),true));
             }
         }
@@ -498,7 +502,7 @@ pub fn technology_step(parent:Need,step:u64)->Option<Need>{
 /// is a distinct requirement, not authority for L2 to recursively buy tech.
 pub fn infrastructure_step(parent:Need,step:u64)->Option<Need>{
     let capability=match parent.goal{Goal::Foundation(c)=>c,
-        Goal::Capture(_)|Goal::SurveyAsset(_)|Goal::Survey|Goal::Defense|Goal::AirDefense=>parent.key.capability,
+        Goal::Capture(_)|Goal::SurveyAsset(_)|Goal::Survey|Goal::Defense|Goal::AirDefense|Goal::Expansion=>parent.key.capability,
         _=>return None};
     Some(need(Goal::Infrastructure{capability,step},Capability::Technology,
         Area::Infrastructure{capability,step},Purpose::Economy,1,1,

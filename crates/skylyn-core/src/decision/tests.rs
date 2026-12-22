@@ -1072,3 +1072,17 @@ fn ap117_l1_quotes_only_semantically_compatible_delta(){
     assert!(c.mandates().quota_work(3,b,d).is_none());
     assert!(c.mandates().quota_work(3,a,d).is_none());
 }
+
+#[test]
+fn ap118_capacity_not_four_and_expansion_coexists_with_pressure(){
+    let f=Facts{expand:true,existing_line:14,offensive_target:Some(42),offensive_size:5,
+        garrison:Some((33,10)),..base()};
+    let goals=choose(f,&[]);
+    assert!(goals.iter().any(|n|n.goal==Goal::Attack(42)));
+    assert!(goals.iter().any(|n|n.goal==Goal::Expansion&&n.max_new==1));
+    assert!(goals.iter().any(|n|n.goal==Goal::Garrison(33)&&n.threshold==10));
+    let holding=choose(Facts{yard_maker:true,..f},&[]);
+    assert!(holding.iter().any(|n|n.goal==Goal::Expansion&&n.max_new==0));
+    let bay=choose(Facts{expansion_bay:true,mining_stalled:true,active_miners:2,..f},&[]);
+    assert!(bay.iter().any(|n|n.goal==Goal::Foundation(Capability::Refinery)&&n.threshold==2&&n.max_new==1));
+}

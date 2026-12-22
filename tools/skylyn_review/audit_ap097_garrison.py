@@ -17,6 +17,17 @@ def uint(row, key):
 
 def mode_check(row, count):
     mode, contact, installed = row["mode"], uint(row, "contacts"), uint(row, "installed")
+    if "capacity" in row:
+        cap, room = uint(row, "capacity"), uint(row, "room")
+        if cap != installed + room or not 1 <= count <= room:
+            raise ValueError("native capacity")
+        if mode in ("QuietSingle", "QuietBatch") and contact == 0:
+            if mode == "QuietSingle" and count != 1:
+                raise ValueError("quiet single")
+            return mode
+        if mode == "Cohort" and contact > 0 and installed + count >= min(3, cap):
+            return mode
+        raise ValueError("entry policy")
     if mode == "QuietSingle" and count == 1 and contact == 0:
         return mode
     if mode == "Cohort" and contact > 0 and 1 <= count <= 4 and installed + count >= 3:

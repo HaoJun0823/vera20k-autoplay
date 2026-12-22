@@ -905,6 +905,30 @@ pub(super) fn expansion_is_worth_saving_for(
     yard_type(rules,obs).is_some()
 }
 
+/// AP118: a standing separate yard with a still-unserved useful field
+/// is unfinished economic work, not a completed expansion. Use current
+/// native yard/ore visibility and exclude hostile mining ground.
+pub(super) fn unserved_yard(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>)->Option<(u16,u16)>{
+    if brain.census.yard_cells.len()<2{return None;}
+    let home=brain.census.base_cell?;
+    brain.census.yard_cells.iter().copied().filter(|&yard|
+        cell_distance(home,yard)>=18&&obs.is_cell_visible(yard.0,yard.1)
+        &&!super::orders::hostile_mining_ground(brain,yard)
+        &&brain.census.refinery_cells.iter().all(|&bay|cell_distance(yard,bay)>15))
+        .filter_map(|yard|{
+            let ty=obs.own_entities().find(|e|e.health>0&&e.cell==yard
+                &&obs.object_type(rules,e.type_id).is_some_and(|t|t.build_const_eligible()))
+                .and_then(|e|obs.object_type(rules,e.type_id))?;
+            if !super::site_risk::YardSurvey::read(rules,obs,ty,None)
+                .settled_site(&brain.census,None,yard,8){return None;}
+            let stock=brain.ore_known.iter().filter(|(at,_)|cell_distance(yard,**at)<=15
+                &&!super::orders::hostile_mining_ground(brain,**at)
+                &&(!obs.is_cell_visible(at.0,at.1)||super::ore::at(rules,obs,**at)))
+                .fold(0u32,|sum,(_,stage)|sum.saturating_add(u32::from(*stage)+1));
+            (stock>=8).then_some((stock,std::cmp::Reverse(yard)))
+        }).max().map(|(_,std::cmp::Reverse(at))|at)
+}
+
 /// What a second base costs before it produces anything: the maker plus the
 /// first structure that follows it out of the new yard.
 pub(super) fn expansion_price(rules: &RuleSet, obs: &Observation<'_>) -> i32 {
@@ -1285,7 +1309,7 @@ pub(super) fn expansion_site(
         })).or_else(||{
             if maker.is_some(){return None;}
             let (ty,_)=yard_maker(rules,obs)?;
-            let factory=obs.current_producer(rules,ty)?;
+            let factory=obs.current_producer(rules,ty).or_else(||obs.conditional_producer(rules,ty))?;
             let at=obs.observed_object_cell(factory)?;
             let entry=super::census::rally_near(obs,at,&brain.census.home_cells)?;
             Some((entry,ty.movement_zone))

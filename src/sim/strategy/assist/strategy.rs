@@ -97,7 +97,7 @@ impl Signals {
         self.refineries > 0 && self.harvesters > 0 || self.alternate_income
     }
 
-    fn can_expand(self) -> bool {
+    pub(super) fn can_expand(self) -> bool {
         // A second base is not an opening purchase. There must be a real,
         // last-seen field, an unloading bay and enough working miners and
         // fighters that paying for an MCV will not starve the first base.
