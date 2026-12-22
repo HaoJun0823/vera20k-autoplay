@@ -1078,6 +1078,13 @@ fn capture(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,out:&mut O
     // route. The next L3 observation must independently prove access.
     if !bridge&&!brain.safety.specialist_returning(id)
         &&approach_check.is_some_and(|check|check.access_wait()){
+        // AP110: both L3 and the final review use the same exact native
+        // progress witness. L3 emits no Stop/new click; final safety still
+        // independently vetoes the actual path and current exposure.
+        if approach_check.and_then(|check|
+            safety::native_capture_access_age(brain,rules,obs,u,target,check)).is_some(){
+            return;
+        }
         if brain.tasking.moves.remove(&id).is_some(){brain.tracked.void(id,TrackedKind::Move);}
         if now%60==0{
             log::info!("auto play: ap101_capture_access_wait tick={now} house={} actor={id} target={target} check={approach_check:?}",

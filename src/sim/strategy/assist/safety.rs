@@ -603,6 +603,26 @@ pub(super) fn garrison_approach_safe(rules:&RuleSet,obs:&Observation<'_>,
     capture_approach(rules,obs,actor,target,false,&visible,None,None)
 }
 
+/// AP110 is a continuation witness, never a new route/click admission.
+/// A temporarily invalid source zone label may occur while native movement
+/// is still progressing. No grid, proven disconnection, missing/reassigned
+/// authority, interrupted work or a stationary actor keep AP101's Stop.
+pub(super) fn native_capture_access_age(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    unit:&Unit,target:u64,check:CaptureCheck)->Option<u64>{
+    use vera20k_skylyn_core::{assignment::Phase,decision::Goal as Strategic};
+    let actor=unit.entity_id;
+    if check!=CaptureCheck::PerimeterUnknown||!unit.traits.engineer
+        ||!obs.has_ground_grid()||!obs.has_zone_grid()
+        ||native_capture_target(obs,unit)!=Some(target)
+        ||brain.safety.specialist_returning(actor){return None;}
+    let (task,spec,phase)=brain.tasking.duty_snapshot(actor)?;
+    if spec.goal!=Strategic::Capture(target)||phase!=Phase::Working
+        ||spec.deadline.is_some_and(|until|obs.tick()>=until)
+        ||brain.tasking.release_authorized(spec.lease)
+        ||!brain.procurement.allows_duty(brain,rules,obs,spec.lease,spec.goal){return None;}
+    brain.tracked.tasks.get(actor)?.native_capture_progress_age(obs.tick(),task,target)
+}
+
 /// Preserve observations of damaged/lost specialists across actor cleanup.
 /// Disappearance is not a death or success receipt: only remember a
 /// *possible* failed approach if the unit was still away from its target.
@@ -3087,6 +3107,9 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                     "native_check":format!("{native_check:?}"),
                     "proposed_check":format!("{next_check:?}"),
                     "native_bad":native_bad,"proposed_bad":next_bad,
+                    "native_ground_grid":obs.has_ground_grid(),"native_zone_grid":obs.has_zone_grid(),
+                    "native_capture_progress_age":capture_duty.zip(job).zip(actual_capture)
+                        .and_then(|(((task,_,_),job),target)|job.native_capture_progress_age(tick,task,target)),
                     "route_bad":route_bad,"exposed":exposed,"disposition":disposition,
                     "replacement_candidate":replacement.map(|g|format!("{g:?}"))
                 }));
@@ -3126,6 +3149,26 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                 Goal::Attack {..} | Goal::Capture {..} | Goal::Enter {..} | Goal::Stop => true,
                 _ => false,
             });
+            // Preserve only an already-observed native click with an exact
+            // progressing duty. Unknown access is still NOT Allowed: the
+            // proposal gate remains unchanged, as do route/exposure vetoes.
+            // Explicit new orders (including Stop) retain their normal path.
+            if next.is_none()&&!route_bad&&!exposed&&!agent{
+                if let Some(Goal::Capture{target})=native{
+                    if let Some(age)=native_capture_access_age(brain,rules,obs,unit,target,native_check){
+                        if tick%30==0||age==0{
+                            log::info!("auto play: ap110_capture_native_continue {}",serde_json::json!({
+                                "tick":tick,"house":obs.house().index(),"actor":id,"target":target,
+                                "task":capture_duty.map(|(t,_,_)|t.0),
+                                "lease":capture_duty.map(|(_,s,_)|s.lease.id),
+                                "job":job.map(|j|j.id.0),"progress_age":age,"check":"PerimeterUnknown",
+                                "new_order":false
+                            }));
+                        }
+                        continue;
+                    }
+                }
+            }
             // A safe alternative still wins; otherwise stop only the
             // inaccessible native capture, not the exact strategic duty.
             let access_wait=unit.traits.engineer&&!agent&&native_check.access_wait()
@@ -3700,6 +3743,46 @@ mod tests {
         assert_eq!(result,CaptureCheck::TargetUnobserved);
         assert!(!result.allowed());
         assert!(!specialist_approach_safe(&rules,&obs,actor,u64::MAX));
+    }
+
+    #[test]
+    fn ap110_unknown_source_on_live_grid_does_not_admit_click_or_unbound_native(){
+        use crate::sim::pathfinding::{PathGrid,zone_map::ZoneGrid};
+        let (mut sim,rules)=scene();
+        let owner=sim.interner.intern("Americans");
+        let actor=sim.spawn_object("ENG","Americans",8,20,255,&rules).unwrap();
+        let target=sim.spawn_object("PRIZE","Russians",22,20,255,&rules).unwrap();
+        // The topology exists, but the actor's ground source has no label.
+        let mut grid=PathGrid::new(40,40);
+        grid.set_blocked(8,20,true);
+        {
+            *sim.zone_grid_mut_for_test()=Some(ZoneGrid::following_path_grid(&grid));
+            let obs=Observation::new(&sim,owner);
+            let mut brain=AssistBrain::new(0xA436);
+            brain.rebuild_census(&rules,&obs);
+            let visible:Vec<_>=obs.visible_enemy_entities().collect();
+            assert!(obs.has_ground_grid()&&obs.has_zone_grid());
+            assert_eq!(engineer_current_check(&brain,&rules,&obs,actor,target,&visible),
+                CaptureCheck::PerimeterUnknown);
+            let mut out=Outbox::default();
+            out.want(actor,0,Goal::Capture{target});
+            out.resolve();
+            review(&mut brain,&rules,&obs,&mut out);
+            assert!(!out.orders.iter().any(|o|o.actor==actor&&o.goal==(Goal::Capture{target})));
+        }
+        *sim.zone_grid_mut_for_test()=Some(ZoneGrid::following_path_grid(&PathGrid::new(40,40)));
+        assert!(sim.apply_command("Americans",&Goal::Capture{target}.command(actor),Some(&rules)));
+        *sim.zone_grid_mut_for_test()=Some(ZoneGrid::following_path_grid(&grid));
+        // An engine click can exist without a SkyLyn exact duty. It earns
+        // no continuation privilege, even though the grid itself exists.
+        let obs=Observation::new(&sim,owner);
+        let mut brain=AssistBrain::new(0xA436);
+        brain.rebuild_census(&rules,&obs);
+        let u=brain.census.unit(actor).unwrap();
+        assert_eq!(native_capture_access_age(&brain,&rules,&obs,u,target,CaptureCheck::PerimeterUnknown),None);
+        let mut out=Outbox::default();
+        review(&mut brain,&rules,&obs,&mut out);
+        assert!(out.orders.iter().any(|o|o.actor==actor&&o.goal==Goal::Stop));
     }
 
     #[test]

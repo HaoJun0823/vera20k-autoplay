@@ -87,11 +87,41 @@ pub(super) struct Job {
     target_hp:Option<i32>,
     last_rearm:Option<i32>,
     last_ammo:Option<i32>,
+    // AP110: an actual native Capture on this exact job must make new
+    // closest observed progress. A proposed/queued click, local Move or
+    // repeated position never renews this witness.
+    native_capture_best:Option<(u16,u16)>,
+    native_capture_progress:Option<u64>,
 }
 
 impl Job {
     fn same(&self, kind: JobKind, target: Option<u64>, cell: Option<(u16, u16)>) -> bool {
         self.kind == kind && self.target == target && self.cell == cell
+    }
+
+    fn observe_native_capture(&mut self,now:u64,cell:(u16,u16),matching:bool){
+        if self.kind!=JobKind::Engineer||!matching{
+            self.native_capture_best=None;
+            self.native_capture_progress=None;
+            return;
+        }
+        let Some(site)=self.cell else{return;};
+        match self.native_capture_best{
+            None=>self.native_capture_best=Some(cell),
+            Some(best) if squared_distance(cell,site)<squared_distance(best,site)=>{
+                self.native_capture_best=Some(cell);
+                self.native_capture_progress=Some(now);
+            }
+            _=>{}
+        }
+    }
+
+    pub(super) fn native_capture_progress_age(&self,now:u64,task:TaskId,target:u64)->Option<u64>{
+        if self.kind!=JobKind::Engineer||self.duty!=Some(task)||self.target!=Some(target)
+            ||self.phase==Phase::Interrupted{return None;}
+        let age=now.checked_sub(self.native_capture_progress?)?;
+        // Six ordinary 15-tick method observations with no new evidence.
+        (age<90).then_some(age)
     }
 
     fn observe_progress(&mut self,now:u64,cell:(u16,u16))->bool {
@@ -506,7 +536,7 @@ impl TaskLedger {
         }).collect();
         for (actor,old,origin,duty) in adopt{
             let Some(id)=self.task_ids.allocate()else{break;};
-            let next=Job{id,origin,duty,..old};
+            let next=Job{id,origin,duty,native_capture_best:None,native_capture_progress:None,..old};
             self.insert_job(actor,next);
             self.record_commitment(actor,Some(old),Some(next),EndReason::Transferred);
         }
@@ -534,6 +564,7 @@ impl TaskLedger {
             }else{None},
             target_hp:None,
             last_rearm:None,last_ammo:None,
+            native_capture_best:None,native_capture_progress:None,
         };
         self.insert_job(actor, next);
         if !self.proposed.contains_key(&actor) {
@@ -896,6 +927,11 @@ impl TaskLedger {
                 ended.push((actor,EndReason::Unconfirmed));
                 continue;
             }
+            if job.kind==JobKind::Engineer{
+                let matching=job.target.is_some_and(|target|
+                    super::safety::native_capture_target(obs,unit)==Some(target));
+                job.observe_native_capture(now,unit.cell,matching);
+            }
             // A retreat, independent movement or another local order
             // cannot renew an exact raid's native execution journal.
             let matching=job.kind!=JobKind::EconomicRaid
@@ -926,6 +962,46 @@ impl TaskLedger {
 #[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
+    #[test]
+    fn ap110_native_capture_progress_requires_new_closest_native_sample(){
+        let mut ledger=TaskLedger::default();
+        ledger.claim(10,7,JobKind::Engineer,Some(80),Some((20,20)),(10,20));
+        let mut job=ledger.get(7).unwrap();
+        job.duty=Some(TaskId(99));
+        job.observe_native_capture(15,(11,20),false); // local move
+        job.observe_native_capture(30,(12,20),true); // baseline only
+        assert_eq!(job.native_capture_progress_age(30,TaskId(99),80),None);
+        job.observe_native_capture(45,(13,20),true);
+        assert_eq!(job.native_capture_progress_age(45,TaskId(99),80),Some(0));
+        job.observe_native_capture(60,(12,20),true);
+        job.observe_native_capture(75,(13,20),true); // oscillation
+        assert_eq!(job.native_capture_progress_age(134,TaskId(99),80),Some(89));
+        assert_eq!(job.native_capture_progress_age(135,TaskId(99),80),None);
+        assert_eq!(job.native_capture_progress_age(60,TaskId(100),80),None);
+        assert_eq!(job.native_capture_progress_age(60,TaskId(99),81),None);
+        job.observe_native_capture(75,(14,20),true);
+        assert_eq!(job.native_capture_progress_age(75,TaskId(99),80),Some(0));
+        job.observe_native_capture(90,(14,20),false);
+        assert_eq!(job.native_capture_progress_age(90,TaskId(99),80),None);
+    }
+
+    #[test]
+    fn ap110_duty_adoption_cannot_carry_native_capture_progress(){
+        use vera20k_skylyn_core::{assignment::Spec,contracts::{DecisionId,DecisionRef,DemandRef},
+            demand::StockLease,decision::Goal as Strategic};
+        let mut ledger=TaskLedger::default();
+        let demand=DemandRef{decision:DecisionRef{id:DecisionId(12),revision:1},slot:0};
+        let spec=Spec{lease:StockLease{id:3,actor:7,demand},goal:Strategic::Capture(80),deadline:None,threshold:1};
+        ledger.set_duty_context(0,BTreeMap::from([(7,(spec,TaskId(99)))]));
+        ledger.claim(1,7,JobKind::Engineer,Some(80),Some((20,20)),(10,20));
+        let job=ledger.jobs.get_mut(&7).unwrap();
+        job.observe_native_capture(15,(11,20),true);
+        job.observe_native_capture(30,(12,20),true);
+        assert_eq!(job.native_capture_progress_age(30,TaskId(99),80),Some(0));
+        ledger.set_duty_context(31,BTreeMap::from([(7,(spec,TaskId(100)))]));
+        assert_eq!(ledger.get(7).unwrap().native_capture_progress_age(31,TaskId(100),80),None);
+    }
+
     #[test]
     fn ap033_native_claim_uses_exact_duty_and_adoption_is_new_identity(){
         use vera20k_skylyn_core::{assignment::Spec,contracts::{DecisionId,DecisionRef,DemandRef},

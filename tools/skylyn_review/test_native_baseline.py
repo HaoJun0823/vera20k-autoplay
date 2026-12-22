@@ -152,11 +152,11 @@ class NativeBaselineTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         module=(root/"src/sim/strategy/assist/mod.rs").read_text()
         integration=(root/"src/sim/strategy/assist/integration_review.rs").read_text()
-        self.assertIn('const SKYLYN_REVISION: &str = "AP-109";',module)
-        self.assertIn('const SKYLYN_PARENT: &str = "AP-108";',module)
+        self.assertIn('const SKYLYN_REVISION: &str = "AP-110";',module)
+        self.assertIn('const SKYLYN_PARENT: &str = "AP-109";',module)
         self.assertIn('"baseline":SKYLYN_REVISION',module)
         self.assertIn('"version":super::SKYLYN_REVISION',integration)
-        self.assertEqual(ap090_gate.current_revision(root),"AP-109")
+        self.assertEqual(ap090_gate.current_revision(root),"AP-110")
         self.assertNotIn("candidate=AP-073 parent=AP-072",module)
 
     def test_ap103_forecast_identity_and_receipts(self):
@@ -198,6 +198,14 @@ class NativeBaselineTests(unittest.TestCase):
         summary=nb.event_summary('auto play: ap105_target_review {"local_replacements":2,"selected":null}')
         self.assertEqual(summary["ap105_target_review"],1)
         self.assertIsNone(nb.event_summary("")["ap105_target_review"])
+
+    def test_ap110_native_capture_continuation_identity_and_event(self):
+        self.assertTrue(nb.assess(log("AP-110","AP-110"),CASE,V["AP-110"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-109","AP-109"),CASE,V["AP-110"],0)["eligible"])
+        self.assertFalse(nb.assess(log("AP-110","AP-109"),CASE,V["AP-110"],0)["eligible"])
+        summary=nb.event_summary('auto play: ap110_capture_native_continue {"progress_age":15,"new_order":false}')
+        self.assertEqual(summary["ap110_capture_native_continue"],1)
+        self.assertIsNone(nb.event_summary("")["ap110_capture_native_continue"])
 
     def test_ap109_requires_independent_native_and_host_stamp(self):
         self.assertTrue(nb.assess(log("AP-109","AP-109"),CASE,V["AP-109"],0)["eligible"])
