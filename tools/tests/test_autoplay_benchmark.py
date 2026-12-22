@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import threading
 import time
@@ -395,6 +396,82 @@ class RunnerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'retail_inputs'):
                     b.execute(args)
                 self.assertEqual(cmd.call_count, 2)
+
+
+class StrictSourceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "source"
+        self.repo.mkdir()
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.repo, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        git("init")
+        self.stamp = self.repo / "src/sim/strategy/assist/mod.rs"
+        self.stamp.parent.mkdir(parents=True)
+        self.stamp.write_text('const SKYLYN_REVISION: &str = "AP-116";\n')
+        git("add", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+            "commit", "-m", "fixture")
+        self.binary = self.root / "binary"
+        self.binary.write_bytes(b"build")
+        retail = self.root / "retail"
+        retail.mkdir()
+        (retail / "rules.ini").write_text("[General]\n")
+        manifest = self.root / "manifest.json"
+        b.atomic_json(manifest, dict(schema=1, config=b.CONFIG, cases=[case()],
+                                    suites=dict(dev=[20000])))
+        self.args = SimpleNamespace(manifest=manifest, suite="dev", stage=None,
+                                    binary=self.binary, source_dir=self.repo,
+                                    ra2_dir=retail, run_dir=self.root / "run", label="AP116",
+                                    jobs=1, strict_source=True, require_candidate="AP-116")
+
+    def child(self, binary, ra2, c, config):
+        return fake_command(c, log(c) + "auto play: skylyn_revision tick=0 candidate=AP-116 parent=AP-115 contract=1\n")
+
+    def test_dirty_and_wrong_stamp_fail_before_launch(self):
+        with patch.object(b, "run_case") as child:
+            self.args.require_candidate = "AP-115"
+            with self.assertRaisesRegex(ValueError, "revision"):
+                b.execute(self.args)
+            self.args.require_candidate = "AP-116"
+            self.stamp.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "clean Git"):
+                b.execute(self.args)
+            self.stamp.write_text('const SKYLYN_REVISION: &str = "AP-116";\n')
+            (self.repo / "new.rs").write_text("untracked")
+            with self.assertRaisesRegex(ValueError, "clean Git"):
+                b.execute(self.args)
+            child.assert_not_called()
+            self.assertFalse(self.args.run_dir.exists())
+
+    def test_clean_run_and_resume_then_missing_completion_rejected(self):
+        with patch.object(b, "command", side_effect=self.child) as child, redirect_stdout(io.StringIO()):
+            self.assertEqual(b.execute(self.args), 0)
+            self.assertEqual(b.execute(self.args), 0)
+            self.assertEqual(child.call_count, 1)
+            meta = json.loads((self.args.run_dir / "run.json").read_text())
+            rows = b.load_receipts(self.args.run_dir, [case()], meta["run_id"])
+            b.validate_strict_completion(self.args.run_dir, meta, rows)
+            (self.args.run_dir / "strict-completion.json").unlink()
+            with self.assertRaises(OSError):
+                b.execute(self.args)
+            self.assertEqual(child.call_count, 1)
+
+    def test_binary_mutation_invalidates_and_fences_resume(self):
+        def child(*args):
+            self.binary.write_bytes(b"changed during run")
+            return self.child(*args)
+        with patch.object(b, "command", side_effect=child), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "invalidated"):
+                b.execute(self.args)
+            self.assertTrue((self.args.run_dir / "STRICT_SOURCE_INVALID.json").exists())
+            self.assertFalse((self.args.run_dir / "strict-completion.json").exists())
+            self.binary.write_bytes(b"build")
+            with self.assertRaisesRegex(ValueError, "invalidated"):
+                b.execute(self.args)
 
 
 if __name__ == '__main__':

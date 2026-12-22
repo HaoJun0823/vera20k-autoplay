@@ -36,7 +36,7 @@ class GateTests(unittest.TestCase):
              patch.object(ap090_gate, "command", return_value={"status": "PASS"}) as command:
             gate = ap090_gate.run_gate(Path("."))
         calls = command.call_args_list
-        assist, cohort = calls[-2:]
+        assist, cohort, withdrawal = calls[-3:]
         args = assist.args[1]
         self.assertEqual(args[args.index("-p") + 1], "vera20k-sim-runtime")
         self.assertEqual(args[args.index("--features") + 1], "tests-sim-p-s")
@@ -49,6 +49,12 @@ class GateTests(unittest.TestCase):
         self.assertTrue(cohort.kwargs["rust_tests"])
         self.assertEqual(cohort.kwargs["minimum_tests"],7)
         self.assertEqual(gate["stages"]["host_cohort_tests"]["status"],"PASS")
+        self.assertEqual(withdrawal.args[1][-1], "ap112_withdrawal_preserves_other_asks_and_releases_actor")
+        self.assertIn("tests-sim-c-g", withdrawal.args[1])
+        self.assertTrue(withdrawal.kwargs["rust_tests"])
+        self.assertEqual(gate["stages"]["host_withdrawal_tests"]["status"],"PASS")
+        self.assertEqual(gate["stages"]["benchmark_tests"]["status"],"PASS")
+        self.assertEqual(gate["stages"]["test_group_manifest"]["status"],"PASS")
         self.assertEqual(gate["engineering"], "PASS")
 
     def test_source_hash_normalizes_checkout_line_endings_and_detects_edits(self):
@@ -56,7 +62,8 @@ class GateTests(unittest.TestCase):
             root = Path(directory)
             for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
                          "src/Cargo.toml", "crates/skylyn-core/Cargo.toml",
-                         "src/sim/runtime_crate/Cargo.toml"):
+                         "src/sim/runtime_crate/Cargo.toml", "tools/autoplay_benchmark.py",
+                         "tools/group_tests.py", "tools/tests/test_autoplay_benchmark.py"):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"x\n")

@@ -76,6 +76,7 @@ def audit(run_dir: Path,candidate: str = "AP-106") -> dict:
             or not meta.get("retail_inputs")):
         raise ValueError("missing source, binary or retail fingerprint")
     rows = bench.load_receipts(run_dir, cases, meta["run_id"])
+    bench.validate_strict_completion(run_dir, meta, rows)
     result = assess_rows(cases, rows,candidate)
     return dict(candidate=candidate, run_id=meta["run_id"],
                 source_head=meta["source_head"], binary_sha256=meta["binary_sha256"],

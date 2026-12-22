@@ -803,6 +803,46 @@ def source_provenance(source_dir: Path) -> dict:
         return dict(source_dir=str(source_dir), source_head=None, tracked_diff_sha256=None)
 
 
+def strict_source_snapshot(source_dir: Path, candidate: str) -> dict:
+    """Fail before launching a match on dirty/unknown source or wrong stamp.
+
+    The observed native match stamp still verifies the executable revision;
+    a source snapshot is not cryptographic proof of compiler inputs.
+    """
+    def git(*args):
+        return subprocess.check_output(
+            ["git", *args], cwd=source_dir, stderr=subprocess.DEVNULL)
+    try:
+        if Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve() != source_dir.resolve():
+            raise ValueError("strict source-dir must be the Git worktree root")
+        if git("status", "--porcelain", "--untracked-files=normal"):
+            raise ValueError("strict source requires a clean Git worktree (including untracked nonignored files)")
+        provenance = source_provenance(source_dir)
+        tree = git("rev-parse", "HEAD^{tree}").decode().strip()
+        stamp = (source_dir / "src/sim/strategy/assist/mod.rs").read_text(encoding="utf-8")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError("strict source requires readable Git worktree and native revision") from exc
+    if (provenance["source_head"] is None
+            or provenance["tracked_diff_sha256"] != hashlib.sha256(b"").hexdigest()):
+        raise ValueError("strict source requires a clean Git worktree")
+    if re.findall(r'^const SKYLYN_REVISION: &str = "(AP-\d{3})";$', stamp, re.M) != [candidate]:
+        raise ValueError("strict source revision does not match --require-candidate")
+    return dict(provenance, source_tree=tree)
+
+
+def validate_strict_completion(run_dir: Path, meta: dict, rows: dict) -> None:
+    """A strict run must have closed successfully with stable fingerprints."""
+    if (run_dir / "STRICT_SOURCE_INVALID.json").exists():
+        raise ValueError("strict source was invalidated; use a fresh run directory")
+    if meta.get("strict_source") is not True:
+        return
+    receipt = json.loads((run_dir / "strict-completion.json").read_text(encoding="utf-8"))
+    expected = {k: meta[k] for k in ("run_id", "source_head", "source_tree",
+                                    "binary_sha256", "runner_sha256", "manifest_sha256")}
+    if receipt != dict(expected, seeds=sorted(rows)):
+        raise ValueError("strict completion missing/mismatched for these receipts")
+
+
 def input_fingerprint(ra2: Path) -> dict:
     # Top-level retail MIX/loose rules/maps etc. The old run has no such hashes.
     suffixes = {".mix", ".ini", ".mmx", ".map", ".mpr", ".pkt", ".csf", ".yrm"}
@@ -862,6 +902,13 @@ def execute(args) -> int:
     run_dir = args.run_dir.resolve()
     if not binary.is_file() or not ra2.is_dir() or args.jobs < 1:
         raise ValueError("need an existing match binary, retail directory and positive jobs")
+    strict = getattr(args, "strict_source", False)
+    source_dir = args.source_dir.resolve()
+    if strict and required_candidate is None:
+        raise ValueError("--strict-source requires --require-candidate")
+    # Before creating output or starting any expensive job.
+    source = (strict_source_snapshot(source_dir, required_candidate) if strict
+              else source_provenance(source_dir))
     run_dir.mkdir(parents=True, exist_ok=True)
     lock = run_dir / "RUNNING.lock"
     # One writer per run directory. After a hard kill, check for live workers
@@ -877,7 +924,7 @@ def execute(args) -> int:
                         label=args.label, binary=str(binary), binary_sha256=sha(binary),
                         ra2_dir=str(ra2), retail_inputs=input_fingerprint(ra2), jobs=args.jobs,
                         config=data["config"], ai_profile=ai_profile, runner_sha256=sha(Path(__file__)),
-                        **source_provenance(args.source_dir.resolve()),
+                        **source,
                         python=sys.version, platform=sys.platform, cpu_count=os.cpu_count(),
                         performance_env={k: os.environ.get(k) for k in (
                              "RAYON_NUM_THREADS", "VERA20K_IDLE_SLEEP", "AUTOPLAY_SKYLYN_AP028", "AUTOPLAY_SKYLYN_AP027", "AUTOPLAY_SKYLYN_AP026", "AUTOPLAY_SKYLYN_AP025", "AUTOPLAY_SKYLYN_AP024", "AUTOPLAY_SKYLYN_AP023", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE", "AUTOPLAY_TRACE",
@@ -893,6 +940,10 @@ def execute(args) -> int:
             identity["required_recovery_revision"] = required_revision
         if required_candidate is not None:
             identity["required_candidate"] = required_candidate
+        if strict:
+            identity["strict_source"] = True
+        if (run_dir / "STRICT_SOURCE_INVALID.json").exists():
+            raise ValueError("strict source was invalidated; use a fresh run directory")
         meta = run_dir / "run.json"
         if meta.exists():
             old = json.loads(meta.read_text(encoding="utf-8"))
@@ -906,6 +957,14 @@ def execute(args) -> int:
             run_id = uuid.uuid4().hex
             atomic_json(meta, dict(identity, run_id=run_id))
         rows = load_receipts(run_dir, cases, run_id)
+        if strict:
+            # A hard-killed run has no end fingerprint; never mix those rows
+            # into a new validated stage. A clean completed stage may resume.
+            if rows:
+                validate_strict_completion(run_dir, dict(identity, run_id=run_id), rows)
+            if strict_source_snapshot(source_dir, required_candidate) != source:
+                raise ValueError("strict source changed before launch")
+            (run_dir / "strict-completion.json").unlink(missing_ok=True)
         export_csv(run_dir / "results.csv", rows)
         remaining = [c for c in stage_cases if c["seed"] not in rows]
         print(f"{args.label}: {len(rows)}/{len(cases)} recorded; {len(remaining)} pending in {stage}", flush=True)
@@ -930,6 +989,24 @@ def execute(args) -> int:
             raise
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
+            if strict:
+                try:
+                    if (strict_source_snapshot(source_dir, required_candidate) != source
+                            or sha(binary) != identity["binary_sha256"]
+                            or sha(Path(__file__)) != identity["runner_sha256"]
+                            or sha(args.manifest) != identity["manifest_sha256"]
+                            or input_fingerprint(ra2) != identity["retail_inputs"]):
+                        raise ValueError("strict run inputs changed during execution")
+                except (OSError, ValueError) as exc:
+                    # Preserve raw logs, but permanently fence this run from resume/acceptance.
+                    atomic_json(run_dir / "STRICT_SOURCE_INVALID.json",
+                                dict(run_id=run_id, detail=str(exc)))
+                    raise ValueError("strict run invalidated; preserve evidence and use a new run directory") from exc
+        if strict:
+            atomic_json(run_dir / "strict-completion.json",
+                        dict({k: (run_id if k == "run_id" else identity[k])
+                              for k in ("run_id", "source_head", "source_tree", "binary_sha256",
+                                        "runner_sha256", "manifest_sha256")}, seeds=sorted(rows)))
         return 0 if all(s in rows and rows[s]["opening_matches"] and rows[s]["outcome"] in OUTCOMES[:4]
                         for s in stage_seeds) else 2
     finally:
@@ -975,7 +1052,9 @@ def compare(args) -> int:
         _, target_cases = load_manifest(args.manifest, meta["suite"])
         if not {c["seed"] for c in cases} <= {c["seed"] for c in target_cases}:
             raise ValueError("requested comparison suite is not contained in the run")
-        return meta, load_receipts(path, target_cases, meta["run_id"])
+        rows = load_receipts(path, target_cases, meta["run_id"])
+        validate_strict_completion(path, meta, rows)
+        return meta, rows
     meta, after = read_run(args.run_dir)
     p3_ab = getattr(args, "p3_ab", False)
     p3_continuity_ab = getattr(args, "p3_continuity_ab", False)
@@ -1169,6 +1248,8 @@ def main(argv=None):
                                 help="run only this subset of the fixed target suite; later stages reuse receipts")
             stages.add_argument("--stage-seeds", nargs="+", type=int,
                                 help="run these unique seeds within the fixed target suite; reuse receipts later")
+            p.add_argument("--strict-source", action="store_true",
+                           help="require clean candidate checkout, and verify source/binary/runner/manifest/retail fingerprints at completion")
             p.add_argument("--require-candidate", metavar="AP-NNN",
                            help="reject missing, mixed or mismatched explicit SkyLyn candidate receipts")
             p.add_argument("--require-recovery-revision", choices=("preflight_v1",),

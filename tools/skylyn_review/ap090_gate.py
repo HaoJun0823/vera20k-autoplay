@@ -26,7 +26,9 @@ def source_digest(root: Path) -> str:
     """Fingerprint relevant source/config, including uncommitted additions."""
     paths = [root / "Cargo.toml", root / "Cargo.lock", root / "rust-toolchain.toml",
              root / "src/Cargo.toml", root / "crates/skylyn-core/Cargo.toml",
-             root / "src/sim/runtime_crate/Cargo.toml"]
+             root / "src/sim/runtime_crate/Cargo.toml",
+             root / "tools/autoplay_benchmark.py", root / "tools/group_tests.py",
+             root / "tools/tests/test_autoplay_benchmark.py"]
     for folder, pattern in [
         ("crates/skylyn-core/src", "*.rs"), ("src/sim/strategy/assist", "*.rs"),
         ("src/sim/control", "*.rs"), ("tools/skylyn_review", "*.py"),
@@ -79,7 +81,10 @@ def run_gate(root: Path) -> dict:
     results = {}
     results["python_review"] = command(root, [sys.executable, "-m", "unittest", "discover",
                                               "-s", "tools/skylyn_review", "-p", "test*.py"])
-    native = ["native_check", "core_tests", "host_assist_tests", "host_cohort_tests"]
+    results["test_group_manifest"] = command(root, [sys.executable, "-m", "tools.group_tests", "check"])
+    results["benchmark_tests"] = command(root, [sys.executable, "-m", "unittest",
+                                                "tools.tests.test_autoplay_benchmark"])
+    native = ["native_check", "core_tests", "host_assist_tests", "host_cohort_tests", "host_withdrawal_tests"]
     missing = [name for name in ("cargo", "rustc") if shutil.which(name) is None]
     if missing:
         for name in native:
@@ -99,6 +104,11 @@ def run_gate(root: Path) -> dict:
         results["host_cohort_tests"] = command(root, prefix + ["test", "--locked", "-p", "vera20k-sim-runtime", "--lib",
                                                                "--features", "tests-sim-c-g", "ap114_"],
                                               rust_tests=True, minimum_tests=7)
+        # AP112's Outbox withdrawal is outside both the assist and AP114 filters.
+        results["host_withdrawal_tests"] = command(root, prefix + ["test", "--locked", "-p", "vera20k-sim-runtime", "--lib",
+                                                                   "--features", "tests-sim-c-g",
+                                                                   "ap112_withdrawal_preserves_other_asks_and_releases_actor"],
+                                                   rust_tests=True)
     end = source_digest(root)
     results["source_stable"] = {"status": "PASS" if start == end else "FAIL"}
     return {"version": current_revision(root), "scope": "engineering checks, not game acceptance",
