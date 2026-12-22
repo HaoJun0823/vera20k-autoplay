@@ -188,18 +188,23 @@ pub(super) fn apply_portfolio(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observa
     // beyond the construction phase but not yet measured income. Protect
     // replacement capital; allow other explicit L1 projects from surplus
     // cash without treating an anticipated ore receipt as money.
+    let managed_progress=super::super::advantage::managed_startup_progress(brain,rules,obs);
+    let truck_progress=brain.mining.startup_progress(now)&&!super::super::advantage::mining_stalled(brain);
     let startup_hold=if !working_income&&!facts.emergency&&!facts.recovery
-        &&facts.refineries>0&&facts.active_miners>0&&brain.mining.startup_progress(now){
-        catalog.iter().filter(|r|r.traits.refinery).filter_map(|r|
+        &&facts.refineries>0&&facts.active_miners>0&&(truck_progress||managed_progress){
+        catalog.iter().filter(|r|r.traits.refinery
+            // For a managed startup the protected replacement has to be
+            // an actual rule-backed, currently buildable managed refinery.
+            &&(truck_progress||r.ty.enslaves.is_some()&&native_ready(rules,obs,r.key,1).is_some()))
+            .filter_map(|r|
             worker_follows(rules,obs,catalog,r).map(|(worker,_)|r.price.saturating_add(worker)))
             .filter(|&cost|cost>0).min().and_then(|cost|
-                vera20k_skylyn_core::knowledge::continuity::startup_hold(true,true,
-                    super::super::advantage::mining_stalled(brain),funds,cost))
+                vera20k_skylyn_core::knowledge::continuity::startup_hold(true,true,false,funds,cost))
     }else{None};
     if let Some(hold)=startup_hold{
         tail_hold=tail_hold.max(hold);
         recovery_in_flight=true;
-        log::info!("auto play: ap052_income_startup tick={now} hold={hold} free={funds}");
+        log::info!("auto play: ap052_income_startup tick={now} hold={hold} free={funds} managed={managed_progress}");
     }
     let mut projects:Vec<CandidateRow>=Vec::new();
     let mut tails=Vec::new();

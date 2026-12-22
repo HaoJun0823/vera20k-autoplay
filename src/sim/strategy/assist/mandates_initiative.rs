@@ -40,15 +40,21 @@ impl Front{
 }
 
 pub(super) fn witnessed_income(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals)->bool{
-    let native=brain.census.units.iter().any(|u|u.traits.harvester&&
-        matches!(u.mission.known(),Some(crate::sim::mission::MissionType::Harvest|
+    if !signals.income_per_minute.is_some_and(|v|v>0){return false;}
+    if signals.alternate_income{return true;}
+    // The manager owns slave mining; its loaded -> deposit transition is
+    // an independent channel, not a truck mission or an inferred cash source.
+    if super::super::advantage::managed_income_witness(brain,rules,obs){return true;}
+    let native=brain.census.units.iter().any(|u|u.traits.harvester
+        &&obs.observed_object_cell(u.entity_id).is_some()
+        &&obs.object_type(rules,u.type_id).is_some_and(|ty|ty.enslaves.is_none()&&!ty.slaved)
+        &&matches!(u.mission.known(),Some(crate::sim::mission::MissionType::Harvest|
             crate::sim::mission::MissionType::Unload|crate::sim::mission::MissionType::Enter)));
     let witnessed=super::super::advantage::ordinary_income_witness(brain)
         .unwrap_or(native&&!super::super::advantage::mining_stalled(brain));
     let recurring=obs.own_entities().any(|e|e.health>0&&obs.observed_object_cell(e.entity_id).is_some()
-        &&obs.object_type(rules,e.type_id).is_some_and(|t|t.produce_cash_amount>0));
-    signals.alternate_income||signals.income_per_minute.is_some_and(|v|v>0)
-        &&(recurring||signals.refineries>0&&witnessed)
+        &&obs.object_type(rules,e.type_id).is_some_and(|t|t.produce_cash_amount>0&&t.produce_cash_delay>0));
+    recurring||signals.refineries>0&&witnessed
 }
 fn funding(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,signals:Signals,free:i32)->Funding{
     Funding{free:u64::try_from(free.max(0)).unwrap_or(0),income_per_900:

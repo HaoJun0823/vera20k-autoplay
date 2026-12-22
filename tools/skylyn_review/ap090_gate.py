@@ -25,7 +25,8 @@ def current_revision(root: Path) -> str:
 def source_digest(root: Path) -> str:
     """Fingerprint relevant source/config, including uncommitted additions."""
     paths = [root / "Cargo.toml", root / "Cargo.lock", root / "rust-toolchain.toml",
-             root / "src/Cargo.toml", root / "crates/skylyn-core/Cargo.toml"]
+             root / "src/Cargo.toml", root / "crates/skylyn-core/Cargo.toml",
+             root / "src/sim/runtime_crate/Cargo.toml"]
     for folder, pattern in [
         ("crates/skylyn-core/src", "*.rs"), ("src/sim/strategy/assist", "*.rs"),
         ("src/sim/control", "*.rs"), ("tools/skylyn_review", "*.py"),
@@ -88,7 +89,10 @@ def run_gate(root: Path) -> dict:
         results["native_check"] = command(root, prefix + ["check", "--locked", "-p", "vera20k-core", "--lib"])
         results["core_tests"] = command(root, prefix + ["test", "--locked", "-p", "vera20k-skylyn-core", "--lib"],
                                         rust_tests=True)
-        results["host_assist_tests"] = command(root, prefix + ["test", "--locked", "-p", "vera20k-core", "--lib",
+        # Assist implementation/tests live in the runtime crate, not the
+        # re-exporting core crate. Explicit group also covers our AP107 tests.
+        results["host_assist_tests"] = command(root, prefix + ["test", "--locked", "-p", "vera20k-sim-runtime", "--lib",
+                                                               "--features", "tests-sim-p-s",
                                                                "sim::strategy::assist::"], rust_tests=True)
     end = source_digest(root)
     results["source_stable"] = {"status": "PASS" if start == end else "FAIL"}
@@ -96,7 +100,7 @@ def run_gate(root: Path) -> dict:
             "source_sha256_before": start, "source_sha256_after": end,
             "engineering": verdict(results), "stages": results,
             "native_match_acceptance": {"status": "NOT_RUN",
-                                        "detail": "requires native smoke and AP022/AP077/AP099/AP100/current candidate paired logs"}}
+                                        "detail": "AP107 stabilization: focused native tests and fixed Break 13 behavior comparison; no win-count gate"}}
 
 
 def main() -> int:

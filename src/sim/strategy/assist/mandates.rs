@@ -1398,6 +1398,10 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             }));
         }
     }
+    // Structural readiness and a demonstrated working revenue channel
+    // are different facts: the former permits quoting a plan, the latter
+    // controls funding in the single portfolio. Do not turn a census
+    // count into measured receipts or suppress bounded startup projects.
     let economy_stable=signals.yards>0&&(signals.alternate_income||(signals.refineries>0&&signals.harvesters>0))
         &&!brain.director.recovering_income()&&!emergency;
     let (forecast_air,forecast_ground)=forecast.quotas(economy_stable&&!recovery);
@@ -2243,6 +2247,79 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
 mod tests {
     use super::*;
     use crate::sim::arena_fixture::{clear_ground_ini,rival_arena};
+    #[test]
+    fn ap107_native_managed_mine_unlocks_factory_quote_only_after_deposit_evidence(){
+        use crate::sim::slave_manager_state::{ManagerState,SlaveManager,SlaveNode,SlaveState,SlaveLink};
+        use crate::sim::miner::miner_state::{CargoBale,ResourceType};
+        use crate::sim::timer::CdTimer;
+        use vera20k_skylyn_core::knowledge::portfolio::{self,Intent,Project,Reject,Situation};
+        let rules=RuleSet::from_ini(&clear_ground_ini(
+            "[Countries]\n0=Americans\n1=Russians\n[BuildingTypes]\n0=MINE\n[InfantryTypes]\n0=WORK\n\
+            [MINE]\nStrength=1000\nFoundation=1x1\nOwner=Americans\nTechLevel=1\nResourceDestination=yes\nEnslaves=WORK\nSlavesNumber=1\nSlaveReloadRate=25\n\
+            [WORK]\nStrength=100\nSpeed=4\nSlaved=yes\nStorage=4\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n"
+        )).expect("managed mining rules");
+        let mut sim=rival_arena(&rules,0xA107);
+        sim.intern_rule_type_ids(&rules);sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        let rival=sim.interner.intern("Russians");
+        let master=sim.spawn_object("MINE","Americans",10,10,255,&rules).expect("master");
+        let worker=sim.spawn_object("WORK","Americans",13,10,255,&rules).expect("worker");
+        let worker_type=sim.interner.intern("WORK");
+        let mut manager=SlaveManager::new(worker_type,[Some(worker)],500,25,0);
+        manager.set_for_test(ManagerState::Working,0,
+            vec![SlaveNode::for_test(Some(worker),SlaveState::Harvesting,CdTimer::started(0,0))],
+            CdTimer::started(0,10));
+        sim.substrate.install_slave_manager_record(master,manager);
+        sim.entity_mut_for_test(worker).unwrap().set_slave_for_test(SlaveLink::for_test(Some(master),vec![]));
+        let mut brain=AssistBrain::new(0xA107);
+        // Match the measured AP106 symptom (stock and income, but no
+        // ordinary miner receipt). This is a Host fixture, not a replay.
+        let signals=Signals{yards:1,refineries:1,harvesters:1,income_per_minute:Some(500),..Signals::default()};
+        let quote=Project{first:1u32,first_cost:500,total_cost:500,
+            time:TickRange::new(100,200).unwrap(),intent:Intent::EnableProduction,
+            utility:400,net_receipts:None,renewable:false,conditional:false};
+        let situation=|working_income|Situation{free:10250,working_income,core_danger:false,measured_rate:Some((500,900))};
+        {
+            let obs=Observation::new(&sim,owner);
+            assert_eq!(obs.own_managed_miners(&rules).len(),1);
+            assert!(Observation::new(&sim,rival).own_managed_miners(&rules).is_empty());
+            super::super::advantage::observe(&mut brain,&rules,&obs);
+            let working=initiative_adapter::witnessed_income(&brain,&rules,&obs,signals);
+            assert!(!working);
+            assert_eq!(portfolio::select(situation(working),&[quote]).evaluations[0].rejection,Some(Reject::IncomeDeadlock));
+        }
+        let bale=CargoBale{tiberium_type:crate::rules::tiberium_type::TiberiumTypeId(0),resource_type:ResourceType::Ore,value:25};
+        sim.entity_mut_for_test(worker).unwrap().set_slave_for_test(SlaveLink::for_test(Some(master),vec![bale;4]));
+        sim.session_mut_for_test().set_tick_for_test(15);
+        {
+            let obs=Observation::new(&sim,owner);
+            super::super::advantage::observe(&mut brain,&rules,&obs);
+            assert!(super::super::advantage::managed_startup_progress(&brain,&rules,&obs));
+            assert!(!initiative_adapter::witnessed_income(&brain,&rules,&obs,signals));
+        }
+        // Fixture the same native node after a deposit and corroborating
+        // actual gross receipt (not a queued production or assumed revenue).
+        sim.entity_mut_for_test(worker).unwrap().set_slave_for_test(SlaveLink::for_test(Some(master),vec![]));
+        sim.slave_manager_record_mut_for_test(master).unwrap().store_node(0,
+            SlaveNode::for_test(Some(worker),SlaveState::Reloading,CdTimer::started(30,25)));
+        sim.houses_mut_for_test().get_mut(&owner).unwrap().economy_mut_for_test().add_credits(500);
+        sim.session_mut_for_test().set_tick_for_test(30);
+        {
+            let obs=Observation::new(&sim,owner);
+            super::super::advantage::observe(&mut brain,&rules,&obs);
+            let working=initiative_adapter::witnessed_income(&brain,&rules,&obs,signals);
+            assert!(working);
+            assert_eq!(portfolio::select(situation(working),&[quote]).selected,Some(1));
+            assert!(!initiative_adapter::witnessed_income(&brain,&rules,&obs,Signals{income_per_minute:Some(0),..signals}));
+        }
+        // Packing invalidates the cached witness before the next sample.
+        sim.slave_manager_record_mut_for_test(master).unwrap().enter(ManagerState::PackingUp,31);
+        sim.session_mut_for_test().set_tick_for_test(31);
+        let obs=Observation::new(&sim,owner);
+        assert!(obs.own_managed_miners(&rules).is_empty());
+        assert!(!initiative_adapter::witnessed_income(&brain,&rules,&obs,signals));
+    }
+
     #[test]
     fn ap102_stock_quota_downshift_is_bounded_and_never_delays_growth(){
         use vera20k_skylyn_core::contracts::DecisionId;

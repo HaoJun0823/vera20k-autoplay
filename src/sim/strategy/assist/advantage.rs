@@ -3,14 +3,77 @@
 //! funnel remain the sole owners of commitments and commands.
 use std::collections::{BTreeMap,BTreeSet};
 use crate::rules::{object_type::{ObjectCategory,ObjectType},ruleset::RuleSet};
-use crate::sim::{control::observation::Observation,intern::InternedId,
+use crate::sim::{control::observation::{Observation,OwnManagedMiner},intern::InternedId,
     mission::MissionType,production::CanBuild};
 use vera20k_skylyn_core::advantage::{self as policy,CargoChange,WalletFlow,WalletSample};
 use super::{AssistBrain,advance::cell_distance,census::{self,Unit},tasks::{JobKind,EndReason},
     pilots::Pilot};
 
+use crate::sim::slave_manager_state::SlaveState;
+
+// Match the existing L0 15-tick sample and 900-tick income window.
+// Collection is short-lived startup evidence, never money or a delivery.
+const MANAGED_SAMPLE:u64=15;
+const MANAGED_PROGRESS:u64=180;
+const MANAGED_RECEIPT:u64=900;
+
+#[derive(Debug, Default)]
+struct ManagedIncome {
+    last:Option<(u64,i32)>,
+    rows:BTreeMap<(u64,u64),OwnManagedMiner>,
+    collected:BTreeMap<(u64,u64),u64>,
+    delivered:BTreeMap<u64,u64>,
+}
+impl ManagedIncome {
+    fn observe(&mut self,now:u64,earned:i32,rows:Vec<OwnManagedMiner>)->Vec<u64>{
+        // No receipt across missing samples, clock rewind, ownership loss,
+        // deployment conversion, or a replaced worker.
+        let paid=self.last.filter(|&(at,_)|now.checked_sub(at)==Some(MANAGED_SAMPLE))
+            .map(|(_,before)|earned.wrapping_sub(before)>0);
+        if paid.is_none(){
+            self.rows.clear();self.collected.clear();self.delivered.clear();
+        }
+        let next:BTreeMap<_,_>=rows.into_iter().map(|r|((r.master,r.worker),r)).collect();
+        let masters:BTreeSet<_>=next.keys().map(|&(master,_)|master).collect();
+        self.delivered.retain(|master,at|masters.contains(master)&&now.saturating_sub(*at)<=MANAGED_RECEIPT);
+        self.collected.retain(|id,at|now.saturating_sub(*at)<=MANAGED_PROGRESS&&next.get(id)
+            .is_some_and(|r|r.cargo>0&&matches!(r.state,SlaveState::Harvesting|SlaveState::Returning)));
+        let mut receipts=BTreeSet::new();
+        for (id,row) in &next {
+            let Some(before)=self.rows.get(id)else{continue;};
+            if row.cargo>before.cargo&&matches!(row.state,SlaveState::Harvesting|SlaveState::Returning){
+                self.collected.insert(*id,now);
+            }
+            // Returning -> Reloading is the native deposit path. An empty
+            // return (no ore) also reloads, so require the same worker's
+            // previously loaded hold, cleared cargo, AND positive gross
+            // house receipts in this sample. Do not attribute an exact sum.
+            if before.cargo>0&&matches!(before.state,SlaveState::Harvesting|SlaveState::Returning)
+                &&row.cargo==0&&row.state==SlaveState::Reloading&&paid==Some(true){
+                self.delivered.insert(row.master,now);
+                receipts.insert(row.master);
+            }
+        }
+        self.rows=next;
+        self.last=Some((now,earned));
+        receipts.into_iter().collect()
+    }
+    fn fresh(&self,now:u64)->bool{
+        self.last.is_some_and(|(at,_)|now.checked_sub(at).is_some_and(|age|age<MANAGED_SAMPLE))
+    }
+    fn working(&self,now:u64,mut running:impl FnMut(u64)->bool)->bool{
+        self.fresh(now)&&self.delivered.iter().any(|(&master,&at)|
+            now.saturating_sub(at)<=MANAGED_RECEIPT&&running(master))
+    }
+    fn startup(&self,now:u64,mut running:impl FnMut(u64)->bool)->bool{
+        self.fresh(now)&&self.collected.iter().any(|(&(master,_),&at)|
+            now.saturating_sub(at)<=MANAGED_PROGRESS&&running(master))
+    }
+}
+
 #[derive(Debug,Default)]
 pub(super) struct Advantage {
+    managed:ManagedIncome,
     anchor:Option<WalletSample>,
     flow:Option<WalletFlow>,
     cargo:BTreeMap<u64,(u32,bool)>,
@@ -37,6 +100,17 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
     if now%15!=0 {return;}
     let current=WalletSample{tick:now,cash:obs.credits(),spent:obs.spent_credits()};
     let state=&mut brain.advantage;
+    let receipts=state.managed.observe(now,obs.earned(),obs.own_managed_miners(rules));
+    for master in receipts {
+        log::info!("auto play: ap107_managed_income_witness tick={now} master={master} house={}",obs.house().index());
+    }
+    if now%600==0&&!state.managed.rows.is_empty(){
+        log::info!("auto play: ap107_managed_income_state {}",serde_json::json!({
+            "tick":now,"house":obs.house().index(),"workers":state.managed.rows.len(),
+            "working":state.managed.working(now,|_|true),"startup":state.managed.startup(now,|_|true),
+            "earned":obs.earned()
+        }));
+    }
     if super::opportunity_enabled() && state.last_sample.is_some_and(|at|now<=at||now-at>15){
         state.anchor=None;state.flow=None;state.fleet_stalled=false;
         state.cargo.clear();state.continuous.clear();state.progressed.clear();
@@ -114,8 +188,9 @@ pub(super) fn observe(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
 }
 
 /// Ordinary ore trucks use the AP045 local work witness. The older
-/// aggregate remains diagnostic and the fallback for other economy types
-/// (e.g. Enslaves=); never apply truck-specific vetoes to those roles.
+/// aggregate remains diagnostic and a fallback for investment pressure.
+/// Parent-managed income uses its own cargo/deposit witness instead; never
+/// apply truck-specific vetoes to that evidence.
 pub(super) fn refinery_pressure(brain:&AssistBrain,now:u64)->bool{
     if brain.mining.fleet().workers>0{return brain.mining.bay_pressure(now);}
     brain.advantage.congested_since.is_some_and(|at|now.saturating_sub(at)>=90)
@@ -124,6 +199,75 @@ pub(super) fn mining_stalled(brain:&AssistBrain)->bool{
     let fleet=brain.mining.fleet();
     if fleet.workers>0{fleet.blocked>0}else{brain.advantage.fleet_stalled}
 }
+#[cfg(all(test, tests_sim_p_s))]
+mod ap107_tests {
+    use super::*;
+    fn row(worker:u64,cargo:usize,state:SlaveState)->OwnManagedMiner{
+        OwnManagedMiner{master:10,worker,cargo,state}
+    }
+    #[test]
+    fn ap107_managed_income_requires_same_loaded_worker_reload_and_positive_receipt(){
+        let mut m=ManagedIncome::default();
+        assert!(m.observe(0,10000,vec![row(11,0,SlaveState::Harvesting)]).is_empty());
+        assert!(m.observe(15,10000,vec![row(11,4,SlaveState::Harvesting)]).is_empty());
+        assert!(m.startup(15,|_|true));
+        assert!(!m.working(15,|_|true));
+        m.observe(30,10000,vec![row(11,4,SlaveState::Returning)]);
+        assert_eq!(m.observe(45,10500,vec![row(11,0,SlaveState::Reloading)]),vec![10]);
+        assert!(m.working(45,|id|id==10));
+        assert!(!m.working(45,|_|false));
+        assert!(!m.startup(45,|_|true));
+        assert!(!m.working(60,|_|true)); // no recent sample
+        for now in (60..=960).step_by(15){
+            m.observe(now,10500,vec![row(11,0,SlaveState::Ready)]);
+        }
+        assert!(!m.working(960,|_|true)); // no repeat income
+    }
+    #[test]
+    fn ap107_managed_income_rejects_empty_unpaid_replaced_and_discontinuous_returns(){
+        for (before,after,earned,at) in [
+            (row(11,0,SlaveState::Returning),row(11,0,SlaveState::Reloading),11000,15),
+            (row(11,4,SlaveState::Returning),row(11,0,SlaveState::Reloading),10000,15),
+            (row(11,4,SlaveState::Returning),row(12,0,SlaveState::Reloading),11000,15),
+            (row(11,4,SlaveState::Returning),row(11,0,SlaveState::Reloading),11000,30),
+            (row(11,4,SlaveState::Returning),row(11,0,SlaveState::Ready),11000,15),
+        ]{
+            let mut m=ManagedIncome::default();
+            m.observe(0,10000,vec![before]);
+            assert!(m.observe(at,earned,vec![after]).is_empty());
+            assert!(!m.working(at,|_|true));
+        }
+        let mut m=ManagedIncome::default();
+        m.observe(0,10000,vec![row(11,4,SlaveState::Returning)]);
+        m.observe(15,10500,vec![row(11,0,SlaveState::Reloading)]);
+        assert!(m.working(15,|_|true));
+        m.observe(30,10500,vec![]);
+        assert!(!m.working(30,|_|true));
+        m.observe(45,10500,vec![row(11,0,SlaveState::Ready)]);
+        assert!(!m.working(45,|_|true));
+    }
+    #[test]
+    fn ap107_managed_startup_expires_without_further_collection_and_never_counts_as_income(){
+        let mut m=ManagedIncome::default();
+        m.observe(0,10000,vec![row(11,0,SlaveState::Harvesting)]);
+        m.observe(15,10000,vec![row(11,4,SlaveState::Harvesting)]);
+        for now in (30..=210).step_by(15){
+            m.observe(now,10000,vec![row(11,4,SlaveState::Returning)]);
+        }
+        assert!(!m.startup(210,|_|true));
+        assert!(!m.working(210,|_|true));
+    }
+}
+
+/// Managed and ordinary channels are independent. A stalled truck must
+/// not veto a working managed mine, nor does a mine authorize truck growth.
+pub(super) fn managed_income_witness(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>)->bool{
+    brain.advantage.managed.working(obs.tick(),|master|obs.own_managed_mine_running(rules,master))
+}
+pub(super) fn managed_startup_progress(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>)->bool{
+    brain.advantage.managed.startup(obs.tick(),|master|obs.own_managed_mine_running(rules,master))
+}
+
 pub(super) fn ordinary_income_witness(brain:&AssistBrain)->Option<bool>{
     let fleet=brain.mining.fleet();
     (fleet.workers>0).then_some(fleet.healthy_receipts>0)

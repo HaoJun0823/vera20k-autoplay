@@ -617,6 +617,16 @@ pub struct OwnEntity {
     pub orderable: bool,
 }
 
+/// Read-only parent-managed mining evidence. A bound worker is not an
+/// independently orderable ore truck; its native node owns its lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnManagedMiner {
+    pub master: u64,
+    pub worker: u64,
+    pub cargo: usize,
+    pub state: crate::sim::slave_manager_state::SlaveState,
+}
+
 /// A finished building of the observed house that is waiting for a placement
 /// cell — the product `Command::PlaceReadyBuilding` places. A house can hold
 /// one per factory category, so `ready_buildings` yields them all.
@@ -1581,6 +1591,47 @@ impl<'a> Observation<'a> {
         let bay=tether.or_else(||e.seldom.radio_contacts.iter_live().find(|&id|compatible(id)))
             .or_else(||self.own_destination_object(id).filter(|&id|compatible(id)));
         (bay,e.is_tethered())
+    }
+
+    /// Revalidate the native source before consuming a cached own income
+    /// witness, including between samples. A conversion or lost master ends it.
+    pub(crate) fn own_managed_mine_running(&self, rules: &RuleSet, master: u64) -> bool {
+        use crate::sim::slave_manager_state::ManagerState;
+        self.owns_object(master) && self.observed_object_cell(master).is_some()
+            && self.sim.slave_managers().get(master).is_some_and(|m|
+                m.state() == ManagerState::Working && m.ai_timer().is_ticking())
+            && self.entity_type(rules, master).is_some_and(|ty|
+                ty.category == ObjectCategory::Building && ty.resource_destination
+                && ty.slaves_number > 0 && ty.enslaves.as_deref()
+                    .and_then(|name| rules.object_in_category(ObjectCategory::Infantry, name))
+                    .is_some_and(|worker| worker.slaved || worker.resource_gatherer))
+    }
+
+    /// Current own deployed, working mining managers and their live bound
+    /// workers. Include inside/reloading nodes (limbo is normal there), but
+    /// never an unowned, dead, released or suspended manager/worker.
+    /// Cargo is positive-value storage, not a forecast of wallet money.
+    pub(crate) fn own_managed_miners(&self, rules: &RuleSet) -> Vec<OwnManagedMiner> {
+        use crate::sim::slave_manager_state::SlaveState;
+        let mut rows = Vec::new();
+        for (&master, manager) in self.sim.slave_managers().records() {
+            if !self.own_managed_mine_running(rules, master) { continue; }
+            for node in manager.nodes() {
+                let Some(worker) = node.slave() else { continue; };
+                if node.state() == SlaveState::Dead { continue; }
+                let Some(entity) = self.sim.entities().get(worker) else { continue; };
+                if entity.owner() != self.house || self.eh(entity).current() <= 0
+                    || entity.seldom.slave.owner() != Some(master)
+                    || !self.object_type(rules, entity.type_ref()).is_some_and(|ty|
+                        ty.category == ObjectCategory::Infantry && (ty.slaved || ty.resource_gatherer))
+                { continue; }
+                let cargo = self.sim.miner(worker).map_or(0, |m|
+                    m.cargo().iter().filter(|b| b.value > 0).count())
+                    .saturating_add(entity.seldom.slave.cargo().iter().filter(|b| b.value > 0).count());
+                rows.push(OwnManagedMiner { master, worker, cargo, state: node.state() });
+            }
+        }
+        rows
     }
 
     /// The bales in a harvester's hold.
