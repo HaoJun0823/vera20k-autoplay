@@ -2554,6 +2554,57 @@ fn combo_passenger_purchase<'r>(
         .map(|(ty,id,_,_)| (ty,id))
 }
 
+/// A preference over the existing legal roster, not a new prerequisite
+/// evaluator. Only explicitly required acquired labs are attributed here;
+/// generic prerequisite groups and unknown mod dependencies remain ordinary
+/// production choices. The association does not prove counterfactual unlock.
+#[derive(Debug,Default)]
+struct AcquiredRoster {
+    foreign_factory_mask: u32,
+    foreign_factories: std::collections::BTreeSet<i32>,
+    labs: std::collections::BTreeSet<i32>,
+}
+impl AcquiredRoster {
+    fn read(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>)->Self {
+        let mut result=Self::default();
+        for &id in brain.captured_assets.keys() {
+            if !super::asset_ops::live_acquired_capital(brain,rules,obs,id){continue;}
+            let Some(ty)=obs.entity_type(rules,id)else{continue;};
+            if ty.factory_type().is_some()&&!ty.build_const_eligible() {
+                let mask=build::foreign_producer_mask(rules,obs,ty);
+                if mask!=0 {
+                    result.foreign_factory_mask|=mask;
+                    if let Some(index)=rules.type_array_index(ObjectCategory::Building,&ty.id) {
+                        result.foreign_factories.insert(index);
+                    }
+                }
+            }
+            if rules.build_tech_types.iter().any(|name|name==&ty.id) {
+                if let Some(index)=rules.type_array_index(ObjectCategory::Building,&ty.id) {
+                    result.labs.insert(index);
+                }
+            }
+        }
+        result
+    }
+
+    fn has_lab_requirement(&self,ty:&ObjectType)->bool {
+        ty.prerequisite.iter().any(|p|matches!(p,
+            crate::rules::prerequisite::Prerequisite::Building(index)
+                if self.labs.contains(index)))
+    }
+
+    fn has_factory_association(&self,rules:&RuleSet,ty:&ObjectType)->bool {
+        if self.foreign_factory_mask==0{return false;}
+        rules.house_type_mask(&ty.owner)&self.foreign_factory_mask!=0
+            ||ty.prerequisite.iter().any(|p|matches!(p,
+                crate::rules::prerequisite::Prerequisite::Building(index)
+                    if self.foreign_factories.contains(index)))
+    }
+
+    fn any(&self)->bool {self.foreign_factory_mask!=0||!self.labs.is_empty()}
+}
+
 fn foreign_reinforcement<'r>(brain:&AssistBrain,rules:&'r RuleSet,
     obs:&Observation<'_>,category:ProductionCategory,free:i32)
     ->Option<(&'r ObjectType,InternedId)> {
@@ -2566,19 +2617,25 @@ fn foreign_reinforcement<'r>(brain:&AssistBrain,rules:&'r RuleSet,
     };
     let foreign_yard=obs.own_entities().any(|e|obs.object_type(rules,e.type_id)
         .is_some_and(|ty|super::build::foreign_yard(rules,obs,ty)));
-    if !foreign_yard{return None;}
+    let acquired=AcquiredRoster::read(brain,rules,obs);
+    if !foreign_yard&&!acquired.any(){return None;}
+    let associated=|ty:&ObjectType| {
+        ((foreign_yard||acquired.has_factory_association(rules,ty))&&build::foreign_unit(rules,obs,ty))
+            ||acquired.has_lab_requirement(ty)
+    };
     let (pool,aa)=boarding_air_stock(brain,rules,obs);
     if category==ProductionCategory::Vehicle && aa<air_stock_target(pool){return None;}
     let current=brain.census.units.iter().filter(|u|u.controllable()
         && u.traits.combat && u.health_permille>=500
         && obs.object_type(rules,u.type_id).is_some_and(|ty|ty.category==class && !ty.naval
-            && super::build::foreign_unit(rules,obs,ty))).count();
+            && associated(ty))).count();
     let desired=(pool/4).clamp(2,5);
     if current>=desired{return None;}
     let floor=super::economy::line_vehicle_floor(rules,obs).unwrap_or(700);
-    build::class_types(rules,obs,class).filter(|(ty,id)|!ty.naval && !ty.spawned
+    let chosen=build::class_types(rules,obs,class).filter(|(ty,id)|!ty.naval && !ty.spawned
         && !ty.resource_gatherer && ty.speed>0
-        && super::build::foreign_unit(rules,obs,ty)
+        && associated(ty)
+        && obs.can_build(rules,ty,true)==CanBuild::Yes && obs.has_producer(rules,ty)
         && super::orders::is_combat_unit(rules,ty)
         && super::doctrine::may_produce(brain,rules,obs,ty)
         && brain.census.type_count(*id)<3
@@ -2596,7 +2653,16 @@ fn foreign_reinforcement<'r>(brain:&AssistBrain,rules:&'r RuleSet,
                 +i64::from(quality.max(0).min(200));
             Some((score,std::cmp::Reverse(brain.census.type_count(id)),
                 std::cmp::Reverse(obs.cost_of(rules,ty)),std::cmp::Reverse(id),ty,id))
-        }).max_by_key(|(a,b,c,d,_,_)|(*a,*b,*c,*d)).map(|(_,_,_,_,ty,id)|(ty,id))
+        }).max_by_key(|(a,b,c,d,_,_)|(*a,*b,*c,*d)).map(|(_,_,_,_,ty,id)|(ty,id));
+    if let Some((ty,id))=chosen {
+        let lab=acquired.has_lab_requirement(ty);
+        let factory=acquired.has_factory_association(rules,ty)&&build::foreign_unit(rules,obs,ty);
+        if lab||factory {
+            log::info!("auto play: skylyn_capital_capability_candidate tick={} type={} lab={lab} foreign_factory={factory}",
+                obs.tick(),id.index());
+        }
+    }
+    chosen
 }
 
 #[derive(Debug,Clone,Copy)]
@@ -4767,4 +4833,64 @@ fn ap011_naval_range_does_not_satisfy_ground_artillery_stock(){
     assert_eq!(siege_range(&rules,land),siege_range(&rules,sea));
     assert!(ground_siege_type(&rules,land));
     assert!(!ground_siege_type(&rules,sea));
+}
+
+#[cfg(all(test, tests_sim_p_s))]
+#[test]
+fn capital_exploitation_roster_uses_live_acquired_factory_and_lab_without_foreign_yard() {
+    let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[Countries]\n0=Americans\n1=Russians\n[Sides]\nAllied=Americans\nSoviet=Russians\n\
+         [Americans]\nSide=Allied\n[Russians]\nSide=Soviet\n\
+         [BuildingTypes]\n0=YARD\n1=FACTORY\n2=LAB\n\
+         [VehicleTypes]\n0=FOREIGN\n1=ADVANCED\n2=ORDINARY\n\
+         [AI]\nBuildConst=YARD\nBuildTech=LAB\n\
+         [YARD]\nStrength=500\nOwner=Russians\nCapturable=yes\nFactory=BuildingType\n\
+         [FACTORY]\nStrength=500\nCapturable=yes\nFactory=UnitType\nWeaponsFactory=yes\nPrerequisite=YARD\n\
+         [LAB]\nStrength=500\nCapturable=yes\n\
+         [FOREIGN]\nStrength=100\nOwner=Russians\nPrerequisite=FACTORY\n\
+         [ADVANCED]\nStrength=100\nOwner=Americans\nPrerequisite=LAB\n\
+         [ORDINARY]\nStrength=100\nOwner=Americans\n"
+    )).expect("acquired roster fixture");
+    let mut sim=crate::sim::arena_fixture::rival_arena_known(&rules,0xCA72);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let owner=sim.interner.intern("Americans");
+    let hostile=sim.interner.intern("Russians");
+    sim.houses.get_mut(&owner).unwrap().set_country_for_test(Some(owner));
+    let factory=sim.spawn_object("FACTORY","Russians",12,8,255,&rules).unwrap();
+    let lab=sim.spawn_object("LAB","Russians",18,8,255,&rules).unwrap();
+    let mut brain=AssistBrain::new(0xCA72);
+    {
+        let obs=Observation::new(&sim,owner);
+        for target in obs.capturable_buildings(&rules)
+            .filter(|target|obs.is_cell_visible(target.cell.0,target.cell.1)) {
+            brain.capturable_last.insert(target.entity_id,target.cell);
+        }
+        assert!(!AcquiredRoster::read(&brain,&rules,&obs).any());
+    }
+    // Use the real ownership transition and the existing capture receipt;
+    // simply marking a remembered site or proposing Capture is insufficient.
+    sim.change_owner_with_rules(factory,owner,&rules,None,&mut Default::default());
+    sim.change_owner_with_rules(lab,owner,&rules,None,&mut Default::default());
+    {
+        let obs=Observation::new(&sim,owner);
+        super::orders::observe_capture_receipts(&mut brain,&rules,&obs);
+        let roster=AcquiredRoster::read(&brain,&rules,&obs);
+        assert!(!obs.own_entities().any(|e|obs.object_type(&rules,e.type_id)
+            .is_some_and(|ty|build::foreign_yard(&rules,&obs,ty))));
+        assert!(roster.has_factory_association(&rules,rules.object("FOREIGN").unwrap()));
+        assert!(roster.has_lab_requirement(rules.object("ADVANCED").unwrap()));
+        assert!(!roster.has_factory_association(&rules,rules.object("ORDINARY").unwrap()));
+        assert!(!roster.has_lab_requirement(rules.object("ORDINARY").unwrap()));
+    }
+    sim.change_owner_with_rules(lab,hostile,&rules,None,&mut Default::default());
+    {
+        let obs=Observation::new(&sim,owner);
+        let roster=AcquiredRoster::read(&brain,&rules,&obs);
+        assert!(!roster.has_lab_requirement(rules.object("ADVANCED").unwrap()),
+            "stale captured asset registry does not expose lost knowledge");
+        assert!(roster.has_factory_association(&rules,rules.object("FOREIGN").unwrap()));
+    }
+    sim.change_owner_with_rules(factory,hostile,&rules,None,&mut Default::default());
+    assert!(!AcquiredRoster::read(&brain,&rules,&Observation::new(&sim,owner)).any());
 }

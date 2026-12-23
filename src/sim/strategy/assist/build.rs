@@ -3355,6 +3355,16 @@ pub(super) fn foreign_yard(rules: &RuleSet, obs: &Observation<'_>, yard: &Object
     mask != 0 && (mask & rules.country_owner_mask(&country)) == 0
 }
 
+/// A captured producer can expose another roster even without a captured
+/// construction yard. Only a known different producer-side mask is evidence;
+/// native CanBuild and the factory scan still decide each specific purchase.
+pub(super) fn foreign_producer_mask(rules:&RuleSet,obs:&Observation<'_>,plant:&ObjectType)->u32 {
+    let Some(country)=obs.country() else{return 0;};
+    let owners=producer_tech_mask(rules,plant);
+    let native=rules.country_owner_mask(&country);
+    if native!=0 && owners&native==0 {owners}else{0}
+}
+
 /// The standard AI build list counts *all* powers, barracks, radars, labs
 /// together. That is correct for one yard but causes a captured other-side
 /// yard to stop at the first factory of the starting side. Walk each owned

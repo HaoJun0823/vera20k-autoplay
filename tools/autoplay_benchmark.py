@@ -241,7 +241,10 @@ ACQUISITION_FIELDS = ("asset_hostile_owned", "asset_hostile_capital_owned",
                       "capital_preparation_targets_later_owned",
                       "capital_pair_proposals", "capital_pair_distinct_targets",
                       "capital_pair_targets_later_owned", "capital_screen_handoffs",
-                      "capital_screen_targets_later_owned")
+                      "capital_screen_targets_later_owned",
+                      "capital_capability_candidates", "capital_capability_products_bound",
+                      "capital_factory_releases", "capital_factories_used",
+                      "capital_front_proposals", "capital_front_handoffs")
 
 
 def acquisition_diagnostics(text: str) -> dict:
@@ -288,6 +291,27 @@ def acquisition_diagnostics(text: str) -> dict:
                       capital_pair_targets_later_owned=later_owned(paired),
                       capital_screen_handoffs=len(handoffs),
                       capital_screen_targets_later_owned=later_owned(handoffs))
+    if re.search(r"auto play: skylyn_capital_exploitation_metrics tick=\d+ schema=1\b", text):
+        candidates = {(int(t), int(kind)) for t, kind in re.findall(
+            r"auto play: skylyn_capital_capability_candidate tick=(\d+) type=(\d+)", text)}
+        # The native receipt binds an actual product, not just a queue request.
+        # The join identifies a candidate's frame/type, not a counterfactual
+        # technology unlock or causal attribution to one acquired building.
+        bound = {int(product) for t, kind, product in re.findall(
+            r"auto play: skylyn_capital_purchase_bound tick=\d+ proposed=(\d+) type=(\d+) product=(\d+) attempt=\d+", text)
+            if (int(t), int(kind)) in candidates}
+        releases = {(int(actor), int(factory)) for actor, factory in re.findall(
+            r"auto play: skylyn_capital_factory_release tick=\d+ actor=(\d+) factory=(\d+) link_since=\d+", text)}
+        routes = {(int(t), int(producer), int(target), int(kind)) for t, producer, target, kind in re.findall(
+            r"auto play: skylyn_capital_front_proposed tick=(\d+) producer=(\d+) target=(\d+) type=(\d+)", text)}
+        handoffs = {(int(actor), int(producer), int(target)) for actor, producer, target in re.findall(
+            r"auto play: skylyn_capital_front_handoff tick=\d+ actor=(\d+) producer=(\d+) target=(\d+)", text)}
+        result.update(capital_capability_candidates=len(candidates),
+                      capital_capability_products_bound=len(bound),
+                      capital_factory_releases=len(releases),
+                      capital_factories_used=len({factory for _, factory in releases}),
+                      capital_front_proposals=len(routes),
+                      capital_front_handoffs=len(handoffs))
     return result
 
 

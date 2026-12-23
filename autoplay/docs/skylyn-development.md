@@ -479,3 +479,76 @@ acquisition and handoff effects and inspect lost reference wins. Broader
 capital exploitation (foreign producer/technology utilization and
 organizational reinforcement) follows native results; do not silently
 interpret preparation or handoffs as proof of V33-equivalent play.
+
+## Strategic Asset Acquisition: exploit observed capital
+
+**Candidate:** `skylyn-native-capital-exploitation`, parent
+`skylyn-native-capital-coordination` (tree
+`5ac1a41d3011d306db5a13ce3118d974c7fab7dd`). The parent and this
+increment still need native compilation and real-match evaluation.
+
+- **Production capability:** the existing bounded foreign reinforcement
+  selector used to require a foreign construction yard, even when a
+  captured production plant could expose legal foreign types. Recognize
+  live acquired producers through the existing capture receipt, current
+  ownership, and their rule-defined yard-side mask; associate a candidate
+  with that mask or an explicit producer prerequisite. Also recognize a
+  direct Building prerequisite naming a currently acquired lab on the
+  rules' technology list. Do not add a second prerequisite evaluator or
+  treat generic prerequisites as evidence of a particular acquired lab.
+  An acquired capital does not need to be rediscovered by a second
+  strategic survey. The existing foreign-yard path, quality/air stock,
+  economy, price, doctrine and stock protections remain. The native
+  CanBuild and online producer check still decide each offered type. No
+  new bank, queue, obligatory foreign purchase or forced research step.
+  Losing an asset removes its preference; ordinary production continues.
+  No change to established foreign-yard construction and safe local
+  placement, defensive or mobile-yard recovery owners.
+- **Local production-to-front continuity:** formerly only a primary
+  switch could create a routed combat delivery. A currently selected
+  acquired factory can now associate an affordable normal purchase with
+  a compatible, reachable, underfilled visible ordinary front within
+  24 cells, even if it is the only eligible producer. Retain the existing
+  specialist hint priority and first-viable-front switch decision. Never
+  toggle an already-selected plant. Use the same admission, attempt and
+  native product identity in RegionalProduction; wait for the physical
+  delivery owner to release the unit. If the acquired producer is lost,
+  reserved for a player, or the front's deficit is gone by delivery,
+  discard the optional hint, not the real unit. No extra queue or new
+  actor owner. Ordinary tactics still decide whether and how to fight.
+  The 24-cell radius is a trial preference, not a universal obligation.
+- **Evidence:** separate candidate selection from native applied product
+  identity, factory release from a native observed contact, and front
+  hint from a delivered actor's handoff to ordinary allocation. The
+  candidate/native-product join is by proposal tick and exact type ID;
+  it is not a counterfactual demonstration that the asset alone unlocked
+  the type. A factory release means the contact was observed while the
+  factory was acquired, then ended with a live orderable unit; it does
+  not prove the unit was purchased after capture or quantify its damage.
+  The requested producer of a regional route is not necessarily its
+  physical exit. A front handoff is a planner hint, not arrival or attack
+  success. Old candidates lacking the schema marker are unmeasured.
+
+Validation on the target host:
+```sh
+python -m unittest tools.tests.test_skylyn_regression_gate tools.tests.test_autoplay_benchmark tools.tests.test_autoplay_candidate_check tools.tests.test_autoplay_recovery_report
+RUST_MIN_STACK=134217728 python -m tools.cargo_run -- test --locked -j 2 -p vera20k-sim-runtime --lib --features test-focus,tests-sim-p-s capital_
+```
+
+Focused scenarios include the synthetic ownership fixture with a foreign
+factory, no foreign yard, an acquired lab, and actual subsequent ownership
+loss even with stale capture memory; and the local front deficit boundary.
+Run on the user's native host (this patch-generation environment lacks
+Cargo/Rust) before treating the new candidate as a good baseline.
+Build the benchmark binary and use the existing Smoke24 100,000-tick
+gate and exact candidate stamp. Compare actual ownership and exploitation
+metrics against the parent, and inspect any lost wins. No change to the
+gate's frozen baseline or the longer confirmation plan.
+
+The next experiment should be selected from actual match evidence:
+if captured production exits remain rare, inspect eligibility/placement
+and source selection; if exits happen but reinforcements do not join
+fronts, inspect route/ownership and ordinary assignment. If captures
+are still rare, return to preparation/clearance rather than adding
+more exploitation heuristics. Do not infer V33 parity from the code or
+from request/holder counts.

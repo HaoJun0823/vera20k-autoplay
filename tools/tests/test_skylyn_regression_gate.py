@@ -102,3 +102,29 @@ class GateTests(unittest.TestCase):
         self.assertEqual(row["capital_pair_targets_later_owned"], 2)
         self.assertEqual(row["capital_screen_handoffs"], 2)
         self.assertEqual(row["capital_screen_targets_later_owned"], 1)
+
+    def test_capital_exploitation_distinguishes_candidates_holders_and_delivery(self):
+        events = (
+            "auto play: skylyn_capital_capability_candidate tick=20 type=3 lab=true foreign_factory=false\n"
+            "auto play: skylyn_capital_capability_candidate tick=21 type=4 lab=false foreign_factory=true\n"
+            "auto play: skylyn_capital_purchase_bound tick=30 proposed=20 type=3 product=76 attempt=1\n"
+            "auto play: skylyn_capital_purchase_bound tick=30 proposed=20 type=3 product=76 attempt=1\n"
+            "auto play: skylyn_capital_purchase_bound tick=31 proposed=21 type=5 product=77 attempt=2\n"
+            "auto play: skylyn_capital_purchase_bound tick=32 proposed=22 type=4 product=78 attempt=3\n"
+            "auto play: skylyn_capital_factory_release tick=80 actor=76 factory=7 link_since=60\n"
+            "auto play: skylyn_capital_factory_release tick=81 actor=76 factory=7 link_since=60\n"
+            "auto play: skylyn_capital_factory_release tick=90 actor=77 factory=7 link_since=70\n"
+            "auto play: skylyn_capital_front_proposed tick=20 producer=7 target=9 type=3 switching=false\n"
+            "auto play: skylyn_capital_front_proposed tick=22 producer=7 target=9 type=3 switching=true\n"
+            "auto play: skylyn_capital_front_handoff tick=80 actor=76 producer=7 target=9\n"
+        )
+        self.assertIsNone(b.acquisition_diagnostics(events)["capital_factory_releases"])
+        marker = "auto play: skylyn_capital_exploitation_metrics tick=1 schema=1\n"
+        row = b.acquisition_diagnostics(marker + events)
+        self.assertEqual(row["capital_capability_candidates"], 2)
+        self.assertEqual(row["capital_capability_products_bound"], 1)
+        self.assertEqual(row["capital_factory_releases"], 2)
+        self.assertEqual(row["capital_factories_used"], 1)
+        self.assertEqual(row["capital_front_proposals"], 2)
+        self.assertEqual(row["capital_front_handoffs"], 1)
+        self.assertEqual(b.acquisition_diagnostics(marker)["capital_front_handoffs"], 0)

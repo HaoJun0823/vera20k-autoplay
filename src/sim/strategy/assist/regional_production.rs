@@ -12,6 +12,7 @@ type Cell=(u16,u16);
 const CHANGE_TERM:u64=450;
 const RESULT_WINDOW:u64=90;
 const MIN_SAVING:i32=8;
+const ACQUIRED_FRONT_RADIUS:i32=24;
 
 #[derive(Debug,Clone,Copy)]
 struct Request {type_id:InternedId,producer:u64,at:u64}
@@ -21,6 +22,8 @@ struct Route {
     type_id: InternedId,
     target: u64,
     producer: u64,
+    /// A captured producer was requested, not necessarily the real exit.
+    acquired_producer: bool,
     at: u64,
     admitted: bool,
     attempt: Option<crate::sim::command_feedback::AttemptId>,
@@ -129,10 +132,20 @@ fn materially_better(current:Option<i32>,candidate:i32)->bool{
     current.is_none_or(|old|candidate.saturating_add(MIN_SAVING)<old)
 }
 
+fn acquired_producer(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,id:u64)->bool {
+    super::asset_ops::live_acquired_capital(brain,rules,obs,id)
+        &&brain.census.unit(id).is_some_and(|u|u.controllable()&&u.health_permille>=500)
+}
+
+fn local_front_needed(distance:Option<i32>,required:i32,assigned:i32)->bool {
+    distance.is_some_and(|d|d<=ACQUIRED_FRONT_RADIUS)&&required>assigned
+}
+
 fn combat_producer(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     ty:&ObjectType,producers:&[u64])->Option<(u64,u64)>{
     let &current=producers.first()?;
-    if producers.len()<2||ty.engineer||ty.agent||ty.harvester||ty.naval
+    let current_acquired=acquired_producer(brain,rules,obs,current);
+    if (producers.len()<2&&!current_acquired)||ty.engineer||ty.agent||ty.harvester||ty.naval
         ||ty.jumpjet||ty.balloon_hover||orders::ferry_mode(rules,ty).is_some()
         ||!orders::is_combat_unit(rules,ty)
     {return None;}
@@ -147,7 +160,8 @@ fn combat_producer(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     needs.sort_by_key(|(id,cell,required,assigned)|(
         std::cmp::Reverse(required.saturating_sub(*assigned)),
         std::cmp::Reverse(*required),*cell,*id));
-    for (target,cell,_,_) in needs.into_iter().take(6){
+    let mut switch_reviewed=false;
+    for (target,cell,required,assigned) in needs.into_iter().take(6){
         let is_building=obs.entity_type(rules,target).is_some_and(|t|t.category==ObjectCategory::Building);
         let mut reachable:Vec<_>=producers.iter().filter_map(|&id|{
             let from=obs.observed_object_cell(id)?;
@@ -158,7 +172,19 @@ fn combat_producer(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         reachable.sort_unstable();
         if let Some((distance,id))=reachable.first().copied(){
             // A connected current plant wins when the improvement is small.
-            return (id!=current&&materially_better(current_distance,distance)).then_some((id,target));
+            if !switch_reviewed&&id!=current&&materially_better(current_distance,distance){
+                return Some((id,target));
+            }
+            switch_reviewed=true;
+            // A captured factory already selected as primary still has a
+            // local reinforcement purpose. No redundant primary toggle.
+            if current_acquired&&local_front_needed(current_distance,required,assigned){
+                return Some((current,target));
+            }
+            if !current_acquired{return None;}
+            // With an acquired current plant, examine another local front
+            // rather than attaching a new product to a satisfied/distant one.
+            // Do not reconsider the primary switch on a lower-priority front.
         }
     }
     None
@@ -255,9 +281,20 @@ pub(super) fn observe_deliveries(brain:&mut AssistBrain,rules:&RuleSet,obs:&Obse
             ||brain.tracked.tasks.get(actor).is_some()||obs.attack_target(actor).is_some()
             ||!ordinary::search_ready(brain,actor)||!obs.visible_enemy_contains(route.target)
             ||!obs.can_contribute_attack(rules,actor,route.target){continue;}
+        // A captured-site delivery is an opportunistic hint. If the source
+        // was lost/taken over or the existing front was filled while the
+        // unit was being built, leave the real unit to ordinary allocation.
+        if route.acquired_producer && (!acquired_producer(brain,rules,obs,route.producer)
+            || !ordinary::reinforcement_needs(brain,obs).iter()
+                .any(|(target,_,required,assigned)|*target==route.target&&required>assigned)) {
+            continue;
+        }
         let Some(cell)=obs.observed_object_cell(route.target)else{continue;};
         if !orders::building_approachable(obs,ty.movement_zone,unit.cell,cell){continue;}
         ordinary::resume_delivery(brain,actor,route.target,now);
+        if route.acquired_producer {
+            log::info!("auto play: skylyn_capital_front_handoff tick={now} actor={actor} producer={} target={}",route.producer,route.target);
+        }
         log::info!("auto play: stable_u19_product_handoff tick={now} actor={actor} target={} cell={:?} requested_producer={}",route.target,unit.cell,route.producer);
     }
 }
@@ -290,8 +327,9 @@ pub(super) fn route_queues(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observatio
         if obs.factory_line(line).is_some_and(|f| f.product_entity.is_some()
             || f.product.is_some() || f.queued != 0) { continue; }
         let producers=options(brain,rules,obs,ty);
-        if producers.len()<2{continue;}
-        let current=producers[0];
+        let Some(&current)=producers.first()else{continue;};
+        let current_acquired=acquired_producer(brain,rules,obs,current);
+        if producers.len()<2&&!current_acquired{continue;}
         let hint=brain.regional_production.hints.get(&type_id).map(|(id,_)|*id)
             .filter(|id|producers.contains(id));
         let combat=if hint.is_none()&&obs.forces_enabled()&&!brain.director.under_attack_now()
@@ -300,7 +338,11 @@ pub(super) fn route_queues(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observatio
             combat_producer(brain,rules,obs,ty,&producers)
         }else{None};
         let wanted=hint.or_else(||combat.map(|(producer,_)|producer));
-        let Some(producer)=wanted.filter(|id|*id!=current)else{continue;};
+        let Some(producer)=wanted else{continue;};
+        let switching=producer!=current;
+        if !switching&&(!current_acquired||combat.is_none()
+            ||brain.regional_production.pending.contains_key(&line)
+            ||obs.has_pending_primary_commands()){continue;}
         // No competing sale or new direct primary command for this group.
         if out.intents.iter().any(|i|matches!(i,Intent::SellBuilding{entity_id}
             if *entity_id==producer||*entity_id==current))
@@ -316,15 +358,22 @@ pub(super) fn route_queues(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observatio
         // native PLACE receiver later chooses the current eligible primary.
         // We don't suppress the legal queue even if this optional toggle
         // fails. Never toggle an already selected building a second time.
-        if !obs.can_switch_own_primary(rules,producer){continue;}
-        out.primary_after_queue(producer,type_id);
-        if let Some((_,target))=combat{
-            brain.regional_production.queued_routes.insert(line,Route { type_id, target, producer, at: now, admitted: false, attempt: None, product: None,
-                progress: DeliveryProgress::new(1) });
+        if switching {
+            if !obs.can_switch_own_primary(rules,producer){continue;}
+            out.primary_after_queue(producer,type_id);
+            brain.regional_production.pending.insert(line,Request{type_id,producer,at:now});
+            brain.regional_production.next_change.insert(line,now.saturating_add(CHANGE_TERM));
+            log::info!("auto play: stable_u18_primary_request tick={now} line={line:?} type={} old={current} new={producer} specialist={}",ty.id,hint.is_some());
         }
-        brain.regional_production.pending.insert(line,Request{type_id,producer,at:now});
-        brain.regional_production.next_change.insert(line,now.saturating_add(CHANGE_TERM));
-        log::info!("auto play: stable_u18_primary_request tick={now} line={line:?} type={} old={current} new={producer} specialist={}",ty.id,hint.is_some());
+        if let Some((_,target))=combat{
+            let acquired=acquired_producer(brain,rules,obs,producer);
+            brain.regional_production.queued_routes.insert(line,Route { type_id, target, producer,
+                acquired_producer:acquired, at: now, admitted: false, attempt: None, product: None,
+                progress: DeliveryProgress::new(1) });
+            if acquired {
+                log::info!("auto play: skylyn_capital_front_proposed tick={now} producer={producer} target={target} type={} switching={switching}",type_id.index());
+            }
+        }
     }
 }
 
@@ -350,6 +399,15 @@ mod tests{
         }
         assert_eq!(progress.remaining(), 0);
         assert!(!progress.observe_holder(15));
+    }
+
+    #[test]
+    fn capital_exploitation_current_producer_only_hints_for_local_unfilled_front(){
+        assert!(local_front_needed(Some(24),10,9));
+        assert!(!local_front_needed(Some(25),10,9));
+        assert!(!local_front_needed(Some(4),10,10));
+        assert!(!local_front_needed(Some(4),10,11));
+        assert!(!local_front_needed(None,10,0));
     }
 
     #[test]

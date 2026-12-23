@@ -77,6 +77,15 @@ pub(super) fn strategic_enemy_capital(rules:&RuleSet,ty:&ObjectType)->bool {
     matches!(value_of(rules,ty),Some(Value::Yard|Value::Factory|Value::Barracks|Value::Technology))
 }
 
+/// The existing capture receipt is enough for exploitation. Do not require
+/// a second strategic-site survey to rediscover a prize whose live ownership
+/// is already observed. This also works for useful formerly neutral capital.
+pub(super) fn live_acquired_capital(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,id:u64)->bool {
+    brain.captured_assets.contains_key(&id)
+        &&obs.owns_object(id)&&obs.health(id).is_some_and(|hp|hp>0)
+        &&obs.entity_type(rules,id).is_some_and(|ty|strategic_enemy_capital(rules,ty))
+}
+
 /// Delegated preparation policy for a nearby hostile production/technology
 /// prize. A real ground screen justifies the *option* to capture, not a
 /// promise that the engineer can safely enter now. This policy grants no
@@ -427,6 +436,7 @@ impl Director {
             log::info!("auto play: asset_control_metrics tick={now} schema=1");
             log::info!("auto play: skylyn_capital_preparation_metrics tick={now} schema=1");
             log::info!("auto play: skylyn_capital_coordination_metrics tick={now} schema=1");
+            log::info!("auto play: skylyn_capital_exploitation_metrics tick={now} schema=1");
         }
         self.surveyed_at = Some(now);
         let owned: BTreeSet<u64> = obs.own_entities().map(|entity| entity.entity_id).collect();

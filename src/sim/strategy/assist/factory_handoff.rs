@@ -39,6 +39,13 @@ pub(super) fn observe(brain: &mut AssistBrain, tick: u64) {
         // producer could have died). Log the observed end, not a made-up receipt.
         let live = brain.census.units.iter().any(|u| u.entity_id==actor && u.orderable);
         log::info!("auto play: factory_handoff_end tick={tick} actor={actor} factory={factory} elapsed={} orderable={live}",tick.saturating_sub(since));
+        // This is an observed native exit link followed by an orderable
+        // actor, not a guess from a requested primary. A capture occurring
+        // after the link was first seen cannot retroactively credit the exit.
+        if live && brain.captured_assets.get(&factory).is_some_and(|at|*at<=since)
+            && brain.census.unit(factory).is_some_and(|u|u.health_permille>0) {
+            log::info!("auto play: skylyn_capital_factory_release tick={tick} actor={actor} factory={factory} link_since={since}");
+        }
         state.pending.remove(&actor);
         state.warned.remove(&actor);
         state.veto_reports.remove(&actor);

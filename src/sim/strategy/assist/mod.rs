@@ -1933,7 +1933,7 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-capital-coordination parent=skylyn-native-capital-acquisition contract=1",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-capital-exploitation parent=skylyn-native-capital-coordination contract=1",obs.tick());
             log::info!("auto play: ap020_revision tick={} revision=AP-020 parent=AP-019 batch=R5f uca={} sbe={} barracks_first={}",obs.tick(),tactics::uca_enabled(),sbe_enabled(),barracks_first_enabled());
         }
         if obs.tick() % 600 == 0 {
@@ -2111,7 +2111,18 @@ impl Brain for AssistBrain {
         for receipt in receipts {
             self.operations.executed(receipt);
             match receipt.command {
-                Command::QueueProduction { .. } => regional_production::native_execution(self, receipt),
+                Command::QueueProduction { type_id } => {
+                    // Diagnostic only: match the candidate's exact frame and
+                    // type to the native attempt/product, not to a nearby unit.
+                    // A bound holder is not yet a delivered combatant.
+                    if !self.captured_assets.is_empty() {
+                        if let Some(product)=receipt.dispatch_observation().applied_product() {
+                            log::info!("auto play: skylyn_capital_purchase_bound tick={} proposed={} type={} product={} attempt={}",
+                                receipt.tick,receipt.attempt.issued_at,type_id.index(),product,receipt.attempt.id.0);
+                        }
+                    }
+                    regional_production::native_execution(self, receipt);
+                },
                 Command::PlaceReadyBuilding { type_id, .. } => {
                     if let Some(job) = self.site_jobs.get_mut(&type_id) { job.native_execution(receipt); }
                 }
