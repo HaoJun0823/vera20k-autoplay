@@ -19,6 +19,9 @@ from tools import autoplay_benchmark as b
 
 REFERENCE = b.ROOT / "autoplay/benchmarks/skylyn-native-smoke-reference.json"
 TERMINAL = ("won", "lost", "timeout")
+RECONCILED_CANDIDATE = "skylyn-native-capital-opportunity-reconciled"
+FERRY_EVIDENCE_CANDIDATES = {"skylyn-native-capital-transport-evidence", RECONCILED_CANDIDATE}
+CAPITAL_OPPORTUNITY_EVIDENCE_CANDIDATES = {"skylyn-native-capital-opportunity", RECONCILED_CANDIDATE}
 
 
 def case_review(seed, row, baseline):
@@ -103,6 +106,11 @@ def evaluate(rows, reference, candidate, wins_min=None, tick_limit=None):
         return {"observed_cases": len(values), "counts": dict(sorted(counts.items())) if values else None}
     ferry_unmeasured = sorted(s for s, r in valid.items() if r.get("ferry_trace_errors") is None)
     ferry_invalid = sorted(s for s, r in valid.items() if r.get("ferry_trace_errors") not in (0, None))
+    opportunity_unmeasured = sorted(s for s, r in valid.items()
+                                    if any(r.get(k) is None for k in b.CAPITAL_OPPORTUNITY_FIELDS))
+    opportunity_invalid = sorted(s for s, r in valid.items()
+                                 if any(r.get(k) is not None and (type(r[k]) is not int or r[k] < 0)
+                                        for k in b.CAPITAL_OPPORTUNITY_FIELDS))
     common_wins = [s for s,r in valid.items() if r["outcome"] == "won" and baseline[s]["outcome"] == "won"]
     return {
         "gate_pass": not missing and not invalid and outcomes["won"] >= minimum,
@@ -126,8 +134,14 @@ def evaluate(rows, reference, candidate, wins_min=None, tick_limit=None):
         "median_win_ticks": statistics.median(r["tick"] for r in valid.values()
                                                if r["outcome"] == "won") if outcomes["won"] else None,
         "acquisition": {key: observed_metric(key) for key in b.ACQUISITION_FIELDS},
+        "capital_opportunity_evidence": {
+            "required": candidate in CAPITAL_OPPORTUNITY_EVIDENCE_CANDIDATES,
+            "complete": not missing and not invalid and not opportunity_unmeasured and not opportunity_invalid,
+            "unmeasured": opportunity_unmeasured,
+            "invalid_metrics": opportunity_invalid,
+        },
         "ferry_service_evidence": {
-            "required": candidate == "skylyn-native-capital-transport-evidence",
+            "required": candidate in FERRY_EVIDENCE_CANDIDATES,
             "complete": not missing and not invalid and not ferry_unmeasured and not ferry_invalid,
             "unmeasured": ferry_unmeasured,
             "inconsistent_trace": ferry_invalid,
@@ -183,8 +197,12 @@ def report(run_dir, manifest=b.DEFAULT_MANIFEST, reference_path=REFERENCE, wins_
         # Verify the bytes actually parsed, including a change between the
         # initial receipt validation and this observation projection.
         if hashlib.sha256(raw).hexdigest() != row["log_sha256"]:
-            raise ValueError("transport observation log changed during report")
-        row.update(b.ferry_service_diagnostics(raw.decode("utf-8", errors="replace")))
+            raise ValueError("observation log changed during report")
+        text = raw.decode("utf-8", errors="replace")
+        # Reproject both capability families from the same verified raw log.
+        # Old result JSON cannot fabricate a newly required marker or hide one.
+        row.update(b.acquisition_diagnostics(text))
+        row.update(b.ferry_service_diagnostics(text))
     result = evaluate(rows, reference, candidate, wins_min, tick_limit)
     result.update(candidate=candidate, source_head=meta["source_head"], source_tree=meta["source_tree"],
                   binary_sha256=meta["binary_sha256"], jobs=meta["jobs"], reference_tree=reference["reference_tree"])

@@ -20,7 +20,7 @@ class DailyTests(unittest.TestCase):
 
     def test_capital_plan_is_pinned_and_missing_ignored_tests_fail(self):
         expected = native.capital_tests(self.plan)
-        self.assertEqual(len(expected), 10)
+        self.assertEqual(len(expected), 11)
         for names in ([], ["capital_wrong!", "capital_x"],
                       ["capital_x", "capital_x"]):
             with self.assertRaises(ValueError):
@@ -136,6 +136,9 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(tests.call_count, 1)
                 final = (out / "receipt.json").read_bytes()
                 self.assertEqual(json.loads(final)["status"], "screen_passed")
+                self.assertEqual(daily.execute(root, out, self.plan, "smoke", None, 8, 2,
+                                              resume=True, observe_only=True), 2)
+                self.assertEqual((out / "receipt.json").read_bytes(), final)
                 exe.write_bytes(b"wrong binary")
                 self.assertEqual(daily.execute(root, out, self.plan, "smoke", None, 8, 2, True), 2)
                 self.assertEqual((out / "receipt.json").read_bytes(), final)
@@ -151,8 +154,15 @@ class DailyTests(unittest.TestCase):
                     {"gate_pass": False, "complete_valid_smoke": False},
                     {"gate_pass": False, "complete_valid_smoke": True,
                      "ferry_service_evidence": {"required": True, "complete": False}},
+                    {"gate_pass": True, "complete_valid_smoke": True,
+                     "ferry_service_evidence": {"required": True, "complete": True},
+                     "capital_opportunity_evidence": {"required": True, "complete": False}},
                     {"gate_pass": False, "complete_valid_smoke": True,
-                     "ferry_service_evidence": {"required": True, "complete": True}},
+                     "ferry_service_evidence": {"required": True, "complete": True},
+                     "capital_opportunity_evidence": {"required": True, "complete": True}},
+                    {"gate_pass": True, "complete_valid_smoke": True,
+                     "ferry_service_evidence": {"required": True, "complete": True},
+                     "capital_opportunity_evidence": {"required": True, "complete": True}},
                 ]), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             root = Path(tmp)
@@ -183,10 +193,23 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(json.loads((out / "receipt.json").read_text())["status"],
                                  "observation_evidence_incomplete")
                 self.assertEqual(daily.execute(root, out, self.plan, "smoke", ra2, 5, 2,
+                                              observe_only=True, resume=True), 2)
+                missing = json.loads((out / "receipt.json").read_text())
+                self.assertEqual(missing["status"], "observation_evidence_incomplete")
+                self.assertIn("capital opportunity", missing["error"])
+                # A strength pass cannot waive missing evidence or be rewritten.
+                self.assertTrue(missing["smoke_gate_passed"])
+                self.assertEqual(daily.execute(root, out, self.plan, "smoke", ra2, 5, 2,
                                               observe_only=True, resume=True), 0)
                 final = json.loads((out / "receipt.json").read_text())
                 self.assertEqual(final["status"], "observation_complete")
                 self.assertFalse(final["smoke_gate_passed"])
+                self.assertEqual(daily.execute(root, out, self.plan, "smoke", ra2, 5, 2,
+                                              observe_only=True, resume=True), 0)
+                final = json.loads((out / "receipt.json").read_text())
+                self.assertEqual(final["status"], "observation_complete")
+                self.assertTrue(final["smoke_gate_passed"])
+                self.assertEqual(tests.call_count, 1)
 
     def test_resume_rejects_directory_lock_without_touching_receipts(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):

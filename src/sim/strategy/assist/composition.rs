@@ -505,8 +505,10 @@ pub(super) fn fill_lines(
             .map(|(ty,id,site)|{capture_target=Some(site);(ty,id)})
     } else if capture_line_open && engineering_allowed
         && !brain.director.recovering_income() {
-        asset_engineer_choice(brain,rules,obs,capture_free,true,false)
-            .map(|(ty,id,site)|{capture_target=Some(site);(ty,id)})
+        capital_opportunity_purchase(brain,rules,obs,budget.free)
+            .map(|(ty,id,site)|{capture_target=Some(site);capture_preparation=true;(ty,id)})
+            .or_else(||asset_engineer_choice(brain,rules,obs,capture_free,true,false)
+                .map(|(ty,id,site)|{capture_target=Some(site);(ty,id)}))
     }else{None};
     let capture_purchase=capture_purchase.or_else(||{
         if capture_line_open && engineering_allowed {
@@ -1722,6 +1724,49 @@ fn tool<'r>(
             )
         })
         .map(|(ty, id, _)| (ty, id))
+}
+
+/// A local prospective capital asset may justify preparing one engineer
+/// even before the infantry approach is safe or connected. Do not duplicate
+/// an existing specialist, and do not promise movement or native ownership.
+fn capital_opportunity_purchase<'r>(brain:&AssistBrain,rules:&'r RuleSet,
+    obs:&Observation<'_>,free:i32)->Option<(&'r ObjectType,InternedId,crate::sim::control::observation::EnemyEntity)> {
+    let now=obs.tick();
+    if !brain.asset_ops.any_opportunity(now) || !obs.production_enabled()
+        || !brain.engineers.may_buy(now) || !brain.engineers.siege_retry_ready(now)
+        || capture_engineer_stock(brain,obs).0>=6
+        || brain.census.units.iter().any(|u|u.traits.engineer && !u.hand && !u.orderable
+            && obs.inside_transport(u.entity_id).is_none()) {return None;}
+    let mut sites:Vec<_>=obs.engineering_sites(rules).filter_map(|(site,repair)|
+        (!repair && brain.asset_ops.opportunity_live(rules,obs,&brain.census,&site))
+            .then_some(site)).collect();
+    let base=brain.census.base_cell.or(brain.census.rally).unwrap_or((0,0));
+    sites.sort_by_key(|site|(std::cmp::Reverse(super::asset_ops::capture_priority(
+        rules,obs,site,base,false)),site.entity_id));
+    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    for site in sites {
+        let target=site.entity_id;
+        if !brain.tracked.capture_purchase_due(now,target)
+            || brain.tracked.tasks.pending_at(super::tasks::JobKind::Engineer,target)>0
+            || brain.tracked.pending_captures(now,target).next().is_some()
+            || super::orders::engineer_claimed(rules,obs,&brain.census,&brain.tracked,site)
+            || brain.specialist_shuttles.values().any(|trip|trip.capture_prize(obs)==Some(target))
+            || brain.census.units.iter().any(|u|u.traits.engineer && u.controllable()
+                && !u.in_service() && brain.tracked.tasks.get(u.entity_id).is_none()
+                && !brain.specialist_shuttles.values().any(|trip|trip.has_passenger(u.entity_id))
+                && obs.can_take_building(rules,u.entity_id,target)
+                && obs.entity_type(rules,u.entity_id).is_some_and(|ty|
+                    super::orders::engineer_building_approachable(rules,obs,ty.movement_zone,u.cell,&site)))
+        {continue;}
+        if let Some((ty,id))=build::all_class_types(rules,obs,ObjectCategory::Infantry)
+            .filter(|(ty,_)|ty.engineer && obs.can_build(rules,ty,true)==CanBuild::Yes
+                && obs.has_producer(rules,ty) && obs.cost_of(rules,ty)>0 && obs.cost_of(rules,ty)<=free
+                && super::orders::engineer_safe_producer_exit(rules,obs,ty,&visible))
+            .min_by_key(|(ty,id)|(obs.cost_of(rules,ty),*id)) {
+            return Some((ty,id,site));
+        }
+    }
+    None
 }
 
 enum EngineeringPurpose {

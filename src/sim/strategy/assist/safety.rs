@@ -1048,7 +1048,7 @@ pub(super) fn recover(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observatio
                     && (obs.attack_target(id)==Some(e.entity_id)
                         || obs.attack_target(e.entity_id)==Some(id))
                     && tactics::finish_window(rules,obs,id,e.entity_id,unit.cell,enemies)
-                    && !orders::reclamation_reserved(rules,obs,&brain.census,&brain.tracked,**e))
+                    && !orders::active_capture_prize(brain,rules,obs,**e))
                 .min_by_key(|e|(distance(unit.cell,e.cell),e.entity_id));
             if let Some(e)=finish {
                 let goal=Goal::Attack{target:e.entity_id};
@@ -2446,7 +2446,7 @@ fn safe_air_alternative(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         if !(super::siege_counter::air_contact_safe(rules,obs,u.entity_id,id,u.cell,e.cell,guns)
             || super::siege_counter::air_sortie_safe(rules,obs,u.entity_id,u.cell,e.cell,guns))
             || !orders::admits(rules,obs,u.entity_id,&Goal::Attack{target:id})
-            || orders::reclamation_reserved(rules,obs,&brain.census,&brain.tracked,e)
+            || orders::active_capture_prize(brain,rules,obs,e)
         {return None;}
         let assigned=committed.get(&id).copied().unwrap_or(0);
         let shots=tactics::shots_to_finish(rules,obs,u.entity_id,id);

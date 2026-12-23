@@ -874,7 +874,7 @@ pub(super) fn air_strike(brain: &mut AssistBrain, rules: &RuleSet,
                     &&!brain.safety.air_attempt_stalled(id,e.entity_id)
                     && !obs.visible_enemy_invulnerable(e.entity_id)
                     && obs.visible_liberation_target(e.entity_id).is_none()
-                    && !orders::reclamation_reserved(rules,obs,&brain.census,&brain.tracked,*e)
+                    && !orders::active_capture_prize(brain,rules,obs,*e)
                     && obs.can_hurt(rules,id,e.entity_id)).collect();
             targets.sort_by_cached_key(|e|{
                 let priority=obs.object_type(rules,e.type_id).map_or(3,|ty|

@@ -2685,6 +2685,7 @@ pub(super) fn advance(
         brain.front_review.deferred(tick).or(legacy_deferred),
         preferred_target,
         brain.joint_ops.prize(),
+        |enemy|super::orders::active_capture_prize(brain,rules,obs,enemy),
     );
     brain.push_progress = progress;
     // A target switch or a pause cannot manufacture progress. Only a live

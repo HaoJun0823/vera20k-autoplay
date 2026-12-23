@@ -62,13 +62,59 @@ class GateTests(unittest.TestCase):
         self.assertIsNone(b.skylyn_diagnostics(new + old)["skylyn_candidate"])
         self.assertIsNone(b.skylyn_diagnostics(new + new.replace(self.candidate, "broken"))["skylyn_candidate"])
 
+    def test_reconciled_candidate_requires_both_observations_even_with_zero_events(self):
+        self.candidate = g.RECONCILED_CANDIDATE
+        marker = "auto play: skylyn_capital_opportunity_metrics tick=0 schema=1\n"
+        zero_metrics = b.acquisition_diagnostics(marker)
+        for row in self.rows.values():
+            row.update(skylyn_candidate=self.candidate, ferry_trace_errors=0)
+            row.update(zero_metrics)
+        result = self.evaluate()
+        self.assertTrue(result["complete_valid_smoke"])
+        self.assertTrue(result["ferry_service_evidence"]["required"])
+        self.assertTrue(result["capital_opportunity_evidence"]["required"])
+        self.assertTrue(result["ferry_service_evidence"]["complete"])
+        self.assertTrue(result["capital_opportunity_evidence"]["complete"])
+        self.assertEqual(result["acquisition"]["capital_opportunities_opened"]["total"], 0)
+        seed = next(iter(self.rows))
+        self.rows[seed]["capital_opportunities_opened"] = None
+        result = self.evaluate()
+        self.assertTrue(result["gate_pass"])
+        self.assertFalse(result["capital_opportunity_evidence"]["complete"])
+        self.assertEqual(result["capital_opportunity_evidence"]["unmeasured"], [seed])
+        self.rows[seed]["capital_opportunities_opened"] = -1
+        self.rows[seed]["ferry_trace_errors"] = 1
+        result = self.evaluate()
+        self.assertFalse(result["capital_opportunity_evidence"]["complete"])
+        self.assertEqual(result["capital_opportunity_evidence"]["invalid_metrics"], [seed])
+        self.assertFalse(result["ferry_service_evidence"]["complete"])
+
+    def test_opportunity_diagnostics_keep_open_and_effect_distinct(self):
+        marker = "auto play: skylyn_capital_opportunity_metrics tick=0 schema=1\n"
+        self.assertIsNone(b.acquisition_diagnostics("")["capital_opportunities_opened"])
+        self.assertEqual(b.acquisition_diagnostics(marker)["capital_opportunities_opened"], 0)
+        text = marker + (
+            "auto play: skylyn_capital_opportunity_opened tick=20 target=7 until=100\n"
+            "auto play: skylyn_capital_opportunity_opened tick=20 target=7 until=100\n"
+            "auto play: skylyn_capital_opportunity_opened tick=30 target=8 until=110\n"
+            "auto play: skylyn_capital_opportunity_closed tick=100 target=7 reason=expired\n"
+            "auto play: skylyn_capital_opportunity_closed tick=90 target=8 reason=owned\n"
+            "auto play: ap011_enemy_capital_owned tick=90 target=8 type=YARD\n"
+            "auto play: skylyn_capital_breach_superseded tick=60 target=8\n"
+            "auto play: skylyn_capital_ferry_progress tick=70 target=8 progress=68\n"
+            "auto play: skylyn_capital_ferry_progress tick=71 target=8 progress=68\n")
+        d=b.acquisition_diagnostics(text)
+        self.assertEqual([d[k] for k in ("capital_opportunities_opened","capital_opportunities_closed",
+            "capital_opportunities_expired","capital_opportunity_targets_later_owned",
+            "capital_breach_superseded","capital_ferry_progress_events")],[2,2,1,1,1,1])
+
     def test_acquisition_effects_not_request_counts(self):
         self.assertIsNone(b.acquisition_diagnostics("")["asset_hostile_owned"])
         text = ("auto play: asset_control_metrics tick=1 schema=1\n"
                 "auto play: skylyn_capital_preparation_metrics tick=1 schema=1\n"
                 "auto play: skylyn_capital_preparation_proposed tick=20 target=7 type=ENGINEER window=900\n"
                 "auto play: skylyn_capital_preparation_proposed tick=40 target=8 type=ENGINEER window=900\n"
-                "auto play: stable_u19_engineer_receipt tick=45 type=17 proposal=20 observed=true\n"
+                "auto play: stable_u19_engineer_receipt tick=45 type=#17 proposal=20 observed=true\n"
                 "auto play: asset_control_confirmed tick=10 target=8 type=GATECH from_nonhostile=false income=false\n"
                 "auto play: ap011_enemy_capital_owned tick=10 target=8 type=GATECH\n"
                 "auto play: asset_control_confirmed tick=90 target=7 type=GAWEAP from_nonhostile=false income=false\n"

@@ -726,6 +726,17 @@ impl Director {
                 op.withdraw("assemble-no-position-progress",now);
             }
         }
+        if matches!(op.stage,Stage::Clear|Stage::Breach)
+            && op.breach.is_some()
+            && matches!(status,CoalitionStatus::Open|CoalitionStatus::Capturing)
+            && brain.census.units.iter().any(|u|u.traits.engineer && u.controllable()
+                && !u.in_service() && obs.can_take_building(rules,u.entity_id,op.prize)
+                && obs.entity_type(rules,u.entity_id).is_some_and(|ty|
+                    orders::building_perimeter_reachable(rules,obs,ty.movement_zone,u.cell,op.prize))) {
+            op.breach=None;
+            op.move_to(Stage::Clear,now);
+            log::info!("auto play: skylyn_capital_breach_superseded tick={now} target={}",op.prize);
+        }
         if op.stage==Stage::Breach {
             // Do not strand the entire clearing cohort when the original
             // wall shooter died, became uncontrollable or left the usable
@@ -837,12 +848,23 @@ impl Director {
             // Extend the window only on an engineer's last *observed*
             // progress, not on every frame while its job happens to exist.
             op.observe_screen_progress(&brain.tracked.tasks);
+            // The transport owns the actual delivery. Use its observed
+            // progress for this very prize, never mere presence of a ticket.
+            let ferry_progress=brain.specialist_shuttles.iter().filter_map(|(&carrier,trip)|
+                trip.capture_progress(obs,carrier,op.prize)).max();
+            if let Some(progress)=ferry_progress {
+                if progress>op.progress {
+                    op.progress=progress;
+                    log::info!("auto play: skylyn_capital_ferry_progress tick={now} target={} progress={progress}",op.prize);
+                }
+            }
             let elapsed=now.saturating_sub(op.progress);
             if status == CoalitionStatus::Threatened && !threats.is_empty() {
                 op.move_to(Stage::Clear, now);
             } else if screen_timed_out(elapsed,
                 now.saturating_sub(op.changed),
                 brain.tracked.capture_purchase_live(now,op.prize)
+                    ||ferry_progress.is_some_and(|progress|now.saturating_sub(progress)<SCREEN_LIMIT)
                     ||status==CoalitionStatus::Capturing
                     ||brain.tracked.tasks.entries().any(|(_,job)|
                         job.kind==super::tasks::JobKind::Engineer

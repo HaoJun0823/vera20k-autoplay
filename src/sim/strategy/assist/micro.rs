@@ -330,8 +330,7 @@ pub(super) fn run(
                         let radius = super::advance::THREAT_RADIUS;
                         squared_distance(home, enemy.cell) <= radius * radius
                     }))
-                .filter(|enemy| !super::orders::reclamation_reserved(
-                    rules, obs, &brain.census, &brain.tracked, **enemy))
+                .filter(|enemy| !super::orders::active_capture_prize(brain,rules,obs,**enemy))
                 .filter(|enemy| obs.visible_liberation_target(enemy.entity_id).is_none())
                 .map(|enemy| {
                 (
@@ -1116,7 +1115,7 @@ fn mining_raid_objective(
         let rank = mining_objective_rank(ty, traits.harvester, traits.refinery)
             .or_else(|| peripheral_raid_rank(ty))?;
         if obs.visible_enemy_invulnerable(enemy.entity_id)
-            || super::orders::reclamation_reserved(rules,obs,&brain.census,&brain.tracked,enemy)
+            || super::orders::active_capture_prize(brain,rules,obs,enemy)
         {return None;}
         let safe:Vec<_>=actors.iter().filter(|unit|
             super::advance::cell_distance(unit.cell,enemy.cell)<=28

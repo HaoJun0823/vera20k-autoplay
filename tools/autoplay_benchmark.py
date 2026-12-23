@@ -494,6 +494,11 @@ def skylyn_diagnostics(text: str) -> dict:
                     r"auto play: skylyn_placement tick=\d+ [^\n]*?applied=true [^\n]*?exact=true\b", text)))
 
 
+CAPITAL_OPPORTUNITY_FIELDS = ("capital_opportunities_opened", "capital_opportunities_closed",
+                              "capital_opportunities_expired", "capital_opportunity_targets_later_owned",
+                              "capital_breach_superseded", "capital_ferry_progress_events")
+
+
 ACQUISITION_FIELDS = ("asset_hostile_owned", "asset_hostile_capital_owned",
                       "capital_preparation_proposed", "capital_preparation_production_observed",
                       "capital_preparation_production_unobserved",
@@ -503,7 +508,7 @@ ACQUISITION_FIELDS = ("asset_hostile_owned", "asset_hostile_capital_owned",
                       "capital_screen_targets_later_owned",
                       "capital_capability_candidates", "capital_capability_products_bound",
                       "capital_factory_releases", "capital_factories_used",
-                      "capital_front_proposals", "capital_front_handoffs")
+                      "capital_front_proposals", "capital_front_handoffs") + CAPITAL_OPPORTUNITY_FIELDS
 
 
 def acquisition_diagnostics(text: str) -> dict:
@@ -524,7 +529,7 @@ def acquisition_diagnostics(text: str) -> dict:
         proposals = {(int(t), int(target)) for t, target in re.findall(
             r"auto play: skylyn_capital_preparation_proposed tick=(\d+) target=(\d+) type=\S+ window=\d+", text)}
         receipts = set(map(int, re.findall(
-            r"auto play: stable_u19_engineer_receipt tick=\d+ type=\d+ proposal=(\d+) observed=true\b", text)))
+            r"auto play: stable_u19_engineer_receipt tick=\d+ type=#?\d+ proposal=(\d+) observed=true\b", text)))
         owned = [(int(t), int(target)) for t, target in re.findall(
             r"auto play: ap011_enemy_capital_owned tick=(\d+) target=(\d+) type=\S+", text)]
         observed = sum(t in receipts for t, _ in proposals)
@@ -571,6 +576,22 @@ def acquisition_diagnostics(text: str) -> dict:
                       capital_factories_used=len({factory for _, factory in releases}),
                       capital_front_proposals=len(routes),
                       capital_front_handoffs=len(handoffs))
+    if re.search(r"auto play: skylyn_capital_opportunity_metrics tick=\d+ schema=1\b", text):
+        opened = {(int(t), int(target)) for t, target in re.findall(
+            r"auto play: skylyn_capital_opportunity_opened tick=(\d+) target=(\d+) until=\d+", text)}
+        closed = {(int(t), int(target), reason) for t, target, reason in re.findall(
+            r"auto play: skylyn_capital_opportunity_closed tick=(\d+) target=(\d+) reason=(\w+)", text)}
+        owned = [(int(t), int(target)) for t, target in re.findall(
+            r"auto play: ap011_enemy_capital_owned tick=(\d+) target=(\d+) type=\S+", text)]
+        breach = set(re.findall(r"auto play: skylyn_capital_breach_superseded tick=(\d+) target=(\d+)", text))
+        ferry = set(re.findall(r"auto play: skylyn_capital_ferry_progress tick=\d+ target=(\d+) progress=(\d+)", text))
+        result.update(capital_opportunities_opened=len(opened),
+                      capital_opportunities_closed=len(closed),
+                      capital_opportunities_expired=sum(reason=="expired" for _,_,reason in closed),
+                      capital_opportunity_targets_later_owned=len({target for t,target in opened
+                          if any(owned_id==target and owned_at>=t for owned_at,owned_id in owned)}),
+                      capital_breach_superseded=len(breach),
+                      capital_ferry_progress_events=len(ferry))
     return result
 
 

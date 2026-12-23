@@ -1,5 +1,5 @@
 {
-  "candidate": "skylyn-native-capital-transport-evidence",
+  "candidate": "skylyn-native-capital-opportunity-reconciled",
   "expected_test_names": [
     "ap003_only_screen_requests_the_engineer_handoff",
     "ap003_visible_garrison_without_authored_gun_blocks_capture",
@@ -195,6 +195,7 @@
     "capital_coordination_matching_preserves_scarce_targets_and_priority",
     "capital_exploitation_current_producer_only_hints_for_local_unfilled_front",
     "capital_exploitation_roster_uses_live_acquired_factory_and_lab_without_foreign_yard",
+    "capital_opportunity_window_is_finite_and_not_renewed_by_observation",
     "capital_preparation_lease_is_transactional_and_finite",
     "capital_preparation_spares_only_prize_and_yields_to_scope",
     "capital_preparation_stock_needs_a_distinct_commitment_for_second_engineer",

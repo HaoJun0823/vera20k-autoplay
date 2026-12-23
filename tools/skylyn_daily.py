@@ -120,15 +120,20 @@ def run_smoke(root: Path, out: Path, receipt: dict) -> int:
     benchmark.atomic_json(out / "smoke-gate.json", result)
     receipt["smoke_gate_passed"] = result["gate_pass"] and runner_error is None
     receipt["smoke_summary"] = "smoke-gate.json"
-    if receipt.get("observe_only") and result["complete_valid_smoke"] and runner_error is None:
-        evidence = result.get("ferry_service_evidence", {})
-        if evidence.get("required") and not evidence.get("complete"):
+    # Required observations are independent of the historical strength floor.
+    # A valid zero count is fine; an absent schema/invalid evidence is not.
+    if result["complete_valid_smoke"] and runner_error is None:
+        missing_evidence = [label for key, label in (
+            ("ferry_service_evidence", "transport lifecycle"),
+            ("capital_opportunity_evidence", "capital opportunity"),
+        ) if result.get(key, {}).get("required") and not result[key].get("complete")]
+        if missing_evidence:
             receipt.update(status="observation_evidence_incomplete",
-                           error="transport lifecycle observation missing or inconsistent")
+                           error="observation missing or inconsistent: " + ", ".join(missing_evidence))
             return 2
-        receipt["status"] = "observation_complete"
-        receipt["smoke_gate_passed"] = False
-        return 0
+        if receipt.get("observe_only"):
+            receipt["status"] = "observation_complete"
+            return 0
     if receipt["smoke_gate_passed"]:
         receipt["status"] = "screen_passed"
         return 0
@@ -225,6 +230,8 @@ def execute(root: Path, out: Path, plan: dict, stage: str, ra2: Path | None,
                     or not previous.get("ready_for_smoke") or not previous.get("native_tests_passed")
                     or not previous.get("native_build_passed")):
                 raise ValueError("resume requires a validated build for the current candidate")
+            if observe_only and not previous.get("observe_only"):
+                raise ValueError("resume cannot change the recorded strength policy")
             # A rejected resume must not overwrite the original evidence.
             verify_source(root, previous)
             verify_binary(previous)
@@ -265,7 +272,7 @@ def main(argv=None) -> int:
     parser.add_argument("--build-jobs", type=int, default=2)
     parser.add_argument("--resume", action="store_true", help="reuse original smoke inputs, source, and preserved binary")
     parser.add_argument("--observe-only", action="store_true",
-                        help="record transport lifecycle observation evidence; never treat smoke as a strength gate")
+                        help="collect valid capability evidence without requiring the historical win floor")
     args = parser.parse_args(argv)
     if args.resume and args.out is None:
         parser.error("--resume requires --out")

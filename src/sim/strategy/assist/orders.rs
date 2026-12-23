@@ -235,7 +235,8 @@ fn capital_dispatch_hints(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>
             super::asset_ops::strategic_enemy_capital(rules,ty));
     let anchor=ready.iter().filter(|site|capital(site)
         &&(brain.tracked.capture_primary_live(tick,site.entity_id)
-            ||brain.joint_ops.screened_prize()==Some(site.entity_id)))
+            ||brain.joint_ops.screened_prize()==Some(site.entity_id)
+            ||brain.asset_ops.opportunity_live(rules,obs,&brain.census,site)))
         .min_by_key(|site|(brain.joint_ops.screened_prize()!=Some(site.entity_id),site.entity_id));
     let Some(anchor)=anchor else{return BTreeMap::new();};
     let mut targets:Vec<_>=ready.iter().filter(|site|capital(site)
@@ -1161,7 +1162,7 @@ fn capital_preparation_spares_only_prize_and_yields_to_scope() {
          [AI]\nBuildConst=YARD\n\
          [TANK]\nStrength=100\nSpeed=5\nPrimary=Gun\nArmor=none\n\
          Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
-         [YARD]\nStrength=500\nFoundation=2x2\nCapturable=yes\nFactory=BuildingType\n\
+         [YARD]\nStrength=500\nFoundation=2x2\nCapturable=yes\nRepairable=yes\nFactory=BuildingType\n\
          [TOWER]\nStrength=500\nFoundation=1x1\nPrimary=Gun\nIsBaseDefense=yes\n\
          [Gun]\nDamage=20\nROF=20\nRange=6\nWarhead=SA\nProjectile=Bullet\n\
          [Bullet]\nAG=yes\nAA=no\nInviso=yes\n\
@@ -1183,6 +1184,23 @@ fn capital_preparation_spares_only_prize_and_yields_to_scope() {
     brain.rebuild_census(&rules,&obs);
     assert!(super::asset_ops::capital_preparation_candidate(&rules,&obs,&brain.census,&site));
     assert!(!reclamation_reserved(&rules,&obs,&brain.census,&brain.tracked,site));
+    brain.asset_ops.observe(&rules,&obs,&brain.census,&brain.tracked);
+    assert!(brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
+    assert!(active_capture_prize(&brain,&rules,&obs,site));
+    assert!(!committed_capture_prize(&brain,&rules,&obs,site));
+    for (goal,keep) in [
+        (Goal::Attack{target:yard},false),
+        (Goal::AttackCell{cell:site.cell},false),
+        (Goal::Attack{target:defense},true),
+        (Goal::AttackCell{cell:(23,20)},true),
+    ] {
+        let mut out=Outbox::default();
+        out.review_push_order(crate::sim::control::intent::Order{actor:screen[0],goal});
+        review_capture_prizes(&mut brain,&rules,&obs,&mut out);
+        assert_eq!(out.orders.iter().any(|o|o.actor==screen[0]&&o.goal==goal),keep);
+    }
+    let no_forces=Observation::new(&sim,owner).with_work_scope(true,false,true);
+    assert!(!active_capture_prize(&brain,&rules,&no_forces,site));
     brain.tracked.begin_capture_proposal();
     brain.tracked.reserve_capture_preparation(obs.tick(),yard,900);
     brain.tracked.settle_capture_proposal(true);
@@ -1250,6 +1268,20 @@ pub(super) fn review_capture_prizes(brain:&mut AssistBrain,rules:&RuleSet,
         if active_capture_prize(brain,rules,obs,*e)
             || protected_neutral(rules,obs,e.entity_id) {
             protected.insert(e.entity_id,e.cell);
+            // A prospective prize has direct protection only. Continue to
+            // clear nearby threats; a real task can upgrade the reservation.
+            if brain.asset_ops.opportunity_live(rules,obs,&brain.census,e)
+                && !committed_capture_prize(brain,rules,obs,*e) {
+                preparation_only.insert(e.entity_id);
+                if let Some(ty)=obs.object_type(rules,e.type_id) {
+                    for (dx,dy) in ty.foundation.cell_offsets() {
+                        if let (Ok(x),Ok(y))=(u16::try_from(i32::from(e.cell.0)+i32::from(dx)),
+                            u16::try_from(i32::from(e.cell.1)+i32::from(dy))) {
+                            public_footprints.insert((x,y));
+                        }
+                    }
+                }
+            }
             // A live preparation purchase window offers a chance to acquire this capital, not
             // yet a specialist in the blast zone. Preserve the actual
             // building, but continue attacks on its defenders/clearance.
@@ -2012,6 +2044,15 @@ pub(super) fn engineer_building_approachable(rules:&RuleSet,obs:&Observation<'_>
     // Use the actual building footprint in both modes. Do not mistake
     // a cell on the opposite side of a cliff for a legal entrance.
     building_perimeter_reachable(rules,obs,zone,from,site.entity_id)
+}
+
+/// Preparation may precede a connected route, but not a dangerous producer
+/// exit. Actual movement, transport and Capture still have their own gates.
+pub(super) fn engineer_safe_producer_exit(rules:&RuleSet,obs:&Observation<'_>,
+    engineer:&ObjectType,visible:&[EnemyEntity])->bool {
+    obs.current_producer(rules,engineer).is_some_and(|producer|
+        building_perimeter(rules,obs,producer).into_iter().any(|from|
+            super::site_risk::prospective_ground_leg(rules,obs,engineer,visible,from,from)))
 }
 
 /// Preparing one engineer is distinct from authorizing its Capture walk.
@@ -3132,6 +3173,12 @@ fn joint_prize_matches(prize:Option<u64>,target:u64,visible:bool,
 }
 
 pub(super) fn active_capture_prize(brain:&AssistBrain,rules:&RuleSet,
+    obs:&Observation<'_>,target:EnemyEntity)->bool {
+    committed_capture_prize(brain,rules,obs,target)
+        ||brain.asset_ops.opportunity_live(rules,obs,&brain.census,&target)
+}
+
+fn committed_capture_prize(brain:&AssistBrain,rules:&RuleSet,
     obs:&Observation<'_>,target:EnemyEntity)->bool {
     if reclamation_reserved(rules,obs,&brain.census,&brain.tracked,target) {
         return true;
@@ -5266,6 +5313,17 @@ impl SpecialistShuttle {
         if p.refusals<3{return false;}
         self.passengers.remove(i);
         true
+    }
+
+    pub(super) fn capture_progress(&self,obs:&Observation<'_>,carrier:u64,target:u64)->Option<u64> {
+        (self.capture_prize(obs)==Some(target) && self.initial_boarding.is_none()
+            // Initial appointment time is not movement evidence. Observe
+            // the relevant passenger's boarding or actual landing first.
+            && self.passengers.iter().any(|p|p.boarded && (obs.inside_transport(p.actor)==Some(carrier)
+                || p.landing_confirmed) && !obs.owned_by_hand(p.actor)
+                && obs.health(p.actor).is_some_and(|hp|hp>0))
+            && obs.owns_object(carrier) && !obs.owned_by_hand(carrier)
+            && obs.health(carrier).is_some_and(|hp|hp>0)).then_some(self.progress)
     }
 
     pub(super) fn capture_prize(&self,obs:&Observation<'_>)->Option<u64> {
