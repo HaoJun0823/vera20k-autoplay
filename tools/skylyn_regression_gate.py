@@ -20,8 +20,11 @@ from tools import autoplay_benchmark as b
 REFERENCE = b.ROOT / "autoplay/benchmarks/skylyn-native-smoke-reference.json"
 TERMINAL = ("won", "lost", "timeout")
 RECONCILED_CANDIDATE = "skylyn-native-capital-opportunity-reconciled"
-FERRY_EVIDENCE_CANDIDATES = {"skylyn-native-capital-transport-evidence", RECONCILED_CANDIDATE}
-CAPITAL_OPPORTUNITY_EVIDENCE_CANDIDATES = {"skylyn-native-capital-opportunity", RECONCILED_CANDIDATE}
+CONTINUITY_CANDIDATE = "skylyn-native-capital-opportunity-continuity"
+DELIVERY_CANDIDATE = "skylyn-native-capital-delivery-evidence"
+CONTINUITY_CANDIDATES = {CONTINUITY_CANDIDATE, DELIVERY_CANDIDATE}
+FERRY_EVIDENCE_CANDIDATES = {"skylyn-native-capital-transport-evidence", RECONCILED_CANDIDATE, *CONTINUITY_CANDIDATES}
+CAPITAL_OPPORTUNITY_EVIDENCE_CANDIDATES = {"skylyn-native-capital-opportunity", RECONCILED_CANDIDATE, *CONTINUITY_CANDIDATES}
 
 
 def case_review(seed, row, baseline):
@@ -35,6 +38,10 @@ def case_review(seed, row, baseline):
         tags.append("ferry_service_trace_invalid")
     elif service["ferry_appointments"] and service["ferry_landed_passengers"] == 0:
         tags.append("ferry_appointments_without_observed_landing")
+    if (metrics["engineer_native_bound"] or 0) > (metrics["engineer_field_delivered"] or 0):
+        tags.append("engineer_bound_without_observed_field_delivery")
+    if (metrics["capital_preparation_field_delivered"] or 0) > (metrics["capital_preparation_same_target_task"] or 0):
+        tags.append("prepared_engineer_delivered_without_observed_same_target_task")
     if baseline["outcome"] == "won" and row["outcome"] != "won":
         tags.append("lost_reference_win")
     capital = metrics["asset_hostile_capital_owned"]
@@ -59,7 +66,8 @@ def case_review(seed, row, baseline):
         tags.append("front_proposal_without_observed_handoff")
     return dict(seed=seed, map=row["map"], local=row["local"], opponent=row["opponent"],
                 outcome=row["outcome"], tick=row["tick"], reference_outcome=baseline["outcome"],
-                reference_tick=baseline["tick"], acquisition=metrics, ferry_service=service, review_tags=tags)
+                reference_tick=baseline["tick"], acquisition=metrics, ferry_service=service,
+                engineer_delivery=row.get("engineer_delivery_cases"), review_tags=tags)
 
 
 def evaluate(rows, reference, candidate, wins_min=None, tick_limit=None):
@@ -106,11 +114,31 @@ def evaluate(rows, reference, candidate, wins_min=None, tick_limit=None):
         return {"observed_cases": len(values), "counts": dict(sorted(counts.items())) if values else None}
     ferry_unmeasured = sorted(s for s, r in valid.items() if r.get("ferry_trace_errors") is None)
     ferry_invalid = sorted(s for s, r in valid.items() if r.get("ferry_trace_errors") not in (0, None))
+    # Keep the CAP-001 schema compatible with historical runs. CAP-002 must
+    # additionally show the new lifecycle trace with no inconsistent events.
+    opportunity_fields = b.CAPITAL_OPPORTUNITY_FIELDS
+    if candidate in CONTINUITY_CANDIDATES:
+        opportunity_fields += b.CAPITAL_CONTINUITY_FIELDS
     opportunity_unmeasured = sorted(s for s, r in valid.items()
-                                    if any(r.get(k) is None for k in b.CAPITAL_OPPORTUNITY_FIELDS))
+                                    if any(r.get(k) is None for k in opportunity_fields))
     opportunity_invalid = sorted(s for s, r in valid.items()
                                  if any(r.get(k) is not None and (type(r[k]) is not int or r[k] < 0)
-                                        for k in b.CAPITAL_OPPORTUNITY_FIELDS))
+                                        for k in opportunity_fields)
+                                 or (candidate in CONTINUITY_CANDIDATES
+                                     and r.get("capital_opportunity_continuity_trace_errors") not in (None, 0)))
+    delivery_unmeasured = sorted(s for s, r in valid.items()
+                                 if any(r.get(k) is None for k in (*b.ENGINEER_DELIVERY_FIELDS, "capital_preparation_proposed",
+                                                                 "engineer_delivery_cases")))
+    delivery_invalid = sorted(s for s, r in valid.items()
+                              if any(r.get(k) is not None and (type(r[k]) is not int or r[k] < 0)
+                                     for k in b.ENGINEER_DELIVERY_FIELDS)
+                              or r.get("engineer_delivery_trace_errors") not in (None, 0)
+                              or (r.get("engineer_delivery_cases") is not None and
+                                  (not isinstance(r["engineer_delivery_cases"], list)
+                                   or len(r["engineer_delivery_cases"]) != r.get("engineer_target_proposals")))
+                              or (r.get("engineer_preparation_proposals") is not None
+                                  and r.get("capital_preparation_proposed") is not None
+                                  and r["engineer_preparation_proposals"] != r["capital_preparation_proposed"]))
     common_wins = [s for s,r in valid.items() if r["outcome"] == "won" and baseline[s]["outcome"] == "won"]
     return {
         "gate_pass": not missing and not invalid and outcomes["won"] >= minimum,
@@ -139,6 +167,12 @@ def evaluate(rows, reference, candidate, wins_min=None, tick_limit=None):
             "complete": not missing and not invalid and not opportunity_unmeasured and not opportunity_invalid,
             "unmeasured": opportunity_unmeasured,
             "invalid_metrics": opportunity_invalid,
+        },
+        "capital_delivery_evidence": {
+            "required": candidate == DELIVERY_CANDIDATE,
+            "complete": not missing and not invalid and not delivery_unmeasured and not delivery_invalid,
+            "unmeasured": delivery_unmeasured,
+            "invalid_metrics": delivery_invalid,
         },
         "ferry_service_evidence": {
             "required": candidate in FERRY_EVIDENCE_CANDIDATES,

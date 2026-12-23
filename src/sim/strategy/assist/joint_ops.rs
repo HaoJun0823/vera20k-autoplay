@@ -582,7 +582,7 @@ impl Director {
             .map(|u|u.cell).collect();
         if screen.is_empty(){return None;}
         let targets=brain.asset_ops.local_capital_targets(rules,obs,cell,
-            LOCAL_CHAIN_RADIUS,&director.retry_after,&brain.tracked);
+            LOCAL_CHAIN_RADIUS,&director.retry_after,&brain.tracked,&brain.census);
         for (prize,at) in targets.into_iter().filter(|(id,at)|
             *id!=from&&screen.iter().any(|pos|advance::cell_distance(*pos,*at)<=24)).take(3){
             if let Some(mut next)=Self::create_for(brain,rules,obs,cell,prize,at,

@@ -20,7 +20,14 @@ class DailyTests(unittest.TestCase):
 
     def test_capital_plan_is_pinned_and_missing_ignored_tests_fail(self):
         expected = native.capital_tests(self.plan)
-        self.assertEqual(len(expected), 11)
+        self.assertEqual(len(expected), 16)
+        self.assertTrue({"capital_opportunity_revocation_does_not_resume_on_regrant",
+                         "capital_opportunity_suspension_preserves_commitment_and_deadline"}
+                        <= expected)
+        self.assertTrue({"capital_engineer_delivery_requires_exact_admission_and_dispatch",
+                         "capital_engineer_delivery_refusal_unknown_and_scope_do_not_bind",
+                         "capital_engineer_delivery_observation_requires_release_and_matching_actor"}
+                        <= expected)
         for names in ([], ["capital_wrong!", "capital_x"],
                       ["capital_x", "capital_x"]):
             with self.assertRaises(ValueError):
@@ -157,12 +164,18 @@ class DailyTests(unittest.TestCase):
                     {"gate_pass": True, "complete_valid_smoke": True,
                      "ferry_service_evidence": {"required": True, "complete": True},
                      "capital_opportunity_evidence": {"required": True, "complete": False}},
-                    {"gate_pass": False, "complete_valid_smoke": True,
-                     "ferry_service_evidence": {"required": True, "complete": True},
-                     "capital_opportunity_evidence": {"required": True, "complete": True}},
                     {"gate_pass": True, "complete_valid_smoke": True,
                      "ferry_service_evidence": {"required": True, "complete": True},
-                     "capital_opportunity_evidence": {"required": True, "complete": True}},
+                     "capital_opportunity_evidence": {"required": True, "complete": True},
+                     "capital_delivery_evidence": {"required": True, "complete": False}},
+                    {"gate_pass": False, "complete_valid_smoke": True,
+                     "ferry_service_evidence": {"required": True, "complete": True},
+                     "capital_opportunity_evidence": {"required": True, "complete": True},
+                     "capital_delivery_evidence": {"required": True, "complete": True}},
+                    {"gate_pass": True, "complete_valid_smoke": True,
+                     "ferry_service_evidence": {"required": True, "complete": True},
+                     "capital_opportunity_evidence": {"required": True, "complete": True},
+                     "capital_delivery_evidence": {"required": True, "complete": True}},
                 ]), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             root = Path(tmp)
@@ -198,6 +211,12 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(missing["status"], "observation_evidence_incomplete")
                 self.assertIn("capital opportunity", missing["error"])
                 # A strength pass cannot waive missing evidence or be rewritten.
+                self.assertTrue(missing["smoke_gate_passed"])
+                self.assertEqual(daily.execute(root, out, self.plan, "smoke", ra2, 5, 2,
+                                              observe_only=True, resume=True), 2)
+                missing = json.loads((out / "receipt.json").read_text())
+                self.assertEqual(missing["status"], "observation_evidence_incomplete")
+                self.assertIn("engineer delivery", missing["error"])
                 self.assertTrue(missing["smoke_gate_passed"])
                 self.assertEqual(daily.execute(root, out, self.plan, "smoke", ra2, 5, 2,
                                               observe_only=True, resume=True), 0)

@@ -640,3 +640,206 @@ The required host logs must provide consistent new protocol evidence in
 observation mode; missing instrumentation or invalid trace is an evidence
 blocker distinct from strength. Native tests/build and actual gameplay
 remain pending in a capable host.
+
+### Opportunity continuity (CAP-002; candidate, host validation pending)
+
+**Candidate:** `skylyn-native-capital-opportunity-continuity`, parent
+`skylyn-native-capital-opportunity-reconciled`. Input is the supplied
+`vera20k-skylyn-native.zip`, Git archive comment
+`bcb92eca79d8b709c5366e40786b945a143df45d`, SHA-256
+`82c90ba09867a614f9b2f4989b0714711da7672bc049b86deb8bd8f627363a1b`.
+The archive has no .git checkout; the comment is the advertised original
+commit, not an independently fetched or verified remote HEAD. AP120 is
+not used as an implementation donor in this increment.
+
+The maintainer's previous host report records 24/24 CAP-001 and FERRY-001
+observations, 18 wins / 5 losses / 1 timeout. Of 79 opened opportunities,
+77 closed as unavailable, and only two reached expiry. Five preparation
+proposals had observed procurement receipts but all five opportunities
+closed early. These are reported historical observations, not newly
+recomputed raw-log results. No strategic capital ownership or exploitation
+was observed in that run.
+
+- L2's existing `asset_ops::Director` now distinguishes active,
+  suspended and closed prospects. Local controllable combat loss, lack of
+  authorized engineering capability, stale survey, and missing legal
+  contact/site suspend; a fresh legal contact and current eligibility at
+  review permit resumption. Known ownership, non-hostility or invalid
+  mechanism, expiry and withdrawal of the forces domain close. Unknown
+  contact absence is not asserted to be destruction. A closed identity
+  remains a session tombstone, so rediscovery cannot renew its window.
+- The original 3600-tick hard deadline and maximum three retained
+  prospects remain. Suspended windows count toward that cap but confer no
+  prospective protection, purchase or follow-on eligibility; an active
+  window must still pass the current legal contact and eligibility query.
+  The original capture, repair, procurement and transport paths remain
+  independently valid when their own conditions hold.
+- `Tracker` retains the existing independent transactional purchase lease,
+  duplicate-purchase prevention and task ownership. Losing opportunity
+  eligibility does not create a new production request or cancel an already
+  confirmed native purchase. Do not confuse the lease with a produced,
+  delivered or acquired asset. No transport, budget, army-size or safety
+  thresholds are changed. This is not a wholesale authority migration.
+- `work_scope_changed` closes opportunity windows on actual forces-domain
+  withdrawal even when the force survey is skipped. A valid force-only
+  delegate can continue existing authorized work; it cannot purchase
+  engineers without production authority. Resumption does not confer
+  control of a withdrawn actor.
+- Keep the CAP-001 and FERRY-001 metrics backwards compatible. A separate
+  `skylyn_capital_opportunity_continuity_metrics schema=1` marker and
+  paused/resumed lifecycle events distinguish missing measurement from
+  zero events. The parser verifies each observed identity, original
+  deadline, transition order and closure reason. CAP-002 requires that
+  trace and the previous two observation families; win gate is unchanged.
+  An opportunity may remain active or paused at match termination; that
+  is not proof of completion or failure.
+
+**Route receipt:** ORG-08, ORG-09, LIFE-01, LIFE-04, AUTH-01/02,
+EXEC-01, ENG-03/04. Sources inspected: supplied SkyLyn v2.0 working
+export (Git advertised HEAD `4c0a2e5`, not a clean checkout);
+Skill 0.3.0 QUICK-REFERENCE, workflow, testing, maintenance;
+INVARIANTS AUTH-01/02/04/05, KNOW-04/05, TASK-01–05, RES-01/03–07,
+EFFECT-01/02 and ASYNC-02; CONTRACTS task lifecycle, 164–166 and
+delegation/organization summaries; ARCHITECTURE L2; RM-020; DR-001
+and relevant RM-018 service/commitment sections. Local call paths:
+`asset_ops::observe/review_opportunities/opportunity_live`,
+`orders::active_capture_prize`,
+`composition::capital_opportunity_purchase`,
+`joint_ops::follow_on`, `Tracker::reserve_capture_preparation`,
+`AssistBrain::work_scope_changed` and `ControlBoard::set_domains`.
+Host retains admission and effects; L2 retains the sole prospect and
+task/production ledgers. No frozen design change or cross-project adoption.
+
+**Current validation (local):** 69 Python tests PASS:
+
+```sh
+python -m unittest tools.tests.test_skylyn_regression_gate tools.tests.test_autoplay_benchmark tools.tests.test_autoplay_candidate_check tools.tests.test_autoplay_recovery_report tools.tests.test_skylyn_daily tools.tests.test_skylyn_ferry_service
+```
+
+The first run (68 pass / 1 fail) found the fixed count in the daily
+orchestrator fixture still at 11; the plan and assertion now require all
+13 pinned capital tests. The two new Rust tests exercise local-combat
+suspension/recovery, missing survey entry, force-only engineering,
+deadline and deduplication, and force-domain revocation/regrant; native
+compile/test BLOCKED (cargo/rustc absent). Actual game effects, fog
+transitions, host timing, and Smoke24 UNTESTED in this environment.
+The slot-retention policy may displace new prospects until the original
+deadline; quantify this rather than assume it is beneficial. Actual
+ownership, authorized task effects and useful downstream production
+remain separate outcome measures.
+
+**Next host run:** commit only the reviewed patch on the matching base;
+use a new output path and the existing observe-only mode.
+
+```sh
+python -m tools.skylyn_daily --observe-only --ra2-dir "RETAIL_PATH" --jobs 8 --out target/skylyn-daily/capital-opportunity-continuity
+```
+
+Require all pinned native tests discovered and passed, candidate/source
+tree/binary identity verified, CAP-001/CAP-002/FERRY-001 evidence complete
+24/24 and zero inconsistent lifecycle traces. Analyze pause causes,
+resumption counts, elapsed ticks, existing purchase receipts and resulting
+native task/transport handoffs and ownership. Compare against the same
+historical 24 seeds; the strength check is descriptive in observe-only
+mode. If all windows are held by unknown/suspended targets, investigate
+slot pressure and legitimate terminal evidence before changing policy.
+Do not increase transport pools or tune win rates until this chain is
+measured. Useful transferable finding: temporary eligibility, independent
+commitment, and actual host effect are three distinct states. Record
+a cross-project contribution only after the real host run and review.
+
+### CAP-003 — Exact engineer delivery and task lineage (observational)
+
+Candidate: `skylyn-native-capital-delivery-evidence`. Parent:
+`skylyn-native-capital-opportunity-continuity` (CAP-002).
+CAP-002 host results are not yet available; this increment does not assume
+the continuity change improves outcomes or alter production, transport,
+resource, opportunity, attack, or capture policy.
+
+The older engineer purchase receipt can settle the existing provisional
+purchase lease, but a type-level production observation does not identify
+the engineer that investment produced, its first field delivery, its
+actual native task, or the investment's original target. Observe these
+separately without assigning a new task or establishing an extra owner.
+
+- At a target-specific engineering proposal, record the original purpose
+  (capture or capital preparation), original target, house, proposal tick
+  and type. Untargeted standby and repair purchases are intentionally
+  outside this first instrument. Bind only the existing matching native
+  admission (including authority generation) and exact applied product
+  identity from the native execution receipt. No nearby/same-type actor
+  matching. Refused, deferred, suppressed, unknown or conflicting receipt
+  is not a proven delivery. The 450-tick unmatched-receipt observation
+  window bounds pending evidence only; it never cancels actual work.
+- Observe field delivery only through the reconciled own census: the
+  product is a controllable engineer of the expected type, not the
+  current infantry line holder, linked in factory handoff, or aboard.
+  Capture the real existing engineer Job ID and target once per job;
+  a different allocation is a separate fact, not rewritten origin.
+- Domain withdrawal, actor scope, or loss of observed own availability
+  closes this lineage without revoking any actual task or production.
+  A closed identity cannot bind again. Absence is not confirmed death.
+  Observation of target ownership is independent, may occur before
+  delivery, and does not identify the causal capturing engineer.
+- `skylyn_engineer_delivery_metrics schema=1` distinguishes zero
+  proposals from missing measurement. Strict, house-scoped transition
+  parsing checks the proposal, admission, attempt and product identity,
+  monotonically ordered per-proposal events, task IDs and close reasons.
+  Existing capture-queued and ferry landed/handoff records are joined
+  by exact actor and original target within the observed bound interval;
+  ferry additionally requires the same house. Match termination with
+  an open observation is right-censoring, not failure.
+- Smoke gate still evaluates strength separately in observe-only mode.
+  In addition to existing CAP-001, CAP-002 and FERRY-001 evidence, it
+  requires complete valid engineer delivery traces, includes a
+  cross-check against the existing capital preparation proposal count,
+  and writes each proposal's timeline under
+  `case_review[].engineer_delivery` in the gate JSON. A valid zero is
+  distinct from a missing or malformed trace.
+
+**Design route receipt:** ORG-01/06/09, LIFE-03, EXEC-01, ENG-04/08/09,
+AUTH-01/02/04/05. Read the supplied Skill 0.3.0 route guidance, frozen
+v2.0 INVARIANTS (TASK-01–05, EFFECT-01/02, ASYNC-02), CONTRACTS,
+ARCHITECTURE L2, RM-014 (production origin distinct from current
+allocation), RM-020 (native adoption boundaries) and earlier
+continuity/service design. Relevant native paths: composition's
+target-specific `fill_lines`, typed `intent_receipts`, native
+`admissions/executions`, factory handoff, `Census`, task reconciliation,
+actor/domain scope callbacks, existing ferry and capture evidence.
+`engineer_delivery::Observer` is instrumentation only. It is neither
+an L1 objective, L2 task ledger, native command owner, nor an additional
+transport or resource pool. No frozen design change.
+
+**Local validation:** 73/73 Python tests PASS, using the same six unittest
+modules listed in CAP-002. Additional parser coverage includes exact
+product/task joins, retargeting, missing/invalid markers, rejected and
+unbound events, right-censoring, per-proposal detail and daily acceptance.
+The candidate test plan now pins 16 native capital tests, including
+three added focused receipt/scope and census/task fixture tests.
+The fixture's receipt is synthetic; it is not a real production run.
+Rust toolchain unavailable: native compile and tests BLOCKED.
+Real factory release, authority/transport timing, full game replay,
+Smoke24 and memory/log overhead UNTESTED. The observer retains product
+deduplication and observed task identities for the session.
+
+**Next host validation:** apply the incremental patch only on CAP-002,
+or the cumulative patch only on the original supplied archive (advertised
+commit `bcb92eca79d8b709c5366e40786b945a143df45d`); do not apply both.
+Review and commit in the intended feature checkout, not main. Run:
+
+```sh
+python -m tools.skylyn_daily --observe-only --ra2-dir "RETAIL_PATH" --jobs 8 --out target/skylyn-daily/capital-delivery-evidence
+```
+
+Require 16 discovered/passed native tests; matching candidate/source/
+binary provenance; complete 24/24 valid, consistent evidence in all
+four observation families. Return the daily receipt, Smoke gate JSON,
+results CSV and matching per-seed logs/receipts. Examine the original
+capital preparation proposals in the following order: native admission,
+exact bound product, field delivery, same vs alternate engineer task,
+same-target ferry handoff/capture queued, independent target ownership,
+then downstream capital use. Each stage's elapsed ticks and censoring
+are evidence for a subsequent policy decision, not proof of strategy
+success. No further policy adjustment is justified merely by the
+local parser tests. Compare the same seed set and historical outcomes;
+do not report a changed win rate until actually measured.

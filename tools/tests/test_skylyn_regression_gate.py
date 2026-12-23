@@ -108,6 +108,167 @@ class GateTests(unittest.TestCase):
             "capital_opportunities_expired","capital_opportunity_targets_later_owned",
             "capital_breach_superseded","capital_ferry_progress_events")],[2,2,1,1,1,1])
 
+    def test_capital_continuity_trace_preserves_deadline_and_missing_schema(self):
+        marker = "auto play: skylyn_capital_opportunity_continuity_metrics tick=0 schema=1\n"
+        open_event = "auto play: skylyn_capital_opportunity_opened tick=20 target=7 until=100\n"
+        paused = "auto play: skylyn_capital_opportunity_paused tick=30 target=7 reason=local_combat_unavailable until=100\n"
+        resumed = "auto play: skylyn_capital_opportunity_resumed tick=40 target=7 until=100\n"
+        ended = "auto play: skylyn_capital_opportunity_closed tick=100 target=7 reason=expired\n"
+        self.assertIsNone(b.capital_continuity_diagnostics(open_event)["capital_opportunities_paused"])
+        self.assertEqual(b.capital_continuity_diagnostics(marker)["capital_opportunities_paused"], 0)
+        row = b.capital_continuity_diagnostics(marker + open_event + paused + paused + resumed + ended)
+        self.assertEqual(row, {"capital_opportunities_paused": 1, "capital_opportunities_resumed": 1,
+                               "capital_opportunity_continuity_trace_errors": 0})
+        for invalid in (resumed, paused.replace("until=100", "until=101"),
+                        ended.replace("tick=100", "tick=99")):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(b.capital_continuity_diagnostics(marker + open_event + invalid)
+                                 ["capital_opportunity_continuity_trace_errors"], 1)
+        self.assertEqual(b.capital_continuity_diagnostics(marker + open_event + paused + ended +
+                         resumed)["capital_opportunity_continuity_trace_errors"], 1)
+
+    def test_continuity_candidate_requires_new_trace_without_changing_strength_gate(self):
+        self.candidate = g.CONTINUITY_CANDIDATE
+        old = "auto play: skylyn_capital_opportunity_metrics tick=0 schema=1\n"
+        new = "auto play: skylyn_capital_opportunity_continuity_metrics tick=0 schema=1\n"
+        for row in self.rows.values():
+            row.update(skylyn_candidate=self.candidate, ferry_trace_errors=0)
+            row.update(b.acquisition_diagnostics(old))
+        result = self.evaluate()
+        self.assertTrue(result["gate_pass"])
+        self.assertTrue(result["capital_opportunity_evidence"]["required"])
+        self.assertFalse(result["capital_opportunity_evidence"]["complete"])
+        self.assertTrue(result["ferry_service_evidence"]["required"])
+        for row in self.rows.values():
+            row.update(b.acquisition_diagnostics(old + new))
+        self.assertTrue(self.evaluate()["capital_opportunity_evidence"]["complete"])
+        seed = next(iter(self.rows))
+        self.rows[seed]["capital_opportunity_continuity_trace_errors"] = 1
+        result = self.evaluate()
+        self.assertTrue(result["gate_pass"])
+        self.assertFalse(result["capital_opportunity_evidence"]["complete"])
+        self.assertEqual(result["capital_opportunity_evidence"]["invalid_metrics"], [seed])
+
+    @staticmethod
+    def engineer_event(tick, event, *, proposed=10, house=1, ty=17, target=71,
+                       mode="prepare", capital="true", attempt=None, product=None,
+                       task=None, task_target=None, reason="none"):
+        def fmt(v):
+            return "None" if v is None else f"Some({v})"
+        return (f"auto play: skylyn_engineer_delivery tick={tick} house={house} proposal={proposed} "
+                f"type={ty} target={target} mode={mode} capital={capital} event={event} "
+                f"attempt={fmt(attempt)} product={fmt(product)} task={fmt(task)} "
+                f"task_target={fmt(task_target)} reason={reason}\n")
+
+    @staticmethod
+    def engineer_marker():
+        return "auto play: skylyn_engineer_delivery_metrics tick=0 house=1 schema=1\n"
+
+    def test_engineer_delivery_exact_lineage_separates_field_task_ferry_and_ownership(self):
+        ev = self.engineer_event
+        text = self.engineer_marker() + ev(10, "proposed") + ev(10, "admitted", attempt=2)
+        text += ev(11, "bound", attempt=2, product=42)
+        text += ev(15, "target_owned", attempt=2, product=42)
+        # Target owned before delivery is still just a world fact, not causal.
+        row = b.engineer_delivery_diagnostics(text)
+        self.assertEqual(row["engineer_target_owned_observed"], 1)
+        self.assertEqual(row["engineer_field_delivered"], 0)
+        text += ev(20, "delivered", attempt=2, product=42)
+        text += ev(21, "task_observed", attempt=2, product=42, task=8, task_target=72)
+        text += ev(30, "task_observed", attempt=2, product=42, task=9, task_target=71)
+        text += ev(80, "closed", attempt=2, product=42, reason="actor_unavailable")
+        text += (
+            "auto play: rc12_r11_capture_queued tick=9 actor=42 role=engineer target=71\n"
+            "auto play: rc12_r11_capture_queued tick=32 actor=99 role=engineer target=71\n"
+            "auto play: rc12_r11_capture_queued tick=32 actor=42 role=engineer target=72\n"
+            "auto play: rc12_r11_capture_queued tick=85 actor=42 role=engineer target=71\n"
+            "auto play: skylyn_ferry_service tick=35 house=2 trip=1 carrier=4 target=71 event=landed actor=Some(42) reason=connected\n"
+        )
+        row = b.engineer_delivery_diagnostics(text)
+        self.assertEqual([row[k] for k in ("engineer_target_proposals", "engineer_native_admitted",
+            "engineer_native_bound", "engineer_field_delivered", "engineer_same_target_task",
+            "engineer_other_target_task", "engineer_target_owned_observed",
+            "engineer_same_target_capture_queued", "engineer_same_target_ferry_landed",
+            "engineer_delivery_trace_errors")], [1,1,1,1,1,1,1,0,0,0])
+        text += (
+            "auto play: rc12_r11_capture_queued tick=40 actor=42 role=engineer target=71\n"
+            "auto play: skylyn_ferry_service tick=35 house=1 trip=1 carrier=4 target=71 event=landed actor=Some(42) reason=connected\n"
+            "auto play: skylyn_ferry_service tick=38 house=1 trip=1 carrier=4 target=71 event=capture_handoff actor=Some(42) reason=native\n"
+        )
+        row = b.engineer_delivery_diagnostics(text)
+        self.assertEqual([row[k] for k in ("capital_preparation_exact_bound",
+            "capital_preparation_field_delivered", "capital_preparation_same_target_task",
+            "engineer_same_target_ferry_landed", "capital_preparation_ferry_handoff",
+            "capital_preparation_capture_queued", "capital_preparation_target_owned_observed")], [1]*7)
+        case, = row["engineer_delivery_cases"]
+        self.assertEqual([case[k] for k in ("proposal_tick","attempt","product","bound_tick",
+            "delivered_tick","first_same_target_landing_tick","first_same_target_ferry_handoff_tick",
+            "first_same_target_capture_queued_tick","target_owned_tick","closed_tick")],
+            [10,2,42,11,20,35,38,40,15,80])
+        self.assertEqual(case["tasks"], [{"task":8,"target":72,"tick":21},
+                                          {"task":9,"target":71,"tick":30}])
+
+    def test_engineer_delivery_unknown_refused_censored_and_missing(self):
+        ev = self.engineer_event
+        self.assertIsNone(b.engineer_delivery_diagnostics("")["engineer_native_bound"])
+        self.assertEqual(b.engineer_delivery_diagnostics(self.engineer_marker())["engineer_native_bound"], 0)
+        text = self.engineer_marker() + ev(10, "proposed") + ev(10, "closed", reason="admission_deferred")
+        for t, a, reason in [(20,3,"dispatch_refused"),(30,4,"applied_unbound"),(40,5,"receipt_unobserved")]:
+            text += ev(t,"proposed",proposed=t) + ev(t,"admitted",proposed=t,attempt=a)
+            text += ev(t+1,"closed",proposed=t,attempt=a,reason=reason)
+        text += ev(50,"proposed",proposed=50)
+        row = b.engineer_delivery_diagnostics(text)
+        self.assertEqual([row[k] for k in ("engineer_target_proposals","engineer_native_admitted",
+            "engineer_native_bound","engineer_admission_not_queued","engineer_dispatch_refused",
+            "engineer_applied_unbound","engineer_receipt_unobserved","engineer_closed_before_delivery",
+            "engineer_open_before_delivery","engineer_delivery_trace_errors")],[5,3,0,1,1,1,1,4,1,0])
+
+    def test_engineer_delivery_invalid_identity_and_transition_do_not_publish_zero(self):
+        ev = self.engineer_event
+        proposed = self.engineer_marker() + ev(10,"proposed")
+        admitted = proposed + ev(10,"admitted",attempt=2)
+        bound = admitted + ev(11,"bound",attempt=2,product=42)
+        for text in (proposed + ev(11,"bound",attempt=2,product=42),
+                     admitted + ev(11,"bound",attempt=3,product=42),
+                     bound + ev(12,"delivered",attempt=2,product=43),
+                     bound + ev(12,"task_observed",attempt=2,product=42,task=9,task_target=71),
+                     bound + ev(12,"closed",attempt=2,product=42,reason="actor_scope")
+                         + ev(13,"delivered",attempt=2,product=42),
+                     bound + ev(20,"proposed",proposed=20) + ev(20,"admitted",proposed=20,attempt=2),
+                     bound + self.engineer_marker(),
+                     ev(10,"proposed")):
+            with self.subTest(trace=text):
+                row = b.engineer_delivery_diagnostics(text)
+                self.assertGreater(row["engineer_delivery_trace_errors"], 0)
+                self.assertIsNone(row["engineer_native_bound"])
+
+    def test_delivery_candidate_requires_exact_trace_and_prior_protocols(self):
+        self.candidate = g.DELIVERY_CANDIDATE
+        old = ("auto play: skylyn_capital_preparation_metrics tick=0 schema=1\n"
+               "auto play: skylyn_capital_opportunity_metrics tick=0 schema=1\n"
+               "auto play: skylyn_capital_opportunity_continuity_metrics tick=0 schema=1\n")
+        for row in self.rows.values():
+            row.update(skylyn_candidate=self.candidate, ferry_trace_errors=0)
+            row.update(b.acquisition_diagnostics(old))
+        result = self.evaluate()
+        self.assertTrue(result["gate_pass"])
+        self.assertTrue(result["capital_delivery_evidence"]["required"])
+        self.assertFalse(result["capital_delivery_evidence"]["complete"])
+        self.assertTrue(result["capital_opportunity_evidence"]["complete"])
+        self.assertTrue(result["ferry_service_evidence"]["required"])
+        for row in self.rows.values():
+            row.update(b.acquisition_diagnostics(old + self.engineer_marker()))
+        self.assertTrue(self.evaluate()["capital_delivery_evidence"]["complete"])
+        seed = next(iter(self.rows))
+        self.rows[seed]["capital_preparation_proposed"] = 1
+        result = self.evaluate()
+        self.assertTrue(result["gate_pass"])
+        self.assertFalse(result["capital_delivery_evidence"]["complete"])
+        self.assertEqual(result["capital_delivery_evidence"]["invalid_metrics"], [seed])
+        self.rows[seed]["capital_preparation_proposed"] = 0
+        self.rows[seed]["capital_opportunities_resumed"] = None
+        self.assertFalse(self.evaluate()["capital_opportunity_evidence"]["complete"])
+
     def test_acquisition_effects_not_request_counts(self):
         self.assertIsNone(b.acquisition_diagnostics("")["asset_hostile_owned"])
         text = ("auto play: asset_control_metrics tick=1 schema=1\n"

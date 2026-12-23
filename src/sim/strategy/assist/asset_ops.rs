@@ -36,13 +36,35 @@ const MUSTER_COOLDOWN: u64 = 120;
 const OPPORTUNITY_WINDOW: u64 = 3_600;
 const OPPORTUNITY_MAX: usize = 3;
 
+/// A prospect is not a task or a production commitment. A paused prospect
+/// reserves only one of the bounded opportunity slots, never an Actor.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum OpportunityState {
+    Active,
+    Suspended(&'static str),
+    Closed,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct OpportunityWindow {
     until: u64,
-    released: bool,
+    state: OpportunityState,
 }
 impl OpportunityWindow {
-    fn live(self, now:u64)->bool { !self.released && now<self.until }
+    fn retained(self, now: u64) -> bool {
+        self.state != OpportunityState::Closed && now < self.until
+    }
+
+    fn live(self, now: u64) -> bool {
+        self.state == OpportunityState::Active && now < self.until
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OpportunityCheck {
+    Eligible,
+    Suspend(&'static str),
+    Close(&'static str),
 }
 
 
@@ -124,32 +146,81 @@ pub(super) fn capital_preparation_candidate(rules:&RuleSet,obs:&Observation<'_>,
 
 /// Capability discovery is cheaper and less restrictive than deployment.
 /// A remote asset without a local force remains reconnaissance, not a claim.
-fn opportunity_candidate(rules:&RuleSet,obs:&Observation<'_>,census:&Census,target:&EnemyEntity)->bool {
-    obs.forces_enabled() && obs.is_cell_visible(target.cell.0,target.cell.1)
-        && obs.is_hostile(target.entity_id)
-        && obs.health(target.entity_id).is_some_and(|hp|hp>0)
-        && obs.object_type(rules,target.type_id).is_some_and(|ty|
-            strategic_enemy_capital(rules,ty) && !ty.is_base_defense
-            && (if rules.ares() {ty.building_type_ext().engineer_repairable(ty.repairable)}
-                else {ty.repairable})
-            && !ty.is_1x1_with_undeploy() && !ty.bridge_repair_hut && !ty.can_be_occupied
-            && ty.super_weapon.is_none() && ty.super_weapon2.is_none()
-            && !ty.weapon_list.iter().any(Option::is_some)
-            && !ty.elite_weapon_list.iter().any(Option::is_some))
-        && census.near_controllable_combat(target.cell,24)
-        && (obs.production_enabled() || census.units.iter().any(|u|
-            u.traits.engineer && u.controllable() && !u.in_service()))
+fn opportunity_check(rules: &RuleSet, obs: &Observation<'_>, census: &Census,
+    target: &EnemyEntity) -> OpportunityCheck
+{
+    use OpportunityCheck::{Close, Eligible, Suspend};
+    if !obs.forces_enabled() { return Close("forces_revoked"); }
+    if obs.owns_object(target.entity_id) { return Close("owned"); }
+    // Check the current legal contact before querying hostility or type.
+    // Missing contact is unknown (fog, concealment, absence), not a proof
+    // that the target has been destroyed.
+    let Some(contact) = obs.current_contact(rules, target.entity_id) else {
+        return Suspend("contact_unavailable");
+    };
+    if contact.cell != target.cell || contact.type_id != target.type_id {
+        return Suspend("survey_stale");
+    }
+    if !obs.is_hostile(target.entity_id) { return Close("not_hostile"); }
+    if !obs.object_type(rules, target.type_id).is_some_and(|ty|
+        strategic_enemy_capital(rules,ty) && !ty.is_base_defense
+        && (if rules.ares() {ty.building_type_ext().engineer_repairable(ty.repairable)}
+            else {ty.repairable})
+        && !ty.is_1x1_with_undeploy() && !ty.bridge_repair_hut && !ty.can_be_occupied
+        && ty.super_weapon.is_none() && ty.super_weapon2.is_none()
+        && !ty.weapon_list.iter().any(Option::is_some)
+        && !ty.elite_weapon_list.iter().any(Option::is_some))
+    {
+        return Close("mechanism_invalid");
+    }
+    if !census.near_controllable_combat(target.cell, 24) {
+        return Suspend("local_combat_unavailable");
+    }
+    if !obs.production_enabled() && !census.units.iter().any(|u|
+        u.traits.engineer && u.controllable() && !u.in_service())
+    {
+        return Suspend("engineer_unavailable");
+    }
+    Eligible
+}
+
+fn opportunity_candidate(rules: &RuleSet, obs: &Observation<'_>, census: &Census,
+    target: &EnemyEntity) -> bool
+{
+    opportunity_check(rules, obs, census, target) == OpportunityCheck::Eligible
 }
 
 #[cfg(all(test,tests_sim_p_s))]
 #[test]
 fn capital_opportunity_window_is_finite_and_not_renewed_by_observation(){
-    let mut w=OpportunityWindow{until:100,released:false};
+    let mut w=OpportunityWindow{until:100,state:OpportunityState::Active};
     assert!(w.live(99));
     assert!(!w.live(100));
-    w.released=true;
+    w.state=OpportunityState::Closed;
     assert!(!w.live(50));
 
+    let (rules,sim,owner,yard)=capital_opportunity_fixture();
+    let obs=Observation::new(&sim,owner);
+    let site=obs.visible_enemy_entities().find(|e|e.entity_id==yard).unwrap();
+    let mut brain=AssistBrain::new(0xCA73);
+    brain.rebuild_census(&rules,&obs);
+    brain.asset_ops.observe(&rules,&obs,&brain.census,&brain.tracked);
+    assert!(brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
+    let until=brain.asset_ops.opportunities[&yard].until;
+    brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
+    assert_eq!(brain.asset_ops.opportunities[&yard].until,until);
+    // Exercise the exact expired-survey path with controlled synthetic time
+    // rather than invoking thousands of unrelated host ticks.
+    brain.asset_ops.opportunities.get_mut(&yard).unwrap().until=obs.tick();
+    brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
+    assert!(!brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
+    assert_eq!(brain.asset_ops.opportunities[&yard].state,OpportunityState::Closed);
+    brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
+    assert_eq!(brain.asset_ops.opportunities[&yard].state,OpportunityState::Closed);
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+fn capital_opportunity_fixture() -> (RuleSet, crate::sim::world::Simulation, InternedId, u64) {
     let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
         "[VehicleTypes]\n0=TANK\n[BuildingTypes]\n0=YARD\n[AI]\nBuildConst=YARD\n\
          [TANK]\nStrength=100\nSpeed=5\nPrimary=Gun\nArmor=none\n\
@@ -165,23 +236,99 @@ fn capital_opportunity_window_is_finite_and_not_renewed_by_observation(){
     let owner=sim.interner.intern("Americans");
     sim.spawn_object("TANK","Americans",10,20,255,&rules).unwrap();
     let yard=sim.spawn_object("YARD","Russians",20,20,255,&rules).unwrap();
+    (rules,sim,owner,yard)
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn capital_opportunity_suspension_preserves_commitment_and_deadline() {
+    let (rules,sim,owner,yard)=capital_opportunity_fixture();
     let obs=Observation::new(&sim,owner);
     let site=obs.visible_enemy_entities().find(|e|e.entity_id==yard).unwrap();
-    let mut brain=AssistBrain::new(0xCA73);
+    let mut brain=AssistBrain::new(0xCA74);
+    brain.rebuild_census(&rules,&obs);
+    brain.asset_ops.observe(&rules,&obs,&brain.census,&brain.tracked);
+    let until=brain.asset_ops.opportunities[&yard].until;
+    assert!(orders::active_capture_prize(&brain,&rules,&obs,site));
+
+    let now=obs.tick();
+    // Existing L2 purchase ledger remains the only commitment owner.
+    brain.tracked.begin_capture_proposal();
+    brain.tracked.reserve_capture_preparation(now,yard,900);
+    brain.tracked.settle_capture_proposal(true);
+
+    let absent=Census::default();
+    // Before even the next survey, stale local eligibility cannot authorize
+    // prospective protection or follow-on selection.
+    assert!(!brain.asset_ops.opportunity_live(&rules,&obs,&absent,&site));
+    let empty=Tracker::new();
+    assert!(brain.asset_ops.local_capital_targets(&rules,&obs,site.cell,16,
+        &BTreeMap::new(),&empty,&absent).is_empty());
+    brain.asset_ops.review_opportunities(&rules,&obs,&absent);
+    let paused=brain.asset_ops.opportunities[&yard];
+    assert_eq!(paused.state,OpportunityState::Suspended("local_combat_unavailable"));
+    assert!(paused.retained(now));
+    assert!(!paused.live(now));
+    assert!(!brain.asset_ops.any_opportunity(now));
+    assert_eq!(paused.until,until);
+    assert!(brain.tracked.capture_preparation_live(now,yard));
+    assert!(!brain.tracked.capture_purchase_due(now,yard));
+
+    // Eligibility must return through review, not merely a stale sighting.
+    assert!(!brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
+    brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
+    assert!(brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
+    assert_eq!(brain.asset_ops.opportunities[&yard].until,until);
+    assert!(!brain.tracked.capture_purchase_due(now,yard));
+
+    // A retired survey entry, without actual invalidation evidence, retains
+    // its deadline but cannot authorize even direct prize protection.
+    let previous=brain.asset_ops.sites.remove(&yard).unwrap();
+    assert!(!brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
+    brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
+    assert_eq!(brain.asset_ops.opportunities[&yard].state,
+        OpportunityState::Suspended("site_unavailable"));
+    brain.asset_ops.sites.insert(yard,previous);
+    brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
+    assert_eq!(brain.asset_ops.opportunities[&yard].until,until);
+    assert!(brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
+
+    // A force-only delegate may act with an existing engineer but cannot
+    // fall back to production it has no authority to request.
+    let no_production=Observation::new(&sim,owner).with_work_scope(false,true,true);
+    brain.asset_ops.review_opportunities(&rules,&no_production,&brain.census);
+    assert_eq!(brain.asset_ops.opportunities[&yard].state,
+        OpportunityState::Suspended("engineer_unavailable"));
+    brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
+
+    // Expiry while paused releases the prospect but does not invent a
+    // cancellation of an already observed production commitment.
+    brain.asset_ops.review_opportunities(&rules,&obs,&absent);
+    brain.asset_ops.opportunities.get_mut(&yard).unwrap().until=now;
+    brain.asset_ops.review_opportunities(&rules,&obs,&absent);
+    assert_eq!(brain.asset_ops.opportunities[&yard].state,OpportunityState::Closed);
+    brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
+    assert!(!brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn capital_opportunity_revocation_does_not_resume_on_regrant() {
+    let (rules,sim,owner,yard)=capital_opportunity_fixture();
+    let obs=Observation::new(&sim,owner);
+    let site=obs.visible_enemy_entities().find(|e|e.entity_id==yard).unwrap();
+    let mut brain=AssistBrain::new(0xCA75);
     brain.rebuild_census(&rules,&obs);
     brain.asset_ops.observe(&rules,&obs,&brain.census,&brain.tracked);
     assert!(brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
-    let until=brain.asset_ops.opportunities[&yard].until;
-    brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
-    assert_eq!(brain.asset_ops.opportunities[&yard].until,until);
-    // Exercise the exact expired-survey path with controlled synthetic time
-    // rather than invoking thousands of unrelated host ticks.
-    brain.asset_ops.opportunities.get_mut(&yard).unwrap().until=obs.tick();
+    brain.asset_ops.review_opportunities(&rules,&obs,&Census::default());
+    // Production-only scope cannot resume a force-domain prospect, whether
+    // or not the ordinary force survey runs in that frame.
+    crate::sim::control::brain::Brain::work_scope_changed(&mut brain,true,false,true);
+    assert_eq!(brain.asset_ops.opportunities[&yard].state,OpportunityState::Closed);
+    crate::sim::control::brain::Brain::work_scope_changed(&mut brain,true,true,true);
     brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
     assert!(!brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
-    assert!(brain.asset_ops.opportunities[&yard].released);
-    brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
-    assert!(brain.asset_ops.opportunities[&yard].released);
 }
 
 fn coalition_candidate(phase:Phase,hostile:bool,capital:bool,local:usize)->bool {
@@ -388,24 +535,70 @@ impl Director {
     pub(super) fn opportunity_live(&self,rules:&RuleSet,obs:&Observation<'_>,
         census:&Census,target:&EnemyEntity)->bool {
         self.opportunities.get(&target.entity_id).is_some_and(|w|w.live(obs.tick()))
+            && self.sites.contains_key(&target.entity_id)
             && opportunity_candidate(rules,obs,census,target)
+    }
+
+    /// Close prospects on actual force-domain handover even if think() does
+    /// not survey while that domain is disabled. Never revive an old window.
+    pub(super) fn revoke_opportunities(&mut self, now: u64) {
+        for (&id, window) in &mut self.opportunities {
+            if window.state != OpportunityState::Closed {
+                window.state = OpportunityState::Closed;
+                log::info!("auto play: skylyn_capital_opportunity_closed tick={now} target={id} reason=forces_revoked");
+            }
+        }
     }
 
     fn review_opportunities(&mut self,rules:&RuleSet,obs:&Observation<'_>,census:&Census) {
         let now=obs.tick();
-        for (&id,window) in &mut self.opportunities {
-            if window.released {continue;}
-            let site=self.sites.get(&id);
-            let target=site.map(|s|EnemyEntity{entity_id:id,type_id:s.type_id,cell:s.cell});
-            let reason=if obs.owns_object(id) {"owned"} else if now>=window.until {"expired"}
-                else if target.is_none_or(|e|!opportunity_candidate(rules,obs,census,&e)) {"unavailable"}
-                else {continue;};
-            window.released=true;
-            log::info!("auto play: skylyn_capital_opportunity_closed tick={now} target={id} reason={reason}");
+        if !obs.forces_enabled() {
+            self.revoke_opportunities(now);
+            return;
         }
-        self.opportunities.retain(|id,_|self.sites.contains_key(id));
+        for (&id,window) in &mut self.opportunities {
+            if window.state == OpportunityState::Closed {continue;}
+            let check = if obs.owns_object(id) {OpportunityCheck::Close("owned")}
+                else if now>=window.until {OpportunityCheck::Close("expired")}
+                else if let Some(site)=self.sites.get(&id) {
+                    let target=EnemyEntity{entity_id:id,type_id:site.type_id,cell:site.cell};
+                    opportunity_check(rules,obs,census,&target)
+                } else if let Some(contact) = obs.current_contact(rules,id) {
+                    // A retired survey entry is not destruction evidence.
+                    // A current legal contact can confirm ineligibility but
+                    // cannot authorize new work until the site is rediscovered.
+                    let target=EnemyEntity{entity_id:id,type_id:contact.type_id,cell:contact.cell};
+                    match opportunity_check(rules,obs,census,&target) {
+                        OpportunityCheck::Close(reason) => OpportunityCheck::Close(reason),
+                        _ => OpportunityCheck::Suspend("site_unavailable"),
+                    }
+                } else {
+                    OpportunityCheck::Suspend("contact_unavailable")
+                };
+            match check {
+                OpportunityCheck::Eligible => {
+                    if matches!(window.state, OpportunityState::Suspended(_)) {
+                        window.state = OpportunityState::Active;
+                        log::info!("auto play: skylyn_capital_opportunity_resumed tick={now} target={id} until={}",window.until);
+                    }
+                }
+                OpportunityCheck::Suspend(reason) => {
+                    if window.state == OpportunityState::Active {
+                        log::info!("auto play: skylyn_capital_opportunity_paused tick={now} target={id} reason={reason} until={}",window.until);
+                    }
+                    window.state = OpportunityState::Suspended(reason);
+                }
+                OpportunityCheck::Close(reason) => {
+                    window.state = OpportunityState::Closed;
+                    log::info!("auto play: skylyn_capital_opportunity_closed tick={now} target={id} reason={reason}");
+                }
+            }
+        }
+        // Retain closed identities for this session, preventing observation
+        // churn/re-discovery from silently renewing a hard deadline. Paused
+        // prospects occupy one slot but provide no protection or new intake.
         let remaining=OPPORTUNITY_MAX.saturating_sub(
-            self.opportunities.values().filter(|w|w.live(now)).count());
+            self.opportunities.values().filter(|w|w.retained(now)).count());
         if remaining==0 {return;}
         let mut choices:Vec<_>=self.sites.iter().filter_map(|(&id,site)|{
             if self.opportunities.contains_key(&id)
@@ -417,7 +610,7 @@ impl Director {
         choices.sort_unstable();
         for (_,id) in choices.into_iter().take(remaining) {
             let until=now.saturating_add(OPPORTUNITY_WINDOW);
-            self.opportunities.insert(id,OpportunityWindow{until,released:false});
+            self.opportunities.insert(id,OpportunityWindow{until,state:OpportunityState::Active});
             log::info!("auto play: skylyn_capital_opportunity_opened tick={now} target={id} until={until}");
         }
     }
@@ -502,7 +695,7 @@ impl Director {
     /// No remote scoring or global new task; create_for still checks the
     /// actual live cohort, route, threats and specialist continuation.
     pub(super) fn local_capital_targets(&self,rules:&RuleSet,obs:&Observation<'_>,
-        from:(u16,u16),radius:i32,after:&BTreeMap<u64,u64>,tracked:&Tracker)
+        from:(u16,u16),radius:i32,after:&BTreeMap<u64,u64>,tracked:&Tracker,census:&Census)
         ->Vec<(u64,(u16,u16))>{
         let now=obs.tick();
         let mut ranked:Vec<_>=self.sites.iter().filter(|(id,site)|
@@ -510,7 +703,8 @@ impl Director {
             &&site.hostile&&now>=site.retry_after&&now>=after.get(*id).copied().unwrap_or(0)
             &&super::advance::cell_distance(from,site.cell)<=radius
             &&(tracked.capture_purchase_live(now,**id)
-                ||self.opportunities.get(*id).is_some_and(|w|w.live(now)))
+                ||self.opportunity_live(rules,obs,census,
+                    &EnemyEntity{entity_id:**id,type_id:site.type_id,cell:site.cell}))
             &&obs.is_cell_visible(site.cell.0,site.cell.1)&&obs.is_hostile(**id))
             .filter_map(|(id,site)|{
                 let ty=obs.object_type(rules,site.type_id)?;
@@ -552,6 +746,10 @@ impl Director {
     ) {
         let now = obs.tick();
         self.proposed_claims.retain(|_,(at,_,_,_,_)|*at>=now);
+        if !obs.forces_enabled() {
+            self.revoke_opportunities(now);
+            return;
+        }
         if self.surveyed_at.is_some_and(|time| now.saturating_sub(time) < SURVEY_INTERVAL) {
             return;
         }
@@ -561,6 +759,7 @@ impl Director {
             log::info!("auto play: skylyn_capital_coordination_metrics tick={now} schema=1");
             log::info!("auto play: skylyn_capital_exploitation_metrics tick={now} schema=1");
             log::info!("auto play: skylyn_capital_opportunity_metrics tick={now} schema=1");
+            log::info!("auto play: skylyn_capital_opportunity_continuity_metrics tick={now} schema=1");
         }
         self.surveyed_at = Some(now);
         let owned: BTreeSet<u64> = obs.own_entities().map(|entity| entity.entity_id).collect();
@@ -937,10 +1136,10 @@ mod tests {
         tracker.reserve_capture_purchase(obs.tick(),local,900);
         tracker.reserve_related_prize(obs.tick(),related,900);
         tracker.reserve_capture_purchase(obs.tick(),remote,900);
-        let targets=op.local_capital_targets(&rules,&obs,(8,8),16,&BTreeMap::new(),&tracker);
+        let targets=op.local_capital_targets(&rules,&obs,(8,8),16,&BTreeMap::new(),&tracker,&Census::default());
         assert_eq!(targets.iter().map(|(id,_)|*id).collect::<Vec<_>>(),vec![local,related]);
         let retry=BTreeMap::from([(local,obs.tick().saturating_add(10))]);
-        assert_eq!(op.local_capital_targets(&rules,&obs,(8,8),16,&retry,&tracker)
+        assert_eq!(op.local_capital_targets(&rules,&obs,(8,8),16,&retry,&tracker,&Census::default())
             .iter().map(|(id,_)|*id).collect::<Vec<_>>(),vec![related]);
         // A stale survey's Owned label is not native ownership evidence.
         op.sites.get_mut(&local).unwrap().phase=Phase::Owned;

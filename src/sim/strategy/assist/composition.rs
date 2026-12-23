@@ -539,6 +539,13 @@ pub(super) fn fill_lines(
     if capture_claimed {
         let proposal=capture_purchase.is_some_and(|(_,id)|brain.engineers.propose(id,obs.tick()));
         if let Some(site)=capture_target.filter(|_|proposal) {
+            if let Some((_,type_id))=capture_purchase {
+                let capital=obs.intelligence_contact(rules,site.entity_id)
+                    &&obs.object_type(rules,site.type_id).is_some_and(|ty|
+                        super::asset_ops::strategic_enemy_capital(rules,ty));
+                brain.engineer_delivery.propose(obs.house(),obs.tick(),type_id,
+                    site.entity_id,capture_preparation,capital);
+            }
             brain.tracked.begin_capture_proposal();
             let producer=capture_purchase.and_then(|(ty,id)|{
                 let visible:Vec<_>=obs.visible_enemy_entities().collect();

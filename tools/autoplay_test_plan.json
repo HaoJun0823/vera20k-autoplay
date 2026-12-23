@@ -1,5 +1,5 @@
 {
-  "candidate": "skylyn-native-capital-opportunity-reconciled",
+  "candidate": "skylyn-native-capital-delivery-evidence",
   "expected_test_names": [
     "ap003_only_screen_requests_the_engineer_handoff",
     "ap003_visible_garrison_without_authored_gun_blocks_capture",
@@ -193,8 +193,13 @@
     "capital_coordination_chain_requires_owned_effect_guard_and_finite_budget",
     "capital_coordination_local_follow_on_uses_live_visible_windows",
     "capital_coordination_matching_preserves_scarce_targets_and_priority",
+    "capital_engineer_delivery_observation_requires_release_and_matching_actor",
+    "capital_engineer_delivery_refusal_unknown_and_scope_do_not_bind",
+    "capital_engineer_delivery_requires_exact_admission_and_dispatch",
     "capital_exploitation_current_producer_only_hints_for_local_unfilled_front",
     "capital_exploitation_roster_uses_live_acquired_factory_and_lab_without_foreign_yard",
+    "capital_opportunity_revocation_does_not_resume_on_regrant",
+    "capital_opportunity_suspension_preserves_commitment_and_deadline",
     "capital_opportunity_window_is_finite_and_not_renewed_by_observation",
     "capital_preparation_lease_is_transactional_and_finite",
     "capital_preparation_spares_only_prize_and_yields_to_scope",

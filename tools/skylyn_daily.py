@@ -126,6 +126,7 @@ def run_smoke(root: Path, out: Path, receipt: dict) -> int:
         missing_evidence = [label for key, label in (
             ("ferry_service_evidence", "transport lifecycle"),
             ("capital_opportunity_evidence", "capital opportunity"),
+            ("capital_delivery_evidence", "engineer delivery"),
         ) if result.get(key, {}).get("required") and not result[key].get("complete")]
         if missing_evidence:
             receipt.update(status="observation_evidence_incomplete",

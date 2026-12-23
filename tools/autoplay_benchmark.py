@@ -499,6 +499,280 @@ CAPITAL_OPPORTUNITY_FIELDS = ("capital_opportunities_opened", "capital_opportuni
                               "capital_breach_superseded", "capital_ferry_progress_events")
 
 
+CAPITAL_CONTINUITY_FIELDS = ("capital_opportunities_paused", "capital_opportunities_resumed",
+                             "capital_opportunity_continuity_trace_errors")
+
+
+def capital_continuity_diagnostics(text: str) -> dict:
+    """A separate versioned trace: historical CAP-001 is unmeasured, not zero.
+
+    Repeated identical log lines are deduplicated; distinct transitions must
+    follow a single original deadline and legal state sequence per target.
+    """
+    result = dict.fromkeys(CAPITAL_CONTINUITY_FIELDS)
+    if not re.search(r"auto play: skylyn_capital_opportunity_continuity_metrics tick=\d+ schema=1\b", text):
+        return result
+    prefix = "auto play: skylyn_capital_opportunity_"
+    events = re.compile(r"^(opened|paused|resumed|closed) tick=(\d+) target=(\d+)"
+                        r"(?: reason=(\w+))?(?: until=(\d+))?\s*$")
+    active = {}
+    seen = set()
+    counts = Counter()
+    for line in text.splitlines():
+        if prefix not in line:
+            continue
+        payload = line.split(prefix, 1)[1]
+        if not payload.startswith(("opened ", "paused ", "resumed ", "closed ")):
+            continue
+        if payload in seen:
+            continue
+        seen.add(payload)
+        match = events.fullmatch(payload)
+        if not match:
+            counts["errors"] += 1
+            continue
+        kind, t, target, reason, deadline = match.groups()
+        t, target = int(t), int(target)
+        deadline = None if deadline is None else int(deadline)
+        previous = active.get(target)
+        valid = False
+        if kind == "opened":
+            valid = previous is None and reason is None and deadline is not None and t < deadline
+            if valid:
+                active[target] = ("active", t, deadline)
+        elif previous is not None:
+            state, last, original = previous
+            if kind == "paused":
+                valid = (state == "active" and last <= t < original and deadline == original
+                         and reason in {"contact_unavailable", "survey_stale", "local_combat_unavailable",
+                                        "engineer_unavailable", "site_unavailable"})
+                if valid:
+                    active[target] = ("paused", t, original)
+            elif kind == "resumed":
+                valid = (state == "paused" and last <= t < original and deadline == original
+                         and reason is None)
+                if valid:
+                    active[target] = ("active", t, original)
+            elif kind == "closed":
+                valid = (state != "closed" and last <= t and deadline is None
+                         and reason in {"owned", "expired", "forces_revoked", "not_hostile",
+                                        "mechanism_invalid"}
+                         and (reason != "expired" or t >= original))
+                if valid:
+                    active[target] = ("closed", t, original)
+        counts[kind if valid else "errors"] += 1
+    return dict(capital_opportunities_paused=counts["paused"],
+                capital_opportunities_resumed=counts["resumed"],
+                capital_opportunity_continuity_trace_errors=counts["errors"])
+
+
+# Protocol v1: exact proposal -> native admission/attempt -> product -> field
+# readiness -> existing task observations. Ownership is a separate world fact.
+ENGINEER_DELIVERY_FIELDS = (
+    "engineer_target_proposals", "engineer_preparation_proposals", "engineer_hostile_capital_proposals",
+    "engineer_native_admitted", "engineer_native_bound",
+    "engineer_field_delivered", "engineer_task_observed", "engineer_same_target_task",
+    "engineer_other_target_task", "engineer_same_target_ferry_landed",
+    "engineer_same_target_ferry_handoff", "engineer_same_target_capture_queued",
+    "engineer_target_owned_observed", "engineer_admission_not_queued",
+    "engineer_dispatch_refused", "engineer_applied_unbound", "engineer_receipt_unobserved",
+    "engineer_closed_before_delivery", "engineer_open_before_delivery",
+    "capital_preparation_exact_bound", "capital_preparation_field_delivered",
+    "capital_preparation_same_target_task", "capital_preparation_ferry_handoff",
+    "capital_preparation_capture_queued", "capital_preparation_target_owned_observed",
+    "engineer_delivery_trace_errors",
+)
+ENGINEER_DELIVERY_MARKER = "auto play: skylyn_engineer_delivery_metrics "
+ENGINEER_DELIVERY_EVENT = "auto play: skylyn_engineer_delivery "
+_OPTIONAL_ID = r"(None|Some\(\d+\))"
+ENGINEER_DELIVERY_RE = re.compile(
+    r"tick=(\d+) house=(\d+) proposal=(\d+) type=(\d+) target=(\d+) "
+    r"mode=(prepare|capture) capital=(true|false) event=([a-z_]+) "
+    + rf"attempt={_OPTIONAL_ID} product={_OPTIONAL_ID} task={_OPTIONAL_ID} "
+      rf"task_target={_OPTIONAL_ID} reason=([a-z_]+)"
+)
+
+
+def engineer_delivery_diagnostics(text: str) -> dict:
+    """Scope by house and native attempt, never by nearby engineer/type.
+
+    A receipt may outlive a preparation opportunity; the observer never grants
+    a task, and a target ownership fact is not a causal capture receipt.
+    Open intervals at match end are right-censored, not failed purchases.
+    An invalid or missing schema cannot create apparently successful zeros.
+    """
+    result = dict.fromkeys(ENGINEER_DELIVERY_FIELDS)
+    result["engineer_delivery_cases"] = None
+    markers, rows, attempts, products = {}, {}, set(), set()
+    errors, seen = 0, False
+    rejected = {"admission_deferred", "admission_refused", "admission_suppressed"}
+    for line in text.splitlines():
+        if ENGINEER_DELIVERY_MARKER in line:
+            seen = True
+            match = re.fullmatch(r"tick=(\d+) house=(\d+) schema=1",
+                                 line.split(ENGINEER_DELIVERY_MARKER, 1)[1])
+            if not match:
+                errors += 1
+                continue
+            t, house = map(int, match.groups())
+            if house in markers:
+                errors += 1  # ambiguous brain lifecycle
+            markers[house] = t
+            continue
+        if ENGINEER_DELIVERY_EVENT not in line:
+            continue
+        seen = True
+        match = ENGINEER_DELIVERY_RE.fullmatch(line.split(ENGINEER_DELIVERY_EVENT, 1)[1])
+        if not match:
+            errors += 1
+            continue
+        t, house, proposed, ty, target, mode, capital, event, attempt, product, task, task_target, reason = match.groups()
+        t, house, proposed, ty, target = map(int, (t, house, proposed, ty, target))
+        def opt(value):
+            return None if value == "None" else int(value[5:-1])
+        attempt, product, task, task_target = map(opt, (attempt, product, task, task_target))
+        key = house, proposed, ty
+        metadata = target, mode, capital
+        row = rows.get(key)
+        if house not in markers or t < markers[house] or t < proposed:
+            errors += 1
+            continue
+        if event == "proposed":
+            if row is not None or t != proposed or any(v is not None for v in (attempt, product, task, task_target)) or reason != "none":
+                errors += 1
+                continue
+            rows[key] = dict(metadata=metadata, last=t, attempt=None, product=None, bound=None,
+                             delivered=None, tasks={}, owned=None, closed=None, reason=None)
+            continue
+        if row is None or row["metadata"] != metadata or t < row["last"] or row["closed"] is not None:
+            errors += 1
+            continue
+        if event != "task_observed" and (task is not None or task_target is not None):
+            errors += 1
+            continue
+        if event != "closed" and reason != "none":
+            errors += 1
+            continue
+        valid = False
+        if event == "admitted":
+            valid = (row["attempt"] is None and attempt is not None and product is None
+                     and (house, attempt) not in attempts and t == proposed)
+            if valid:
+                attempts.add((house, attempt))
+                row["attempt"] = attempt
+        elif event == "bound":
+            valid = (row["attempt"] is not None and attempt == row["attempt"]
+                     and row["product"] is None and product is not None and (house, product) not in products)
+            if valid:
+                products.add((house, product))
+                row.update(product=product, bound=t)
+        elif event == "closed":
+            valid = attempt == row["attempt"] and product == row["product"]
+            if product is not None:
+                valid = valid and reason in {"actor_unavailable", "actor_scope", "domain_scope"}
+            elif attempt is not None:
+                valid = valid and reason in {"dispatch_refused", "applied_unbound", "duplicate_product",
+                                             "receipt_unobserved", "domain_scope"}
+            else:
+                valid = valid and reason in (rejected | {"receipt_unobserved", "domain_scope"})
+            if valid:
+                row.update(closed=t, reason=reason)
+        elif row["product"] is not None and product == row["product"] and attempt == row["attempt"]:
+            if event == "delivered":
+                valid = row["delivered"] is None
+                if valid:
+                    row["delivered"] = t
+            elif event == "task_observed":
+                valid = (row["delivered"] is not None and task is not None and task_target is not None
+                         and task not in row["tasks"])
+                if valid:
+                    row["tasks"][task] = (task_target, t)
+            elif event == "target_owned":
+                valid = row["owned"] is None
+                if valid:
+                    row["owned"] = t
+        if not valid:
+            errors += 1
+        else:
+            row["last"] = t
+
+    if not seen:
+        return result
+    result["engineer_delivery_trace_errors"] = errors
+    if errors or not markers:
+        return result
+
+    # Exact actor/target joins into the existing accepted-capture and ferry
+    # trace. Do not infer delivery from a click, or attribute ownership to it.
+    capture = {(int(t), int(actor), int(target)) for t, actor, target in re.findall(
+        r"auto play: rc12_r11_capture_queued tick=(\d+) actor=(\d+) role=engineer target=(\d+)", text)}
+    ferries = set()
+    for line in text.splitlines():
+        if FERRY_EVENT in line:
+            match = FERRY_EVENT_RE.fullmatch(line.split(FERRY_EVENT, 1)[1])
+            if match:
+                t, house, _, _, target, event, _, actor, _ = match.groups()
+                if actor is not None and event in {"landed", "capture_handoff"}:
+                    ferries.add((int(t), int(house), int(actor), int(target), event))
+    counts = Counter()
+    cases = []
+    for (house, proposal, ty), row in sorted(rows.items()):
+        target, mode, capital = row["metadata"]
+        prep = mode == "prepare"
+        counts["engineer_target_proposals"] += 1
+        counts["engineer_preparation_proposals"] += prep
+        counts["engineer_hostile_capital_proposals"] += capital == "true"
+        counts["engineer_native_admitted"] += row["attempt"] is not None
+        counts["engineer_native_bound"] += row["bound"] is not None
+        counts["engineer_field_delivered"] += row["delivered"] is not None
+        counts["engineer_task_observed"] += bool(row["tasks"])
+        same = any(task_target == target for task_target, _ in row["tasks"].values())
+        other = any(task_target != target for task_target, _ in row["tasks"].values())
+        counts["engineer_same_target_task"] += same
+        counts["engineer_other_target_task"] += other
+        counts["engineer_target_owned_observed"] += row["owned"] is not None
+        counts["engineer_admission_not_queued"] += row["reason"] in rejected
+        counts["engineer_dispatch_refused"] += row["reason"] == "dispatch_refused"
+        counts["engineer_applied_unbound"] += row["reason"] in {"applied_unbound", "duplicate_product"}
+        counts["engineer_receipt_unobserved"] += row["reason"] == "receipt_unobserved"
+        counts["engineer_closed_before_delivery"] += row["closed"] is not None and row["delivered"] is None
+        counts["engineer_open_before_delivery"] += row["closed"] is None and row["delivered"] is None
+
+        def in_interval(t):
+            return row["bound"] is not None and t >= row["bound"] and (row["closed"] is None or t <= row["closed"])
+        queued = min((t for t, actor, dest in capture
+                      if actor == row["product"] and dest == target and in_interval(t)), default=None)
+        def ferry_event(kind):
+            return min((t for t, h, actor, dest, event in ferries
+                        if h == house and actor == row["product"] and dest == target
+                        and event == kind and in_interval(t)), default=None)
+        landed, handoff = ferry_event("landed"), ferry_event("capture_handoff")
+        counts["engineer_same_target_capture_queued"] += queued is not None
+        counts["engineer_same_target_ferry_landed"] += landed is not None
+        counts["engineer_same_target_ferry_handoff"] += handoff is not None
+        cases.append(dict(house=house, proposal_tick=proposal, type_id=ty, target=target,
+                          mode=mode, hostile_capital=capital=="true", attempt=row["attempt"],
+                          product=row["product"], bound_tick=row["bound"],
+                          delivered_tick=row["delivered"],
+                          tasks=[dict(task=task, target=dest, tick=t)
+                                 for task,(dest,t) in sorted(row["tasks"].items())],
+                          first_same_target_landing_tick=landed,
+                          first_same_target_ferry_handoff_tick=handoff,
+                          first_same_target_capture_queued_tick=queued,
+                          target_owned_tick=row["owned"], closed_tick=row["closed"],
+                          close_reason=row["reason"]))
+        if prep:
+            counts["capital_preparation_exact_bound"] += row["bound"] is not None
+            counts["capital_preparation_field_delivered"] += row["delivered"] is not None
+            counts["capital_preparation_same_target_task"] += same
+            counts["capital_preparation_ferry_handoff"] += handoff is not None
+            counts["capital_preparation_capture_queued"] += queued is not None
+            counts["capital_preparation_target_owned_observed"] += row["owned"] is not None
+    result.update({key: counts[key] for key in ENGINEER_DELIVERY_FIELDS if key != "engineer_delivery_trace_errors"})
+    result["engineer_delivery_cases"] = cases
+    return result
+
+
 ACQUISITION_FIELDS = ("asset_hostile_owned", "asset_hostile_capital_owned",
                       "capital_preparation_proposed", "capital_preparation_production_observed",
                       "capital_preparation_production_unobserved",
@@ -508,7 +782,7 @@ ACQUISITION_FIELDS = ("asset_hostile_owned", "asset_hostile_capital_owned",
                       "capital_screen_targets_later_owned",
                       "capital_capability_candidates", "capital_capability_products_bound",
                       "capital_factory_releases", "capital_factories_used",
-                      "capital_front_proposals", "capital_front_handoffs") + CAPITAL_OPPORTUNITY_FIELDS
+                      "capital_front_proposals", "capital_front_handoffs") + CAPITAL_OPPORTUNITY_FIELDS + CAPITAL_CONTINUITY_FIELDS + ENGINEER_DELIVERY_FIELDS
 
 
 def acquisition_diagnostics(text: str) -> dict:
@@ -592,6 +866,8 @@ def acquisition_diagnostics(text: str) -> dict:
                           if any(owned_id==target and owned_at>=t for owned_at,owned_id in owned)}),
                       capital_breach_superseded=len(breach),
                       capital_ferry_progress_events=len(ferry))
+    result.update(capital_continuity_diagnostics(text))
+    result.update(engineer_delivery_diagnostics(text))
     return result
 
 

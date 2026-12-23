@@ -230,6 +230,7 @@ pub(super) mod recycle;
 pub(super) mod recon;
 mod readiness;
 mod factory_handoff;
+mod engineer_delivery;
 mod regional_production;
 mod operations;
 mod super_ops;
@@ -505,6 +506,7 @@ pub struct AssistBrain {
     /// failures per success, the house stops buying them for a while — the
     /// cooldown is the frame the last one was paid for plus the term below.
     pub(super) engineers: composition::EngineerLedger,
+    pub(super) engineer_delivery: engineer_delivery::Observer,
     /// Previously observed potential capture sites. A remembered coordinate
     /// is not permission to issue Capture in fog; only actual own ownership
     /// completes this receipt, and visible disproval removes the sighting.
@@ -843,6 +845,7 @@ impl AssistBrain {
             maker_obstructed: BTreeMap::new(),
             maker_risk_retry: BTreeMap::new(),
             engineers: composition::EngineerLedger::default(),
+            engineer_delivery: engineer_delivery::Observer::default(),
             capturable_last:BTreeMap::new(),
             capture_claims:BTreeSet::new(),
             captured_assets: BTreeMap::new(),
@@ -1112,6 +1115,7 @@ impl AssistBrain {
 
     fn release_actor_to_player(&mut self, actor: u64) {
         self.operations.release_actor(actor);
+        self.engineer_delivery.release_actor(actor,self.last_tick);
         self.expansion_deploy_attempt.remove(&actor);
         let now=self.last_tick;
         self.specialist_shuttles.retain(|carrier,task|{
@@ -1268,6 +1272,7 @@ impl Brain for AssistBrain {
         for end in released {
             self.finish_specialist_job(obs.tick(),end);
         }
+        self.engineer_delivery.observe(obs,&self.census,&self.tracked.tasks);
         orders::observe_campaign_repairs(self,rules,obs);
         recon::Director::observe(self,rules,obs,&sightings);
         let asset_review=advanced::observe_asset_defence(self,rules,obs,&sightings);
@@ -1942,7 +1947,7 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-capital-opportunity-reconciled parent=skylyn-native-capital-transport-evidence contract=1",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-capital-delivery-evidence parent=skylyn-native-capital-opportunity-continuity contract=1",obs.tick());
             log::info!("auto play: ap020_revision tick={} revision=AP-020 parent=AP-019 batch=R5f uca={} sbe={} barracks_first={}",obs.tick(),tactics::uca_enabled(),sbe_enabled(),barracks_first_enabled());
         }
         if obs.tick() % 600 == 0 {
@@ -1990,6 +1995,7 @@ impl Brain for AssistBrain {
         // until their own persistent operation contracts are migrated.
         for receipt in receipts {
             if let Intent::QueueProduction { type_id } = &receipt.intent {
+                self.engineer_delivery.intent_receipt(receipt.tick,*type_id,receipt.status);
                 regional_production::settle_admission(self, *type_id, receipt.tick, receipt.status);
                 // Cooldown used to be silent. Only roll back the matching
                 // unsubmitted engineer proposal, not a native purchase.
@@ -2102,6 +2108,7 @@ impl Brain for AssistBrain {
         use crate::sim::command::Command;
         for receipt in receipts {
             self.operations.admitted(receipt);
+            self.engineer_delivery.admitted(receipt);
             let attempt = receipt.attempt;
             match receipt.command {
                 Command::DeployMcv { entity_id } => self.tracked.tasks.bind_yard_attempt(entity_id, attempt),
@@ -2119,6 +2126,7 @@ impl Brain for AssistBrain {
         use crate::sim::command::Command;
         for receipt in receipts {
             self.operations.executed(receipt);
+            self.engineer_delivery.executed(receipt);
             match receipt.command {
                 Command::QueueProduction { type_id } => {
                     // Diagnostic only: match the candidate's exact frame and
@@ -2156,6 +2164,10 @@ impl Brain for AssistBrain {
 
     fn work_scope_changed(&mut self, production: bool, forces: bool, _abilities: bool) {
         self.operations.scope_changed(self.last_tick,production,forces);
+        self.engineer_delivery.scope_changed(self.last_tick,production,forces);
+        if !forces {
+            self.asset_ops.revoke_opportunities(self.last_tick);
+        }
     }
 
     fn actor_scope_changed(&mut self, grouped_only: bool, groups: &BTreeSet<u64>) {
