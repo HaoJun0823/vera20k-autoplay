@@ -1311,6 +1311,8 @@ impl App {
                 let config = config.with_profile_lock(profile_lock);
                 let high_terrain_lift = config.high_terrain_building_lift();
                 let mut state = AppState {
+                    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+                    dedicated_client: Default::default(),
                     platform: PlatformState::new(
                         window,
                         config.pauses_on_focus_loss(),

@@ -164,6 +164,7 @@ fn replay_flush_facts(
 /// Route an admitted native result after its in-House Vox wait and callbacks.
 /// The pending wait is serviced through the suspended frame's client boundary.
 pub(crate) fn drive_local_player_outcome_exit(state: &mut AppState, wall_ms: u64) {
+    if state.match_state.sim_runtime.is_dedicated_replica(){return;}
     if !matches!(state.frontend.chrome.screen(), GameScreen::InGame)
         || state.match_state.scenario_exit.is_some()
         || state
@@ -926,6 +927,12 @@ pub(crate) fn advance_in_game_runtime(
     now_ms: u64,
     main_tick_pumps_audio: bool,
 ) -> bool {
+    #[cfg(any(target_os="windows",target_os="linux",target_os="macos"))]
+    if state.dedicated_client.active() || state.match_state.sim_runtime.is_dedicated_replica() {
+        // Native UI service continues, but never call the local tick lane.
+        crate::app::dedicated_client::presentation_pass(state,false);
+        return false;
+    }
     let startup_admitted = state.match_state.startup.admits_ordinary_tick();
     if !startup_admitted {
         log::error!("Accepted match tick blocked: matching Rust L0 receipt is absent");
@@ -998,6 +1005,7 @@ fn advance_in_game_runtime_mode(
     startup_admitted: bool,
     main_tick_pumps_audio: bool,
 ) -> bool {
+    if state.match_state.sim_runtime.is_dedicated_replica(){return false;}
     let replaying = state.match_state.match_diagnostics.is_replay_playback();
     state
         .match_state
@@ -2185,10 +2193,12 @@ pub(crate) fn finish_watcher_catch_up_burst(
     // Keep off-map cell lookups during the watcher's deferred presentation and
     // camera refresh private so they never stamp the simulation fallback cell.
     let _burst = process_assets.shared_cell_dummy.detach();
-    if let Some(owner) = preferred_local_owner_name(&match_state.sim_runtime)
-        && let Some((rt, _)) = match_state.sim_runtime.tick_parts()
-    {
-        rt.simulation.prepare_fog_view_for(&owner);
+    if (!match_state.sim_runtime.is_dedicated_replica() || frame_committed)
+        && let Some(owner) = preferred_local_owner_name(&match_state.sim_runtime) {
+        let rt=if match_state.sim_runtime.is_dedicated_replica(){
+            match_state.sim_runtime.write_sim(super::sim_host::SimWrite::Presentation)
+        } else {match_state.sim_runtime.tick_parts().map(|(rt,_)|rt)};
+        if let Some(rt)=rt {rt.simulation.prepare_fog_view_for(&owner);}
     }
     let asked = match_state
         .match_presentation

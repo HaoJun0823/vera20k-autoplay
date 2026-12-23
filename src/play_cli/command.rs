@@ -21,6 +21,9 @@ pub enum Request {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Order {
+    /// Private desktop native input, after the actual tactical UI encoded
+    /// its ordinary command envelopes. Not admitted by a generic CLI match.
+    NativeInput { commands: Vec<crate::sim::command::CommandEnvelope> },
     Move {
         unit: u64,
         x: u16,
@@ -153,6 +156,7 @@ impl Order {
         type_id: impl Fn(&str, bool) -> Result<InternedId, String>,
     ) -> Result<Command, String> {
         Ok(match self {
+            Self::NativeInput {..} => return Err("native input must use the dedicated admission boundary".into()),
             Self::Move { unit, x, y } => Command::Move {
                 entity_id: unit,
                 target_rx: x,

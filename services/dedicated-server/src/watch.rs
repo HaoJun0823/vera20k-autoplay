@@ -15,6 +15,7 @@ struct Counters {
     map_reused:AtomicU64, wire_bytes:AtomicU64, raw_bytes:AtomicU64,
     encode_us:AtomicU64, send_us:AtomicU64, max_encode_us:AtomicU64, max_send_us:AtomicU64,
     budget_dropped:AtomicU64, queue_dropped:AtomicU64,
+    map_fragments:AtomicU64,actor_fragments:AtomicU64,manifest_fragments:AtomicU64,
     host_publish_us:AtomicU64, max_host_publish_us:AtomicU64,
 }
 const KEYFRAME_INTERVAL:u64=5;
@@ -127,12 +128,13 @@ impl Watch {
     pub fn metrics(&self)->Value {
         let c=&self.counters;
         let read=|v:&AtomicU64|v.load(Ordering::Relaxed);
-        json!({"transport":"VDS2","map_pages":read(&c.map_pages),"actor_pages":read(&c.actor_pages),
+        json!({"transport":"VDS3","map_pages":read(&c.map_pages),"actor_pages":read(&c.actor_pages),
             "map_pages_reused":read(&c.map_reused),"wire_bytes":read(&c.wire_bytes),"raw_bytes":read(&c.raw_bytes),
             "encode_us":read(&c.encode_us),"max_encode_us":read(&c.max_encode_us),
             "send_us":read(&c.send_us),"max_send_us":read(&c.max_send_us),
             "budget_dropped":read(&c.budget_dropped),"queue_dropped":read(&c.queue_dropped),
-            "host_publish_us":read(&c.host_publish_us),"max_host_publish_us":read(&c.max_host_publish_us),
+            "map_fragments":read(&c.map_fragments),"actor_fragments":read(&c.actor_fragments),
+            "manifest_fragments":read(&c.manifest_fragments),"host_publish_us":read(&c.host_publish_us),"max_host_publish_us":read(&c.max_host_publish_us),
             "budget_bytes_per_second":BYTES_PER_SEC,"max_picture_wire_bytes":MAX_WIRE})
     }
 }
@@ -146,6 +148,8 @@ impl Pacer {
             ensure!(socket.send_to(&packet,target)?==packet.len(),"short UDP send");
             self.bytes+=packet.len(); self.packets+=1;
             c.wire_bytes.fetch_add(packet.len() as u64,Ordering::Relaxed);
+            match lane {Lane::Map=>&c.map_fragments,Lane::Actor=>&c.actor_fragments,Lane::Manifest=>&c.manifest_fragments}
+                .fetch_add(1,Ordering::Relaxed);
             if self.packets%8==0 {
                 let due=Duration::from_secs_f64(self.bytes as f64/BYTES_PER_SEC as f64);
                 if let Some(wait)=due.checked_sub(self.start.elapsed()) {thread::sleep(wait);}

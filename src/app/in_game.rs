@@ -845,7 +845,7 @@ impl App {
                 next,
             ),
             ModalOutcome::LeaveMatch { destruct } => {
-                if destruct && !match_state.is_watching() {
+                if destruct && !match_state.is_watching() && !match_state.sim_runtime.is_dedicated_replica() {
                     Self::queue_local_destruct(match_state);
                 }
                 Self::exit_match_to_shell(
@@ -895,6 +895,10 @@ impl App {
                 );
             }
             ModalOutcome::RestartScenario => {
+                if match_state.sim_runtime.is_dedicated_replica(){
+                    log::warn!("Restart authority by starting a new dedicated instance");
+                    return;
+                }
                 // State machine48CB2E raises8B41C0 and the modal state
                 // returns to 0; the router consumes it on the next pass.
                 match_state.control.set_scenario_restart_requested(true);

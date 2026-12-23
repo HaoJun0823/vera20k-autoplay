@@ -350,6 +350,19 @@ impl Receiver {
         None
     }
 
+    /// Already length-bounded loopback TCP replacement. Same native typed
+    /// validation as UDP, with its own ordered publication sequence.
+    pub fn ingest_reliable(&mut self,sequence:u64,body:serde_json::Value)->Option<Committed> {
+        let Ok(body)=serde_json::from_value::<Baseline>(body) else {return self.invalid();};
+        let key=FrameKey{generation:body.generation,sequence};
+        let tick=body.tick;
+        if sequence==0 || key.generation==0 || self.committed.is_some_and(|(old,old_tick)|
+            key<=old || (key.generation==old.generation && tick<old_tick)) {
+            self.counters.stale+=1;return None;
+        }
+        self.commit(body,key,tick,0,true)
+    }
+
     pub fn ingest(&mut self, data: &[u8]) -> Option<Committed> {
         if crate::util::watch_pages::Lane::of(data).is_some() {
             self.paged_active=true;
@@ -606,6 +619,22 @@ mod tests {
         serde_json::json!({"tick":tick, "binary_frame":tick, "map_width":128, "map_height":128,
             "projection":{"version":1,"map":"Dustbowl.mmx","map_hash":hash,"seed":0},
             "objects":objects})
+    }
+
+    #[test]
+    fn reliable_view_uses_same_typed_identity_and_stale_barriers() {
+        let hash="0123456789abcdef";
+        let mut receiver=Receiver::new(7,hash.into()).unwrap();
+        let body=|gen,tick,map_hash|serde_json::json!({
+            "schema":"vera20k.dedicated.watch.v1","instance":7,
+            "generation":gen,"phase":"running","tick":tick,
+            "observer":scene(tick,map_hash)});
+        assert!(receiver.ingest_reliable(1,body(1,1,hash)).is_some());
+        assert!(receiver.ingest_reliable(2,body(1,2,"aaaaaaaaaaaaaaaa")).is_none());
+        assert!(receiver.ingest_reliable(3,body(1,3,hash)).is_some());
+        assert!(receiver.ingest_reliable(4,body(1,2,hash)).is_none());
+        assert!(receiver.ingest_reliable(1,body(2,0,hash)).is_some());
+        assert!(receiver.ingest_reliable(5,body(1,4,hash)).is_none());
     }
 
     #[test]

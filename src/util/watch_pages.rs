@@ -17,16 +17,24 @@ const MAX_REFS: usize = 8192;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHE_PAGES: usize = MAX_REFS * 2;
 const ROWS_PER_PAGE: usize = 64;
+// Avoid fragmented map/actor pages when their rows can be divided. Leave
+// ample space below the observed 1156-byte boundary.
+const PAGE_TARGET:usize=1000;
 const MAX_PARTIAL: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Lane { Manifest, Map, Actor }
 impl Lane {
     pub fn magic(self) -> &'static [u8;4] {
-        match self { Self::Manifest => b"VDS2", Self::Map => b"VDM2", Self::Actor => b"VDA2" }
+        match self { Self::Manifest => b"VDS3", Self::Map => b"VDM3", Self::Actor => b"VDA3" }
     }
     pub fn of(data: &[u8]) -> Option<Self> {
-        [Self::Manifest, Self::Map, Self::Actor].into_iter().find(|l| data.starts_with(l.magic()))
+        match data.get(..4)? {
+            b"VDS2"|b"VDS3"=>Some(Self::Manifest),
+            b"VDM2"|b"VDM3"=>Some(Self::Map),
+            b"VDA2"|b"VDA3"=>Some(Self::Actor),
+            _=>None,
+        }
     }
     fn cap(self) -> usize { if self == Self::Manifest { MAX_MANIFEST } else { MAX_PAGE } }
 }
@@ -98,16 +106,7 @@ pub fn build(mut body: Value) -> Option<Bundle> {
         let mut refs = Vec::new();
         for rows in regions.values() {
             for chunk in rows.chunks(ROWS_PER_PAGE) {
-                let raw = serde_json::to_vec(chunk).ok()?;
-                raw_bytes = raw_bytes.checked_add(raw.len())?;
-                if raw_bytes > MAX_SCENE { return None; }
-                let digest = sha256_hex(&raw);
-                let lane = array.lane();
-                if unique.insert((lane,digest.clone())) {
-                    let compressed = compress(&raw,MAX_PAGE)?;
-                    pages.push(Page { lane, digest:digest.clone(), compressed });
-                }
-                refs.push(digest);
+                add_pages(chunk,array.lane(),&mut refs,&mut pages,&mut unique,&mut raw_bytes)?;
             }
         }
         arrays.push(ArrayRef {array,count,pages:refs});
@@ -118,6 +117,26 @@ pub fn build(mut body: Value) -> Option<Bundle> {
     raw_bytes = raw_bytes.checked_add(raw.len())?;
     if raw_bytes > MAX_SCENE { return None; }
     Some(Bundle { manifest:compress(&raw,MAX_MANIFEST)?, pages, raw_bytes })
+}
+fn add_pages(rows:&[Value],lane:Lane,refs:&mut Vec<String>,pages:&mut Vec<Page>,
+    unique:&mut BTreeSet<(Lane,String)>,raw_bytes:&mut usize)->Option<()> {
+    let raw=serde_json::to_vec(rows).ok()?;
+    let compressed=compress(&raw,MAX_PAGE);
+    if rows.len()>1 && compressed.as_ref().is_none_or(|p|p.len()>PAGE_TARGET) {
+        let middle=rows.len()/2;
+        add_pages(&rows[..middle],lane,refs,pages,unique,raw_bytes)?;
+        return add_pages(&rows[middle..],lane,refs,pages,unique,raw_bytes);
+    }
+    // A single unusually large row may still be fragmented, never truncated.
+    let compressed=compressed?;
+    *raw_bytes=raw_bytes.checked_add(raw.len())?;
+    if *raw_bytes>MAX_SCENE || refs.len()>=MAX_REFS {return None;}
+    let digest=sha256_hex(&raw);
+    if unique.insert((lane,digest.clone())) {
+        pages.push(Page{lane,digest:digest.clone(),compressed});
+    }
+    refs.push(digest);
+    Some(())
 }
 impl Manifest {
     fn valid(&self) -> bool {
@@ -138,7 +157,8 @@ impl Manifest {
 }
 pub fn packets(lane: Lane, instance:u64, generation:u64, seq:u64, tick:u64, bytes:&[u8]) -> impl Iterator<Item=Vec<u8>> + '_ {
     let count = bytes.len().div_ceil(PAYLOAD);
-    bytes.chunks(PAYLOAD).enumerate().map(move |(index,chunk)| {
+    let stride=bytes.len().div_ceil(count.max(1));
+    bytes.chunks(stride.max(1)).enumerate().map(move |(index,chunk)| {
         let mut out = Vec::with_capacity(HEADER+chunk.len());
         out.extend_from_slice(lane.magic());
         for v in [instance,generation,seq,tick] { out.extend_from_slice(&v.to_be_bytes()); }
@@ -164,7 +184,7 @@ impl Cache {
         self.rows.insert(digest,raw);
     }
 }
-struct Partial {tick:u64, body:Vec<u8>, seen:Vec<bool>, missing:usize}
+struct Partial {tick:u64, stride:usize, body:Vec<u8>, seen:Vec<bool>, missing:usize}
 struct Pending {seq:u64, tick:u64, manifest_bytes:usize, manifest:Manifest, missing:BTreeSet<(Lane,String)>}
 pub struct Complete {pub generation:u64,pub sequence:u64,pub tick:u64,pub body:Value}
 #[derive(Debug,Default,Clone,Copy)]
@@ -172,6 +192,7 @@ pub struct Stats {
     pub map_pages:u64,pub actor_pages:u64,pub map_bytes:u64,pub actor_bytes:u64,
     pub manifest_bytes:u64,pub missing_scenes:u64,pub incomplete:u64,pub rejected:u64,
     pub stale:u64,pub pages_reused:u64,
+    pub datagrams:u64,pub map_fragments:u64,pub actor_fragments:u64,pub manifest_fragments:u64,
 }
 #[derive(Default)]
 pub struct Ingress {
@@ -183,14 +204,6 @@ pub struct Ingress {
 }
 impl Ingress {
     pub fn waiting(&self)->bool { self.pending.is_some() }
-    pub fn diag_missing(&self)->(u64,Vec<(u8,String)>,Vec<(u8,u64,u16,usize)>) {
-        let seq=self.pending.as_ref().map_or(0,|p|p.seq);
-        let missing=self.pending.as_ref().map(|p|p.missing.iter().map(|(l,d)|(
-            match l {Lane::Manifest=>0,Lane::Map=>1,Lane::Actor=>2},d.clone())).collect()).unwrap_or_default();
-        let partial=self.partial.iter().map(|((l,s),p)|(
-            match l {Lane::Manifest=>0,Lane::Map=>1,Lane::Actor=>2},*s,p.seen.len() as u16,p.missing)).collect();
-        (seq,missing,partial)
-    }
     fn cache(&self,lane:Lane)->&Cache { if lane==Lane::Map {&self.map} else {&self.actor} }
     fn reject(&mut self)->Option<Complete> { self.stats.rejected+=1; None }
     pub fn ingest(&mut self, instance:u64, data:&[u8])->Option<Complete> {
@@ -201,8 +214,13 @@ impl Ingress {
         let (id,generation,seq,tick)=(word(4),word(12),word(20),word(28));
         let (index,count,total)=(half(36),half(38),u32::from_be_bytes(data[40..44].try_into().expect("header")) as usize);
         if id!=instance || generation==0 || seq==0 || total==0 || total>lane.cap()
-            || count!=total.div_ceil(PAYLOAD) || index>=count
-            || data.len()!=HEADER+(total-index*PAYLOAD).min(PAYLOAD) {return self.reject();}
+            || count!=total.div_ceil(PAYLOAD) || index>=count {return self.reject();}
+        let stride=if data[3]==b'3' {total.div_ceil(count)}else{PAYLOAD};
+        let offset=index*stride;
+        if offset>=total || data.len()!=HEADER+(total-offset).min(stride) {return self.reject();}
+        self.stats.datagrams+=1;
+        match lane {Lane::Map=>self.stats.map_fragments+=1,Lane::Actor=>self.stats.actor_fragments+=1,
+            Lane::Manifest=>self.stats.manifest_fragments+=1}
         if generation<self.generation {self.stats.stale+=1;return None;}
         if generation>self.generation {
             self.generation=generation; self.newest_manifest=0;
@@ -222,11 +240,10 @@ impl Ingress {
                     self.stats.incomplete+=1;
                 }
             }
-            self.partial.insert(key,Partial{tick,body:vec![0;total],seen:vec![false;count],missing:count});
+            self.partial.insert(key,Partial{tick,stride,body:vec![0;total],seen:vec![false;count],missing:count});
         }
         let p=self.partial.get_mut(&key)?;
-        let offset=index*PAYLOAD;
-        if p.tick!=tick || p.body.len()!=total || (p.seen[index] && p.body[offset..offset+data.len()-HEADER]!=data[HEADER..]) {
+        if p.tick!=tick || p.stride!=stride || p.body.len()!=total || (p.seen[index] && p.body[offset..offset+data.len()-HEADER]!=data[HEADER..]) {
             self.partial.remove(&key);
             let retired=self.retired.entry(lane).or_default(); *retired=(*retired).max(seq);
             return self.reject();
@@ -323,6 +340,34 @@ mod tests {
         packets(lane,7,g,seq,tick,bytes).collect::<Vec<_>>().into_iter().rev()
             .filter_map(|packet|ingress.ingest(7,&packet)).last()
     }
+    #[test]
+    fn boundary_fragment_is_not_a_one_byte_tail() {
+        let data=vec![7;PAYLOAD+1];
+        let packets:Vec<_>=packets(Lane::Map,7,1,1,1,&data).collect();
+        assert_eq!(packets.len(),2);
+        assert_eq!(packets[0].len(),HEADER+579);
+        assert_eq!(packets[1].len(),HEADER+578);
+        assert_eq!(&packets[0][..4],b"VDM3");
+    }
+
+    #[test]
+    fn ordinary_large_pages_subdivide_before_fragmentation() {
+        let mut body=picture(1,10,8);
+        let rows:Vec<_>=(0..64u64).map(|i|json!({"c":[i%16,i/16],
+            "noise":sha256_hex(&i.to_be_bytes()),"frame":i})).collect();
+        body["observer"]["projection"]["overlays"]["rows"]=json!(rows);
+        let bundle=build(body.clone()).unwrap();
+        assert!(bundle.pages.iter().filter(|p|p.lane==Lane::Map).count()>3);
+        assert!(bundle.pages.iter().all(|p|p.compressed.len()<=PAGE_TARGET));
+        let mut ingress=Ingress::default();
+        assert!(feed(&mut ingress,Lane::Manifest,1,1,10,&bundle.manifest).is_none());
+        let mut result=None;
+        for (i,p) in bundle.pages.iter().enumerate() {
+            result=feed(&mut ingress,p.lane,1,i as u64+1,10,&p.compressed).or(result);
+        }
+        assert_eq!(result.unwrap().body,body);
+    }
+
     #[test]
     fn twenty_thousand_actor_picture_exceeds_old_limit_but_round_trips() {
         let body=picture(1,10,20_000);

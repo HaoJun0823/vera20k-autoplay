@@ -690,6 +690,7 @@ fn open_skirmish_game_options(
     use crate::ui::skirmish_shell::game_options::{GameOptionsBox, MatchRules};
     use crate::ui::skirmish_shell::superweapons::SuperweaponPage;
     let rules = MatchRules {
+        dedicated_instance: skirmish_shell.dedicated_instance(),
         superweapon_limit: options_profile.superweapon_limit(),
         production_queue_limit: options_profile.production_queue_limit(),
         terrain_deformation: options_profile.terrain_deformation(),
@@ -723,7 +724,7 @@ fn open_skirmish_game_options(
         rules,
         visible,
         superweapons,
-    )));
+    ).with_dedicated_instance(cfg!(any(target_os = "windows", target_os = "linux", target_os = "macos")))));
     window.request_redraw();
 }
 
@@ -745,6 +746,7 @@ pub fn close_skirmish_game_options(
     let before_settings = settings.clone();
     let before_session = *skirmish_shell.session();
     let rules = open.rules;
+    skirmish_shell.set_dedicated_instance(rules.dedicated_instance);
     skirmish_shell.set_session(rules.session);
     skirmish_shell.set_short_game(rules.short_game);
     let shared_rules_changed = (
@@ -974,6 +976,20 @@ pub fn start_game_from_shell(
             None
         }
     }
+}
+
+/// A launch notice leaves the existing Skirmish shell intact.
+pub fn show_dedicated_notice(
+    window: &crate::app::state::PlatformWindow,
+    skirmish_shell: &mut SkirmishShellState,
+    dialogs: &mut DialogController,
+    message: String,
+) {
+    skirmish_shell.set_validation_modal(Some(crate::ui::shell::modal::ShellBox::notice(
+        message, crate::i18n::tr("TXT_OK"))));
+    blur_player_name(dialogs);
+    dialogs.ensure_active(VALIDATION_BOX);
+    window.request_redraw();
 }
 
 fn show_skirmish_validation_box(

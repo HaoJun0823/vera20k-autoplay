@@ -809,6 +809,42 @@ pub fn queue_commands(
 }
 
 impl Simulation {
+    /// Replica-only: remove captured authority queues before admitting any
+    /// local input. The replica never dispatches these or runs a tick.
+    pub fn clear_dedicated_replica_commands(&mut self) {
+        self.pending_commands.take_where(|_|true);
+        let n=self.local_commands.len();
+        drop(self.local_commands.take_prefix(n));
+        self.frame_command_admissions.clear();
+    }
+
+    /// Only the disposable client picture may project unconfirmed input.
+    /// Never use on an authority world or feed these selected bits back.
+    pub fn project_dedicated_replica_selection(&mut self,ids:&[u64]) {
+        self.substrate.entities.clear_selection_without_waking();
+        for &id in ids {
+            if self.substrate.entities.is_object_alive(id) {
+                self.substrate.entities.set_selected_without_waking(id,true);
+            }
+        }
+    }
+
+    pub fn has_dedicated_replica_input(&self)->bool {
+        !self.pending_commands.is_empty() || !self.local_commands.is_empty()
+    }
+
+    /// Replica-only outbound drain: preserve exact raw native records,
+    /// unlike the diagnostic semantic snapshot. Ingress before the local
+    /// stage mirrors the native frame boundary. No command is executed here.
+    pub fn take_dedicated_replica_input(&mut self) -> Vec<CommandEnvelope> {
+        let mut out:Vec<_>=self.pending_commands.take_where(|_|true).into_iter()
+            .filter(|entry|!entry.is_processed()).map(|entry|entry.replay_envelope()).collect();
+        let n=self.local_commands.len();
+        out.extend(self.local_commands.take_prefix(n).map(|entry|entry.replay_envelope()));
+        self.frame_command_admissions.clear();
+        out
+    }
+
     /// Defensive queue snapshot for sealed input diagnostics and tests.
     /// Insertion order, stamps and payloads are copied without admitting,
     /// draining or exposing writable queue state. Ordinary rendering does not

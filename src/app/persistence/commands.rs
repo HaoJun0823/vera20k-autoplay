@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 pub(crate) enum SaveCommandError {
     #[error("Enter a name for the saved game.")]
     EmptyDescription,
+    #[error("This is a remote replica. Use dedicated server save/checkpoint.") ]
+    DedicatedReplica,
     #[error("There is no active game to save.")]
     MissingSimulation,
     #[error("The active game has no authoritative source-map digest.")]
@@ -215,6 +217,7 @@ fn save(
     name: Option<&str>,
     destination: SaveDestination<'_>,
 ) -> Result<PathBuf, SaveCommandError> {
+    if match_state.sim_runtime.is_dedicated_replica(){return Err(SaveCommandError::DedicatedReplica);}
     let prepared = prepare_save(
         platform,
         renderer,
@@ -637,6 +640,9 @@ pub(crate) fn try_load_save_file(
     state: &mut AppState,
     path: &Path,
 ) -> Result<(), crate::app::persistence::PreparedLoadError> {
+    if state.match_state.sim_runtime.is_dedicated_replica(){
+        return Err(crate::app::persistence::PreparedLoadError::NetworkMatch);
+    }
     let rules_source = crate::app::shell_rules::RulesSource::of(
         state.frontend.chrome.shell_route(),
         state.frontend.chrome.screen(),
@@ -667,7 +673,7 @@ fn restore_save_file(
 ) -> Result<(), crate::app::persistence::PreparedLoadError> {
     // A network game offers no load; one peer swapping its world mid-match
     // would leave the others' lockstep.
-    if state.match_state.live_network.is_some() {
+    if state.match_state.sim_runtime.is_dedicated_replica() || state.match_state.live_network.is_some() {
         return Err(crate::app::persistence::PreparedLoadError::NetworkMatch);
     }
     // UI559DBC->69BB40->5BF450 precedes the lower load, including failure;

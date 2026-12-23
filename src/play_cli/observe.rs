@@ -229,6 +229,8 @@ pub struct Observation {
     /// Non-owned objects in visible cells. This is a diagnostic view of those cells.
     pub contacts: Vec<Object>,
     pub factories: Vec<Factory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_options: Option<Vec<BuildOption>>,
 }
 
 /// Diagnostic full observer view; only for an authorized spectator endpoint.

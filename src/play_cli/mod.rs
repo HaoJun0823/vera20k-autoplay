@@ -10,7 +10,7 @@ mod session;
 pub use command::{Order, Request};
 pub use observe::{BuildOption, Event, Factory, FinishReason, House, Object, Observation, ObserverFrame, ObserverObject, ObserverProjection, ObserverVisual};
 pub use protocol::Outcome;
-pub use session::{Session, SessionOptions};
+pub use session::{ConfiguredLaunch, Session, SessionOptions};
 
 #[cfg(all(test, tests_play_cli))]
 #[path = "tests.rs"]

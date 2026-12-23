@@ -1216,6 +1216,9 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
             // Main_Game 0x0048CE7E: State_Machine's admission latch.
             state.match_state.menus.set_modal_latch(true);
             state.frontend.chrome.set_screen(GameScreen::InGame);
+            #[cfg(any(target_os="windows",target_os="linux",target_os="macos"))]
+            crate::app::dedicated_client::native_loaded(state);
+
             let cli_skirmish_replay = !state.platform.capture.running()
                 && is_replay_startup
                 && state.match_state.match_diagnostics.is_replay_playback();

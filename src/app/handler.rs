@@ -3122,6 +3122,12 @@ impl ApplicationHandler for App {
         {
             return;
         }
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        if let Some(state) = self.state.as_mut()
+            && super::dedicated_client::route_window_event(state, &event)
+        {
+            return;
+        }
         // The Lock Cursor option in the browser: while the page holds the
         // pointer, the game's cursor is where the mouse's motion took it
         // (`PlatformState::browser_cursor_position`). Skip synthetic touch
@@ -4647,6 +4653,12 @@ impl ApplicationHandler for App {
             // final admission. Ordinary input starts only with the full state.
             return;
         }
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        if let Some(state)=self.state.as_mut() {
+            // Remote state ingress runs beside the ordinary native UI loop.
+            // No dedicated renderer or early return from the frame loop.
+            super::dedicated_client::poll(state);
+        }
         // For the performance panel's Ticks row.
         if let Some(state) = self.state.as_mut() {
             state.platform.frame_pacer.count_loop_turn();
@@ -5487,6 +5499,16 @@ impl ApplicationHandler for App {
                 state.platform.window.request_redraw();
             }
         }
+        #[cfg(any(target_os="windows",target_os="linux",target_os="macos"))]
+        if self.state.as_ref().is_some_and(|state|state.dedicated_client.active()) {
+            let deadline=Instant::now()+std::time::Duration::from_millis(25);
+            match event_loop.control_flow() {
+                ControlFlow::Wait=>event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+                ControlFlow::WaitUntil(existing) if existing>deadline=>event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+                _=>{}
+            }
+        }
+
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {

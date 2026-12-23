@@ -181,6 +181,8 @@ pub fn upgrade_crate_limit_text(limit: u16) -> String {
 /// page's session options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MatchRules {
+    /// Local execution choice, never synced as gameplay or profile rules.
+    pub dedicated_instance: bool,
     /// 0 while off, else 2 up ([`admitted_superweapon_limit`]).
     pub superweapon_limit: u8,
     /// Total orders per production queue, or zero to follow the rules.
@@ -202,6 +204,7 @@ impl MatchRules {
     /// Directly stored checkbox values. Pathfinding displays the inverse of the Retail override.
     fn check_mut(&mut self, control: GameOptionsControl) -> Option<&mut bool> {
         match control {
+            GameOptionsControl::DedicatedInstance => Some(&mut self.dedicated_instance),
             GameOptionsControl::Bases => Some(&mut self.session.bases),
             GameOptionsControl::FogOfWar => Some(&mut self.session.fog_of_war),
             GameOptionsControl::MultiEngineer => Some(&mut self.session.multi_engineer),
@@ -269,6 +272,7 @@ impl GameOptionsSlider {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameOptionsControl {
     Slider(GameOptionsSlider),
+    DedicatedInstance,
     Bases,
     FogOfWar,
     MultiEngineer,
@@ -292,7 +296,8 @@ pub enum GameOptionsControl {
 }
 
 /// Every control in paint order.
-const CONTROLS: [GameOptionsControl; 21] = [
+const CONTROLS: [GameOptionsControl; 22] = [
+    GameOptionsControl::DedicatedInstance,
     GameOptionsControl::Slider(GameOptionsSlider::SuperweaponLimit),
     GameOptionsControl::Slider(GameOptionsSlider::TechLevel),
     GameOptionsControl::Slider(GameOptionsSlider::UpgradeCrateLimit),
@@ -364,6 +369,7 @@ impl GameOptionsControl {
             Self::SkirmishCheats => 3,
             Self::Ok => 4,
             Self::Slider(GameOptionsSlider::TechLevel) => 6,
+            Self::DedicatedInstance => 33,
             Self::Bases => 7,
             Self::FogOfWar => 8,
             Self::MultiEngineer => 9,
@@ -438,6 +444,7 @@ impl GameOptionsControl {
             Self::Slider(GameOptionsSlider::ProductionQueueLimit) => {
                 SkirmishControlKey::ProductionQueueLimit.label_key()
             }
+            Self::DedicatedInstance => "VERA:DedicatedInstance",
             Self::Bases => BASES_LABEL,
             Self::FogOfWar => FOG_OF_WAR_LABEL,
             Self::MultiEngineer => MULTI_ENGINEER_LABEL,
@@ -467,6 +474,7 @@ impl GameOptionsControl {
             Self::Slider(GameOptionsSlider::ProductionQueueLimit) => {
                 SkirmishControlKey::ProductionQueueLimit.help_key()
             }
+            Self::DedicatedInstance => "VERA:DedicatedInstanceHelp",
             Self::Bases => BASES_HELP,
             Self::FogOfWar => FOG_OF_WAR_HELP,
             Self::MultiEngineer => MULTI_ENGINEER_HELP,
@@ -502,6 +510,7 @@ pub struct GameOptionsBox {
     visible: Vec<SkirmishControlKey>,
     /// Zero-based page index when controls paginate.
     page: usize,
+    dedicated_available: bool,
 }
 
 impl GameOptionsBox {
@@ -523,7 +532,14 @@ impl GameOptionsBox {
             superweapons,
             visible,
             page: 0,
+            dedicated_available: false,
         }
+    }
+
+    /// The desktop Skirmish shell alone opts into the execution checkbox.
+    pub fn with_dedicated_instance(mut self, available: bool) -> Self {
+        self.dedicated_available = available;
+        self
     }
 
     /// Ordered Skirmish controls visible in this box.
@@ -613,10 +629,11 @@ impl GameOptionsBox {
     }
 
     fn visible_checkboxes(&self) -> impl Iterator<Item = GameOptionsControl> + '_ {
-        self.visible.iter().filter_map(|&key| {
-            let control = GameOptionsControl::from_skirmish_key(key);
-            matches!(control, GameOptionsControl::Slider(_)).then_some(()).is_none().then_some(control)
-        })
+        self.dedicated_available.then_some(GameOptionsControl::DedicatedInstance).into_iter()
+            .chain(self.visible.iter().filter_map(|&key| {
+                let control = GameOptionsControl::from_skirmish_key(key);
+                (!matches!(control, GameOptionsControl::Slider(_))).then_some(control)
+            }))
     }
 
     /// Sliders displayed on the active page (all visible sliders sit on page 0).
@@ -1440,6 +1457,21 @@ mod tests {
                 Some(&Value::Bool(enabled))
             );
         }
+    }
+
+    #[test]
+    fn dedicated_instance_is_an_explicit_local_checkbox() {
+        let mut open = GameOptionsBox::new(MatchRules::default());
+        assert!(!open.page_checkboxes().contains(&GameOptionsControl::DedicatedInstance));
+        assert!(!open.rules.dedicated_instance);
+        let before = open.rules.session;
+        open = open.with_dedicated_instance(true);
+        assert!(open.page_checkboxes().contains(&GameOptionsControl::DedicatedInstance));
+        open.toggle(GameOptionsControl::DedicatedInstance, true);
+        assert!(open.rules.checked(GameOptionsControl::DedicatedInstance));
+        assert_eq!(open.rules.session, before);
+        open.toggle(GameOptionsControl::DedicatedInstance, false);
+        assert!(!open.rules.dedicated_instance);
     }
 
     /// The slider stores what the profile and the room read: off at its

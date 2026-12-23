@@ -189,6 +189,8 @@ pub(crate) mod start_probe;
 pub(crate) use vera20k_app_services::app::spawn_room;
 use vera20k_app_leaf::app::startup;
 mod state;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+mod dedicated_client;
 pub(crate) use vera20k_app_leaf::app::strings;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use vera20k_app_leaf::app::system_dialog;

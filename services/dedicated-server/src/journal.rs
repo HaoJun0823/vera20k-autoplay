@@ -364,7 +364,7 @@ mod tests {
     fn manifest() -> Manifest {
         Manifest { version: VERSION, instance: 1, executable_sha256: "a".repeat(64),
             launch: Launch { retail_dir: PathBuf::from("."), map: "test".into(), seed: 1,
-                opponents: 2, spectate: true, max_ticks: None, batch_ticks: 1 } }
+                opponents: 2, spectate: true, local_demo:false, native_client:false, configured: None, max_ticks: None, batch_ticks: 1 } }
     }
     fn signature(tick: u64) -> Signature {
         Signature::State { tick, binary_frame: tick as u32, hash: format!("{tick:016x}") }

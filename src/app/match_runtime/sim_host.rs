@@ -76,6 +76,8 @@ pub enum SimWrite {
 pub struct SimHost {
     /// `None` while uninstalled or lent.
     runtime: Option<SimRuntime>,
+    /// Native render/input replica; never lent or admitted to local ticks.
+    dedicated_replica:bool,
     /// A one-shot picture can retire the live world after capturing its
     /// frame. Only shared reads can reach the remaining scene.
     picture: Option<Box<SimRuntime>>,
@@ -163,11 +165,49 @@ pub struct LendPreparation {
 }
 
 impl SimHost {
+    /// Explicitly opt the freshly loaded native UI world into remote-only
+    /// execution. Return a detached resource/identity template for the
+    /// background decoder, not a second running simulation.
+    pub fn begin_dedicated_replica(&mut self)->Option<SimRuntime> {
+        if self.lent || self.dedicated_replica {return None;}
+        self.forget_frame();
+        self.spare=None;
+        let runtime=self.runtime.as_mut()?;
+        runtime.simulation.clear_dedicated_replica_commands();
+        let viewer=runtime.simulation.session().current_house();
+        let template=runtime.presentation_copy(viewer,None);
+        self.dedicated_replica=true;
+        Some(template)
+    }
+
+    pub fn is_dedicated_replica(&self)->bool {self.dedicated_replica}
+
+    /// Install a decoded authoritative frontier without changing scenario
+    /// generation, camera, selection owner, sidebar, or bound assets.
+    pub fn replace_dedicated_replica(&mut self,mut simulation:crate::sim::world::Simulation)->bool {
+        if !self.dedicated_replica || self.lent || self.runtime.is_none(){return false;}
+        self.forget_frame();
+        // Detached deserialization gives synced stores fresh revisions;
+        // do not reuse a spare from a different materialized world.
+        self.spare=None;
+        simulation.clear_dedicated_replica_commands();
+        self.runtime.as_mut().unwrap().simulation=simulation;
+        true
+    }
+
+    /// Only newly staged replica orders, never server queues or executed ticks.
+    pub fn take_dedicated_replica_input(&mut self)->Vec<crate::sim::command::CommandEnvelope>{
+        if !self.dedicated_replica || !self.runtime.as_ref().is_some_and(|r|r.simulation.has_dedicated_replica_input()){return Vec::new();}
+        self.write_sim(SimWrite::Command).map(|r|r.simulation.take_dedicated_replica_input())
+            .unwrap_or_default()
+    }
+
     /// The process's host, with nothing installed, plugging `drivers` into
     /// every world it installs.
     pub fn new(drivers: SimDrivers) -> Self {
         Self {
             runtime: None,
+            dedicated_replica:false,
             picture: None,
             dominator_ripples: Default::default(),
             lent: false,
@@ -342,6 +382,7 @@ impl SimHost {
     /// ([`sim_thread_available`]). The threaded browser build lends nothing
     /// until its worker runs; the other browser builds have none.
     pub fn thread_enabled(&self) -> bool {
+        if self.dedicated_replica{return false;}
         #[cfg(all(
             feature = "wasm-threads",
             target_arch = "wasm32",
@@ -456,6 +497,7 @@ impl SimHost {
     /// carrying the presentation preparation cost, frame-capture counters, and
     /// cached per-factory slots measured before hand-off.
     pub fn lend_prepared(&mut self, job: SimJob, prep: LendPreparation) -> bool {
+        if self.dedicated_replica {return false;}
         self.reclaim(true);
         if self.runtime.is_none() {
             return false;
@@ -621,6 +663,9 @@ impl SimHost {
     /// Mutable access to the installed runtime for one write route; a lent
     /// runtime comes back first.
     pub fn write_sim(&mut self, _route: SimWrite) -> Option<&mut SimRuntime> {
+        if self.dedicated_replica && !matches!(_route,SimWrite::Command|SimWrite::Presentation) {
+            return None;
+        }
         self.reclaim(true);
         self.forget_frame();
         self.runtime.as_mut()
@@ -671,6 +716,7 @@ impl SimHost {
     /// The [`SimWrite::Tick`] route: the installed runtime and the checksum
     /// owner its tick borrows at the native queue boundary, together.
     pub fn tick_parts(&mut self) -> Option<(&mut SimRuntime, &mut FrameChecksumState)> {
+        if self.dedicated_replica{return None;}
         self.reclaim(true);
         self.forget_frame();
         let runtime = self.runtime.as_mut()?;
@@ -684,6 +730,7 @@ impl SimHost {
     /// interest, the hash interval and the profiling switch
     /// (`sim_tick`'s threaded dispatch).
     pub fn lend_parts(&mut self) -> Option<(&mut SimRuntime, &mut FrameChecksumState)> {
+        if self.dedicated_replica{return None;}
         self.reclaim(true);
         let runtime = self.runtime.as_mut()?;
         Some((runtime, &mut self.frame_checksums))
@@ -731,6 +778,7 @@ impl SimHost {
 
     /// Remove the installed runtime, retaining the process's Dominator ripples.
     pub fn take_runtime(&mut self) -> Option<SimRuntime> {
+        self.dedicated_replica=false;
         self.reclaim(true);
         self.report_early_returns();
         self.job_result = None;
@@ -1007,6 +1055,26 @@ mod tests {
     use super::*;
     use crate::sim::command_queue::{ChecksumMismatch, FrameInfo, FrameInfoCompareGate};
     use crate::sim::world::Simulation;
+
+    #[test]
+    fn dedicated_replica_cannot_tick_or_write_lifecycle() {
+        let mut host=SimHost::without_drivers_for_test();
+        host.install(Some(SimRuntime::from_simulation(Simulation::new())));
+        let tick=host.committed_tick();
+        let template=host.begin_dedicated_replica().unwrap();
+        assert!(host.is_dedicated_replica());
+        assert!(host.tick_parts().is_none());
+        assert!(host.lend_parts().is_none());
+        assert!(host.write_sim(SimWrite::Tick).is_none());
+        assert!(host.write_sim(SimWrite::Lifecycle).is_none());
+        assert!(host.write_sim(SimWrite::Debug).is_none());
+        assert!(host.write_sim(SimWrite::Command).is_some());
+        assert!(host.replace_dedicated_replica(template.simulation));
+        assert_eq!(host.committed_tick(),tick);
+        assert!(host.take_dedicated_replica_input().is_empty());
+        assert!(host.take_runtime().is_some());
+        assert!(!host.is_dedicated_replica());
+    }
 
     fn strike_dominator(runtime: &mut SimRuntime, cell: (i16, i16)) {
         *runtime.simulation.psychic_dominator_mut_for_test() =

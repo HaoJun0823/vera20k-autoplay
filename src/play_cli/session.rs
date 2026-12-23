@@ -48,11 +48,43 @@ pub struct SessionOptions {
     pub bots: Vec<(usize, String)>,
 }
 
+/// Frozen, locally supplied desktop Skirmish configuration.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfiguredLaunch {
+    pub session: crate::skirmish_launch::SkirmishLaunchSession,
+    pub personal_rules: crate::rules::personal_rules::PersonalRules,
+    pub map_sha256: String,
+}
+
+impl ConfiguredLaunch {
+    pub fn validate(&self) -> Result<(), String> {
+        let s = &self.session;
+        if !crate::map::source::valid_source_sha256(&self.map_sha256) {
+            return Err("invalid physical map digest".into());
+        }
+        if s.humans.len() != 1 || s.local_player_index != 0
+            || !(1..=7).contains(&s.opponents.len())
+            || s.ai_player_count != s.opponents.len() as i32
+            || s.selected_map_file.as_ref().is_none_or(|m| m.is_empty())
+            || !s.bot_seats().is_empty() || !s.mod_ai_slots.is_empty() {
+            return Err("desktop instance requires one local seat, 1..7 native AI and a real map".into());
+        }
+        if s.local_player().is_observer() && s.opponents.len() < 2 {
+            return Err("observer requires at least two native AI".into());
+        }
+        crate::sim::scenario_bootstrap::MatchLaunchDescriptor::from_resolved(s.clone())
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 pub struct Session {
     runtime: SimRuntime,
     house: InternedId,
     max_ticks: Option<u64>,
     spectate: bool,
+    configured: bool,
     checkpoint_map_hash: Option<u64>,
     observer_remaps: BTreeMap<String, [[u8; 3]; 16]>,
     observer_overlay_cache: std::cell::RefCell<Option<((u64, u64), OverlayLayer)>>,
@@ -98,13 +130,40 @@ impl Session {
             })
             .collect::<Result<Vec<_>, String>>()?;
         launch.set_bot_seats(bots)?;
+        Self::start_resolved(options, launch, None, None)
+    }
+
+    pub fn start_configured(options: SessionOptions, config: ConfiguredLaunch) -> Result<(Self, Event), String> {
+        config.validate()?;
+        if config.session.selected_map_file.as_deref() != Some(options.map.as_str())
+            || config.session.local_player().is_observer() != options.spectate {
+            return Err("configured launch does not match manifest".into());
+        }
+        Self::start_resolved(options, config.session, Some(config.personal_rules), Some(config.map_sha256))
+    }
+
+    fn start_resolved(
+        options: SessionOptions,
+        launch: crate::skirmish_launch::SkirmishLaunchSession,
+        personal_rules: Option<crate::rules::personal_rules::PersonalRules>,
+        map_sha256: Option<String>,
+    ) -> Result<(Self, Event), String> {
         let slots = crate::sim::scenario_bootstrap::normalized_launch_slots(&launch);
-        let loaded = headless_scenario::load_session(
-            &options.retail_dir,
-            &options.map,
-            options.seed,
-            launch,
-        )?;
+        let configured = personal_rules.is_some();
+        let loaded = if let Some(rules) = personal_rules {
+            let mut descriptor = crate::sim::scenario_bootstrap::MatchLaunchDescriptor::from_resolved(launch)
+                .map_err(|e| e.to_string())?;
+            descriptor.set_personal_rules(rules);
+            headless_scenario::load_with_launch(&options.retail_dir, &options.map, options.seed, descriptor)?
+        } else {
+            headless_scenario::load_session(&options.retail_dir, &options.map, options.seed, launch)?
+        };
+        if let Some(expected) = map_sha256 {
+            if !loaded.source.is_authored() || !loaded.source.physical_identity()
+                .is_some_and(|(_, sha)| sha.eq_ignore_ascii_case(&expected)) {
+                return Err("configured physical map identity changed".into());
+            }
+        }
         let sim = loaded.sim();
         let house = sim
             .session()
@@ -113,7 +172,8 @@ impl Session {
             .ok_or("skirmish did not load a local house")?;
         let map_hash = loaded.map.ini.content_hash();
         let mut session = Self::from_runtime(loaded.runtime, house, options.max_ticks);
-        if options.spectate {
+        {
+            // Read-only remaps are needed by the opt-in local authoritative demo as well.
             let rules = &session.runtime.resources.rules;
             let mut colors = BTreeMap::new();
             let neutral = crate::rules::color_scheme::scheme_entry_by_name(
@@ -130,6 +190,7 @@ impl Session {
         }
         session.checkpoint_map_hash = Some(map_hash);
         session.spectate = options.spectate;
+        session.configured = configured;
         let ready = Event::Ready {
             schema: SCHEMA,
             map: options.map,
@@ -159,6 +220,7 @@ impl Session {
             house,
             max_ticks,
             spectate: false,
+            configured: false,
             checkpoint_map_hash: None,
             observer_remaps: BTreeMap::new(),
             observer_overlay_cache: std::cell::RefCell::new(None),
@@ -195,6 +257,8 @@ impl Session {
         self.sim().server_checkpoint_rng_receipt()
     }
 
+    pub fn native_frontier_tick(&self)->u64 {self.sim().session().tick()}
+
     pub(super) fn sim(&self) -> &Simulation {
         &self.runtime.simulation
     }
@@ -230,6 +294,10 @@ impl Session {
     }
 
     fn queue(&mut self, order: Order) -> Result<Event, String> {
+        let order=match order {
+            Order::NativeInput{commands}=>return self.queue_native_input(commands),
+            other=>other,
+        };
         let sim = self.sim();
         if sim.session().input_locked() {
             return Err("scenario input is locked".into());
@@ -307,6 +375,23 @@ impl Session {
             return Err("local command queue refused the order".into());
         }
         Ok(Event::Queued { tick })
+    }
+
+    fn queue_native_input(&mut self,commands:Vec<CommandEnvelope>)->Result<Event,String> {
+        if !self.configured || self.spectate || commands.is_empty() || commands.len()>32 {
+            return Err("native input requires a bounded configured active-seat batch".into());
+        }
+        let sim=self.sim();
+        let rules=&self.runtime.resources.rules;
+        let tick=sim.session().tick();
+        // All commands are independently admitted against one settled
+        // authority frontier, then submitted as one native FIFO batch.
+        let commands=commands.into_iter().map(|c|sim.admit_dedicated_input(self.house,c,rules))
+            .collect::<Result<Vec<_>,_>>()?;
+        if !self.runtime.simulation.issue_local_commands(commands) {
+            return Err("native authority queue refused the batch".into());
+        }
+        Ok(Event::Queued{tick})
     }
 
     fn step(&mut self, ticks: u32) -> Event {
@@ -658,6 +743,16 @@ impl Session {
     /// The caller must authorize observers before sending this to the network;
     /// unlike the local CLI view this intentionally includes every live object.
     pub fn observer_frame(&self) -> ObserverFrame {
+        self.observer_frame_with_art(self.spectate)
+    }
+
+    /// Full-view *trusted loopback* development client only. This bypasses fog
+    /// for the visual witness, not native command admission or ownership.
+    pub fn local_demo_frame(&self) -> ObserverFrame {
+        self.observer_frame_with_art(true)
+    }
+
+    fn observer_frame_with_art(&self,present:bool) -> ObserverFrame {
         let sim = self.sim();
         let names = sim.interner();
         let rules = &self.runtime.resources.rules;
@@ -669,7 +764,7 @@ impl Session {
             .filter(|(_, _, hot)| hot.is_alive() && !hot.status().in_limbo())
             .map(|(id, entity, hot)| {
                 let p = entity.position;
-                let visual = self.spectate.then(|| {
+                let visual = present.then(|| {
                     let z = p.exact_z_leptons().unwrap_or_else(||
                         i32::from(p.z() as i8) * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS);
                     let (x, y) = crate::util::lepton::lepton_to_screen_exact_z(
@@ -766,7 +861,7 @@ impl Session {
             .collect();
         // Presentation snapshots of currently live effects, not gameplay events.
         // No synthetic interpolation or client-side effect lifetime.
-        let effects = self.checkpoint_map_hash.filter(|_| self.spectate).map(|_| {
+        let effects = self.checkpoint_map_hash.filter(|_| present).map(|_| {
             let mut rows = Vec::new();
             let mut omitted = 0u32;
             for (id, coord) in sim.anim_absolute_coords() {
@@ -861,7 +956,7 @@ impl Session {
             binary_frame: sim.session().binary_frame(),
             map_width,
             map_height,
-            projection: self.checkpoint_map_hash.filter(|_| self.spectate).map(|hash| ObserverProjection {
+            projection: self.checkpoint_map_hash.filter(|_| present).map(|hash| ObserverProjection {
                 version: 1,
                 map: sim.session().map_name().to_owned(),
                 map_hash: format!("{hash:016x}"),
@@ -951,6 +1046,33 @@ impl Session {
             units,
             contacts,
             factories,
+            build_options: if self.configured && !self.spectate {
+                match self.build_options() {
+                    Event::BuildOptions { options } => Some(options),
+                    _ => None,
+                }
+            } else { None },
         }
+    }
+}
+
+#[cfg(all(test, tests_play_cli))]
+mod configured_tests {
+    use super::*;
+
+    #[test]
+    fn configured_desktop_launch_retains_native_choices_and_map_identity() {
+        let mut session = headless_scenario::battle_session("Dustbowl.mmx",
+            &[(LaunchCountry::Russia,AiDifficulty::Easy)]);
+        session.options.game_speed = 4;
+        let cfg = ConfiguredLaunch { session, personal_rules: Default::default(), map_sha256: "a".repeat(64) };
+        cfg.validate().unwrap();
+        let bytes=serde_json::to_vec(&cfg).unwrap();
+        let mut parsed:ConfiguredLaunch=serde_json::from_slice(&bytes).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.session, cfg.session);
+        assert_eq!(parsed.personal_rules,cfg.personal_rules);
+        parsed.map_sha256="bad".into();
+        assert!(parsed.validate().is_err());
     }
 }

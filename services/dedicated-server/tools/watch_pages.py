@@ -11,7 +11,7 @@ import zlib
 
 HEADER = struct.Struct("!4sQQQQHHI")
 PAYLOAD = 1200 - HEADER.size
-LANES = {b"VDS2": 1024*1024, b"VDM2": 64*1024, b"VDA2": 64*1024}
+LANES = {m: cap for version in (b"2",b"3") for m,cap in [(b"VDS"+version,1024*1024),(b"VDM"+version,64*1024),(b"VDA"+version,64*1024)]}
 ARRAYS = {
     "ground": (b"VDM2", ("observer","projection","ground","rows"),4096),
     "overlays": (b"VDM2", ("observer","projection","overlays","rows"),4096),
@@ -45,8 +45,12 @@ class PagedIngress:
         lane, instance, generation, seq, tick, index, count, total = HEADER.unpack_from(data)
         if (lane not in LANES or not instance or not generation or not seq or
             not 1 <= total <= LANES[lane] or count != (total+PAYLOAD-1)//PAYLOAD or
-            not 0<=index<count or len(data)!=HEADER.size+min(PAYLOAD,total-index*PAYLOAD)):
+            not 0<=index<count):
             return None
+        stride=(total+count-1)//count if lane.endswith(b"3") else PAYLOAD
+        if index*stride>=total or len(data)!=HEADER.size+min(stride,total-index*stride):
+            return None
+        lane=lane[:3]+b"2"
         epoch=(instance,generation)
         if self.epoch is not None and (instance != self.epoch[0] or generation < self.epoch[1]):
             return None
@@ -56,7 +60,7 @@ class PagedIngress:
         if lane == b"VDS2" and (seq<=self.newest or tick<self.committed_tick):
             return None
         key=(lane,seq)
-        identity=(tick,count,total)
+        identity=(tick,count,total,stride)
         if key not in self.partial:
             if len(self.partial)>=16:
                 self.partial.popitem(last=False)

@@ -16,6 +16,9 @@ pub(crate) use vera20k_app_leaf::app::state::{PlatformState, PlatformWindow};
 /// All initialized state. Created in `resumed()` when the window is available.
 /// pub(crate) so the app presentation/render paths can access fields.
 pub(crate) struct AppState {
+    /// Server-authoritative desktop player; independent of the ordinary SimHost.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    pub(crate) dedicated_client: crate::app::dedicated_client::DedicatedClient,
     pub(crate) platform: PlatformState,
     /// VERA's `VERA.INI` as this launch read it: the game and settings
     /// folders, the INI roots and the graphics, gameplay and profile

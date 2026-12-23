@@ -25,6 +25,12 @@ pub struct Launch {
     pub seed: u32,
     pub opponents: usize,
     pub spectate: bool,
+    #[serde(default)]
+    pub local_demo:bool,
+    #[serde(default)]
+    pub native_client:bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured: Option<vera20k_play_cli::play_cli::ConfiguredLaunch>,
     pub max_ticks: Option<u64>,
     pub batch_ticks: u32,
 }
@@ -32,7 +38,16 @@ pub struct Launch {
 impl Launch {
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.map.is_empty(), "map must not be empty");
+        if let Some(config) = &self.configured {
+            config.validate().map_err(anyhow::Error::msg)?;
+            ensure!(config.session.selected_map_file.as_deref() == Some(self.map.as_str())
+                && config.session.opponents.len() == self.opponents
+                && config.session.local_player().is_observer() == self.spectate,
+                "configured skirmish does not match manifest");
+        }
         ensure!((1..=7).contains(&self.opponents), "opponents must be 1..=7");
+        ensure!(!self.native_client || (self.local_demo && self.configured.is_some()), "native client requires configured private player");
+        ensure!(!self.local_demo || !self.spectate, "local demo needs an active seat");
         ensure!(!self.spectate || self.opponents >= 2, "AI observation needs at least two opponents");
         ensure!((1..=45).contains(&self.batch_ticks), "batch ticks must be 1..=45");
         ensure!(self.max_ticks != Some(0), "max ticks must be positive");
@@ -74,6 +89,47 @@ pub struct Reply {
     pub observer: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rng_sha256: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub native_meta:Option<NativeMeta>,
+    #[serde(skip)]
+    pub native_bytes:Option<std::sync::Arc<Vec<u8>>>,
+}
+
+/// Optional binary tail immediately after one worker JSON-line reply. The
+/// bounded length is checked before allocation and hash before publication.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeMeta {
+    pub length:usize,
+    pub sha256:String,
+}
+pub fn read_reply(input:&mut impl BufRead)->Result<Reply> {
+    let line=read_line(input,MAX_REPLY)?.context("worker IPC closed")?;
+    let mut reply:Reply=serde_json::from_slice(&line)?;
+    if let Some(meta)=&reply.native_meta {
+        ensure!(meta.length>0 && meta.length<=vera20k_util::util::watch_local::MAX_NATIVE_FRAME
+            && valid_digest(&meta.sha256),"invalid private native tail header");
+        let mut bytes=vec![0;meta.length];
+        input.read_exact(&mut bytes)?;
+        ensure!(vera20k_util::util::sha256::sha256_hex(&bytes)==meta.sha256,
+            "private native tail digest differs");
+        reply.native_bytes=Some(std::sync::Arc::new(bytes));
+    }
+    Ok(reply)
+}
+pub fn write_reply(output:&mut impl Write,reply:&Reply)->Result<()> {
+    ensure!(match (&reply.native_meta,&reply.native_bytes) {
+        (None,None)=>true,
+        (Some(meta),Some(bytes))=>meta.length==bytes.len() && meta.length>0
+            && meta.length<=vera20k_util::util::watch_local::MAX_NATIVE_FRAME && valid_digest(&meta.sha256),
+        _=>false,
+    },"invalid native tail metadata/bytes");
+    write_line(output,reply,MAX_REPLY)?;
+    if let Some(bytes)=&reply.native_bytes {
+        output.write_all(bytes)?;
+        output.flush()?;
+    }
+    Ok(())
 }
 
 /// Only the result identity belongs in the recovery log, not the observer
@@ -171,6 +227,26 @@ pub fn write_line(out: &mut impl Write, value: &impl Serialize, max: usize) -> R
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_tail_keeps_binary_and_next_reply_separate() {
+        let bytes=vec![0,10,13,255,10,45];
+        let mut reply=Reply{id:9,event:json!({"event":"state"}),observer:None,rng_sha256:None,
+            native_meta:Some(NativeMeta{length:bytes.len(),sha256:vera20k_util::util::sha256::sha256_hex(&bytes)}),
+            native_bytes:Some(std::sync::Arc::new(bytes.clone()))};
+        let mut wire=Vec::new();
+        write_reply(&mut wire,&reply).unwrap();
+        let end=wire.len();
+        reply.id=10;reply.native_meta=None;reply.native_bytes=None;
+        write_reply(&mut wire,&reply).unwrap();
+        let mut reader=std::io::Cursor::new(&wire);
+        let first=read_reply(&mut reader).unwrap();
+        assert_eq!(first.native_bytes.as_deref(),Some(&bytes));
+        assert_eq!(read_reply(&mut reader).unwrap().id,10);
+        assert!(read_reply(&mut &wire[..end-1]).is_err());
+        wire[end-1]^=1;
+        assert!(read_reply(&mut &wire[..]).is_err());
+    }
 
     #[test]
     fn step_identity_rejects_a_phantom_frontier() {

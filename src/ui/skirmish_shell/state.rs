@@ -137,6 +137,7 @@ pub struct SkirmishShellState {
     validation_modal: Option<crate::ui::shell::modal::ShellBox>,
     /// VERA's Game Options box, open over the page.
     game_options: Option<super::game_options::GameOptionsBox>,
+    dedicated_instance: bool,
     /// The kind-1 statics; the status line holds the hover help.
     statics: SkirmishStatics,
     /// VERA: the bot modules a computer row may pick.
@@ -549,6 +550,10 @@ impl SkirmishShellState {
     pub fn set_validation_modal(&mut self, modal: Option<crate::ui::shell::modal::ShellBox>) {
         self.validation_modal = modal;
     }
+
+    /// Session-local execution switch; never serialized into Setup or LAN rules.
+    pub fn dedicated_instance(&self) -> bool { self.dedicated_instance }
+    pub fn set_dedicated_instance(&mut self, enabled: bool) { self.dedicated_instance = enabled; }
 
     pub fn game_options(&self) -> Option<&super::game_options::GameOptionsBox> {
         self.game_options.as_ref()

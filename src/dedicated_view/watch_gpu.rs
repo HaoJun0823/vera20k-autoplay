@@ -3,8 +3,8 @@
 //! native world resolution and are drawn by VERA's existing GPU BatchRenderer.
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
-use std::{collections::{BTreeMap, HashSet}, sync::Arc, time::Duration};
-use vera20k::{
+use std::{collections::{BTreeMap, HashSet}, time::Duration};
+use crate::{
     net::dedicated_watch::{Actor, ArtCatalog, ArtKind, Category, DrawPose, Effect, EffectKind, ObserverScene, OverlayKind, SceneryKind, SceneryDraw},
     map::{terrain::{iso_to_screen,TerrainGrid,TerrainCell,TilePlacement,TILE_WIDTH,TILE_HEIGHT},
         theater::TileKey},
@@ -14,7 +14,7 @@ use vera20k::{
         tile_atlas::{TileAtlas,build_atlas},
         frame_readback::PendingTextureReadback, gpu::GpuContext},
 };
-use winit::{event_loop::ActiveEventLoop, keyboard::{Key, NamedKey}, window::Window};
+use winit::keyboard::{Key, NamedKey};
 use super::watch_art::{ArtFailure, ArtStats, ResolvedSprite, SpriteKey, WatchArt};
 
 const ATLAS_SIDE: u32 = 2048;
@@ -224,7 +224,7 @@ impl GroundRender {
 }
 
 pub struct Renderer {
-    gpu: GpuContext,
+    surface_size: [u32;2],
     batch: BatchRenderer,
     background: BatchTexture,
     ground: Option<GroundRender>,
@@ -236,16 +236,14 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(window: Arc<Window>, event_loop: &ActiveEventLoop, image: &RgbaImage,
+    pub fn new(gpu: &GpuContext, image: &RgbaImage,
                origin: [i64;2], factor: u32) -> Result<Self> {
-        let gpu = GpuContext::new(window, event_loop.owned_display_handle(), false,
-            wgpu::Backends::all(), |_| {})?;
         ensure!(gpu.device().limits().max_texture_dimension_2d >= ATLAS_SIDE, "watch GPU atlas unsupported");
-        let batch = BatchRenderer::new(&gpu);
-        let background = batch.create_texture(&gpu, image.as_raw(), image.width(), image.height());
-        let atlas = Atlas::new(&gpu, &batch);
-        let depth = Self::depth(&gpu);
-        Ok(Self { gpu, batch, background, ground:None, atlas, depth,
+        let batch = BatchRenderer::new(gpu);
+        let background = batch.create_texture(gpu, image.as_raw(), image.width(), image.height());
+        let atlas = Atlas::new(gpu, &batch);
+        let depth = Self::depth(gpu);
+        Ok(Self { surface_size:[gpu.config().width,gpu.config().height], batch, background, ground:None, atlas, depth,
             origin: [origin[0] as f32, origin[1] as f32],
             world: [image.width() as f32 * factor as f32, image.height() as f32 * factor as f32],
             crop: [0.,0.,1.] })
@@ -261,9 +259,13 @@ impl Renderer {
         }).create_view(&Default::default())
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
-        self.gpu.resize(width,height);
-        self.depth = Self::depth(&self.gpu);
+    /// Surface ownership and resize stay with the outer desktop client.
+    pub fn sync_size(&mut self, gpu: &GpuContext) {
+        let size=[gpu.config().width,gpu.config().height];
+        if size!=self.surface_size {
+            self.surface_size=size;
+            self.depth=Self::depth(gpu);
+        }
     }
 
     pub fn camera_key(&mut self, key: &Key) -> bool {
@@ -285,7 +287,7 @@ impl Renderer {
     }
 
     fn view(&self) -> View {
-        let w=self.gpu.config().width as f32; let h=self.gpu.config().height as f32;
+        let w=self.surface_size[0].max(1) as f32; let h=self.surface_size[1].max(1) as f32;
         let overview=(w/self.world[0]).min(h/self.world[1]);
         let size=[(self.world[0]*overview).floor().clamp(1.,w),
             (self.world[1]*overview).floor().clamp(1.,h)];
@@ -295,7 +297,21 @@ impl Renderer {
             zoom:overview/self.crop[2] }
     }
 
-    fn real_sprite(&mut self, art: &mut WatchArt, catalog: &ArtCatalog, draw: DrawPose,
+    pub fn focus(&mut self,x:f32,y:f32) {
+        let scale=self.crop[2].min(0.35);
+        let cx=(x-self.origin[0])/self.world[0];
+        let cy=(y-self.origin[1])/self.world[1];
+        self.crop=[(cx-scale/2.).clamp(0.,1.-scale),(cy-scale/2.).clamp(0.,1.-scale),scale];
+    }
+
+    pub fn world_at(&self,x:f64,y:f64)->Option<[f32;3]> {
+        let v=self.view();
+        let (x,y)=(x as f32-v.viewport[0],y as f32-v.viewport[1]);
+        if x<0. || y<0. || x>=v.viewport[2] || y>=v.viewport[3] {return None;}
+        Some([v.camera[0]+x/v.zoom,v.camera[1]+y/v.zoom,v.zoom])
+    }
+
+    fn real_sprite(&mut self, gpu:&GpuContext, art: &mut WatchArt, catalog: &ArtCatalog, draw: DrawPose,
                    facing:u16, owner: Option<&str>, anchor:[i32;2], view:View)
         -> Result<Option<(SpriteInstance, ArtKind)>, ArtFailure> {
         // Cull obviously distant anchors before decoding anything. The margin
@@ -307,7 +323,7 @@ impl Renderer {
         let pos = [(anchor[0]+resolved.origin[0]) as f32,(anchor[1]+resolved.origin[1]) as f32];
         let size = [resolved.sprite.width as f32,resolved.sprite.height as f32];
         if !view.visible(pos,size) { return Ok(None); }
-        let slot = self.atlas.slot(&self.gpu,&resolved)?;
+        let slot = self.atlas.slot(gpu,&resolved)?;
         let n = ATLAS_SIDE as f32;
         Ok(Some((sprite(pos,size,[slot.x as f32/n,slot.y as f32/n,slot.w as f32/n,slot.h as f32/n],[1.;3]),
             catalog.entries[usize::from(draw.art)].kind)))
@@ -324,7 +340,7 @@ impl Renderer {
         Some(sprite(pos,size,[0.,0.,1./ATLAS_SIDE as f32,1./ATLAS_SIDE as f32],colors[hash as usize % colors.len()]))
     }
 
-    fn instances(&mut self, scene:Option<&ObserverScene>, mut art:Option<&mut WatchArt>, view:View)
+    fn instances(&mut self, gpu:&GpuContext, scene:Option<&ObserverScene>, mut art:Option<&mut WatchArt>, view:View)
         -> (Vec<SpriteInstance>, ArtStats) {
         let mut out=Vec::new();
         let mut stats=ArtStats::default();
@@ -352,7 +368,7 @@ impl Renderer {
                 Row::Actor(a)=>{
                     if a.visual.hidden {stats.hidden+=1;continue;}
                     let draw = match (art.as_deref_mut(),catalog,a.visual.draw) {
-                        (Some(art),Some(catalog),Some(draw))=>self.real_sprite(art,catalog,draw,a.visual.facing,
+                        (Some(art),Some(catalog),Some(draw))=>self.real_sprite(gpu,art,catalog,draw,a.visual.facing,
                             Some(&a.visual.owner_key),[a.visual.world_x,a.visual.world_y],view),
                         _=>Err(ArtFailure::Missing),
                     };
@@ -379,7 +395,7 @@ impl Renderer {
                 },
                 Row::Scenery(s)=>{
                     let draw=match (art.as_deref_mut(),scene.projection.scenery.as_ref()) {
-                        (Some(art),Some(layer))=>self.real_sprite(art,&layer.catalog,
+                        (Some(art),Some(layer))=>self.real_sprite(gpu,art,&layer.catalog,
                             DrawPose {art:s.art,frame:s.frame,turret_facing:None},0,None,s.anchor,view),
                         _=>Err(ArtFailure::Missing),
                     };
@@ -392,7 +408,7 @@ impl Renderer {
                 },
                 Row::Effect(e)=>{
                     let draw=match (art.as_deref_mut(),catalog) {
-                        (Some(art),Some(catalog))=>self.real_sprite(art,catalog,e.draw,e.facing,e.owner_key.as_deref(),
+                        (Some(art),Some(catalog))=>self.real_sprite(gpu,art,catalog,e.draw,e.facing,e.owner_key.as_deref(),
                             [e.world_x,e.world_y],view),
                         _=>Err(ArtFailure::Missing),
                     };
@@ -422,7 +438,7 @@ impl Renderer {
             if let Some(art)=art.as_deref_mut() { art.begin_frame(); }
             for row in cells {
                 let draw=match art.as_deref_mut() {
-                    Some(art)=>self.real_sprite(art,&layer.catalog,
+                    Some(art)=>self.real_sprite(gpu,art,&layer.catalog,
                         DrawPose {art:row.art,frame:u32::from(row.frame),turret_facing:None},
                         0,row.owner.as_deref(),row.anchor,view),
                     None=>Err(ArtFailure::Missing),
@@ -462,7 +478,7 @@ impl Renderer {
             if let Some(art)=art.as_deref_mut() { art.begin_frame(); }
             for row in layer.rows.iter().filter(|s|s.kind==SceneryKind::Smudge) {
                 let draw=match art.as_deref_mut() {
-                    Some(art)=>self.real_sprite(art,&layer.catalog,
+                    Some(art)=>self.real_sprite(gpu,art,&layer.catalog,
                         DrawPose {art:row.art,frame:row.frame,turret_facing:None},0,None,row.anchor,view),
                     None=>Err(ArtFailure::Missing),
                 };
@@ -478,20 +494,30 @@ impl Renderer {
         (out,stats)
     }
 
-    pub fn draw(&mut self, scene:Option<&ObserverScene>, base:&GroundBase, mut art:Option<&mut WatchArt>,
-                want_capture:bool, require_art:bool, require_effects:bool) -> Result<Option<Presented>> {
-        let Some(frame)=self.gpu.acquire_frame()? else {return Ok(None);};
+    pub fn draw(&mut self, gpu:&GpuContext, scene:Option<&ObserverScene>, base:&GroundBase, mut art:Option<&mut WatchArt>,
+                want_capture:bool, require_art:bool, require_effects:bool,selected:Option<u64>) -> Result<Option<Presented>> {
+        self.sync_size(gpu);
+        let Some(frame)=gpu.acquire_frame()? else {return Ok(None);};
         let view=self.view();
         if let Some(scene)=scene {
             let patch=scene.projection.ground.as_ref().context("no live ground projection")?;
             let ground_art=art.as_deref().context("C5 native ground needs local retail assets")?;
-            GroundRender::update(&mut self.ground,base,patch,ground_art,&self.gpu,&self.batch,view)?;
+            GroundRender::update(&mut self.ground,base,patch,ground_art,gpu,&self.batch,view)?;
         } else {
             // Never present a stale live map as recovery/ended state.
             // Retain the cache for the next valid full map, but draw only
             // the diagnostic overview while no authoritative scene exists.
         }
-        let (instances,stats)=self.instances(scene,art,view);
+        let (mut instances,stats)=self.instances(gpu,scene,art,view);
+        if let Some(a)=scene.and_then(|s|s.objects.iter().find(|a|Some(a.id)==selected)) {
+            let x=a.visual.world_x as f32;let y=a.visual.world_y as f32;
+            let r=(10./view.zoom).max(8.);let t=(2./view.zoom).max(1.);
+            let uv=[0.,0.,1./ATLAS_SIDE as f32,1./ATLAS_SIDE as f32];
+            for (pos,size) in [([x-r,y-r],[2.*r,t]),([x-r,y+r],[2.*r,t]),
+                ([x-r,y-r],[t,2.*r]),([x+r,y-r],[t,2.*r])] {
+                instances.push(sprite(pos,size,uv,[0.3,1.,0.3]));
+            }
+        }
         let live_ground=if scene.is_some() { self.ground.as_ref() } else { None };
         let ground_count=live_ground.and_then(|g|g.buffer.as_ref()).map_or(0,|(_,n)|*n as usize);
         let depth_axis=live_ground.map_or(DepthAxis::NONE,|g|DepthAxis {
@@ -502,15 +528,15 @@ impl Renderer {
             ground_instances:ground_count,ground_missing:live_ground.map_or(0,|g|g.missing),
             ground_changed_rows:live_ground.map_or(0,|g|g.patch.rows.len()),
             ground_atlas_rebuilds:live_ground.map_or(0,|g|g.rebuilds),ground_native_z:live_ground.is_some()};
-        self.batch.update_camera(&self.gpu,view.viewport[2],view.viewport[3],view.camera[0],view.camera[1],
+        self.batch.update_camera(gpu,view.viewport[2],view.viewport[3],view.camera[0],view.camera[1],
             view.zoom,depth_axis);
-        self.batch.update_native_z_origin(self.gpu.queue(),0.,0);
+        self.batch.update_native_z_origin(gpu.queue(),0.,0);
         let background=if live_ground.is_none() {
             self.batch.create_instance_buffer(&self.gpu,&[sprite(self.origin,self.world,[0.,0.,1.,1.],[1.;3])])
         } else {None};
-        let actors=self.batch.create_instance_buffer(&self.gpu,&instances);
+        let actors=self.batch.create_instance_buffer(gpu,&instances);
         let target=frame.texture.create_view(&Default::default());
-        let mut encoder=self.gpu.device().create_command_encoder(&Default::default());
+        let mut encoder=gpu.device().create_command_encoder(&Default::default());
         {
             let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label:Some("DS native sprite-batch viewport"),
@@ -545,13 +571,13 @@ impl Renderer {
         let pending=if capture {
             ensure!(frame.texture.usage().contains(wgpu::TextureUsages::COPY_SRC),
                 "native surface cannot be read back on this backend");
-            Some(PendingTextureReadback::encode(self.gpu.device(),&mut encoder,&frame.texture,
+            Some(PendingTextureReadback::encode(gpu.device(),&mut encoder,&frame.texture,
                 frame.texture.format(),width,height)?)
         } else {None};
-        let submitted=self.gpu.queue().submit([encoder.finish()]);
-        frame.present(self.gpu.queue());
+        let submitted=gpu.queue().submit([encoder.finish()]);
+        frame.present(gpu.queue());
         let readback=if let Some(pending)=pending {
-            let mut bytes=pending.finish(self.gpu.device(),submitted,Duration::from_secs(10))?;
+            let mut bytes=pending.finish(gpu.device(),submitted,Duration::from_secs(10))?;
             // Existing frame_readback returns BGRA on all supported formats.
             for pixel in bytes.chunks_exact_mut(4) {pixel.swap(0,2);}
             Some(RgbaImage::from_raw(width,height,bytes).context("watch GPU readback geometry")?)

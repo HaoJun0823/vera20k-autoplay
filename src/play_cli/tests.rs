@@ -285,3 +285,14 @@ fn skipping_frame_hashes_leaves_the_observations_unchanged() {
     assert!(hashing.sim().next_frame_hashes_state());
     assert!(!quiet.sim().next_frame_hashes_state());
 }
+
+
+#[test]
+fn native_input_refused_by_generic_cli_session() {
+    let mut session=session();
+    let reply=session.handle(Request::Order{order:Order::NativeInput{commands:vec![
+        crate::sim::command::CommandEnvelope::new(crate::sim::intern::InternedId::from_index(0),0,
+            crate::sim::command::Command::ExitMatch),
+    ]}});
+    assert!(matches!(reply,Event::Error{fatal:false,..}));
+}

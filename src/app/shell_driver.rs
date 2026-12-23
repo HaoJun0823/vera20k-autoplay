@@ -3163,11 +3163,26 @@ impl App {
 
     pub(super) fn apply_skirmish_leave(state: &mut AppState, leave: SkirmishLeave) {
         match leave {
-            SkirmishLeave::Start(session) => Self::leave_shell_dialog_then(
-                state,
-                ShellSlideKind::Skirmish,
-                ShellExitThen::StartSkirmish(Box::new(session)),
-            ),
+            SkirmishLeave::Start(session) => {
+                if state.frontend.skirmish_shell_state.dedicated_instance() {
+                    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+                    if let Err(error)=Self::launch_dedicated_skirmish(state,session) {
+                        log::error!("Cannot start dedicated skirmish: {error:#}");
+                        super::shell_skirmish::show_dedicated_notice(
+                            &state.platform.window,&mut state.frontend.skirmish_shell_state,
+                            &mut state.dialogs,format!("{}: {error:#}",crate::i18n::tr("VERA:DedicatedFailed")));
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+                    super::shell_skirmish::show_dedicated_notice(
+                        &state.platform.window,&mut state.frontend.skirmish_shell_state,
+                        &mut state.dialogs,crate::i18n::tr("VERA:DedicatedFailed"));
+                } else {
+                    Self::leave_shell_dialog_then(
+                        state, ShellSlideKind::Skirmish,
+                        ShellExitThen::StartSkirmish(Box::new(session)),
+                    );
+                }
+            },
             SkirmishLeave::Back => Self::leave_shell_dialog_then(
                 state,
                 ShellSlideKind::Skirmish,
@@ -3240,6 +3255,93 @@ impl App {
                 );
             }
         }
+    }
+
+    /// Start private authority and attach in the current window (no local match Sim).
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn launch_dedicated_skirmish(
+        state: &mut AppState,
+        mut session: crate::skirmish_launch::SkirmishLaunchSession,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        use anyhow::{Context, ensure};
+        use std::{fs, io::Write, process::{Command, Stdio}};
+        let assets = state.process_assets.manager().context("Game assets are not loaded")?;
+        ensure!(!assets.mod_selected() && assets.ini_roots().is_stock()
+            && !crate::util::ra2_launch::enabled(), "Dedicated Skirmish currently requires stock YR");
+        ensure!(state.frontend.skirmish_shell_state.selected_copilot().is_empty()
+            && session.bot_seats().is_empty() && session.mod_ai_slots.is_empty(),
+            "Dedicated Skirmish currently supports native AI only and no co-pilot");
+        ensure!(session.humans.len() == 1 && (1..=7).contains(&session.opponents.len()),
+            "Choose one local seat and 1..7 AI opponents");
+        ensure!(!session.local_player().is_observer(),
+            "Dedicated player mode requires an active seat; use separate vera20k-watch for observation");
+        let selected = session.selected_map_file.as_mut().context("Choose a map")?;
+        let config = state.config.game_config().context("Game settings are unavailable")?;
+        let retail = fs::canonicalize(&config.paths.ra2_dir)?;
+        let source = crate::map::source::map_source_identity(&retail, selected, assets)?;
+        ensure!(source.is_authored(), "Dedicated Skirmish currently requires a fixed authored map");
+        let (_, map_sha256) = source.physical_identity().context("Missing physical map identity")?;
+        if let crate::map::source::LoadedMapSource::Loose { path, .. } = &source {
+            *selected = fs::canonicalize(path)?.to_str()
+                .context("Map path must be UTF-8")?.to_owned();
+        }
+        let settings = fs::canonicalize(config.paths.settings_dir())?;
+        let executable = std::env::current_exe()?;
+        let bin = executable.parent().context("Missing executable directory")?;
+        let server = bin.join(format!("vera20k-dedicated-server{}", std::env::consts::EXE_SUFFIX));
+        ensure!(server.is_file(),
+            "Build/install vera20k-dedicated-server beside the game executable");
+        // A new directory and unpredictable local token for every match.
+        let mut entropy = [0u8; 32];
+        getrandom::fill(&mut entropy).map_err(|e| anyhow::anyhow!("Cannot obtain local token: {e}"))?;
+        let token: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
+        let parent = settings.join("DedicatedInstances");
+        fs::create_dir_all(&parent)?;
+        let directory = parent.join(&token[..16]);
+        fs::create_dir(&directory)?;
+        let launch_path = directory.join("skirmish.json");
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&launch_path)?;
+        serde_json::to_writer_pretty(&mut file, &serde_json::json!({
+            "session": session,
+            "personal_rules": state.process_assets.personal_rules(),
+            "map_sha256": map_sha256,
+        }))?;
+        file.flush()?;
+        drop(file);
+        let seed = crate::app::match_bootstrap::read_match_seed(
+            &mut crate::app::match_bootstrap::OrdinaryMatchSeedClock).value;
+        let mut command = Command::new(server);
+        command.arg("--state-dir").arg(directory.join("instance"))
+            .arg("--ra2-dir").arg(&retail)
+            .arg("--seed").arg(seed.to_string())
+            .arg("--batch-ticks").arg("3")
+            .arg("--native-client")
+            .arg("--skirmish-config").arg(&launch_path)
+            .arg("--local-view-listen").arg("127.0.0.1:0")
+            .arg("--local-token").arg(&token)
+            .arg("--local-endpoint-file").arg(directory.join("endpoint.json"))
+            .arg("--checkpoint-recovery")
+            .env("VERA20K_GAME_DIR", &retail);
+        // Preserve logs even if the independent client cannot start.
+        let log = fs::File::create(directory.join("host.log"))?;
+        command.stdin(Stdio::null()).stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        state.dedicated_client.begin(command,directory.clone(),session.clone(),seed,token,map_sha256.to_owned())?;
+        // Same native loading path/assets/cameos/input as unchecked Skirmish;
+        // its fixed seed is exactly the authority's launch seed.
+        if let Err(error)=Self::start_skirmish_session(state,session,
+            &mut super::dedicated_client::AuthoritySeed(seed))
+        {
+            state.dedicated_client.abandon();
+            return Err(error);
+        }
+        state.frontend.multiplayer_shell_runtime.persist_snapshot();
+        Ok(directory)
     }
 
     pub(super) fn handle_skirmish_back(state: &mut AppState) {

@@ -71,12 +71,12 @@ def main():
             if not forward_enabled.is_set() or len(packet) < HEADER.size or source[0] != "127.0.0.1":
                 continue
             magic, instance, generation, sequence, tick, index, count, total = HEADER.unpack_from(packet)
-            if magic in (b"VDS2", b"VDM2", b"VDA2"):
+            if magic in (b"VDS2", b"VDM2", b"VDA2", b"VDS3", b"VDM3", b"VDA3"):
                 counts["max_baseline_bytes"] = max(counts["max_baseline_bytes"], total)
                 counts["max_chunks"] = max(counts["max_chunks"], count)
-            if magic == b"VDS2" and index == 0:
+            if magic in (b"VDS2", b"VDS3") and index == 0:
                 drop_actor = sequence % 3 == 0
-            if magic == b"VDA2" and drop_actor and index == 0:
+            if magic in (b"VDA2", b"VDA3") and drop_actor and index == 0:
                 drop_actor = False
                 counts["dropped_chunks"] += 1
                 dropped_sequences.add((instance, generation, sequence))

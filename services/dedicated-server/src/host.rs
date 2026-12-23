@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use crate::checkpoint::RecoveryPlan;
 use crate::journal::Journal;
-use crate::protocol::{MAX_REPLY, MAX_REQUEST, Reply, Signature, Work, read_line, validate_step, write_line};
+use crate::protocol::{MAX_REQUEST, Reply, Signature, Work, read_line, read_reply, validate_step, write_line};
 use crate::watch::Watch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,11 +57,7 @@ impl Process {
         }
         if let Err(error) = thread::Builder::new().name("dedicated-ipc-read".into()).spawn(move || {
             loop {
-                let reply = match read_line(&mut output, MAX_REPLY) {
-                    Ok(Some(line)) => serde_json::from_slice::<Reply>(&line).map_err(|e| e.to_string()),
-                    Ok(None) => Err("worker IPC closed".into()),
-                    Err(error) => Err(error.to_string()),
-                };
+                let reply = read_reply(&mut output).map_err(|error|error.to_string());
                 let failed = reply.is_err();
                 if responses.send(reply).is_err() || failed { break; }
             }
@@ -102,6 +98,8 @@ pub struct Host {
     options: Options,
     journal: Journal,
     watch: Watch,
+    local:Option<crate::local::Local>,
+    local_order:Option<(u64,SyncSender<Value>)>,
     process: Option<Process>,
     phase: Phase,
     generation: u64,
@@ -120,6 +118,7 @@ pub struct Host {
     // replay has verified the entire prior committed prefix.
     view: Option<Value>,
     local_state: Option<Value>,
+    native_view: Option<crate::local::NativeView>,
     next_tick: Instant,
     next_watch: Instant,
     next_sync: Instant,
@@ -147,7 +146,7 @@ fn operator_output() -> Result<SyncSender<Value>> {
 }
 
 impl Host {
-    pub fn new(options: Options, mut journal: Journal, watch: Watch) -> Result<Self> {
+    pub fn new(options: Options, mut journal: Journal, watch: Watch,local:Option<crate::local::Local>) -> Result<Self> {
         journal.set_segment_limit(options.journal_segment_steps)?;
         let next_checkpoint_tick = journal.checkpoints.last().map_or(0, |c| c.tick)
             .saturating_add(options.checkpoint_every_ticks);
@@ -156,11 +155,11 @@ impl Host {
         let durable_steps = journal.steps.len();
         let generation = journal.generation;
         Ok(Self {
-            options, journal, watch, process: None, phase: Phase::Starting,
+            options, journal, watch, local,local_order:None,process: None, phase: Phase::Starting,
             generation, next_id: 0, awaiting_ready: false, spawned_at: now,
             flight: None, replay_at: None, checkpoint_trial: None, skip_checkpoint: false,
             fallback_reason: None, recovery_started: now, last_recovery: None, next_checkpoint_tick,
-            view: None, local_state: None,
+            view: None, local_state: None, native_view:None,
             next_tick: now, next_watch: now, next_sync: now + Duration::from_secs(2),
             durable_tick, durable_steps, failures: 0, healthy_steps: 0,
             restart_at: now, fault: None, operator_output: operator_output()?, automatic_reset_used: false,
@@ -199,7 +198,26 @@ impl Host {
             "generation":self.generation, "phase":self.phase.label(), "tick":self.journal.frontier(),
             "observer":if live { self.view.as_ref() } else { None },
         });
-        self.watch.publish(self.journal.manifest.instance, self.generation, self.journal.frontier(), body);
+        if let Some(local)=self.local.as_mut() {
+            let seat=if live && self.journal.manifest.launch.local_demo {
+                self.local_state.as_ref().map(|v|json!({"house":v["house"],"factories":v["factories"],"build_options":v["build_options"],
+                    "owned":v["units"].as_array().into_iter().flatten().filter_map(|u|u["id"].as_u64()).collect::<Vec<_>>() }))
+            } else {None};
+            let native=if live && self.journal.manifest.launch.native_client {
+                self.native_view.clone()
+            } else {None};
+            let reason=if self.phase==Phase::Ended {
+                self.journal.steps.last().and_then(|s|match &s.signature {
+                    Signature::Finished{reason,..}=>Some(reason.clone()),_=>None,
+                })
+            } else {None};
+            local.publish(body.clone(),seat,native,reason);
+        }
+        // The active-seat debug full view is private TCP-only. Otherwise the
+        // existing observer/diagnostic feed remains unchanged.
+        if !self.journal.manifest.launch.local_demo {
+            self.watch.publish(self.journal.manifest.instance, self.generation, self.journal.frontier(), body);
+        }
         self.watch.record_host_publish(started.elapsed());
         self.next_watch = Instant::now() + Duration::from_secs(1);
     }
@@ -216,6 +234,7 @@ impl Host {
         self.generation = self.journal.next_generation()?;
         self.view = None;
         self.local_state = None;
+        self.native_view = None;
         self.next_id = 0;
         self.flight = None;
         self.replay_at = None;
@@ -281,6 +300,7 @@ impl Host {
         self.restart_at = Instant::now();
         self.view = None;
         self.local_state = None;
+        self.native_view = None;
         self.emit(json!({"event":"instance_reset","old_instance":old_instance,"old_directory":old_dir,
             "new_instance":instance,"new_directory":directory,"reason":reason}));
         self.emit(self.status());
@@ -376,12 +396,17 @@ impl Host {
 
     fn capture(&mut self, reply: &Reply, signature: &Signature) -> Result<()> {
         if matches!(signature, Signature::Queued { .. }) {
-            ensure!(reply.observer.is_none(), "queued order cannot publish a new scene");
+            ensure!(reply.observer.is_none() && reply.native_meta.is_none(), "queued order cannot publish a new scene");
             return Ok(());
         }
         let view = reply.observer.as_ref().context("missing committed observer picture")?;
         ensure!(view["tick"].as_u64() == Some(signature.tick()), "observer picture belongs to a different tick");
         ensure!(reply.event["observation"]["tick"].as_u64() == Some(signature.tick()), "local observation belongs to a different tick");
+        if let (Some(meta),Some(bytes))=(&reply.native_meta,&reply.native_bytes) {
+            ensure!(self.journal.manifest.launch.native_client,"unsolicited native frame");
+            self.native_view=Some(crate::local::NativeView{generation:self.generation,
+                tick:signature.tick(),sha256:meta.sha256.clone(),bytes:bytes.clone()});
+        }
         self.view = Some(view.clone());
         self.local_state = Some(reply.event["observation"].clone());
         Ok(())
@@ -525,6 +550,65 @@ impl Host {
         Ok(())
     }
 
+    fn local_error(reply:&SyncSender<Value>,message:&str) {
+        let _sent=reply.try_send(json!({"kind":"error","message":message}));
+    }
+
+    fn poll_local(&mut self) -> bool {
+        use crate::local::CallKind;
+        // Bounded queue, settled native boundary and exact incarnation.
+        if self.flight.is_some() && matches!(self.phase,Phase::Running|Phase::Paused) {return true;}
+        let call=self.local.as_ref().and_then(|l|l.commands.try_recv().ok());
+        let Some(call)=call else {return true;};
+        if Instant::now()>call.expires || call.instance!=self.journal.manifest.instance
+            || call.generation!=self.generation {
+            Self::local_error(&call.reply,"expired or stale local command");return true;
+        }
+        let order=match call.command {
+            CallKind::Admin(action) => {
+                if self.journal.manifest.launch.configured.is_none() {
+                    Self::local_error(&call.reply,"viewer administration requires configured desktop instance");
+                    return true;
+                }
+                // Explicit allowlist, never general admin JSON, reset, or worker kill.
+                match self.admin(json!({"cmd":action.as_str()})) {
+                    Ok(keep_running) => {
+                        let _=call.reply.try_send(json!({"kind":"admin_ok","action":action.as_str(),
+                            "message":format!("{} accepted at tick {}",action.as_str(),self.journal.frontier())}));
+                        if !keep_running { let _=call.delivered.recv_timeout(Duration::from_secs(1)); }
+                        return keep_running;
+                    }
+                    Err(error) => { Self::local_error(&call.reply,&error.to_string());return true; }
+                }
+            }
+            CallKind::Order(order)=>order,
+        };
+        if !self.journal.manifest.launch.local_demo
+            || !matches!(self.phase,Phase::Running|Phase::Paused) || self.awaiting_ready
+            || self.replay_at.is_some() {
+            Self::local_error(&call.reply,"no active local seat");return true;
+        }
+        if order["action"]=="native_input" && !self.journal.manifest.launch.native_client {
+            Self::local_error(&call.reply,"native player transport not enabled");return true;
+        }
+        let request=json!({"cmd":"order","order":order});
+        if !matches!(serde_json::from_value::<vera20k_play_cli::play_cli::Request>(request.clone()),
+            Ok(vera20k_play_cli::play_cli::Request::Order{..})) {
+            Self::local_error(&call.reply,"invalid native order");return true;
+        }
+        match self.send(request,false) {
+            Ok(())=>self.local_order=Some((self.next_id,call.reply)),
+            Err(e)=>Self::local_error(&call.reply,&e.to_string()),
+        }
+        true
+    }
+
+    fn abandon_local(&mut self) {
+        if let Some((_,reply))=self.local_order.take() {
+            Self::local_error(&reply,"native outcome unknown; do not retransmit automatically");
+        }
+    }
+
     fn poll_worker(&mut self) {
         let Some(process) = self.process.as_mut() else { return; };
         match process.replies.try_recv() {
@@ -538,9 +622,18 @@ impl Host {
                     }
                     return;
                 }
+                let local_result=self.local_order.as_ref().filter(|(id,_)|*id==reply.id)
+                    .map(|_|(reply.event["event"].as_str()==Some("queued"),reply.event["message"].as_str().unwrap_or("native order rejected").to_owned()));
                 if let Err(error) = self.handle_reply(reply) {
+                    self.abandon_local();
                     let reason = format!("worker protocol/recovery failure: {error:#}");
                     if self.phase == Phase::Recovering { self.recovery_failed(reason); } else { self.fault(reason); }
+                } else if let Some((queued,message))=local_result {
+                    if let Some((_,tx))=self.local_order.take() {
+                        if queued {
+                            let _sent=tx.try_send(json!({"kind":"admitted","tick":self.journal.frontier(),"durable":false}));
+                        } else {Self::local_error(&tx,&message);}
+                    }
                 }
                 return; // drain a queued terminal reply before testing exit
             }
@@ -589,7 +682,17 @@ impl Host {
         }
         if self.phase == Phase::Running && Instant::now() >= self.next_tick {
             let ticks = self.journal.manifest.launch.batch_ticks;
-            let interval = Duration::from_secs_f64(f64::from(ticks) / f64::from(vera20k_util::util::fixed_math::SIM_TICK_HZ));
+            let interval = if let Some(cfg) = &self.journal.manifest.launch.configured {
+                // Same 16 ms buckets as the offline frame pacer. Host speed 0
+                // (uncapped offline) is deliberately capped on the persistent host.
+                match cfg.session.options.game_speed {
+                    0 => Duration::from_secs_f64(f64::from(ticks)/45.0),
+                    8 => Duration::from_secs_f64(f64::from(ticks)/90.0),
+                    n => Duration::from_millis(u64::from(ticks)*16*n.clamp(1,6) as u64),
+                }
+            } else {
+                Duration::from_secs_f64(f64::from(ticks) / f64::from(vera20k_util::util::fixed_math::SIM_TICK_HZ))
+            };
             self.next_tick = Instant::now() + interval;
             if let Err(error) = self.send(json!({"cmd":"tick","ticks":ticks}), false) {
                 self.worker_failed(error.to_string());
@@ -693,6 +796,9 @@ impl Host {
         self.emit(self.status());
         loop {
             self.poll_worker();
+            if self.local_order.is_some() && (self.flight.is_none() || !matches!(self.phase,Phase::Running|Phase::Paused)) {
+                self.abandon_local();
+            }
             for _ in 0..16 {
                 match input.try_recv() {
                     Ok(Ok(command)) => match self.admin(command) {
@@ -704,6 +810,7 @@ impl Host {
                     Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                 }
             }
+            if !self.poll_local() { return Ok(()); }
             self.schedule();
             if self.phase != Phase::Faulted && Instant::now() >= self.next_sync {
                 if let Err(error) = self.sync() { self.fault(format!("journal sync failed: {error:#}")); }

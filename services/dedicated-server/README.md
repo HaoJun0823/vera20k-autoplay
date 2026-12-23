@@ -396,3 +396,122 @@ Tactical parity. At elevated loss a complete actor scene can still be rare.
 Do not claim 20,000-unit real-time performance based on transport fixtures.
 The next gate is one bounded actual service+watcher match and recovery
 smoke, then the small playable authoritative client vertical slice.
+
+## DS-D1: private reliable view and first active-seat development client
+
+The DS-C6 Windows relay witness repeatedly lost one fragment of a specific
+1157-byte compressed overlay page. That is a reported symptom, not a proven
+root cause. The VDS3 sender recursively subdivides ordinary page rows toward
+a 1000-byte compressed target and distributes fragments evenly (1157 bytes
+becomes 579 + 578, rather than 1156 + 1). The Rust receiver and Python
+witness accept VDS2 and VDS3; old VDS2-only clients cannot decode VDS3 sends.
+The same exact digest, generation, typed state and ground checks remain.
+Report actual sent/received fragments per lane; do not infer a recovered
+live scene from a passing offline decoder.
+
+For first playable development, a separate opt-in loopback TCP endpoint
+avoids UDP/relay loss entirely. It uses bounded length-prefixed JSON (16 KiB
+request, 10 MiB response), explicit local token and instance identity, one
+active connection, one queued native order at a time, and a latest committed
+complete view. The socket thread handles all blocking I/O. Native command
+admission and journal recording still happen in the host/worker on the
+existing settled frontier; admission is not execution or disk durability.
+Worker recovery invalidates old generation commands; timeout is an unknown
+outcome, never an automatic resend. A closing client does not stop the host.
+
+`--local-view-listen 127.0.0.1:32021 --local-token TOKEN` on a **new** active
+match (without `--spectate`) explicitly enables local_demo. Player demo
+uses the full read-only projection with actual native actor art, separately
+published owned object IDs, credits and factory state. It never broadcasts
+the active demo's full view on UDP. This is a trusted LOCAL full-vision
+development mode, NOT a competitive player protocol: fog, shroud, redaction
+and remote authenticated roles are still required before multiplayer. If
+`--spectate` is supplied the same endpoint is read-only, with no active seat.
+No public bind, LAN player access, remote admin, game asset download, local
+simulation or fallback to peer lockstep is introduced. Existing launch
+manifests deserialize local_demo as false. Same-executable recovery rules
+remain; use a fresh state directory for the first new-build demonstration.
+
+Historical DS-D1 used a standalone interactive viewer. DS-D3 removes that
+ownership: the game client now owns player commands; `tools/local_play.py
+--spectate` is an independent AI-vs-AI observer helper only. The main
+client retains D1's experimental LMB selection, Tab cycle, RMB order, D
+deploy, S stop, B/P production and placement, V/I mobile completion, and
+arrows/+/- camera controls. This is not complete RA2 tactical HUD parity.
+Picking cells uses the projected ground heights and is approximate on
+overlapping terrain. Native validates actual ownership, visibility,
+buildability and order semantics. The client does not predict movement.
+
+`tools/local_play_smoke.py` is a small real native proof: receive a complete
+TCP authoritative snapshot, reject stale generation/non-owned actor,
+admit MCV deploy, separately observe a new native construction yard, then
+verify host progress after disconnect. Run it once with built server and
+retail assets, and use the main client to manually witness interaction.
+Do not demand a large stress test or a successful UDP relay smoke as a
+precondition for exercising this loopback path. Revalidate UDP separately
+on real Windows before claiming the original fault is fixed.
+
+### DS-D3: client-owned remote match; headless authority; separate observer
+
+This supersedes D2's host-launched interactive viewer. Three programs have
+distinct ownership:
+
+* `vera20k-dedicated-server`: persistent native authority host and supervised
+  headless worker, journal/checkpoints, bounded loopback player projection
+  and command admission, separate existing authorized-observer UDP feed.
+  It never launches a graphics or viewer process.
+* `vera20k`: ordinary game client. Opt in via Skirmish > Game Options >
+  Dedicated instance. The client starts its own one-shot hidden static map
+  export (temporary prototype terrain preparation), starts the headless
+  authority, discovers its bound loopback endpoint, and attaches in the
+  **existing** game window/GPU. No second interactive window and no local
+  simulation match. The existing native projection renderer is temporarily
+  embedded; normal tactical HUD, fog-of-war, group selection, client-side
+  interpolation and complete gameplay parity remain future work.
+* `vera20k-watch` (feature `dedicated-watch`): explicitly launched,
+  read-only authorized-observer application. UDP is unchanged, and reliable
+  TCP snapshot mode is restricted to observer-only instances: this program
+  has no usable player/admin command queue. It is not required for players.
+
+Build/install server next to game executable. The observer binary is
+optional. Use a fresh state directory for each launch; old D2 state cannot
+be assumed compatible after changing the executable. Dedicated mode
+currently supports fixed stock YR maps, one active local seat, 1–7 native
+AI; no co-pilot/mod AI/bots. An independent AI-only authority and observer
+can still be launched using the explicit observer helper. The checked mode
+is full-view, strictly private loopback development; do not expose player
+data remotely or treat it as a competitive player protocol. Unchecked
+Skirmish keeps the original native local match path.
+
+Start shows a startup notice in the existing window and then the remote
+projection. Escape cancels a picker/placement, then detaches back to
+Skirmish; F6 in Skirmish reconnects to the last endpoint in this game
+process. Closing the game does not stop the authority. F8 toggles pause,
+F9 saves, F7 requests a checkpoint (pause first), F10 twice stops; B/P
+select native build / ready types. Use a new launch for a new match.
+
+The host accepts `--local-endpoint-file FILE` with a loopback listener,
+including port 0. This JSON publishes only the bound address and instance
+ID; no token or renderer paths. The client owns the separate private
+capability. If detached, administer an instance explicitly:
+
+```text
+vera20k-dedicated-server --local-admin INSTANCE_PARENT_DIRECTORY pause
+vera20k-dedicated-server --local-admin INSTANCE_PARENT_DIRECTORY stop
+```
+
+The legacy `--desktop-admin` alias still works. The one-client TCP endpoint
+does not serve simultaneous admin/player sockets; disconnect the player
+first. The admin subcommand supports pause/resume/save/checkpoint/stop
+only. The host never spawns a viewer; old `--desktop-client`,
+`--desktop-watch`, `--desktop-settings`, `--desktop-output` and
+`--desktop-reopen` are removed. For independent observation, use the UDP
+observer feed of an AI-only instance or the explicit `--spectate`
+helper, not the active player's full-vision TCP endpoint.
+
+Do not share `client-token` or `local-connection.json`. The actual
+authority state directory is INSTANCE_PARENT_DIRECTORY/instance. Check
+host.log and map-export.log for errors. Never delete a running state
+directory. The same executable/map/rules and existing recovery limits
+still apply. Current-process F6 does not implement reconnect across a
+game process restart; detached administration remains available.

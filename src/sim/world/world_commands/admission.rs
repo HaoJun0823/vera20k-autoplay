@@ -180,6 +180,108 @@ pub(super) fn command_entity_allowed(
 }
 
 impl Simulation {
+    /// Trusted local dedicated-server input. Keep native record bytes but
+    /// derive the sender and stamp on the authoritative world, not client.
+    /// Stock offline execution is not otherwise a hostile network boundary.
+    pub fn admit_dedicated_input(
+        &self, owner:InternedId, envelope:crate::sim::command::CommandEnvelope, rules:&RuleSet,
+    )->Result<crate::sim::command::CommandEnvelope,String> {
+        use crate::sim::command::{CommandEnvelope,Command::*};
+        let tick=self.session.tick();
+        if self.session.current_house()!=Some(owner) || self.session.input_locked()
+            || !self.houses.contains_key(&owner) || self.local_player_defeated() {
+            return Err("no controllable dedicated seat".into());
+        }
+        let mut payload=envelope.payload;
+        let decoded;
+        let subject=match &mut payload {
+            SynchronizedRecord{record}=>{
+                let Some(c)=self.decode_native_command_record(record,tick) else {
+                    return Err("unrecognized native command record".into());
+                };
+                if c.owner!=owner || record.is_processed() {
+                    return Err("foreign or processed native command".into());
+                }
+                // Carrier owner/stamp are never authority. Validate the
+                // decoded operation, and then restamp the original bytes.
+                record.set_frame_stamp(self.session.binary_frame() as i32);
+                decoded=c.payload;
+                &decoded
+            }
+            other=>{
+                if envelope.owner!=owner {
+                    return Err("foreign semantic command owner".into());
+                }
+                &*other
+            }
+        };
+        if subject.interned_ids().any(|id|id.index() as usize>=self.interner.len()) {
+            return Err("unknown command type id".into());
+        }
+        // Exclude process/UI/network/mod control and unsanctioned raw records.
+        // Exit and Options belong to the local UI; admin has its typed lane.
+        match subject {
+            ExitMatch | Destruct | OpenOptions | RemovePlayer{..} | SetLatencyFudge{..}
+            | SetGameSpeed{..} | LiveGameSpeed{..} | ModuleMessage{..}
+            | PlanningRecord{..} => return Err("command not enabled in native local dedicated mode".into()),
+            SynchronizedRecord{record}=>{
+                use crate::sim::command as wire;
+                if !matches!(record.opcode(),
+                    wire::MEGAMISSION_OPCODE | wire::ARCHIVE_OPCODE | wire::DETONATE_OPCODE
+                    | wire::PRODUCE_OPCODE | wire::SUSPEND_OPCODE | wire::ABANDON_OPCODE
+                    | wire::ABANDON_ALL_OPCODE | wire::PLACE_OPCODE
+                    | wire::SpecialPlaceRecord::OPCODE | wire::VERA_PAID_SUPER_OPCODE
+                    | wire::VERA_CYCLE_PRODUCER_OPCODE | wire::VERA_SILO_SUPER_OPCODE
+                    | wire::MoveTogetherRecord::OPCODE) {
+                    return Err("raw native opcode not enabled".into());
+                }
+            }
+            _=>{}
+        }
+        let owns=|id:u64|self.entities().get_with_hot(id).is_some_and(|(actor,hot)|{
+            actor.owner()==owner && hot.is_alive() && hot.status().is_active() && !hot.status().in_limbo()
+        });
+        let bounded=|ids:&[u64]|ids.len()<=4096;
+        let extra=match subject {
+            Select{entity_ids,..}=>bounded(entity_ids),
+            SelectGesture{mutation,planning}=>!*planning && bounded(&mutation.select)&&bounded(&mutation.deselect)
+                && match &mutation.kind {
+                    crate::sim::command::SelectionKind::TypeBand{starts}=>starts.len()<=mutation.select.len()
+                        && starts.iter().all(|&i|(i as usize)<mutation.select.len())
+                        && starts.windows(2).all(|pair|pair[0]<pair[1]),
+                    crate::sim::command::SelectionKind::CenterTeam{order,..}=>bounded(order),
+                    _=>true,
+                },
+            AssignControlGroup{entity_ids,..}=>bounded(entity_ids)&&entity_ids.iter().all(|&id|owns(id)),
+            QueueProductionAtFactory{scope_buildings,..}
+            | CancelProductionAtFactory{scope_buildings,..}
+            | SuspendProductionAtFactory{scope_buildings,..}
+            | CameoAtFactory{scope_buildings,..}=>bounded(scope_buildings)&&scope_buildings.iter().all(|&id|owns(id)),
+            _=>true,
+        };
+        let allowed=match resolve_command_subject(
+            self.playfield_bounds(),self.playfield_size_height(),self.entities(),
+            &self.bombs,&self.houses,self.resolved_terrain(),self.overlay_grid(),subject,rules,
+        ) {
+            CommandSubject::Local | CommandSubject::Primary(_)=>true,
+            CommandSubject::House(house,_)=>house==owner,
+            CommandSubject::Actor(id,_)=>owns(id),
+            CommandSubject::Actors(ids,_)=>bounded(ids)&&ids.iter().all(|&id|owns(id)),
+            CommandSubject::Bunker(id)=>owns(id)
+                && self.entities().get(id).and_then(|e|e.bunker.occupant()).is_none_or(owns),
+            _=>false,
+        };
+        if !extra || !allowed || !self.can_issue_local_command(subject,rules) {
+            return Err("dedicated authority refused native command subject".into());
+        }
+        Ok(match payload {
+            SynchronizedRecord{record}=>CommandEnvelope::synchronized(record,tick),
+            payload=>CommandEnvelope::new(owner,tick,payload),
+        })
+    }
+}
+
+impl Simulation {
     /// Project lockstep control and the receiver's slave gate for a
     /// prospective command before encoding or showing its feedback. The
     /// receiver rechecks the same subjects against the live state and its

@@ -2,7 +2,7 @@
 //! No SimHost, scenario runtime, replay, or network-supplied asset bytes.
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, path::Path};
-use vera20k::{
+use crate::{
     assets::{asset_manager::{AssetManager, MediaArchiveMode}, pal_file::Palette,
         shp_file::ShpFile, vpl_file::VplFile},
     map::{source::load_map_ini_by_name_or_path_with_assets, theater::load_scenario_theater},
@@ -91,8 +91,8 @@ pub struct WatchArt {
     palette: Palette,
     anim_palette: Option<Palette>,
     theater_palette: Palette,
-    tile_lookup: vera20k::map::theater::TilesetLookup,
-    ground_light: vera20k::map::lighting::LightingProfileUnits,
+    tile_lookup: crate::map::theater::TilesetLookup,
+    ground_light: crate::map::lighting::LightingProfileUnits,
     resource_palette: Palette,
     theater: String,
     vpl: Option<VplFile>,
@@ -115,7 +115,7 @@ impl WatchArt {
         ensure!(format!("{:016x}", loaded.ini.content_hash()).eq_ignore_ascii_case(map_hash),
             "watch retail map hash does not match backdrop");
         let theater = read_map_theater(&loaded.ini);
-        let ground_light=vera20k::map::lighting::parse_lighting_profiles(&loaded.ini).normal;
+        let ground_light=crate::map::lighting::parse_lighting_profiles(&loaded.ini).normal;
         let data = load_scenario_theater(&mut assets, &theater, &loaded.ini, false)?
             .context("watch theater unavailable")?;
         let anim_palette = assets.get_ref("anim.pal").and_then(|data| Palette::from_bytes(data).ok());
@@ -129,15 +129,15 @@ impl WatchArt {
         })
     }
 
-    pub fn ground_lights(&self,rows:&[vera20k::util::watch_terrain::GroundRow])
-        ->vera20k::map::lighting::CellLightGrid {
-        vera20k::map::lighting::build_cell_light_grid_from_heights_and_units_with_detail(
+    pub fn ground_lights(&self,rows:&[crate::util::watch_terrain::GroundRow])
+        ->crate::map::lighting::CellLightGrid {
+        crate::map::lighting::build_cell_light_grid_from_heights_and_units_with_detail(
             rows.iter().map(|row|((row.0,row.1),row.5)),self.ground_light.into(),2)
     }
 
-    pub fn load_ground_images(&self,needed:&std::collections::HashSet<vera20k::map::theater::TileKey>)
-        ->std::collections::HashMap<vera20k::map::theater::TileKey,vera20k::map::theater::TileImage> {
-        vera20k::map::theater::load_tile_images(&self.assets,&self.tile_lookup,&self.theater_palette,needed)
+    pub fn load_ground_images(&self,needed:&std::collections::HashSet<crate::map::theater::TileKey>)
+        ->std::collections::HashMap<crate::map::theater::TileKey,crate::map::theater::TileImage> {
+        crate::map::theater::load_tile_images(&self.assets,&self.tile_lookup,&self.theater_palette,needed)
     }
 
     pub fn begin_frame(&mut self) {

@@ -14,6 +14,7 @@
 //! them.
 // A focused test build leaves out the other test groups, and with them the
 // callers of test-only helpers outside the group (tools/README.md, "Test groups").
+#![recursion_limit = "256"]
 #![cfg_attr(
     test_focus,
     allow(
@@ -60,6 +61,9 @@ pub use vera20k_audio::audio;
 
 // The app orchestrator. Public for testing but not intended for direct use.
 pub mod app;
+
+#[cfg(any(target_os="windows",target_os="linux",target_os="macos"))]
+pub mod dedicated_view;
 
 /// Offline PNG contact sheets of movie subtitles, for reviewing issue 5381.
 /// Enabled on native builds that have the GPU renderer; not part of the game.

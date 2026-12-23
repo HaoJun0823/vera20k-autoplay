@@ -13,7 +13,8 @@ def encode(value):
 
 def packets(lane, generation, seq, tick, compressed):
     count=(len(compressed)+PAYLOAD-1)//PAYLOAD
-    return [HEADER.pack(lane,7,generation,seq,tick,i,count,len(compressed))+compressed[i*PAYLOAD:(i+1)*PAYLOAD] for i in range(count)]
+    stride=(len(compressed)+count-1)//count if lane.endswith(b"3") else PAYLOAD
+    return [HEADER.pack(lane,7,generation,seq,tick,i,count,len(compressed))+compressed[i*stride:(i+1)*stride] for i in range(count)]
 
 
 def fixture(tick, generation=1, n=20000):
@@ -90,6 +91,18 @@ class TestPagedWitness(unittest.TestCase):
         next_manifest,_=bundle(fixture(1,2,140))
         self.assertIsNone(feed(ingress,b"VDS2",2,1,1,next_manifest))
         self.assertIsNone(feed(ingress,lost[0],1,101,10,pages[lost]))
+
+    def test_vds3_balanced_fragment_and_reassembly(self):
+        fake=packets(b"VDM3",1,1,1,bytes(1157))
+        self.assertEqual([len(p) for p in fake],[44+579,44+578])
+        original=fixture(10,n=140)
+        manifest,pages=bundle(original)
+        ingress=PagedIngress()
+        self.assertIsNone(feed(ingress,b"VDS3",1,1,10,manifest))
+        actual=None
+        for i,((lane,_),data) in enumerate(pages.items(),1):
+            actual=feed(ingress,lane[:3]+b"3",1,i,10,data) or actual
+        self.assertEqual(actual,original)
 
     def test_bounded_inflate(self):
         ingress=PagedIngress()
