@@ -1,124 +1,160 @@
 # SkyLyn Native development plan
 
-## Scope and baseline
+## Authority and baseline
 
-- Base: `2a6e549d9cff12babd8cd8c5e5704ba4a03692ce` (`autoplay-skylyn`).
-- Source: the maintainer-tested native fork of AutoPlay v4, merged with the
-  maintainer-selected upstream revision. Shallow history does not prove ancestry.
-- Product boundaries: [spec.md](spec.md); responsibility/interface ownership:
-  [architecture.md](architecture.md); actual feature inventory:
-  [coverage.md](coverage.md).
-- Design authorities: maintainer-provided SkyLyn v1.0 frozen ARCHITECTURE,
-  CONTRACTS, INVARIANTS and CONFORMANCE; the L0/L3/L4 development specification
-  and deep-research report provide engineering guidance. Historical WASM
-  implementations and match records are research, not runtime dependencies.
-- Native only. Retain portable contracts where useful; do not change the WASM
-  host or wait for its SDK. Keep human delegation and full offline autonomy on
-  the same policy. No third policy, no network enablement, no engine rule changes.
-- Preserve established native behavior while introducing evidence-bearing
-  interfaces. The maintainer runs Rust compilation, native tests and matches
-  locally. Static inspection is not a passing native test.
+This is the active, behavior-preserving AutoPlay migration plan. The earlier
+numbered development line is retired; its commits, reports and benchmark
+identifiers remain historical evidence. Do not continue that numbering for
+new code, commits, diagnostics or candidates.
 
-## Work packages and acceptance
+- Frozen behavior reference: `deba49cf56e331b8f012960c86539d642d02708f` (historical AP022).
+- Reference tree: `9f04698e520578830c650ac44d0461e107d6ed62`.
+- Read-only donor: `46e9df58764072cc172a8b0f28756c454531cff9` (archived AP120 line).
+  Its supplied working-tree patch is separate evidence, not part of donor HEAD.
+- Design authority: SkyLyn v2.0 ARCHITECTURE, CONTRACTS, INVARIANTS,
+  CONFORMANCE and INTERACTION, with SkyLyn-REF as research guidance.
+- Product boundaries remain in [spec.md](spec.md), implementation ownership in
+  [architecture.md](architecture.md), and capability inventory in
+  [coverage.md](coverage.md). Their legacy three-layer descriptions are
+  current/historical implementation descriptions, not v2.0 conformance.
+  Reconcile those documents as each real ownership boundary migrates.
+- Use the same intelligence for full offline autonomy and human delegation.
+  No new execution path bypassing the ControlBoard, no engine rule changes,
+  no added online authority. Native and WASM are deployment modes, not
+  different decision policies.
 
-These are dependency/acceptance gates, not estimates or claims of completion.
+Source archives for this migration (SHA-256):
 
-| WP | Work | Concrete acceptance |
-|---|---|---|
-| 00 | Baseline and repeatable validation | Record exact source, rules, inputs, seed, build and controller; establish native test/benchmark baseline before gameplay comparisons. |
-| 01 | Typed admission and feedback | No admitted effect is inferred from proposal; cooldown, scope, manual priority, budget, capacity, refusal and queue admission distinguished. Preserve compatibility while migrating each consumer. |
-| 02 | Authority and identity | All affected own actors/resources checked; stale proposals denied on explicit scope/owner change; preserve in-flight effects and manual priority. |
-| 03 | Legal observation | Seat-specific current and remembered facts; hidden-world paired fixtures; missing facts and incomplete results do not become absence or false. |
-| 04 | Effective capabilities | Reuse processed rules; enumerate actual resolved slots, distinguish potential from selected weapons; test multiple slots, elite, passengers, deployment, unknown effects and MOD rule changes. |
-| 05 | Knowledge queries | Describe/check/estimate/search/forecast; evidence, freshness, completeness and deterministic work limits; no resource assignment or command authority. |
-| 06 | Persistent decisions and tasks | L1 purpose/fixed vs delegated parameters; L2 operations, exclusive actor tasks and commitments; no duplicate task identity or resurrection after withdrawal. |
-| 07 | MCV and ready-building chain | Verified deploy/lineage and placement, blocked and stale candidates, denial and takeover; no new payment for the same ready product. |
-| 08 | Production and accounting | Reserves, actual spending, in-progress and delivered facts separate; six of ten deliveries survive factory loss; replacement only within delegated bounds. |
-| 09 | Work and scheduling | Measure/query/command separate from one another, deterministic bounded continuation, freshness and no indefinite starvation. Measure from WP00; introduce limits per slice. |
-| 10 | Domain expansion | Defensive placement, mining, individual local combat, spy, regional engagement; validate each using real native effects, L0/L3/L4 spec and L2 support commitments. |
-| 11 | Broader parity and improvement | Naval/air, combinations, special effects, MODs; compare with fresh v4 baseline on paired seeds, independent holdout and separate performance/architecture measures. |
-
-## AP-021 implementation boundary
-
-AP-021 extends the first house-intent migration in the native fork. The
-following is a source inventory, **not** a conformance report; native
-compilation, effects and gameplay have not yet been tested for this candidate.
-
-| WP | Implemented in candidate | Remaining before acceptance |
-|---|---|---|
-| 00 | Existing candidate gate and paired benchmark retained; all-pair exclusion CSV and tests. | Fresh baseline and candidate binaries, run receipts and independent holdout. |
-| 01 | House and actor order admission receipts; ready-building and regional production consumers. | Persistent native attempt IDs, definitive execution/effect receipts, full migration of legacy consumers. |
-| 02 | Immediate explicit group-change notification, revoked task/dedup cleanup, released passenger authority checks. | Global grant generations, correlated cancellation and authority/effect tests across commands. |
-| 03 | Seat-bound memory, legal current contact/fire and visible ore; paired-hidden-world fixture. | Audit remaining legacy observations and add broader cloak, disguise and MOD fixtures. |
-| 04 | Processed base-slot and elite-mode enumeration; live gunner/weapon query with partial coverage. | Passenger combinations, deployment, special effects, spawned weapons and MOD conformance. |
-| 05 | Read-only query port with stamps, evidence, coverage, budgets, paged site candidates, partial domain models. | Full model families, calibrated losses/routes/time forecasts, portable continuation across snapshots. |
-| 06 | Persistent task IDs and rollback semantics in existing exclusive actor ledger. | General persistent operations, fixed/delegated parameters, cross-resource commitments. |
-| 07 | Typed ready placement and task-bound queued MCV witness. | Exact native object lineage, terminal/cancellation correlation, native blocked/takeover scenarios. |
-| 08 | Native economy quote, admission-correlated regional route and distinct delivery progress. | General batch production, reservations, exact debit/product attribution, multi-producer replacement policy. |
-| 09 | Local query budgets and site cursor. | Global deterministic scheduler, cost measurement and starvation prevention. |
-| 10 | Active consumers in placement, combat, spy, census and diagnostic intelligence; legal ore input. | Complete defensive/mining/combat/spy/regional vertical scenarios with native effects and policy tuning. |
-| 11 | Existing native domain modules and parity/holdout tooling preserved. | Broader naval/air/combined/special/MOD migration and comparative evidence. |
-
-The current query budgets count explicit operations, not CPU instructions.
-The existing native inner predicates may still have their own variable cost.
-Do not equate an observed building with verified native lineage or a unit
-leaving its factory with a correlated execution receipt for every production
-domain. Do not promote a partial model into automatic authorization.
-
-AP-021 adds focused test names to `tools/autoplay_test_plan.json`. The local
-candidate gate remains responsible for checking the actual native test
-inventory. The paired benchmark's optional `compare --all-pairs-output FILE`
-records excluded and missing pairs along with valid pairs; `--output FILE`
-retains its existing valid-pairs-only contract. A nonzero compare exit still
-signals incomplete or incompatible pairs. Keep logs and receipts even if the
-candidate loses, crashes, times out or cannot be compiled.
-
-## Cleanup and naming discipline
-
-Cleanup is a continuous work track, not a one-shot deletion of old code.
-Separate semantic changes from mechanically verified renames/removals wherever
-possible. Use explicit domain names instead of historical round numbers for
-new internal symbols. Preserve diagnostic/test names and public configuration
-keys until each external caller has migrated. Keep raw match evidence elsewhere.
-
-| Existing area | Classification / action |
+| Archive | SHA-256 |
 |---|---|
-| `src/sim/strategy/assist/` | Active default v4 Brain. Classify each pass by responsibility and consumers; migrate its behavior before removing legacy paths. |
-| `autoplay/src/policy.rs`, manager/job/profile | Alternate v2 policy selectable in current UI and test harness. Not dead just because it is not default. Do not delete until an intentional retirement decision covers its callers and tests. |
-| `src/bin/autoplay-match.rs`, `autoplay/src/bin/match.rs` | Two active package targets; compare flags, tooling and semantics before consolidating. Do not rename/delete an executable just because their names match. |
-| `AUTOPLAY_*`, `VERA20K_BRAIN`, numbered audit flags/log fields | Some are still runtime inputs or parsed historical evidence. Trace source, tools, test fixtures, and documentation. Migrate config/report schemas with named aliases only as needed. |
-| `src/sim/control/brain.rs` legacy callbacks | Compatibility boundary, not a second source of truth. Remove each only once migration and tests prove no consumers remain. |
-| `SiteJob` placement proposal/settlement | Use evidence-specific names and states (proposal vs queued vs observed); remove the misleading assumption that placing a proposal in Outbox submits it. |
-| `src/rules/capabilities.rs` fixed eight-slot scan | Confirmed static restriction, not a cleanup-only deletion. Modify in WP04 after checking every Tag consumer and the resolved slot representation; potential capabilities must not enable incorrect live actions. |
-| `autoplay/docs/` | Link canonical contracts instead of duplicating or silently deleting history. Update inbound references together. |
+| `SkyLyn-REF-research-digest.zip` | `2bfe22292cadebd296f1e09102e79d72ad420647c482ddc98cfb43481bbd7cfe` |
+| `skylyn.zip` | `a10711a46a69e1db545f2eae182418b520230731152dcfe4abd8a68f6515ee6a` |
+| `vera20k-120-Break.mmx-ap022-vs-ap106.zip` | `eee50e0b584964498799ece7d519976da1b9830d36ec13a4b9ce56988fbbad84` |
+| `vera20k-autoplay-ap120-shallow.zip` | `f2a5d90e6b8be46dc36a99f5a59a5753786403460d64c866857a0d9fac6d5cd3` |
 
-AP-021 removes unused private assist helpers `able_for` and
-`enemy_economy`, and the unused policy-local RNG field and draw helper
-(the native match seed is unchanged). Two historical decision helpers are
-now compiled only with their existing test feature. Public v2 selectors,
-diagnostic fields and separate package executables are deliberately retained:
-they are still reachable through supported callers.
+## Work sequence and gates
 
-Before deleting or renaming a symbol, list consumers (including conditional
-features, scripts, diagnostics, UI, public API and tests), establish genuinely
-unreachable or superseded behavior, preserve provenance if meaningful, and run
-its relevant compiler/native checks. A grep result alone is not dead-code proof.
-Never remove failed tests or suppress warnings as a substitute for migration.
+| Milestone | Work | Exit evidence |
+|---|---|---|
+| Foundation | Freeze reference/donor; audit existing code, terminology and host coupling; mechanically clean code in reversible slices. | Exact reference tree; reviewable diffs; focused checks on affected interfaces. |
+| Selective Integration | Import small, host-independent donor contracts and useful diagnostics/test infrastructure; map to existing native identities and receipts before activation. | Isolated contract tests, native build and relevant scenario tests; no duplicate command issuer or task/resource owner. |
+| First Benchmark | Freeze first integrated candidate; run paired Break13, then Dev120 if behavior is acceptable. | Raw results, provenance, production/organization/offense and runtime observations, not just wins. |
+| Portable Core | Extract policy from engine-bound types through versioned ports, preserve decision order and state; exercise a minimal real WASM path early. | Dependency guard; portable target compile; identical recorded inputs produce equivalent native/WASM output; bounded host interactions. |
+| SkyLyn Conformance | Migrate whole vertical behavior loops to L0–L4 responsibilities; review authority, persistence, feedback and autonomy. | Per-loop native effects and requirement-linked tests; no missing fallback or parallel ownership. |
+| Native Validation | Validate capability, gameplay, delegation, determinism, performance, MODs and independent holdout. | Paired experiments and raw diagnostics; report failures. |
+| WASM Integration | Deploy the same core using a replaceable adapter and verify lifecycle, capabilities, cost and native effects. | Native/WASM replay/effect comparison and measured boundary overhead. |
+| Research Release | Freeze code, toolchain, protocol, rules, benchmark manifests and analysis. | Reproducible evidence and scoped research claims. |
 
-## Testing and review
+No formal match benchmark is planned until the first useful donor integration
+and mechanical cleanup have landed. Before that, compilation, contract tests,
+recorded-input comparisons and small native scenarios are engineering gates,
+not formal benchmark results. Do not waive a failing gate to advance a milestone.
 
-- T0 rules/types; T1 deterministic model and task/contract fixtures; T2 actual
-  native command/authorization/effect tests; T3 paired games and performance.
-- For each package validate existing relevant tests and new positive/negative
-  tests. Do not count queue acceptance as native effect proof.
-- Record every run with inputs, revision, binary, rules, map, seed, controller,
-  grant, limits, result and raw log. Separate crash, tick cap and wall-clock
-  timeouts from decisions. Do not reuse historical equal hashes as independent
-  trials or conflate historical wins with the fresh baseline.
-- Preserve architecture guards; inspect dependency changes, authorization,
-  effect attribution and practical behavioral regressions before merge.
-- Maintain a concise current handoff outside this document, not an appended
-  per-round status diary.
+## Foundation audit and preservation ledger
 
-The current AP-022 candidate implementation and verification boundaries are
-documented in [SkyLyn Native AP-022 candidate](skylyn-ap022-native.md).
+The following is a static inventory at the frozen reference, not proof of
+runtime equivalence or v2.0 conformance.
+
+| Behavior or boundary | Existing source | Action |
+|---|---|---|
+| Investment and production | `assist/build.rs`, `composition.rs`, `regional_production.rs`, `plan.rs`, `economy.rs` | Preserve priorities, reserve/spend semantics, factory routing and invocation order. |
+| Expansion and continuity | `assist/expand.rs`, `asset_recovery.rs`, `factory_handoff.rs` | Preserve recovery and deployment paths; test actual lineage. |
+| Organization and reinforcements | `assist/squads.rs`, `joint_ops.rs`, `mission.rs`, `tasks.rs`, `tracked.rs`, `asset_ops.rs` | Preserve persistent assignments, regrouping and reinforcement, not merely command counts. |
+| Offensive action and local combat | `assist/advance.rs`, `advance/ordinary.rs`, `advanced.rs`, `micro.rs`, `kite.rs`, `dodge.rs`, `avoidance.rs` | Preserve target selection, threat response, local autonomy and execution ordering. |
+| Native authority and feedback | `src/sim/control/brain.rs`, `observation.rs`, `src/sim/command_feedback` | Keep existing ControlBoard and native dispatch/receipt chain authoritative; inspect overlap before importing donor contracts. |
+| Host coupling | `Observation<'a>` borrows `Simulation`; `Brain::think` takes `RuleSet`, `Observation`, `Outbox` | Introduce explicit portable inputs/queries/actions without requiring a whole-world copy or a new intelligence policy. |
+| Platform coupling | `assist/mod.rs` reads environment settings and mod knowledge paths; `assist/perf.rs` reads host clocks | Resolve settings at host construction; keep I/O and measured wall time outside policy. Preserve defaults and rollback behavior. |
+| Historical naming | `AUTOPLAY_P1_*`, `AUTOPLAY_P2_*`, `AUTOPLAY_P3_*`, historical event names and candidate receipt | Inventory consumers before rename; preserve old aliases and fixture compatibility until coordinated migration. |
+
+Paths abbreviated as `assist/` are under `src/sim/strategy/assist/`.
+The original source has valuable native receipt and observation work; do not
+replace it with a parallel system simply because a donor type has a similar name.
+
+### Mechanical cleanup rules
+
+- Start with misleading comments and dead documentation. Remove code only
+  after checking call sites, feature gates, external configuration, tests and
+  runtime reachability; do not infer deadness from a failed text search.
+- Rename one concept at a time, including tests, tools and docs. Preserve
+  external environment keys and log schemas via explicit compatibility maps.
+- Separate mechanical refactors from semantic changes; do not tune thresholds,
+  change scheduling, reorder actions or remove fallback during a refactor.
+- Use SkyLyn v2.0 terminology for new semantics. Do not rename existing Mission,
+  Task, Duty or Order types to imply authority they do not yet possess.
+- Existing historical candidate receipt is a known migration item. Before the
+  first integrated candidate runs, replace its hard-coded old identity with a
+  meaningful build identity and update the benchmark/test tooling together.
+  Never present a changed candidate as the frozen reference.
+
+### Donor intake register
+
+All paths below are in `crates/skylyn-core/src/` of the donor unless noted.
+These are candidates, not certified code. Each intake commit must record exact
+donor revision/path, old/new ownership, dependency closure, differences,
+validation and rollback boundary.
+
+| Candidate | Intake decision | Required review |
+|---|---|---|
+| `evidence.rs` | First small contract candidate | Observed vs estimated vs missing, tick domain, freshness, future samples; rename numbered test. No policy activation. |
+| `contracts.rs` | Extract minimal identities as needed, not wholesale | Separate identity lifetimes and native entity generations; do not introduce a second task allocator or carry capital policy with identity vocabulary. |
+| `execution.rs` | Review individual feedback primitives | Depends on navigation/time knowledge; retry constants and stall policy are behavior, not neutral infrastructure. |
+| `integration.rs` | Reference only until decomposed | Contains garrison readiness and reserve rules; despite its name, it is not a neutral host protocol. |
+| `history.rs`, `task_record.rs`, `commitment.rs`, `assignment.rs`, `asset_memory.rs` | Later scoped intake | Map one owner; preserve continuity; do not activate mass task reassignment. |
+| `budget.rs`, `procurement.rs`, `demand.rs`, `decision.rs`, `strategy.rs` | No wholesale intake | Candidate behavior changes require separate hypotheses and tests. |
+| `knowledge/`, `combat_value.rs`, `advantage.rs`, `opportunity.rs`, `tempo.rs` | Import verified fact/rule tools first | Keep model predictions distinct from authoritative observations; new scoring is independent policy. |
+| Existing benchmark/contract tests and tools | Selectively adapt | Preserve native result provenance and legacy archives; test parser/fixture changes before comparison. |
+
+The donor's separate uncommitted patch is not applied to this branch. Review
+each hunk independently if a later intake needs it.
+
+## Portability constraints
+
+SkyLyn's five responsibilities are logical, not five required processes or
+crates. Start with the smallest host-independent crate that has an actual
+consumer; introduce a distinct protocol crate only if the dependency boundary
+requires it. Do not create unused abstractions as a conformance claim.
+
+The target core must not depend on Vera20k engine types, host private state,
+platform time, file I/O or environment reads. Native and WASM adapters must
+translate facts and requests, not own strategic/task decisions. Record session
+and entity generations, legal scope, observation epoch, unknown fields,
+capability support and explicit refusal. Batch bounded queries and action
+requests; keep static processed rules cached and use incremental observations
+where equivalence can be proven. Separate proposal, admission, native execution
+and observed effect. Existing native commands remain the authority.
+
+Make timing instrumentation observational only. Do not change policy cadence
+based on wall-clock measurements. Compile a minimal portable target and run
+a small real WASM host interaction before expanding the full migration; this
+is a technical gate, not a gameplay benchmark.
+
+## First benchmark acceptance
+
+Use a frozen candidate commit and a frozen reference. Compare common map/seed,
+rules, AI profile, configuration, runner and hardware; preserve raw receipts,
+logs, binary hashes and exclusions. The supplied historical AP022 run is
+reference evidence, not a substitute for same-runner paired measurements.
+Run Break13 first; proceed to Dev120 only if no serious regression appears.
+Report timeouts, crashes and invalid runs separately.
+
+Measure factory utilization/production delivery, miner progression, unused
+combat stock, reinforcement latency, cohesion by intended group, attack
+initiation/effective combat, task churn, actual native effects and tick cost
+(distribution as well as mean). Account for intentional scouting and defense.
+Use existing instrumentation where reliable; new diagnostic events require a
+stable schema and parser tests. Do not assert a metric exists until implemented.
+
+Initial engineering goal is to preserve or improve the reference's behavior
+and win rate without a substantial runtime or authority regression. Any numeric
+non-inferiority margin needs maintainer agreement before inspecting candidate
+results. A win count does not override visible broken behavior or safety.
+Independent holdout and full portability/conformance claims belong to later
+validation, not the first benchmark.
+
+## Next increment
+
+Audit the first minimal donor contract (`evidence.rs`) and its identity/time
+dependency. Compare against AP022's existing query/evidence vocabulary before
+deciding whether to reuse, adapt or reject it. Add focused tests and a dependency
+guard, then migrate a single real read-only consumer without altering policy.
+Keep runtime naming cleanup and behavior changes in separate commits.

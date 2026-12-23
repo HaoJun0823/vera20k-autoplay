@@ -13,7 +13,7 @@ usage. Build, run and player-delegation operations are in the
 | [coverage.md](coverage.md) | list of implemented and observable game capabilities. |
 | [autoplay-configuration.md](autoplay-configuration.md) | environment switch semantics, defaults and experimental boundaries. |
 | [autoplay-maintenance.md](autoplay-maintenance.md) | maintenance rules and document ownership for this directory. |
-| [skylyn-development.md](skylyn-development.md) | approved native migration sequence, work packages, cleanup criteria and validation gates. |
+| [skylyn-development.md](skylyn-development.md) | active behavior-preserving SkyLyn v2.0 migration, donor intake, portability and validation gates. |
 
 ## Engine-side reference
 
