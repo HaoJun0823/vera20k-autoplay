@@ -1,0 +1,23 @@
+[package]
+name = "vera20k-dedicated-server"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Supervised headless native simulation instance and read-only observation stream"
+publish = false
+
+[lib]
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+mimalloc = { version = "0.1.52", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+vera20k-play-cli = { path = "../../src/play_cli" }
+vera20k-skirmish-launch = { path = "../../src/skirmish_launch" }
+vera20k-util = { path = "../../src/util" }
+
+[lints]
+workspace = true

@@ -4366,6 +4366,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vera20k-dedicated-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mimalloc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "vera20k-play-cli",
+ "vera20k-skirmish-launch",
+ "vera20k-util",
+]
+
+[[package]]
 name = "vera20k-gui"
 version = "0.3.8"
 dependencies = [

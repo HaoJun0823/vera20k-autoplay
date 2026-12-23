@@ -1191,11 +1191,12 @@ fn load_with_inputs(
     if plugins.driverless_for_test() {
         sim.run_teams_without_scripts_for_test();
     }
+    let terrain_template = sim.resolved_terrain().cloned();
     Ok(HeadlessScenario {
         runtime: crate::sim::runtime::SimRuntime {
             simulation: sim,
             resources: std::sync::Arc::new(crate::sim::runtime::SimResources {
-                terrain_template: None,
+                terrain_template,
                 rules,
             }),
         },

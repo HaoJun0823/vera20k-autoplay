@@ -73,6 +73,18 @@ pub struct Observation {
     pub factories: Vec<Factory>,
 }
 
+/// Diagnostic full observer view; only for an authorized spectator endpoint.
+/// It contains no native Simulation or hidden-state RNG. It is not a player view
+/// and does not implement the renderer's full presentation contract yet.
+#[derive(Debug, Serialize)]
+pub struct ObserverFrame {
+    pub tick: u64,
+    pub binary_frame: u32,
+    pub map_width: u16,
+    pub map_height: u16,
+    pub objects: Vec<Object>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct House {
     pub name: String,

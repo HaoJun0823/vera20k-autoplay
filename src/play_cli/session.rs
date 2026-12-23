@@ -18,7 +18,7 @@ use crate::util::fixed_math::SIM_TICK_HZ;
 
 use super::command::{Order, Request};
 use super::observe::{
-    BuildOption, Event, Factory, FinishReason, House, Object, Observation, SCHEMA,
+    BuildOption, Event, Factory, FinishReason, House, Object, Observation, ObserverFrame, SCHEMA,
 };
 
 const MAX_STEP: u32 = 4096;
@@ -50,6 +50,7 @@ pub struct Session {
     house: InternedId,
     max_ticks: Option<u64>,
     spectate: bool,
+    checkpoint_map_hash: Option<u64>,
 }
 
 impl Session {
@@ -91,7 +92,9 @@ impl Session {
             .current_house()
             .filter(|id| sim.houses().contains_key(id))
             .ok_or("skirmish did not load a local house")?;
+        let map_hash = loaded.map.ini.content_hash();
         let mut session = Self::from_runtime(loaded.runtime, house, options.max_ticks);
+        session.checkpoint_map_hash = Some(map_hash);
         session.spectate = options.spectate;
         let ready = Event::Ready {
             schema: SCHEMA,
@@ -122,7 +125,47 @@ impl Session {
             house,
             max_ticks,
             spectate: false,
+            checkpoint_map_hash: None,
         }
+    }
+
+    /// Private server checkpoint; only a real loaded Session has independent
+    /// map identity. This does not invoke or modify ordinary player saves.
+    pub fn capture_server_checkpoint(&self) -> Result<Vec<u8>, String> {
+        let map_hash = self.checkpoint_map_hash.ok_or("checkpoint requires a real loaded map")?;
+        self.sim().capture_server_checkpoint(map_hash, self.runtime.resources.rules.simulation_config_hash())
+    }
+
+    /// Install a detached, verified candidate over a fresh real Session.
+    /// On error the original runtime is untouched.
+    pub fn restore_server_checkpoint(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let map_hash = self.checkpoint_map_hash.ok_or("checkpoint requires a real loaded map")?;
+        let resources = &self.runtime.resources;
+        let terrain = resources.terrain_template.as_ref().ok_or("checkpoint requires a terrain template")?.clone();
+        let restored = Simulation::restore_server_checkpoint(bytes, map_hash,
+            self.sim(), &resources.rules, terrain, headless_scenario::sim_drivers())?;
+        // Keep the same local CLI hashing cadence after replacing the world.
+        self.runtime.simulation = restored;
+        self.runtime.simulation.hash_state_every(std::num::NonZeroU64::MAX);
+        Ok(())
+    }
+
+    /// Full logical cursor evidence, including Main which is not a lockstep
+    /// hash input. Only the private server probe hashes this diagnostic.
+    pub fn checkpoint_rng_receipt(&self) -> Vec<u8> {
+        // Fixed little-endian logical cursor encoding, independent of Debug
+        // formatting and without formatting thousands of digits each batch.
+        let rng = self.sim().rng_state();
+        let mut bytes = Vec::new();
+        for state in [&rng.scenario, &rng.main, &rng.mapgen] {
+            bytes.push(state.disabled);
+            bytes.extend_from_slice(&state.index_a.to_le_bytes());
+            bytes.extend_from_slice(&state.index_b.to_le_bytes());
+            for word in &state.words {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        bytes
     }
 
     pub(super) fn sim(&self) -> &Simulation {
@@ -371,6 +414,35 @@ impl Session {
             level: revealed.then_some(cell.level),
             land_type: revealed.then_some(cell.land_type),
         })
+    }
+
+    /// Capture a full read-only observer view at the current native boundary.
+    /// The caller must authorize observers before sending this to the network;
+    /// unlike the local CLI view this intentionally includes every live object.
+    pub fn observer_frame(&self) -> ObserverFrame {
+        let sim = self.sim();
+        let names = sim.interner();
+        let objects = sim.entities().iter_with_hot()
+            .filter(|(_, _, hot)| hot.is_alive() && !hot.status().in_limbo())
+            .map(|(id, entity, hot)| Object {
+                id,
+                type_name: names.resolve(entity.type_ref()).to_owned(),
+                owner: sim.house_display_name(entity.owner()).to_owned(),
+                category: entity.category(),
+                x: entity.position.rx(),
+                y: entity.position.ry(),
+                health: hot.health().current(),
+            })
+            .collect();
+        let (map_width, map_height) = sim.resolved_terrain()
+            .map_or((0, 0), |terrain| (terrain.width(), terrain.height()));
+        ObserverFrame {
+            tick: sim.session().tick(),
+            binary_frame: sim.session().binary_frame(),
+            map_width,
+            map_height,
+            objects,
+        }
     }
 
     fn observe(&self) -> Observation {

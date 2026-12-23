@@ -49,6 +49,119 @@ pub struct SnapshotContinuation<Hierarchy> {
     kamikaze_timer: crate::sim::timer::CdTimer,
 }
 
+// A separate, same-build, local-only wire format. Never admitted as a player
+// save and never changes the rule policy of its ScenarioSession.
+const SERVER_CHECKPOINT_MAGIC: &[u8; 8] = b"VDSCHK01";
+pub const SERVER_CHECKPOINT_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Serialize)]
+struct ServerCheckpointRef<'a> {
+    map_hash: u64,
+    rules_hash: u64,
+    tick: u64,
+    frame: u32,
+    state_hash: u64,
+    owners: Vec<(&'static str, u64)>,
+    main_rng: &'a crate::sim::rng::SimRng,
+    sim: &'a Simulation,
+    continuation: SnapshotContinuation<&'a [ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>,
+    managers: ManagerStoresRef<'a>,
+}
+
+#[derive(Deserialize)]
+struct ServerCheckpointOwned {
+    map_hash: u64,
+    rules_hash: u64,
+    tick: u64,
+    frame: u32,
+    state_hash: u64,
+    owners: Vec<(String, u64)>,
+    main_rng: crate::sim::rng::SimRng,
+    sim: Simulation,
+    continuation: SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>,
+    managers: ManagerStores,
+}
+
+impl Simulation {
+    /// Capture at a committed headless frame boundary, never during native
+    /// execution. Main RNG and retained custom continuation are explicitly
+    /// serialized even for a stock-rules scenario.
+    pub fn capture_server_checkpoint(&self, map_hash: u64, rules_hash: u64) -> Result<Vec<u8>, String> {
+        if !self.session.started() || !self.main_rng.valid_checkpoint()
+            || !self.scenario_rng.valid_checkpoint() || !self.mapgen_rng.valid_checkpoint() {
+            return Err("checkpoint requires a started scenario with valid RNG cursors".into());
+        }
+        let body = crate::util::save_codec::serialize(&ServerCheckpointRef {
+            map_hash, rules_hash, tick: self.session.tick(), frame: self.session.binary_frame(),
+            state_hash: self.state_hash(), owners: self.state_hash_owners().to_vec(),
+            main_rng: &self.main_rng, sim: self, continuation: self.capture_retained_continuation(),
+            managers: ManagerStoresRef::capture(self),
+        }).map_err(|e| format!("checkpoint serialization: {e:?}"))?;
+        if body.len() > SERVER_CHECKPOINT_MAX_BYTES - SERVER_CHECKPOINT_MAGIC.len() {
+            return Err("checkpoint exceeds the private size limit".into());
+        }
+        let mut bytes = Vec::with_capacity(SERVER_CHECKPOINT_MAGIC.len() + body.len());
+        bytes.extend_from_slice(SERVER_CHECKPOINT_MAGIC);
+        bytes.extend_from_slice(&body);
+        Ok(bytes)
+    }
+
+    /// Decode into a detached world and reconstruct caches using a freshly
+    /// loaded, independently identified scenario. Refuse all mismatches
+    /// before publication. Only for locally generated, digest-checked bytes.
+    pub fn restore_server_checkpoint(
+        bytes: &[u8],
+        map_hash: u64,
+        fresh: &Simulation,
+        rules: &crate::rules::ruleset::RuleSet,
+        terrain: crate::map::resolved_terrain::ResolvedTerrainGrid,
+        drivers: crate::sim::drivers::SimDrivers,
+    ) -> Result<Simulation, String> {
+        if bytes.len() > SERVER_CHECKPOINT_MAX_BYTES || !bytes.starts_with(SERVER_CHECKPOINT_MAGIC) {
+            return Err("invalid server checkpoint magic/size".into());
+        }
+        let (mut saved, tail): (ServerCheckpointOwned, _) =
+            crate::util::save_codec::deserialize_with_remainder(&bytes[SERVER_CHECKPOINT_MAGIC.len()..])
+                .map_err(|e| format!("checkpoint decoding: {e:?}"))?;
+        if !tail.is_empty() || saved.map_hash != map_hash || saved.rules_hash != rules.simulation_config_hash()
+            || saved.sim.session.map_name() != fresh.session.map_name()
+            || saved.sim.session.seed() != fresh.session.seed()
+            || saved.sim.session.current_house() != fresh.session.current_house()
+            || saved.sim.session.tick() != saved.tick || saved.sim.session.binary_frame() != saved.frame {
+            return Err("checkpoint content or frontier mismatch".into());
+        }
+        saved.sim.main_rng = saved.main_rng;
+        if !saved.sim.main_rng.valid_checkpoint() || !saved.sim.scenario_rng.valid_checkpoint()
+            || !saved.sim.mapgen_rng.valid_checkpoint() || !saved.sim.ext_modules.valid_saved_projectile_paths() {
+            return Err("checkpoint RNG or module admission failed".into());
+        }
+        saved.sim.session.publish_started();
+        saved.sim.attach_drivers(drivers);
+        let rng = saved.sim.rng_state();
+        let (restored, _) = saved.sim.restore_world_state(
+            saved.managers, Some(saved.continuation), None, rules, terrain, *fresh.terrain_speed_config(),
+        ).map_err(|e| format!("checkpoint restore: {e:?}"))?;
+        let mut differences = Vec::new();
+        let actual_owners = restored.state_hash_owners();
+        if saved.owners.len() != actual_owners.len() {
+            return Err("checkpoint owner receipt length mismatch".into());
+        }
+        for ((expected_name, expected), (actual_name, actual)) in saved.owners.iter().zip(actual_owners) {
+            if expected_name != actual_name || *expected != actual {
+                differences.push(format!("{expected_name}: {expected:016x} -> {actual_name}: {actual:016x}"));
+            }
+        }
+        let actual_hash = restored.state_hash();
+        if actual_hash != saved.state_hash || !differences.is_empty()
+            || restored.rng_state() != rng || restored.session.tick() != saved.tick
+            || restored.session.binary_frame() != saved.frame || !restored.session.started() {
+            return Err(format!("checkpoint continuation differs: expected {:016x}, got {:016x}; owners: {}; rng_equal={}",
+                saved.state_hash, actual_hash, differences.join(", "), restored.rng_state() == rng));
+        }
+        Ok(restored)
+    }
+}
+
 /// Validation failure surfaced when admitting a deserialized [`Simulation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmittedSnapshotCheckError {
@@ -337,7 +450,11 @@ impl Simulation {
     pub fn capture_snapshot_continuation(
         &self,
     ) -> Option<SnapshotContinuation<&[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>> {
-        retains_snapshot_continuation(&self.session).then(|| SnapshotContinuation {
+        retains_snapshot_continuation(&self.session).then(|| self.capture_retained_continuation())
+    }
+
+    fn capture_retained_continuation(&self) -> SnapshotContinuation<&[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]> {
+        SnapshotContinuation {
             zone_levels: self
                 .map
                 .zone_grid
@@ -351,7 +468,7 @@ impl Simulation {
             raw_occupation: self.substrate.raw_cell_occupation.saved_fallback_cell(),
             reservation_mask: self.substrate.base_reservations.dummy_mask(),
             kamikaze_timer: self.kamikaze.saved_continuation_timer(),
-        })
+        }
     }
 
     /// Apply stock post-deserialize RNG resets when this session does not retain
@@ -427,7 +544,7 @@ impl Simulation {
     /// Complete the player-load restoration sequence on a decoded simulation,
     /// its manager tables, and optional continuation state.
     pub fn restore_player_world_state(
-        mut self,
+        self,
         manager_stores: ManagerStores,
         continuation: Option<SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>>,
         process: crate::sim::world::SnapshotProcessState<'_>,
@@ -436,22 +553,40 @@ impl Simulation {
         terrain_speed_config: crate::sim::pathfinding::terrain_speed::TerrainSpeedConfig,
         cells: PlayerSaveCells<'_, '_>,
     ) -> Result<(Simulation, SnapshotMapRestoreOutput), SnapshotRestoreError> {
+        self.restore_world_state(manager_stores, continuation, Some((process, cells)),
+            rules, terrain_template, terrain_speed_config)
+    }
+
+    // None means a private server checkpoint, with its own Main cursor and
+    // continuation. The public player-file entry point always supplies Some.
+    fn restore_world_state(
+        mut self,
+        manager_stores: ManagerStores,
+        continuation: Option<SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>>,
+        player: Option<(crate::sim::world::SnapshotProcessState<'_>, PlayerSaveCells<'_, '_>)>,
+        rules: &crate::rules::ruleset::RuleSet,
+        terrain_template: crate::map::resolved_terrain::ResolvedTerrainGrid,
+        terrain_speed_config: crate::sim::pathfinding::terrain_speed::TerrainSpeedConfig,
+    ) -> Result<(Simulation, SnapshotMapRestoreOutput), SnapshotRestoreError> {
         let overlay_registry = rules.overlay_registry();
         self.validate_saved_interned_ids()?;
         let interned = self.interner.len();
         saved_ids::check_saved_interned_ids(&continuation, interned)?;
         saved_ids::check_saved_interned_ids(&manager_stores, interned)?;
         manager_stores.install(&mut self);
-        retain_process_state_for_load(
-            &mut self.substrate.raw_cell_occupation,
-            &mut self.session,
-            &mut self.main_rng,
-            &mut self.mapgen_rng,
-            &mut self.map.resolved_terrain,
-            &mut self.map.shared_cell_dummy,
-            process,
-        );
-        let retain_continuation = retains_snapshot_continuation(&self.session);
+        let retain_continuation = player.is_none() || retains_snapshot_continuation(&self.session);
+        let cells = player.map(|(process, cells)| {
+            retain_process_state_for_load(
+                &mut self.substrate.raw_cell_occupation,
+                &mut self.session,
+                &mut self.main_rng,
+                &mut self.mapgen_rng,
+                &mut self.map.resolved_terrain,
+                &mut self.map.shared_cell_dummy,
+                process,
+            );
+            cells
+        });
         if retain_continuation != continuation.is_some() {
             return Err(SnapshotRestoreError::InvalidCustomMapContinuation(
                 "presence differs from the saved scenario rules and authority",
@@ -482,24 +617,25 @@ impl Simulation {
             rules.ares(),
         )?;
         self.validate_side_registry_for_load(rules)?;
-        self.restore_after_snapshot_load()?;
+        self.restore_snapshot_references(retain_continuation)?;
         self.validate_restored_factory_state(rules)?;
         self.rebuild_caches_after_load(terrain_template, terrain_speed_config, rules);
 
         let map_restore = match cells {
-            PlayerSaveCells::Saved {
+            Some(PlayerSaveCells::Saved {
                 land,
                 prepare_assets,
-            } => self.restore_map_authority_after_user_load(
+            }) => self.restore_map_authority_after_user_load(
                 rules,
                 overlay_registry,
                 Some(prepare_assets),
                 land,
             )?,
             #[cfg(any(test, feature = "test-support"))]
-            PlayerSaveCells::FixtureBaseline => {
+            Some(PlayerSaveCells::FixtureBaseline) => {
                 self.restore_map_authority_after_snapshot_load(rules, overlay_registry, None)?
             }
+            None => self.restore_checkpoint_map_authority(rules)?,
         };
         self.radiation
             .adopt_stock_fields_for_phobos(rules, self.map.resolved_terrain.as_ref());
