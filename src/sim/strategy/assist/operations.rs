@@ -1,6 +1,6 @@
 //! Persistent strategic commitments. This book owns evidence and scheduling,
 //! not money, native production lines, actor commands or a second allocator.
-use std::collections::BTreeSet;
+use vera20k_skylyn_core::organization::DeliveryProgress;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::{command::Command, command_feedback::{Admission, AttemptId, Execution, ExecutionStatus},
     control::observation::Observation, intern::InternedId, production::ProductionCategory};
@@ -18,28 +18,6 @@ struct Goal {
     target: Option<u64>,
     since: u64,
     path: RecoveryPath,
-}
-
-#[derive(Debug)]
-pub(super) struct DeliveryProgress {
-    requested: usize,
-    held: BTreeSet<u64>,
-    delivered: BTreeSet<u64>,
-}
-impl DeliveryProgress {
-    pub(super) fn new(requested: usize) -> Self {
-        Self { requested, held: BTreeSet::new(), delivered: BTreeSet::new() }
-    }
-    pub(super) fn remaining(&self) -> usize { self.requested.saturating_sub(self.delivered.len()) }
-    pub(super) fn delivered(&self) -> usize { self.delivered.len() }
-    pub(super) fn observe_holder(&mut self, actor: u64) -> bool {
-        if self.held.len() >= self.remaining() || self.delivered.contains(&actor) { return false; }
-        self.held.insert(actor)
-    }
-    pub(super) fn lose_holder(&mut self, actor: u64) { self.held.remove(&actor); }
-    pub(super) fn observe_delivery(&mut self, actor: u64) -> bool {
-        self.held.remove(&actor) && self.delivered.insert(actor)
-    }
 }
 
 #[derive(Debug)]

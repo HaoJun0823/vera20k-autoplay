@@ -241,16 +241,74 @@ The offline authoring environment cannot execute Rust builds or tests.
 The first formal benchmark remains deferred. This increment is not proof
 of runtime equivalence or portable actor/session identity.
 
-## Next increment
+## Completed increment: Organization identity and delivery accounting
 
-Audit the existing task and delivery ownership (`tasks`, `tracked`,
-`operations`, `regional_production`, `joint_ops`) against the donor's
-commitment and task-record contracts. Prioritize a small, behavior-neutral
-extraction of an already active organization algorithm rather than another
-unused abstraction; verify the same identity, quantity, handoff and
-cancellation semantics. Separately migrate the numbered candidate checker
-and test-plan naming using a backward-compatible historical reader and
-semantic candidate IDs, without weakening test discovery or provenance.
-Do not activate AP120's new assignment or procurement policy before the
-first benchmark. Resolve pending build/test gates before claiming a
-validated integrated candidate.
+- Donor provenance: `46e9df58764072cc172a8b0f28756c454531cff9:crates/skylyn-core/src/contracts.rs`
+  (`TaskId` and `TaskIds` only). The donor's checked allocator is identical
+  to the existing AP022 `TaskLedger::claim` counter: start at one, never
+  wrap, never return the exhausted maximum ID, and do not reuse IDs after
+  rejected proposals. Replace the old counter in its original owning
+  ledger rather than adding a second allocator. No change to `Job::same`,
+  counter-post adjustment, proposal rollback, scope release or native
+  conversion witnesses.
+- Extract AP022's existing `DeliveryProgress` from `assist/operations.rs`
+  into `skylyn-core::organization`. Both strategic commitments and
+  `regional_production` continue to use the same algorithm, with the same
+  ordered sets, quantities, insertion/removal order and return values.
+  Native ownership, product lineage, handoff, route selection, production
+  and delivery decisions stay in their original owners. This is not a
+  global stock lease or cross-operation exclusivity claim.
+- Keep `no_std`, use the portable `alloc` crate for the existing `BTreeSet`
+  implementation. No external dependency, build script or host API. Final
+  WASM runtime must supply allocation; the current extraction does not
+  define its ABI or memory budget.
+- Review donor `commitment.rs`, `task_record.rs`, `assignment.rs` and
+  `history.rs`. The proposed task lifecycle vocabulary is useful as design
+  reference, but its identities and scope cannot substitute for the native
+  job/proposal journal. Retain the reference's special-case progress and
+  rollback semantics. Do not activate donor reversal cooldowns, force
+  thresholds, assignment or demand/lease rules. History is a candidate
+  only when a bounded actual consumer is justified.
+- Portable Rust tests cover allocator exhaustion and rejected IDs, unknown
+  deliveries, lost holders, duplicate deliveries and exhaustive short
+  delivery sequences against an independent three-state model. Existing
+  host tests remain in place. No formal match benchmark is run.
+
+### Pending local gates (in addition to previous increments)
+
+```powershell
+python -m tools.cargo_run -- test -p vera20k-skylyn-core --locked
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --locked --features test-focus,tests-sim-p-s ap021_persistent_task_identity_survives_refresh_and_rollback_not_reacquisition
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --locked --features test-focus,tests-sim-p-s ap022_batch_distinct_delivery_and_lost_holder_conserve_quantity
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --locked --features test-focus,tests-sim-p-s ap021_delivery_quantity_survives_loss_of_undelivered_holders
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --locked --features test-focus,tests-sim-p-s ap022_cross_operation_target_change_retires_old_attempt
+python -m tools.cargo_run -- check -p vera20k-sim-runtime --locked
+python -m tools.cargo_run -- check -p vera20k-skylyn-core --target wasm32-unknown-unknown --locked
+```
+
+The authoring environment still lacks Rust/Cargo. Source equality and
+a Python state-model check are not execution of these Rust tests.
+
+## Next increment: semantic build identity and benchmark preparation
+
+The current `assist/mod.rs` still emits a hard-coded
+`skylyn_revision ... candidate=AP-022 parent=AP-021 contract=1`. This must
+not misidentify an integrated candidate as the frozen reference.
+
+Migrate producer, parser and test plan together. Relevant consumers:
+`tools/autoplay_candidate_check.py`, `tools/autoplay_test_plan.json`,
+`tools/autoplay_benchmark.py` and their `tools/tests/` fixtures. The
+current candidate checker enforces numbered test names and its pinned
+client/architecture guards depend on the numeric candidate. The benchmark
+parser and `--require-candidate` also enforce numbered values. Preserve
+legacy archive reading, pinned required tests and fail-closed candidate
+matching; do not merely relax the regex. New candidates need semantic
+identity plus exact build/source provenance, including dirty-tree status
+and binary hash. Keep historical tests until their discovery contract has
+migrated. Run Python tooling tests and native gates before the first
+benchmark. Do not represent the uncompiled candidate as validated.
+
+After that, review actual host build/test results before additional
+runtime integration. Prioritize the first meaningful benchmark over
+accumulating untested changes. A minimal WASM compile gate is not a
+runtime integration test.

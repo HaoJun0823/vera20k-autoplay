@@ -28,7 +28,7 @@ struct Route {
     progress: DeliveryProgress,
 }
 
-use super::operations::DeliveryProgress;
+use vera20k_skylyn_core::organization::DeliveryProgress;
 
 #[derive(Debug,Default)]
 pub(super) struct Director {

@@ -76,9 +76,8 @@ impl JobEnd {
     }
 }
 
-/// Identity of a task instance within one AssistBrain lifetime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct TaskId(pub u64);
+// The existing ledger remains the sole owner of these task identities.
+use vera20k_skylyn_core::organization::{TaskId, TaskIds};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Job {
@@ -212,7 +211,7 @@ fn observed_yard_result(obs:&Observation<'_>,actor:u64,job:&Job,
 #[derive(Debug)]
 pub(super) struct TaskLedger {
     jobs: BTreeMap<u64, Job>,
-    next_task_id: u64,
+    task_ids: TaskIds,
     // Same-frame writes caused by an accepted Outbox proposal. An observed
     // native job and a proposed replacement are not interchangeable.
     proposed:BTreeMap<u64,JobProposal>,
@@ -232,7 +231,7 @@ impl TaskLedger {
 
     fn with_target_index(mode:Option<bool>)->Self {
         Self {
-            jobs:BTreeMap::new(),next_task_id:1,proposed:BTreeMap::new(),
+            jobs:BTreeMap::new(),task_ids:TaskIds::default(),proposed:BTreeMap::new(),
             yard_witnesses:BTreeMap::new(),
             target_index_mode:mode,
             target_counts:(mode==Some(true)).then(BTreeMap::new),
@@ -433,10 +432,8 @@ impl TaskLedger {
             if let Some(job) = self.jobs.get_mut(&actor) { job.last_requested = now; }
             return;
         }
-        let id = TaskId(self.next_task_id);
         // Exhaustion is not permitted to alias an earlier live identity.
-        let Some(next) = self.next_task_id.checked_add(1) else { return; };
-        self.next_task_id = next;
+        let Some(id) = self.task_ids.allocate() else { return; };
         self.insert_job(actor, Job {
             id, kind, target, cell, phase: Phase::Traveling,
             assigned_at: now, last_progress: now, last_cell: from,
