@@ -151,10 +151,52 @@ results. A win count does not override visible broken behavior or safety.
 Independent holdout and full portability/conformance claims belong to later
 validation, not the first benchmark.
 
+## Completed increment: Evidence contract and wallet projection
+
+- Donor provenance: `46e9df58764072cc172a8b0f28756c454531cff9:crates/skylyn-core/src/evidence.rs`.
+  Retain observed/estimated/missing distinctions and inclusive tick freshness;
+  preserve future-sample rejection. Adapt comments to make session/epoch and
+  causal-effect boundaries explicit. Rename the donor's historical test and
+  add zero/missing and tick-boundary coverage.
+- Introduce `vera20k-skylyn-core` as a dependency-free `no_std` Rust library.
+  Only `Tick = u64` is imported from the donor identity vocabulary. No new
+  actor/task/decision allocator, capital policy, serialization ABI or engine
+  dependency. Runtime actor and receipt identities remain native.
+- First actual read-only consumer: `Observation::credits_evidence` projects
+  the existing authorized native wallet during the immutable decision borrow.
+  The historical `credits()` API, budget inputs, command scheduling and
+  allocation remain unchanged. The existing periodic `v57_income_state`
+  record retains its exact field names, order and scalar fallback. A separate
+  `economy.wallet_unavailable` diagnostic marks missing evidence only.
+- Guard the dependency-free slice with an architecture test and compiler
+  `no_std`/`forbid(unsafe_code)` attributes. This is not a complete future
+  dependency-closure or WASM ABI guarantee.
+- New Rust tests cover freshness, estimates, missing versus zero, and the
+  native observation projection. Source/manifest/patch checks are separate
+  from compilation; the supplied offline authoring environment has no Rust
+  toolchain. Run the gates below before treating the increment as validated.
+
+### Pending local gates
+
+```powershell
+python -m tools.cargo_run -- test -p vera20k-skylyn-core --locked
+python -m tools.cargo_run -- test -p vera20k-arch-guards --locked portable_skylyn_core_has_no_dependencies_or_platform_build_script
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --locked --features test-focus,tests-sim-c-g wallet_evidence_preserves_native_balance_and_marks_missing_house
+python -m tools.cargo_run -- check -p vera20k-skylyn-core --target wasm32-unknown-unknown --locked
+python -m tools.cargo_run -- check -p vera20k-sim-runtime --locked
+```
+
+The WASM target must be installed in the local toolchain. The portable
+target check is not a WASM runtime integration test. No formal matches
+are requested at this increment.
+
 ## Next increment
 
-Audit the first minimal donor contract (`evidence.rs`) and its identity/time
-dependency. Compare against AP022's existing query/evidence vocabulary before
-deciding whether to reuse, adapt or reject it. Add focused tests and a dependency
-guard, then migrate a single real read-only consumer without altering policy.
-Keep runtime naming cleanup and behavior changes in separate commits.
+Confirm the pending gates. Audit the native request/receipt/identity path and
+the donor's minimal execution-feedback primitives. Keep native entity and
+authority identities unchanged until a precise generation/session mapping
+is established. Introduce a single typed feedback observation only where
+its semantics can be proven against existing native receipts; do not import
+retry, stall, task replacement, allocation or production policy. Continue
+mechanical naming cleanup independently of any behavior change. Preserve
+the existing diagnostic parsers until a coordinated schema migration.

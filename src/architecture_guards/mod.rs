@@ -4906,6 +4906,7 @@ fn attributed_struct_fields_reads_every_attribute_layout() {
 }
 
 // Shared-state, worker-pool and Deref guards.
+mod skylyn_portability;
 mod shared_state;
 
 // Panic guards for the readers of outside data.

@@ -1604,9 +1604,17 @@ impl Brain for AssistBrain {
             remaining=composition::fill_lines(self,rules,obs,&line_input,out);
             if obs.tick() % 600 == 0 {
                 if let Some(survey)=self.ore_scan.as_ref() {
+                    // Preserve the historical cash field and parser contract;
+                    // distinguish an absent wallet from an observed zero.
+                    let cash = obs.credits_evidence();
+                    let observed_cash = cash.observed_within(obs.tick(), 0).copied();
+                    if observed_cash.is_none() {
+                        log::info!("auto play: economy.wallet_unavailable tick={} evidence={:?}",
+                            obs.tick(), cash);
+                    }
                     log::info!("auto play: v57_income_state tick={} miners={} bays={} target_miners={} target_bays={} ore={} income={} cash={} income_bank={}",
                         obs.tick(),self.census.harvesters,self.census.refineries,survey.targets.harvesters,
-                        survey.targets.refineries,survey.stock,budget.income.unwrap_or(-1),obs.credits(),
+                        survey.targets.refineries,survey.stock,budget.income.unwrap_or(-1),observed_cash.unwrap_or(0),
                         self.income_bank.active(obs.tick()).is_some());
                 }
                 log::info!("auto play: v56_quality_budget tick={} research_bank={} unit_bank={}",

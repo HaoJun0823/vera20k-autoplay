@@ -1,0 +1,10 @@
+[package]
+name = "vera20k-skylyn-core"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Host-independent SkyLyn intelligence contracts"
+
+[lints]
+workspace = true

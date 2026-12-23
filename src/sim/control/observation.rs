@@ -1220,6 +1220,21 @@ impl<'a> Observation<'a> {
             .map_or(0, |house| house.economy().credits())
     }
 
+    /// Scoped wallet evidence for diagnostics. Unlike `credits`, a missing
+    /// house is not represented as an observed zero. The observation borrow
+    /// fixes the native session and tick; this value must not cross epochs.
+    pub(crate) fn credits_evidence(&self) -> vera20k_skylyn_core::evidence::Evidence<i32> {
+        use vera20k_skylyn_core::evidence::{Evidence, Missing};
+
+        match self.sim.houses().get(&self.house) {
+            Some(house) => Evidence::Observed {
+                at: self.tick(),
+                value: house.economy().credits(),
+            },
+            None => Evidence::Missing(Missing::Unavailable),
+        }
+    }
+
     /// Everything the house has taken in: the wallet plus everything
     /// `Spend_Money` has taken out of it (`HouseClass::Spent_Credits`, House
     /// `+0x2DC`).
@@ -4361,6 +4376,26 @@ fn shot_projection_frames(aim: (i32, i32), position: (i32, i32), speed: u16) -> 
 #[cfg(all(test, tests_sim_c_g))]
 mod u6_decision_tests {
     use super::*;
+
+    #[test]
+    fn wallet_evidence_preserves_native_balance_and_marks_missing_house() {
+        use vera20k_skylyn_core::evidence::{Evidence, Missing};
+
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(""))
+            .expect("wallet evidence fixture");
+        let mut sim = crate::sim::arena_fixture::rival_arena_known(&rules, 0xA028);
+        let owner = sim.intern("Americans");
+        let absent = sim.intern("SkyLynMissingWalletFixture");
+        let observed = Observation::new(&sim, owner);
+        assert_eq!(observed.credits(), 0, "fixture starts with a real zero balance");
+        assert_eq!(
+            observed.credits_evidence(),
+            Evidence::Observed { at: observed.tick(), value: 0 },
+        );
+        let missing = Observation::new(&sim, absent);
+        assert_eq!(missing.credits(), 0);
+        assert_eq!(missing.credits_evidence(), Evidence::Missing(Missing::Unavailable));
+    }
 
     fn row(id: u64, cell: (u16, u16)) -> EnemyEntity {
         EnemyEntity { entity_id: id, type_id: InternedId::from_index(1), cell }
