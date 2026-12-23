@@ -21,6 +21,37 @@ REFERENCE = b.ROOT / "autoplay/benchmarks/skylyn-native-smoke-reference.json"
 TERMINAL = ("won", "lost", "timeout")
 
 
+def case_review(seed, row, baseline):
+    """Descriptive review hints, never a requirement to capture or buy."""
+    metrics = {key: row.get(key) for key in b.ACQUISITION_FIELDS}
+    tags = []
+    if baseline["outcome"] == "won" and row["outcome"] != "won":
+        tags.append("lost_reference_win")
+    capital = metrics["asset_hostile_capital_owned"]
+    if capital is None:
+        tags.append("capital_ownership_unmeasured")
+    elif capital == 0:
+        tags.append("no_observed_hostile_capital_ownership")
+        if (metrics["capital_preparation_proposed"] or 0) > 0:
+            tags.append("preparation_without_observed_capital_ownership")
+    else:
+        downstream = [metrics[k] for k in ("capital_capability_products_bound",
+                      "capital_factory_releases", "capital_front_handoffs")]
+        if all(v is not None for v in downstream) and all(v == 0 for v in downstream):
+            tags.append("capital_owned_no_measured_exploitation_events")
+        elif all(v is None for v in downstream):
+            tags.append("exploitation_unmeasured")
+    if ((metrics["capital_capability_candidates"] or 0) > 0 and
+            metrics["capital_capability_products_bound"] == 0):
+        tags.append("capability_candidate_without_bound_product")
+    if ((metrics["capital_front_proposals"] or 0) > 0 and
+            metrics["capital_front_handoffs"] == 0):
+        tags.append("front_proposal_without_observed_handoff")
+    return dict(seed=seed, map=row["map"], local=row["local"], opponent=row["opponent"],
+                outcome=row["outcome"], tick=row["tick"], reference_outcome=baseline["outcome"],
+                reference_tick=baseline["tick"], acquisition=metrics, review_tags=tags)
+
+
 def evaluate(rows, reference, candidate, wins_min=None, tick_limit=None):
     baseline = {int(seed): value for seed, value in reference["smoke"].items()}
     if len(baseline) != 24:
@@ -80,6 +111,15 @@ def evaluate(rows, reference, candidate, wins_min=None, tick_limit=None):
         "median_win_ticks": statistics.median(r["tick"] for r in valid.values()
                                                if r["outcome"] == "won") if outcomes["won"] else None,
         "acquisition": {key: observed_metric(key) for key in b.ACQUISITION_FIELDS},
+        "case_review": [case_review(s, valid[s], baseline[s]) for s in sorted(valid)],
+        "invalid_case_review": [
+            dict(seed=s, **{k: rows[s].get(k) for k in ("outcome", "tick", "tick_source",
+                "opening_matches", "profile_verified", "skylyn_candidate", "error")})
+            for s in invalid
+        ],
+        "case_review_note": ("Tags are observational review hints, not causal diagnoses or extra gate criteria. "
+                             "A zero event count does not prove a missed opportunity; captured asset types "
+                             "and actual match logs determine whether utilization was relevant."),
         "note": "Screening only. No same-hardware timing claim; inspect effects and paired regressions separately.",
     }
 

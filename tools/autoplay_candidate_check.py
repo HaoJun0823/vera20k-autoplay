@@ -26,6 +26,12 @@ FOCUSED = ["cargo", "test", "--locked", "-p", "vera20k-rules", "-p", "vera20k-si
            "vera20k-rules/test-focus,vera20k-rules/tests-rules-a-n,vera20k-rules/tests-rules-o-z,"
            "vera20k-sim-runtime/test-focus,vera20k-sim-runtime/tests-sim-a-b,"
            "vera20k-sim-runtime/tests-sim-c-g,vera20k-sim-runtime/tests-sim-p-s", "ap0"]
+# The new semantic acquisition tests are intentionally outside the legacy
+# ap0 filter. Use the same native owner and shared Cargo runner for both
+# the daily loop and the full candidate check.
+CAPITAL_FOCUSED = [sys.executable, "-m", "tools.cargo_run", "--", "test", "--locked",
+                   "-p", "vera20k-sim-runtime", "--lib",
+                   "--features", "test-focus,tests-sim-p-s"]
 # The Entry layer owns the session and presentation owns the strip. A
 # core-only pass cannot detect a missing client hook after an app split.
 CLIENT_FOCUSED = [sys.executable, "-m", "tools.cargo_run", "--", "test", "--locked",
@@ -104,6 +110,18 @@ def expected_tests(plan: dict) -> set[str]:
         re.fullmatch(r"ap0\d\d_[A-Za-z0-9_]+", name) for name in names
     ):
         raise ValueError("empty, duplicate, or invalid candidate test plan")
+    return set(names)
+
+
+def capital_tests(plan: dict) -> set[str]:
+    names = plan.get("expected_capital_tests", [])
+    if not isinstance(names, list) or not all(isinstance(n, str) and
+            re.fullmatch(r"capital_[a-z0-9_]+", n) for n in names):
+        raise ValueError("invalid capital test plan")
+    if len(names) != len(set(names)):
+        raise ValueError("duplicate capital test plan")
+    if str(plan.get("candidate", "")).startswith("skylyn-native-capital-") and not names:
+        raise ValueError("capital candidates require a pinned capital test plan")
     return set(names)
 
 
@@ -199,6 +217,24 @@ def run_step(root: Path, out: Path, receipt: dict, name: str, argv: list[str]) -
     return log_path.read_text(encoding="utf-8")
 
 
+def run_capital_tests(root: Path, out: Path, receipt: dict, expected: set[str],
+                      jobs: int | None = None) -> None:
+    """Require each pinned name to be discovered and actually report ok."""
+    if not expected:
+        raise ValueError("no capital tests selected")
+    if jobs is not None and jobs < 1:
+        raise ValueError("positive build jobs required")
+    command = CAPITAL_FOCUSED + (["-j", str(jobs)] if jobs is not None else []) + ["capital_"]
+    receipt["expected_capital_tests"] = sorted(expected)
+    listed = run_step(root, out, receipt, "capital-list", command + ["--", "--list"])
+    discovered = discover(listed, expected)
+    receipt["discovered_capital_tests"] = sorted(discovered)
+    results = run_step(root, out, receipt, "capital-tests",
+                       command + ["--", "--test-threads=1", "--show-output"])
+    check_results(results, discovered)
+    receipt["passed_capital_tests"] = len(discovered)
+
+
 def validate(root: Path, out: Path, plan: dict, *, release: bool,
              require_clean: bool, fast: bool = False) -> int:
     out.mkdir(parents=True, exist_ok=False)
@@ -212,6 +248,7 @@ def validate(root: Path, out: Path, plan: dict, *, release: bool,
         profile = "release" if release else "fast" if fast else None
         receipt["build_profile"] = profile
         expected = expected_tests(plan)
+        capital_expected = capital_tests(plan)
         arch_expected = architecture_tests(plan)
         client_expected = client_tests(plan)
         receipt["policy_environment"] = policy_environment()
@@ -232,6 +269,8 @@ def validate(root: Path, out: Path, plan: dict, *, release: bool,
         results = run_step(root, out, receipt, "focused-tests", FOCUSED + ["--", "--test-threads=1", "--show-output"])
         check_results(results, discovered)
         receipt["passed_required_tests"] = len(discovered)
+        if capital_expected:
+            run_capital_tests(root, out, receipt, capital_expected)
         if client_expected:
             listed = run_step(root, out, receipt, "client-list", CLIENT_FOCUSED + ["--", "--list"])
             client_discovered = discover(listed, client_expected)

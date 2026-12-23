@@ -189,6 +189,16 @@
     "ap022_cross_operation_target_change_retires_old_attempt",
     "ap022_native_dispatch_receipt_distinguishes_admission_from_execution"
   ],
+  "expected_capital_tests": [
+    "capital_coordination_chain_requires_owned_effect_guard_and_finite_budget",
+    "capital_coordination_local_follow_on_uses_live_visible_windows",
+    "capital_coordination_matching_preserves_scarce_targets_and_priority",
+    "capital_exploitation_current_producer_only_hints_for_local_unfilled_front",
+    "capital_exploitation_roster_uses_live_acquired_factory_and_lab_without_foreign_yard",
+    "capital_preparation_lease_is_transactional_and_finite",
+    "capital_preparation_spares_only_prize_and_yields_to_scope",
+    "capital_preparation_stock_needs_a_distinct_commitment_for_second_engineer"
+  ],
   "required_client_tests": [
     "autoplay_v4_borrowed_cameo_ids_match_saved_order",
     "autoplay_v4_deferred_press_retries_once_after_retention",

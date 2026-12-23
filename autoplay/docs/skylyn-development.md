@@ -552,3 +552,76 @@ fronts, inspect route/ownership and ordinary assignment. If captures
 are still rare, return to preparation/clearance rather than adding
 more exploitation heuristics. Do not infer V33 parity from the code or
 from request/holder counts.
+
+## Stage checkpoint: daily native verification (no gameplay change)
+
+The behavioral candidate remains `skylyn-native-capital-exploitation`.
+The old native candidate check only discovered the `ap0` suite, so the
+eight new preparation/coordination/exploitation tests were not required
+by its existing plan. Pin them in `tools/autoplay_test_plan.json` and
+run their exact discovery/result checks in both the full candidate gate
+and the new short workflow. Zero tests, missing/duplicate required tests,
+skips and ignored tests do not count as native verification. The tests
+are synthetic, not a substitute for player-visible match outcomes.
+
+From the committed checkout, with Cargo and Rust installed:
+
+```sh
+# Only tests (no playable binary or matches):
+python -m tools.skylyn_daily --stage tests --out target/skylyn-daily/tests
+
+# Build and preserve the headless binary but run no matches:
+python -m tools.skylyn_daily --stage build --out target/skylyn-daily/build
+
+# The ordinary short development loop:
+python -m tools.skylyn_daily --ra2-dir "/path/to/retail" --jobs 8 --build-jobs 2 --out target/skylyn-daily/exploitation
+```
+
+Use a new ignored or external output directory for each new experiment.
+The default stage is smoke. The RA2_DIR environment variable is also
+accepted. No game files are downloaded by this tool. The jobs defaults
+(8 matches, 2 compile workers) are engineering defaults, not performance
+claims. Use the same jobs and policy inputs for a timing comparison.
+The daily build uses the fast profile for iteration; milestone throughput
+claims require controlled same-host release runs.
+
+The Python automation checks precede the native tests; the Cargo steps
+use the shared-lock runner. A unique build label preserves and resolves
+the exact fast-profile executable, rather than borrowing the latest
+binary from a shared target directory. Before and after the steps verify
+the clean source snapshot, and before and after smoke verify the preserved
+binary's SHA-256. Smoke uses the existing fixed 24 cases, original opponent
+profile, semantic candidate receipt and 100,000-tick limit. The 16-win floor
+and historical 59,280-tick median are unchanged. No new decision gate or
+minimum capture count is introduced.
+
+If interrupted after a successful build, resume the *same* smoke
+experiment, without another native compile or a changed binary:
+
+```sh
+python -m tools.skylyn_daily --resume --out target/skylyn-daily/exploitation
+```
+
+Resume uses the original source, build label, inputs and jobs; the
+benchmark's writer lock and identity checks still apply. Completed
+receipts remain, including invalid/nonterminal ones; resume only fills
+missing seeds. Start a new experiment after fixing a genuinely invalid
+match or changing policy/configuration. Never remove a lock before verifying
+that its owner and children are no longer running.
+
+Send `receipt.json` (tests, build, source and binary identities, stage
+and blocker), `smoke-gate.json` (24-seed results, per-case acquisition
+event counts and descriptive review tags), and `smoke/results.csv`
+after a smoke run. The raw per-seed receipts and logs remain in
+`smoke/results` and `smoke/logs`; inspect the actual logs for flagged
+cases before modifying policy. No observed event does not establish
+that a tactic was available or missed; a captured lab does not have an
+infantry or vehicle exit, and a bound product is not yet a delivered
+combatant. Unknown instrumentation stays null. Invalid/nonterminal
+matches are not credited as losses and cannot pass the screening gate.
+
+Do not make further gameplay policy changes merely because a trial
+parameter looks theoretical or a new counter is zero. First establish
+whether the native candidate compiles and the short run is complete.
+Then decide from actual cases whether to improve acquisition, asset
+utilization, or organization.

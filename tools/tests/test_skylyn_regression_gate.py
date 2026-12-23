@@ -128,3 +128,25 @@ class GateTests(unittest.TestCase):
         self.assertEqual(row["capital_front_proposals"], 2)
         self.assertEqual(row["capital_front_handoffs"], 1)
         self.assertEqual(b.acquisition_diagnostics(marker)["capital_front_handoffs"], 0)
+
+    def test_daily_case_review_is_descriptive_not_an_extra_gate(self):
+        seed = next(iter(self.rows))
+        self.rows[seed].update(asset_hostile_capital_owned=1,
+            capital_capability_products_bound=0, capital_factory_releases=0,
+            capital_front_handoffs=0, capital_front_proposals=2)
+        result = self.evaluate()
+        self.assertTrue(result["gate_pass"])
+        row = next(c for c in result["case_review"] if c["seed"] == seed)
+        self.assertIn("capital_owned_no_measured_exploitation_events", row["review_tags"])
+        self.assertIn("front_proposal_without_observed_handoff", row["review_tags"])
+        self.assertEqual(row["acquisition"]["capital_front_proposals"], 2)
+        self.rows[seed]["asset_hostile_capital_owned"] = None
+        self.rows[seed]["capital_factory_releases"] = None
+        row = next(c for c in self.evaluate()["case_review"] if c["seed"] == seed)
+        self.assertIn("capital_ownership_unmeasured", row["review_tags"])
+        self.assertNotIn("no_observed_hostile_capital_ownership", row["review_tags"])
+        self.assertIsNone(row["acquisition"]["capital_factory_releases"])
+        self.rows[seed]["outcome"] = "wallclock"
+        result = self.evaluate()
+        self.assertFalse(result["gate_pass"])
+        self.assertEqual(result["invalid_case_review"][0]["outcome"], "wallclock")
