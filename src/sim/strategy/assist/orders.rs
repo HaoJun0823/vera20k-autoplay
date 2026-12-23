@@ -1051,6 +1051,59 @@ fn v92_public_oil_fire_veto_does_not_depend_on_house_flags() {
     }
 }
 
+#[cfg(all(test, tests_sim_p_s))]
+#[test]
+fn capital_preparation_spares_only_prize_and_yields_to_scope() {
+    let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[VehicleTypes]\n0=TANK\n[BuildingTypes]\n0=YARD\n1=TOWER\n\
+         [AI]\nBuildConst=YARD\n\
+         [TANK]\nStrength=100\nSpeed=5\nPrimary=Gun\nArmor=none\n\
+         Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [YARD]\nStrength=500\nFoundation=2x2\nCapturable=yes\nFactory=BuildingType\n\
+         [TOWER]\nStrength=500\nFoundation=1x1\nPrimary=Gun\nIsBaseDefense=yes\n\
+         [Gun]\nDamage=20\nROF=20\nRange=6\nWarhead=SA\nProjectile=Bullet\n\
+         [Bullet]\nAG=yes\nAA=no\nInviso=yes\n\
+         [SA]\nCellSpread=3\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n"
+    )).expect("capital preparation fixture");
+    let mut sim=crate::sim::arena_fixture::rival_arena_known(&rules,0xA437);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let owner=sim.interner.intern("Americans");
+    let mut screen=Vec::new();
+    for (x,y) in [(10,20),(11,21),(12,22),(13,23)] {
+        screen.push(sim.spawn_object("TANK","Americans",x,y,255,&rules).unwrap());
+    }
+    let yard=sim.spawn_object("YARD","Russians",20,20,255,&rules).unwrap();
+    let defense=sim.spawn_object("TOWER","Russians",23,20,255,&rules).unwrap();
+    let obs=Observation::new(&sim,owner);
+    let site=obs.visible_enemy_entities().find(|e|e.entity_id==yard).expect("visible yard");
+    let mut brain=AssistBrain::new(0xA437);
+    brain.rebuild_census(&rules,&obs);
+    assert!(super::asset_ops::capital_preparation_candidate(&rules,&obs,&brain.census,&site));
+    assert!(!reclamation_reserved(&rules,&obs,&brain.census,&brain.tracked,site));
+    brain.tracked.begin_capture_proposal();
+    brain.tracked.reserve_capture_preparation(obs.tick(),yard,900);
+    brain.tracked.settle_capture_proposal(true);
+    assert!(reclamation_reserved(&rules,&obs,&brain.census,&brain.tracked,site));
+    for (goal,keep) in [
+        (Goal::Attack{target:yard},false),
+        (Goal::AttackCell{cell:site.cell},false),
+        (Goal::Attack{target:defense},true),
+        (Goal::AttackCell{cell:(23,20)},true),
+    ] {
+        let mut out=Outbox::default();
+        out.review_push_order(crate::sim::control::intent::Order{actor:screen[0],goal});
+        review_capture_prizes(&mut brain,&rules,&obs,&mut out);
+        assert_eq!(out.orders.iter().any(|o|o.actor==screen[0]&&o.goal==goal),keep);
+    }
+    let revoked=Observation::new(&sim,owner).with_work_scope(false,true,true);
+    assert!(!reclamation_reserved(&rules,&revoked,&brain.census,&brain.tracked,site));
+    let handed=BTreeSet::from([screen[0]]);
+    let manual=Observation::new(&sim,owner).with_manual_scope(&handed);
+    brain.rebuild_census(&rules,&manual);
+    assert!(!reclamation_reserved(&rules,&manual,&brain.census,&brain.tracked,site));
+}
+
 pub(super) fn protected_neutral(rules:&RuleSet,obs:&Observation<'_>,id:u64)->bool {
     // Keep the existing neutral protection. Enemy-owned public technology
     // also remains a capture objective; a failed engineer purchase does not
@@ -1067,6 +1120,7 @@ pub(super) fn review_capture_prizes(brain:&mut AssistBrain,rules:&RuleSet,
     let visible:Vec<_>=obs.visible_enemy_entities().collect();
     let mut protected:BTreeMap<u64,(u16,u16)>=BTreeMap::new();
     let mut direct_only=BTreeSet::new();
+    let mut preparation_only=BTreeSet::new();
     let mut public_footprints=BTreeSet::new();
     for e in obs.visible_map_structures().filter(|e|!obs.owns_object(e.entity_id)) {
         let Some(ty)=obs.object_type(rules,e.type_id).filter(|ty|public_map_technology(ty))
@@ -1094,6 +1148,29 @@ pub(super) fn review_capture_prizes(brain:&mut AssistBrain,rules:&RuleSet,
         if active_capture_prize(brain,rules,obs,*e)
             || protected_neutral(rules,obs,e.entity_id) {
             protected.insert(e.entity_id,e.cell);
+            // A live preparation purchase window offers a chance to acquire this capital, not
+            // yet a specialist in the blast zone. Preserve the actual
+            // building, but continue attacks on its defenders/clearance.
+            // Real native capture/spy claims retain full protection.
+            if brain.tracked.capture_preparation_live(obs.tick(),e.entity_id)
+                && super::asset_ops::capital_preparation_candidate(rules,obs,&brain.census,e)
+                && !engineer_claimed(rules,obs,&brain.census,&brain.tracked,*e)
+                && !spy_infiltration_reserved(rules,obs,&brain.census,&brain.tracked,*e)
+                && brain.joint_ops.prize()!=Some(e.entity_id)
+                && !brain.specialist_shuttles.values().any(|trip|trip.capture_prize(obs)==Some(e.entity_id))
+                && !brain.specialist_waypoints.iter().any(|(&actor,&(site,_,_,progress,end))|
+                    site==e.entity_id && specialty_hold_matches(brain,rules,obs,*e,actor,progress,end)) {
+                preparation_only.insert(e.entity_id);
+                // AttackCell on the actual footprint is also direct damage.
+                if let Some(ty)=obs.object_type(rules,e.type_id) {
+                    for (dx,dy) in ty.foundation.cell_offsets() {
+                        if let (Ok(x),Ok(y))=(u16::try_from(i32::from(e.cell.0)+i32::from(dx)),
+                            u16::try_from(i32::from(e.cell.1)+i32::from(dy))) {
+                            public_footprints.insert((x,y));
+                        }
+                    }
+                }
+            }
             if obs.object_type(rules,e.type_id).is_some_and(public_capture_asset)
                 && !engineer_claimed(rules,obs,&brain.census,&brain.tracked,*e)
                 && !brain.tracked.capture_purchase_live(obs.tick(),e.entity_id) {
@@ -1114,6 +1191,7 @@ pub(super) fn review_capture_prizes(brain:&mut AssistBrain,rules:&RuleSet,
                 if let Some(cell)=obs.observed_object_cell(target) {
                     protected.insert(target,cell);
                     direct_only.remove(&target);
+                    preparation_only.remove(&target);
                 }
             }
         }
@@ -1146,6 +1224,7 @@ pub(super) fn review_capture_prizes(brain:&mut AssistBrain,rules:&RuleSet,
         };
         let Some(at)=at else{return false;};
         if !protected.iter().any(|(id,cell)|Some(*id)!=target
+            && !preparation_only.contains(id)
             && (target.is_none() || !direct_only.contains(id))
             && cell_distance(at,*cell)<=16) {return false;}
         // Direct and area shots around an engineer's prize need a separate
@@ -1170,6 +1249,7 @@ pub(super) fn review_capture_prizes(brain:&mut AssistBrain,rules:&RuleSet,
         // Do not prevent all defence near a neutral. Only stop a proposed
         // splash whose estimated impact overlaps protected property.
         protected.iter().any(|(id,cell)|Some(*id)!=target
+            && !preparation_only.contains(id)
             && (target.is_none() || !direct_only.contains(id))
             && cell_distance(at,*cell)<=spread
             && (spread>0 || target.is_none()))
@@ -2936,6 +3016,14 @@ fn specialist_detour_live(now:u64,progress:u64,deadline:u64)->bool {
     now<deadline&&now.saturating_sub(progress)<300
 }
 
+fn specialty_hold_matches(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    target:EnemyEntity,actor:u64,progress:u64,end:u64)->bool {
+    specialist_detour_live(obs.tick(),progress,end)
+        && brain.census.unit(actor).is_some_and(|u|
+            u.controllable()&&(u.traits.engineer||u.traits.spy))
+        && obs.can_take_building(rules,actor,target.entity_id)
+}
+
 fn joint_prize_matches(prize:Option<u64>,target:u64,visible:bool,
     capturable:bool,owned:bool)->bool {
     prize==Some(target)&&visible&&capturable&&!owned
@@ -2958,10 +3046,7 @@ pub(super) fn active_capture_prize(brain:&AssistBrain,rules:&RuleSet,
             trip.capture_prize(obs)==Some(target.entity_id));
     let approaching=obs.is_cell_visible(target.cell.0,target.cell.1)
         &&brain.specialist_waypoints.iter().any(|(&actor,&(site,_,_,progress,end))|
-            site==target.entity_id &&specialist_detour_live(obs.tick(),progress,end)
-                &&brain.census.unit(actor).is_some_and(|u|
-                    u.controllable()&&(u.traits.engineer||u.traits.spy))
-                &&obs.can_take_building(rules,actor,target.entity_id));
+            site==target.entity_id && specialty_hold_matches(brain,rules,obs,target,actor,progress,end));
     ferry || approaching || joint_prize_matches(brain.joint_ops.prize(),target.entity_id,
         obs.is_cell_visible(target.cell.0,target.cell.1),
         obs.object_type(rules,target.type_id).is_some_and(|ty|
@@ -3020,6 +3105,9 @@ pub(super) fn reclamation_reserved(
     // scenario capture settings. Military factories still require a claim.
     if public_map_technology(ty) {return true;}
     if !ty.capturable {return false;}
+    if tracked.capture_preparation_live(obs.tick(),target.entity_id) {
+        return super::asset_ops::capital_preparation_candidate(rules,obs,census,&target);
+    }
     // A defenceless foreign yard, barracks, factory or battle lab is a new
     // production tree, not disposable rubble. Protect strategic capturable
     // buildings BEFORE an engineer happens to acquire a Capture intent.

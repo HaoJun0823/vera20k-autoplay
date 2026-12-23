@@ -1,8 +1,8 @@
 """Fast, fixed-seed SkyLyn screening gate (not a statistical non-inferiority test).
 
-Run autoplay_benchmark with --suite dev --stage smoke to retain the option
-of extending the SAME frozen executable/run to Dev120 later. No new build
-or game is launched by this receipt reader.
+Run autoplay_benchmark with --suite smoke --tick-limit 100000 for the
+shortened daily gate. Full-cap smoke can instead be staged in Dev120.
+No new build or game is launched by this receipt reader.
 """
 from __future__ import annotations
 
@@ -21,10 +21,17 @@ REFERENCE = b.ROOT / "autoplay/benchmarks/skylyn-native-smoke-reference.json"
 TERMINAL = ("won", "lost", "timeout")
 
 
-def evaluate(rows, reference, candidate, wins_min=None):
+def evaluate(rows, reference, candidate, wins_min=None, tick_limit=None):
     baseline = {int(seed): value for seed, value in reference["smoke"].items()}
     if len(baseline) != 24:
         raise ValueError("expected exactly 24 frozen smoke seeds")
+    tick_limit = reference["screen_tick_limit"] if tick_limit is None else tick_limit
+    if tick_limit not in (reference["screen_tick_limit"], b.CONFIG["ticks"]):
+        raise ValueError("unknown screening tick limit")
+    # Shorter cap projects what the historical outcomes would count as at the
+    # deadline; this is NOT a historical run with changed runtime configuration.
+    baseline = {s: dict(v, outcome=v["outcome"] if v["tick"] <= tick_limit else "timeout")
+                for s, v in baseline.items()}
     minimum = reference["default_wins_min"] if wins_min is None else wins_min
     if not 1 <= minimum <= len(baseline):
         raise ValueError("invalid win floor")
@@ -36,7 +43,8 @@ def evaluate(rows, reference, candidate, wins_min=None):
                      or rows[s].get("skylyn_candidate") != candidate
                      or rows[s].get("tick_source") != "terminal"
                      or type(rows[s].get("tick")) is not int
-                     or not 0 <= rows[s]["tick"] <= b.CONFIG["ticks"]
+                     or not 0 <= rows[s]["tick"] <= tick_limit
+                     or (rows[s]["outcome"] == "timeout" and rows[s]["tick"] != tick_limit)
                      or any(rows[s].get(k) != baseline[s][k]
                             for k in ("map", "local", "opponent")))
     valid = {s: rows[s] for s in baseline.keys() & rows.keys() if s not in invalid}
@@ -44,11 +52,23 @@ def evaluate(rows, reference, candidate, wins_min=None):
     old = Counter(r["outcome"] for r in baseline.values())
     rates = [b.observed_tick_rate(r) for r in valid.values()]
     rates = [r for r in rates if r is not None and r > 0]
+    # Counts are descriptive, not a task attribution or win gate.
+    def observed_metric(key):
+        values = [r[key] for r in valid.values() if r.get(key) is not None]
+        return {"observed_cases": len(values), "total": sum(values) if values else None,
+                "matches_with_effect_or_event": sum(v > 0 for v in values) if values else None}
+    common_wins = [s for s,r in valid.items() if r["outcome"] == "won" and baseline[s]["outcome"] == "won"]
     return {
         "gate_pass": not missing and not invalid and outcomes["won"] >= minimum,
         "complete_valid_smoke": not missing and not invalid,
         "wins_min": minimum,
+        "tick_limit": tick_limit,
+        "reference_dev_win_median_ticks": reference["dev_win_median_ticks"],
         "reference_outcomes": dict(old),
+        "reference_is_historical_cap_projection": tick_limit != b.CONFIG["ticks"],
+        "common_wins": len(common_wins),
+        "median_common_win_tick_delta": statistics.median(valid[s]["tick"]-baseline[s]["tick"]
+                                                            for s in common_wins) if common_wins else None,
         "candidate_outcomes": {k: outcomes[k] for k in TERMINAL},
         "missing": missing, "invalid_or_nonterminal": invalid,
         "lost_reference_wins": sorted(s for s, r in valid.items()
@@ -59,6 +79,7 @@ def evaluate(rows, reference, candidate, wins_min=None):
         "throughput_samples": len(rates),
         "median_win_ticks": statistics.median(r["tick"] for r in valid.values()
                                                if r["outcome"] == "won") if outcomes["won"] else None,
+        "acquisition": {key: observed_metric(key) for key in b.ACQUISITION_FIELDS},
         "note": "Screening only. No same-hardware timing claim; inspect effects and paired regressions separately.",
     }
 
@@ -71,8 +92,12 @@ def report(run_dir, manifest=b.DEFAULT_MANIFEST, reference_path=REFERENCE, wins_
         raise ValueError("require a semantic native candidate stamp")
     if meta["manifest_sha256"] != b.sha(manifest) or meta["manifest_sha256"] != reference["manifest_sha256"]:
         raise ValueError("run or reference manifest mismatch")
-    if meta["config"] != b.CONFIG or meta.get("ai_profile") != "original":
-        raise ValueError("fixed match configuration and verified original profile required")
+    tick_limit = meta["config"].get("ticks")
+    if (tick_limit not in (reference["screen_tick_limit"], b.CONFIG["ticks"])
+            or meta["config"] != dict(b.CONFIG, ticks=tick_limit)
+            or (tick_limit != b.CONFIG["ticks"] and meta["suite"] != "smoke")
+            or meta.get("ai_profile") != "original"):
+        raise ValueError("fixed full or shortened smoke configuration and verified original profile required")
     if not all(re.fullmatch(r"[0-9a-f]{40}", str(meta.get(k, ""))) for k in ("source_head", "source_tree")):
         raise ValueError("missing source commit or tree identity")
     if meta.get("tracked_diff_sha256") != hashlib.sha256(b"").hexdigest():
@@ -84,7 +109,7 @@ def report(run_dir, manifest=b.DEFAULT_MANIFEST, reference_path=REFERENCE, wins_
     if {c["seed"] for c in smoke} != set(map(int, reference["smoke"])) or not {c["seed"] for c in smoke} <= {c["seed"] for c in target}:
         raise ValueError("run must contain frozen smoke suite")
     rows = b.load_receipts(run_dir, target, meta["run_id"])
-    result = evaluate(rows, reference, candidate, wins_min)
+    result = evaluate(rows, reference, candidate, wins_min, tick_limit)
     result.update(candidate=candidate, source_head=meta["source_head"], source_tree=meta["source_tree"],
                   binary_sha256=meta["binary_sha256"], jobs=meta["jobs"], reference_tree=reference["reference_tree"])
     return result

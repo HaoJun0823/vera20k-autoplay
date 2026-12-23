@@ -472,6 +472,7 @@ pub(super) fn fill_lines(
     // ordinary composition or a speculative counter. The budget has already
     // protected essential building/last-miner commitments.
     let mut capture_target=None;
+    let mut capture_preparation=false;
     // A paid, safe strategic capture is a way to acquire capital equipment
     // and permanent income for much less than building a new one. Once
     // a mobile force actually exists, allow this bounded specialist choice
@@ -510,7 +511,17 @@ pub(super) fn fill_lines(
     let capture_purchase=capture_purchase.or_else(||{
         if capture_line_open && engineering_allowed {
             engineering_demand(brain,rules,obs,capture_free)
-                .map(|(ty,id,site)|{capture_target=site;(ty,id)})
+                .map(|(ty,id,purpose)|{
+                    match purpose {
+                        EngineeringPurpose::Capture(site)=>capture_target=Some(site),
+                        EngineeringPurpose::PrepareCapital(site)=>{
+                            capture_target=Some(site);
+                            capture_preparation=true;
+                        },
+                        EngineeringPurpose::Unreserved=>{},
+                    }
+                    (ty,id)
+                })
         }else{None}
     });
     let capture_purchase=capture_purchase.or_else(||
@@ -537,12 +548,18 @@ pub(super) fn fill_lines(
             let origin=producer.and_then(|id|obs.observed_object_cell(id)).unwrap_or(site.cell);
             let distance=super::advance::cell_distance(origin,site.cell).max(0) as u64;
             let window=900u64.saturating_add(distance.saturating_mul(12));
-            brain.tracked.reserve_capture_purchase(obs.tick(),site.entity_id,window);
+            if capture_preparation {
+                brain.tracked.reserve_capture_preparation(obs.tick(),site.entity_id,window);
+                log::info!("auto play: skylyn_capital_preparation_proposed tick={} target={} type={} window={window}",
+                    obs.tick(),site.entity_id,capture_purchase.map_or("?",|(ty,_)|ty.id.as_str()));
+            } else {
+                brain.tracked.reserve_capture_purchase(obs.tick(),site.entity_id,window);
+            }
             // The old V41 policy could spare an abandoned base before an
             // engineer arrived; the V55+ policy protected only the assigned
             // actor's building. Preserve at most two additional, currently
             // safe neighboring prizes during this real paid operation.
-            if obs.is_hostile(site.entity_id) {
+            if !capture_preparation && obs.is_hostile(site.entity_id) {
                 if let Some((engineer,_))=capture_purchase {
                     let visible:Vec<_>=obs.visible_enemy_entities().collect();
                     let mut related:Vec<_>=obs.capturable_buildings(rules).filter(|e|
@@ -565,8 +582,10 @@ pub(super) fn fill_lines(
                     }
                 }
             }
-            log::info!("auto play: v61_asset_purchase tick={} target={} cell={:?} window={window}",
-                obs.tick(),site.entity_id,site.cell);
+            if !capture_preparation {
+                log::info!("auto play: v61_asset_purchase tick={} target={} cell={:?} window={window}",
+                    obs.tick(),site.entity_id,site.cell);
+            }
         }
         log::info!("auto play: neutral_asset_purchase tick={} free={}",obs.tick(),budget.free);
         log::info!("auto play: stable_u2_engineer_purchase tick={} type={} target={:?} free={}",
@@ -1705,12 +1724,18 @@ fn tool<'r>(
         .map(|(ty, id, _)| (ty, id))
 }
 
+enum EngineeringPurpose {
+    Capture(crate::sim::control::observation::EnemyEntity),
+    PrepareCapital(crate::sim::control::observation::EnemyEntity),
+    // Native repair or generic standby: no new capture reservation.
+    Unreserved,
+}
+
 /// A visible engineering job may exist before it is safe to approach.
-/// Immediate capture and one prepared specialist share the same selector,
-/// stock limit, native infantry producer, and wallet in both game modes.
+/// Immediate capture and bounded capital preparation share the same selector,
+/// native infantry producer, and wallet in both game modes.
 fn engineering_demand<'r>(brain:&mut AssistBrain,rules:&'r RuleSet,
-    obs:&Observation<'_>,free:i32)->Option<(&'r ObjectType,InternedId,
-        Option<crate::sim::control::observation::EnemyEntity>)> {
+    obs:&Observation<'_>,free:i32)->Option<(&'r ObjectType,InternedId,EngineeringPurpose)> {
     let now=obs.tick();
     if now<brain.engineering_scan_after {return None;}
     brain.engineering_scan_after=now.saturating_add(30);
@@ -1738,17 +1763,49 @@ fn engineering_demand<'r>(brain:&mut AssistBrain,rules:&'r RuleSet,
     let prepare=field==0 && obs.forces_enabled()
         && brain.census.available_ground_fighters(rules,obs)>=4;
     let mut standby=None;
+    let mut capital_standby=None;
+    let capital_budget=obs.forces_enabled() && obs.production_enabled()
+        && !brain.director.under_attack_now() && !brain.director.recovering_income()
+        && !brain.board.core_at_risk()
+        && brain.census.refineries>0 && brain.census.harvesters>0;
+    // A second preparatory engineer needs a distinct existing primary
+    // purchase or actor assignment, not merely several related prizes.
+    // Safe capture purchases keep their original established stock ceiling.
+    let committed_capital=capital_budget && field==1 && sites.iter().any(|(site,repair)| !*repair
+        && super::asset_ops::capital_preparation_candidate(rules,obs,&brain.census,site)
+        && (brain.tracked.capture_primary_live(now,site.entity_id)
+            || super::orders::engineer_claimed(rules,obs,&brain.census,&brain.tracked,*site)));
+    let may_prepare_capital=capital_budget && capital_preparation_stock(field,committed_capital);
     for (site,repair) in sites {
         let id=site.entity_id;
         if brain.tracked.tasks.pending_at(super::tasks::JobKind::Engineer,id)>0
             || brain.tracked.pending_captures(now,id).next().is_some()
             || (!repair && !brain.tracked.capture_purchase_due(now,id)) {continue;}
+        // Candidate for real production, not a claim that capture is safe.
+        // Defer the choice until immediate capture/repair jobs have had their
+        // existing opportunity in this scan.
+        let mut consider_capital=||{
+            if !may_prepare_capital || repair || capital_standby.is_some()
+                || !super::asset_ops::capital_preparation_candidate(rules,obs,&brain.census,&site)
+                || super::orders::engineer_claimed(rules,obs,&brain.census,&brain.tracked,site)
+                || brain.specialist_shuttles.values().any(|trip|trip.capture_prize(obs)==Some(id))
+            {return;}
+            if let Some((ty,type_id))=legal.iter().copied().find(|(ty,_)|
+                obs.cost_of(rules,ty)>0
+                && free>=obs.cost_of(rules,ty).saturating_add(
+                    super::economy::line_vehicle_floor(rules,obs).unwrap_or(900))
+                && super::orders::engineer_preparation_route(rules,obs,ty,&site,&visible))
+            {
+                capital_standby=Some((ty,type_id,site));
+            }
+        };
         if repair {
             if !super::orders::campaign_repair_needed(brain,rules,obs,&site,&visible) {continue;}
         } else {
             if !brain.asset_ops.purchase_ready(id)
                 || !super::asset_ops::capture_opportunity(brain,rules,obs,&site,&visible)
             {
+                consider_capital();
                 if prepare && standby.is_none() {
                     standby=legal.iter().copied().find(|(ty,_)|
                         super::orders::engineer_preparation_route(rules,obs,ty,&site,&visible))
@@ -1773,21 +1830,40 @@ fn engineering_demand<'r>(brain:&mut AssistBrain,rules:&'r RuleSet,
             &&super::orders::engineer_recruitment_route(rules,obs,ty,&site,&visible))
         {
             log::info!("auto play: v59_engineer_need tick={now} target={id} repair={repair} field={field}");
-            return Some((engineer.0,engineer.1,(!repair).then_some(site)));
+            return Some((engineer.0,engineer.1,if repair {EngineeringPurpose::Unreserved}
+                else {EngineeringPurpose::Capture(site)}));
         }
+        consider_capital();
         if prepare && !repair && standby.is_none() {
             standby=legal.iter().copied().find(|(ty,_)|
                 super::orders::engineer_preparation_route(rules,obs,ty,&site,&visible))
                 .map(|(ty,type_id)|(ty,type_id,id));
         }
     }
+    if let Some((ty,id,site))=capital_standby {
+        return Some((ty,id,EngineeringPurpose::PrepareCapital(site)));
+    }
     if let Some((ty,id,site))=standby {
         log::info!("auto play: stable_u2_engineer_prepare tick={now} type={} site={site}",ty.id);
         // Only produce a standby engineer. No future unsafe capture click
         // and no prize/fire reservation before an actual safe assignment.
-        return Some((ty,id,None));
+        return Some((ty,id,EngineeringPurpose::Unreserved));
     }
     None
+}
+
+fn capital_preparation_stock(field:usize,committed_capital:bool)->bool {
+    field==0 || (field==1 && committed_capital)
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn capital_preparation_stock_needs_a_distinct_commitment_for_second_engineer() {
+    assert!(capital_preparation_stock(0,false));
+    assert!(!capital_preparation_stock(1,false));
+    assert!(capital_preparation_stock(1,true));
+    assert!(!capital_preparation_stock(2,true));
+    assert!(!capital_preparation_stock(4,true));
 }
 
 /// Buy a small, bounded capture detail for **currently visible** neutral

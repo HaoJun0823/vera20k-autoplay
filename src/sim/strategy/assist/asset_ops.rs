@@ -77,6 +77,28 @@ pub(super) fn strategic_enemy_capital(rules:&RuleSet,ty:&ObjectType)->bool {
     matches!(value_of(rules,ty),Some(Value::Yard|Value::Factory|Value::Barracks|Value::Technology))
 }
 
+/// Delegated preparation policy for a nearby hostile production/technology
+/// prize. A real ground screen justifies the *option* to capture, not a
+/// promise that the engineer can safely enter now. This policy grants no
+/// authority, no movement order, and does not protect armed installations.
+pub(super) fn capital_preparation_candidate(rules:&RuleSet,obs:&Observation<'_>,
+    census:&Census,target:&EnemyEntity)->bool {
+    if !obs.forces_enabled() || !obs.production_enabled()
+        || !obs.is_cell_visible(target.cell.0,target.cell.1)
+        || !obs.is_hostile(target.entity_id) {return false;}
+    let Some(ty)=obs.object_type(rules,target.type_id) else{return false;};
+    if !strategic_enemy_capital(rules,ty) || ty.is_base_defense
+        || ty.super_weapon.is_some() || ty.super_weapon2.is_some()
+        || ty.weapon_list.iter().any(Option::is_some)
+        || ty.elite_weapon_list.iter().any(Option::is_some)
+    {return false;}
+    // Count available land combatants at the actual site, not a remote army
+    // or a single scout. Four is an initial tuning prior, not a safety proof.
+    census.units.iter().filter(|u|census.available(u)
+        && u.cell.0.abs_diff(target.cell.0).max(u.cell.1.abs_diff(target.cell.1))<=24
+        && super::census::ground_combatant(rules,obs,u)).take(4).count()>=4
+}
+
 fn coalition_candidate(phase:Phase,hostile:bool,capital:bool,local:usize)->bool {
     phase==Phase::Secure||(phase==Phase::Ready&&hostile&&capital&&local>=3)
 }
@@ -368,6 +390,7 @@ impl Director {
         }
         if self.surveyed_at.is_none() {
             log::info!("auto play: asset_control_metrics tick={now} schema=1");
+            log::info!("auto play: skylyn_capital_preparation_metrics tick={now} schema=1");
         }
         self.surveyed_at = Some(now);
         let owned: BTreeSet<u64> = obs.own_entities().map(|entity| entity.entity_id).collect();

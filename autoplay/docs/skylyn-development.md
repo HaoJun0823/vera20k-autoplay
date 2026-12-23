@@ -136,8 +136,14 @@ existing fixed **Smoke24** (a subset of Dev120, not a newly selected winning
 sample). The verified organization tree is
 `792b3b4647d5bb66255ffe8bd24647700f03aa7e` (user-side commit `c5ead09aae`).
 Its Dev120 outcomes are 96/21/3, identical by seed to historical AP022.
-The historical Smoke24 subset is 18/5/1. A provisional relaxed floor of
-16/24 wins, established before new candidate results, screens for major
+The historical Smoke24 subset is 18/5/1. Across all 96 historical Dev120
+wins, median victory tick is 59,280 (historical wall time median 313.844 s,
+not a portable hardware target). The relaxed daily cap is 100,000 ticks
+(1.69 times that median, half the original 200,000). All 18 historical
+Smoke24 wins finished before it. The shorter-cap reference is a projection
+from the historical receipts, not a new matched experiment.
+A provisional relaxed floor of 16/24 wins, established before new candidate
+results, screens for major
 regressions; it is not a statistical proof of non-inferiority. The full
 Dev120 and independent holdout become milestone evidence, not routine
 iteration blockers. Report timeouts, crashes and invalid runs separately.
@@ -145,12 +151,15 @@ Wall-clock caps are incomplete evidence; a simulated match timeout is a
 non-win. Never treat missing/incorrect receipts as losses or a passing gate.
 
 Use the semantic candidate stamp and recorded source tree and binary hash.
-Start with `--suite dev --stage smoke` so the same frozen run/binary can
-later extend to all 120 without replaying the first 24. Run
-`python -m tools.skylyn_regression_gate --run-dir <run-dir>` after Smoke24.
+Start with `--suite smoke --tick-limit 100000` for ordinary iterations.
+A shortened run is a separate experiment and cannot be extended/reused as
+full-cap Dev120. When preparing a milestone instead, use the original
+`--suite dev --stage smoke` (200,000 ticks) and later extend the same run.
+Run `python -m tools.skylyn_regression_gate --run-dir <run-dir>` after Smoke24.
 The gate checks the original opponent profile, receipt/log integrity, fixed
 seeds, terminal results and opening, and reports median observed tick rate,
-median victory ticks and individual lost/gained reference wins. Throughput
+median victory ticks, paired common-win tick delta, individual lost/gained
+reference wins, and observed asset acquisition counters. Throughput
 is a separate diagnostic until compared on the same host, inputs, settings
 and concurrency. Neither a high win count nor a fast match excuses a broken
 authority or capability invariant. The archived benchmark gate remains
@@ -164,9 +173,9 @@ Use existing instrumentation where reliable; new diagnostic events require a
 stable schema and parser tests. Do not assert a metric exists until implemented.
 
 Initial engineering goal is to preserve or improve the reference's behavior
-and win rate without a substantial runtime or authority regression. Any numeric
-non-inferiority margin needs maintainer agreement before inspecting candidate
-results. A win count does not override visible broken behavior or safety.
+and win rate without a substantial runtime or authority regression. The 16/24 screening floor is provisional engineering guidance; any formal
+statistical non-inferiority margin still requires maintainer agreement before
+inspecting candidate results. A win count does not override visible broken behavior or safety.
 Independent holdout and full portability/conformance claims belong to later
 validation, not the first benchmark.
 
@@ -331,3 +340,76 @@ After that, review actual host build/test results before additional
 runtime integration. Prioritize the first meaningful benchmark over
 accumulating untested changes. A minimal WASM compile gate is not a
 runtime integration test.
+
+
+## Strategic Asset Acquisition: first vertical increment
+
+**Candidate:** `skylyn-native-capital-acquisition`. Parent source is the
+validated organization tree; the regression tooling increment is separate.
+This is an intentional policy change, not a behavior-preserving refactor or
+a claim of full V-02/host conformance.
+
+Historical V33 aimed to leave useful enemy infrastructure in human hands.
+The native baseline already has capture assignment, guarded clearance,
+related-prize windows, ownership verification and foreign-technology use.
+The remaining gap is that a generic standby engineer establishes no purpose,
+and ordinary procurement requires a safe site and complete route **before**
+purchasing the specialist. The first pilot reuses those owners:
+
+- Policy (L1 responsibility, still in native integration): a visible, hostile,
+  rule-defined unarmed yard/factory/barracks/lab with four locally available
+  land combatants can justify a preparatory purchase. No shrouded asset,
+  armed installation, superweapon, home emergency or essential economy debt
+  receives the new treatment. Four combatants, 24 cells, one vehicle's spare
+  quote and up to two preparatory engineers are initial scoped tuning choices,
+  not requirements of SkyLyn or proof of tactical superiority.
+- Execution planning (L2 responsibility): when immediate safe acquisition
+  and repair choices do not supply the line, select a concrete preparation
+  purpose using the safe producer-side exit, connected entrance, existing
+  wallet and line. The second preparation requires a distinct live primary
+  purchase/actual engineer claim. Existing safe acquisition can still use
+  its original four-engineer limit. The generic standby remains a fallback.
+- Existing tracker: attach the preparatory purpose to the same transactional
+  purchase window; rollback on refusal/unconfirmed production, no repeated
+  renewal from sightings. The 900..2250 tick lease ends and has retry backoff.
+  Losing local controllable support or either delegated work scope removes
+  the preparation-only fire hold while an actual claim may have its existing
+  separate protection. No second task or ownership ledger.
+- Native action admission (L0 boundary): no bypass of `ControlBoard`, capture
+  legality, visibility, safety, task reservation or ownership verification.
+  The real engineer dispatch still uses `orders::captures`. No speculative
+  unsafe Capture request is created by the preparation.
+- Cooperation: preserve the selected capital's actual footprint by vetoing direct attacks while the preparation is live; continue attacks
+  on defenders, including splash by cell away from the footprint. A real
+  specialist claim keeps the previous stronger protection. This is a fire
+  preference, not a promise that collateral/native auto-fire cannot destroy
+  the target. Never force a global truce or touch player-owned commands.
+
+New diagnostic counters in the match receipt distinguish proposal, observed
+native production, unobserved production, and actual hostile capital ownership.
+A later ownership observation of the same target is correlation, not proof
+which engineer caused it. Missing schema markers mean unavailable evidence.
+The older native ownership markers remain accepted. This adaptation uses the
+semantic regression-governance guidance independently; no reference-kit
+source or license-pending implementation is copied.
+
+### Focused validation and next steps
+
+`python -m unittest tools.tests.test_skylyn_regression_gate tools.tests.test_autoplay_benchmark tools.tests.test_autoplay_candidate_check tools.tests.test_autoplay_recovery_report`
+
+`python -m tools.cargo_run -- test --locked -j 2 -p vera20k-sim-runtime --lib --features test-focus,tests-sim-p-s capital_preparation`
+
+The Rust tests cover preparation stock, transaction rollback and bounded
+window, and a synthetic native observation/fire review fixture with an
+armed defender, loss of work scope and manual reservation. Real-host tests
+still needed: RG-B13 early preparation under siege, RG-B14 distinct targets,
+RG-B15 defend while preserving the prize, RG-B16 infeasible release,
+RG-B17 player takeover, RG-B18 effect without false attribution. Verify
+V-02 actual enemy capital ownership and subsequent factory/tech use, not
+merely orders and engineer purchases. Run Smoke24 after compile; inspect
+the acquisition counters and representative logs regardless of gate pass.
+If necessary compare paired same-host shortened Smoke24 with the frozen
+organization binary (its old stamp is AP-022), then tune/expand the local
+acquisition policy without changing engine rules. The first increment does
+not promise V33-equivalent acquisition rate, a complete combined-arms
+capture campaign, or faster wall-clock simulation.

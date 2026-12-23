@@ -215,13 +215,14 @@ SKYLYN_FIELDS = ("skylyn_candidate", "skylyn_candidate_observed", "skylyn_operat
 def skylyn_diagnostics(text: str) -> dict:
     """An explicit candidate stamp is distinct from historical strategy tags."""
     revisions = sorted(set(re.findall(
-        rf"auto play: skylyn_revision tick=\d+ candidate=({CANDIDATE_PATTERN})(?=\s|$)", text)))
+        r"auto play: skylyn_revision tick=\d+ candidate=(\S+)", text)))
     if not revisions:
         return dict.fromkeys(SKYLYN_FIELDS)
     operation_states = re.findall(r"auto play: skylyn_operation tick=\d+ [^\n]*?state=(\w+)", text)
     deliveries = set(re.findall(
         r"auto play: skylyn_operation_delivery tick=\d+ id=(\d+) actor=(\d+)", text))
-    return dict(skylyn_candidate=revisions[0] if len(revisions) == 1 else None,
+    return dict(skylyn_candidate=revisions[0] if len(revisions) == 1
+                and re.fullmatch(CANDIDATE_PATTERN, revisions[0]) else None,
                 skylyn_candidate_observed=",".join(revisions),
                 skylyn_operation_opens=operation_states.count("open"),
                 skylyn_operation_withdrawals=operation_states.count("withdrawn"),
@@ -232,6 +233,43 @@ def skylyn_diagnostics(text: str) -> dict:
                 skylyn_backup_bound=text.count("auto play: skylyn_backup_bound tick="),
                 skylyn_exact_placements=len(re.findall(
                     r"auto play: skylyn_placement tick=\d+ [^\n]*?applied=true [^\n]*?exact=true\b", text)))
+
+
+ACQUISITION_FIELDS = ("asset_hostile_owned", "asset_hostile_capital_owned",
+                      "capital_preparation_proposed", "capital_preparation_production_observed",
+                      "capital_preparation_production_unobserved",
+                      "capital_preparation_targets_later_owned")
+
+
+def acquisition_diagnostics(text: str) -> dict:
+    """Separate observed ownership, preparation requests and production.
+
+    A later ownership of the same target is an effect, not proof that this
+    particular engineer/purchase caused it. Missing instrumentation != zero.
+    All counts are per match; a recaptured entity is counted only once.
+    """
+    result = dict.fromkeys(ACQUISITION_FIELDS)
+    if re.search(r"auto play: asset_control_metrics tick=\d+ schema=1\b", text):
+        hostile = set(map(int, re.findall(
+            r"auto play: asset_control_confirmed tick=\d+ target=(\d+) type=\S+ from_nonhostile=false\b", text)))
+        capitals = set(map(int, re.findall(
+            r"auto play: ap011_enemy_capital_owned tick=\d+ target=(\d+) type=\S+", text)))
+        result.update(asset_hostile_owned=len(hostile), asset_hostile_capital_owned=len(capitals))
+    if re.search(r"auto play: skylyn_capital_preparation_metrics tick=\d+ schema=1\b", text):
+        proposals = {(int(t), int(target)) for t, target in re.findall(
+            r"auto play: skylyn_capital_preparation_proposed tick=(\d+) target=(\d+) type=\S+ window=\d+", text)}
+        receipts = set(map(int, re.findall(
+            r"auto play: stable_u19_engineer_receipt tick=\d+ type=\d+ proposal=(\d+) observed=true\b", text)))
+        owned = [(int(t), int(target)) for t, target in re.findall(
+            r"auto play: ap011_enemy_capital_owned tick=(\d+) target=(\d+) type=\S+", text)]
+        observed = sum(t in receipts for t, _ in proposals)
+        later = {target for t, target in proposals
+                 if any(owned_target == target and owned_tick >= t for owned_tick, owned_target in owned)}
+        result.update(capital_preparation_proposed=len(proposals),
+                      capital_preparation_production_observed=observed,
+                      capital_preparation_production_unobserved=len(proposals)-observed,
+                      capital_preparation_targets_later_owned=len(later))
+    return result
 
 
 def diagnostics(text: str) -> dict:
@@ -255,7 +293,7 @@ def diagnostics(text: str) -> dict:
     feedback_observed = bool(feedback) or "auto play: combat_feedback tick=" in text
     policy_observed = "auto play: p3_standoff_policy enabled=" in text
     standoff = [int(v) for v in re.findall(r"auto play: p3_standoff_sample tick=\d+ eligible_pairs=(\d+)", text)]
-    return dict(**skylyn_diagnostics(text), **continuity_diagnostics(text), **core_diagnostics(text), **asset_diagnostics(text), **endgame_diagnostics(text), **transport_diagnostics(text), **economy_diagnostics(text), **recovery_diagnostics(text),
+    return dict(**skylyn_diagnostics(text), **acquisition_diagnostics(text), **continuity_diagnostics(text), **core_diagnostics(text), **asset_diagnostics(text), **endgame_diagnostics(text), **transport_diagnostics(text), **economy_diagnostics(text), **recovery_diagnostics(text),
                 p3_standoff_samples=len(standoff) if policy_observed else None,
                 p3_standoff_peak_pairs=max(standoff, default=0) if policy_observed else None,
                 psychic_escape_requests=text.count("auto play: stable_u20_psychic_escape tick=") if safety_observed or policy_observed else None,
@@ -709,7 +747,7 @@ def load_receipts(run_dir: Path, cases: list[dict], run_id: str) -> dict:
     return rows
 
 
-CSV_FIELDS = ("seed", "map", "local", "opponent", "outcome", "tick", "tick_source", "seconds", "exit_code", "opening_matches", "last_sample_tick", "own", "enemy", "credits", "power", "peak_pts", "last_yards", "negative_power_samples", "wall_warnings", "site_release_requests", "recovery_entries", "recovery_ready_exits", "recovery_timeout_exits", "wall_product_departures", *MOBILIZATION_FIELDS, *SAFETY_FIELDS, *READINESS_FIELDS, *CONVERGENCE_FIELDS, *FACTORY_FIELDS, *ASSAULT_FIELDS, *ECONOMY_FIELDS, *FEEDBACK_FIELDS, *P3_FIELDS, *CONTINUITY_FIELDS, *CORE_FIELDS, *ASSET_FIELDS, *ENDGAME_FIELDS, *TRANSPORT_FIELDS, *P3_ECONOMY_FIELDS, *RECOVERY_FIELDS, *SKYLYN_FIELDS, "p3_recovery_revision", "p3_economy_revision", "p3_economy_observed", "p3_economy_verified", "p3_transport_observed", "p3_transport_verified", "p3_endgame_observed", "p3_endgame_verified", "p3_asset_observed", "p3_asset_verified", "p3_core_observed", "p3_core_verified", "p3_continuity_observed", "p3_continuity_verified", "ai_profile_requested", "ai_profile_observed", "profile_rules_hash", "profile_verified", "p3_policy_observed", "p3_policy_verified", "run_id", "log", "log_sha256", "p3_integration_observed", "p3_integration_verified")
+CSV_FIELDS = ("seed", "map", "local", "opponent", "outcome", "tick", "tick_source", "seconds", "exit_code", "opening_matches", "last_sample_tick", "own", "enemy", "credits", "power", "peak_pts", "last_yards", "negative_power_samples", "wall_warnings", "site_release_requests", "recovery_entries", "recovery_ready_exits", "recovery_timeout_exits", "wall_product_departures", *MOBILIZATION_FIELDS, *SAFETY_FIELDS, *READINESS_FIELDS, *CONVERGENCE_FIELDS, *FACTORY_FIELDS, *ASSAULT_FIELDS, *ECONOMY_FIELDS, *FEEDBACK_FIELDS, *P3_FIELDS, *CONTINUITY_FIELDS, *CORE_FIELDS, *ASSET_FIELDS, *ENDGAME_FIELDS, *TRANSPORT_FIELDS, *P3_ECONOMY_FIELDS, *RECOVERY_FIELDS, *SKYLYN_FIELDS, *ACQUISITION_FIELDS, "p3_recovery_revision", "p3_economy_revision", "p3_economy_observed", "p3_economy_verified", "p3_transport_observed", "p3_transport_verified", "p3_endgame_observed", "p3_endgame_verified", "p3_asset_observed", "p3_asset_verified", "p3_core_observed", "p3_core_verified", "p3_continuity_observed", "p3_continuity_verified", "ai_profile_requested", "ai_profile_observed", "profile_rules_hash", "profile_verified", "p3_policy_observed", "p3_policy_verified", "run_id", "log", "log_sha256", "p3_integration_observed", "p3_integration_verified")
 
 
 def export_csv(path: Path, rows: dict) -> None:
@@ -720,8 +758,18 @@ def export_csv(path: Path, rows: dict) -> None:
     atomic_text(path, buf.getvalue())
 
 
+def run_config(manifest_config: dict, suite: str, tick_limit: int | None) -> dict:
+    config = dict(manifest_config)
+    if tick_limit is not None:
+        if suite != "smoke" or type(tick_limit) is not int or not 0 < tick_limit <= config["ticks"]:
+            raise ValueError("--tick-limit requires smoke suite and a positive limit no greater than the full limit")
+        config["ticks"] = tick_limit
+    return config
+
+
 def execute(args) -> int:
     data, cases = load_manifest(args.manifest, args.suite)
+    config = run_config(data["config"], args.suite, getattr(args, "tick_limit", None))
     ai_profile = getattr(args, "ai_profile", None)
     if ai_profile not in (None, "original", "vera"):
         raise ValueError("invalid AI profile")
@@ -757,7 +805,7 @@ def execute(args) -> int:
         identity = dict(schema=1, manifest_sha256=sha(args.manifest), suite=args.suite,
                         label=args.label, binary=str(binary), binary_sha256=sha(binary),
                         ra2_dir=str(ra2), retail_inputs=input_fingerprint(ra2), jobs=args.jobs,
-                        config=data["config"], ai_profile=ai_profile, runner_sha256=sha(Path(__file__)),
+                        config=config, ai_profile=ai_profile, runner_sha256=sha(Path(__file__)),
                         **source_provenance(args.source_dir.resolve()),
                         python=sys.version, platform=sys.platform, cpu_count=os.cpu_count(),
                         performance_env={k: os.environ.get(k) for k in (
@@ -794,7 +842,7 @@ def execute(args) -> int:
         pool = ThreadPoolExecutor(max_workers=args.jobs)
         try:
             options = {"required_candidate": required_candidate} if required_candidate is not None else {}
-            futures = [pool.submit(run_case, binary, ra2, c, data["config"], run_dir, run_id, stop,
+            futures = [pool.submit(run_case, binary, ra2, c, config, run_dir, run_id, stop,
                                    ai_profile, required_revision, **options) for c in remaining]
             for future in as_completed(futures):
                 row = future.result()
@@ -854,6 +902,8 @@ def compare(args) -> int:
         if old["source_head"] != meta["source_head"]:
             print("WARNING: different Git HEADs; changes cannot be attributed to policy alone.")
     else:
+        if meta["config"] != CONFIG:
+            raise ValueError("shortened smoke cannot be compared to full historical matches; use skylyn_regression_gate or a same-config --before")
         before = {c["seed"]: dict(c["baseline"], opening_matches=True) for c in cases}
         print("Historical V41 comparison, NOT a controlled same-engine A/B: old binary/data hashes unavailable.")
         if meta["jobs"] != 16:
@@ -1010,6 +1060,8 @@ def main(argv=None):
                                 help="run only this subset of the fixed target suite; later stages reuse receipts")
             stages.add_argument("--stage-seeds", nargs="+", type=int,
                                 help="run these unique seeds within the fixed target suite; reuse receipts later")
+            p.add_argument("--tick-limit", type=int,
+                           help="shortened simulation limit for --suite smoke only; separate from full historical runs")
             p.add_argument("--require-candidate", metavar="CANDIDATE",
                            help="reject missing, mixed or mismatched explicit SkyLyn candidate receipts")
             p.add_argument("--require-recovery-revision", choices=("preflight_v1",),

@@ -15,146 +15,173 @@
       "map": "Arena.mmx",
       "local": "greatbritain",
       "opponent": "greatbritain",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 67974
     },
     "20004": {
       "map": "Arena.mmx",
       "local": "america",
       "opponent": "greatbritain",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 84326
     },
     "20024": {
       "map": "BayOPigs.mmx",
       "local": "america",
       "opponent": "greatbritain",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 54129
     },
     "20035": {
       "map": "Bermuda.mmx",
       "local": "libya",
       "opponent": "greatbritain",
-      "outcome": "lost"
+      "outcome": "lost",
+      "tick": 28042
     },
     "20069": {
       "map": "Deadman.mmx",
       "local": "yuri",
       "opponent": "greatbritain",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 66464
     },
     "20074": {
       "map": "Death.mmx",
       "local": "america",
       "opponent": "greatbritain",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 38517
     },
     "20145": {
       "map": "EB5.mmx",
       "local": "libya",
       "opponent": "greatbritain",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 55182
     },
     "20222": {
       "map": "NewHghts.mmx",
       "local": "france",
       "opponent": "greatbritain",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 64386
     },
     "20345": {
       "map": "Tsunami.mmx",
       "local": "libya",
       "opponent": "greatbritain",
-      "outcome": "timeout"
+      "outcome": "timeout",
+      "tick": 200000
     },
     "20444": {
       "map": "Arena.mmx",
       "local": "america",
       "opponent": "yuri",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 94043
     },
     "20521": {
       "map": "Barrel.mmx",
       "local": "germany",
       "opponent": "libya",
-      "outcome": "lost"
+      "outcome": "lost",
+      "tick": 49579
     },
     "20551": {
       "map": "Barrel.mmx",
       "local": "iraq",
       "opponent": "cuba",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 53668
     },
     "20609": {
       "map": "BayOPigs.mmx",
       "local": "germany",
       "opponent": "germany",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 64267
     },
     "20679": {
       "map": "Bermuda.mmx",
       "local": "korea",
       "opponent": "korea",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 58196
     },
     "20688": {
       "map": "Bermuda.mmx",
       "local": "france",
       "opponent": "korea",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 49449
     },
     "20764": {
       "map": "Break.mmx",
       "local": "greatbritain",
       "opponent": "libya",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 37875
     },
     "20774": {
       "map": "Break.mmx",
       "local": "korea",
       "opponent": "iraq",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 53184
     },
     "20843": {
       "map": "Break.mmx",
       "local": "yuri",
       "opponent": "germany",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 66479
     },
     "20898": {
       "map": "Carville.mmx",
       "local": "libya",
       "opponent": "america",
-      "outcome": "lost"
+      "outcome": "lost",
+      "tick": 18239
     },
     "20930": {
       "map": "Carville.mmx",
       "local": "cuba",
       "opponent": "yuri",
-      "outcome": "lost"
+      "outcome": "lost",
+      "tick": 58254
     },
     "20997": {
       "map": "Deadman.mmx",
       "local": "iraq",
       "opponent": "america",
-      "outcome": "lost"
+      "outcome": "lost",
+      "tick": 44315
     },
     "21004": {
       "map": "Deadman.mmx",
       "local": "russia",
       "opponent": "france",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 68232
     },
     "21085": {
       "map": "Death.mmx",
       "local": "iraq",
       "opponent": "france",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 58824
     },
     "21099": {
       "map": "Death.mmx",
       "local": "russia",
       "opponent": "russia",
-      "outcome": "won"
+      "outcome": "won",
+      "tick": 55306
     }
   },
-  "default_wins_min": 16
+  "default_wins_min": 16,
+  "dev_win_median_ticks": 59280,
+  "dev_win_median_seconds": 313.844,
+  "screen_tick_limit": 100000
 }

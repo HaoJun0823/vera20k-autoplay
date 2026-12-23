@@ -255,12 +255,20 @@ struct RestoreRequest {
 /// Changes made by one not-yet-observed engineer purchase. Roll back
 /// only the exact values this proposal installed; later real task changes
 /// must not be undone by an unrelated production refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaptureWindow {
+    until: u64,
+    retry: u64,
+    // Production for a future cleared capital, not an admitted Capture.
+    preparation: bool,
+}
+
 #[derive(Debug)]
 struct CaptureReservation {
     target:u64,
     related:bool,
-    previous:Option<(u64,u64)>,
-    proposed:(u64,u64),
+    previous:Option<CaptureWindow>,
+    proposed:CaptureWindow,
 }
 
 /// The small per-actor state that an order proposal may replace. A
@@ -293,8 +301,8 @@ pub(super) struct Tracker {
     pub(super) tasks: super::tasks::TaskLedger,
     // target -> (finite purchase window, retry after). One new engineering
     // plan must not indefinitely prevent victory against the last structure.
-    capture_purchases: BTreeMap<u64,(u64,u64)>,
-    capture_related: BTreeMap<u64,(u64,u64)>,
+    capture_purchases: BTreeMap<u64,CaptureWindow>,
+    capture_related: BTreeMap<u64,CaptureWindow>,
     capture_provisional:Option<Vec<CaptureReservation>>,
     intents: BTreeMap<u64, UnitRuntime>,
     pending_orders:BTreeMap<u64,PendingOrder>,
@@ -338,12 +346,20 @@ impl Tracker {
     }
 
     pub(super) fn capture_purchase_due(&self,now:u64,target:u64)->bool {
-        self.capture_purchases.get(&target).is_none_or(|(_,retry)|now>=*retry)
+        self.capture_purchases.get(&target).is_none_or(|w|now>=w.retry)
     }
 
     pub(super) fn capture_purchase_live(&self,now:u64,target:u64)->bool {
-        self.capture_purchases.get(&target).is_some_and(|(until,_)|now<*until)
-            || self.capture_related.get(&target).is_some_and(|(until,_)|now<*until)
+        self.capture_primary_live(now,target)
+            || self.capture_related.get(&target).is_some_and(|w|now<w.until)
+    }
+
+    pub(super) fn capture_primary_live(&self,now:u64,target:u64)->bool {
+        self.capture_purchases.get(&target).is_some_and(|w|now<w.until)
+    }
+
+    pub(super) fn capture_preparation_live(&self,now:u64,target:u64)->bool {
+        self.capture_purchases.get(&target).is_some_and(|w|w.preparation && now<w.until)
     }
 
     pub(super) fn begin_capture_proposal(&mut self){
@@ -362,7 +378,7 @@ impl Tracker {
         }
     }
 
-    fn write_capture_reservation(&mut self,target:u64,related:bool,value:(u64,u64)){
+    fn write_capture_reservation(&mut self,target:u64,related:bool,value:CaptureWindow){
         let map=if related{&mut self.capture_related}else{&mut self.capture_purchases};
         let previous=map.insert(target,value);
         if let Some(changes)=self.capture_provisional.as_mut(){
@@ -371,26 +387,38 @@ impl Tracker {
     }
 
     pub(super) fn reserve_related_prize(&mut self,now:u64,target:u64,travel:u64) {
-        self.capture_related.retain(|_,(_,retry)|now<*retry);
-        if self.capture_related.get(&target).is_none_or(|(_,retry)|now>=*retry)
+        self.capture_related.retain(|_,w|now<w.retry);
+        if self.capture_related.get(&target).is_none_or(|w|now>=w.retry)
             && self.capture_purchase_due(now,target) {
             let until=now.saturating_add(travel.clamp(900,2250));
-            self.write_capture_reservation(target,true,(until,until.saturating_add(900)));
+            self.write_capture_reservation(target,true,CaptureWindow{until,retry:until.saturating_add(900),preparation:false});
         }
     }
 
     pub(super) fn reserve_capture_purchase(&mut self,now:u64,target:u64,travel:u64) {
-        self.capture_purchases.retain(|_,(_,retry)|now<*retry);
+        self.reserve_primary_capture(now,target,travel,false);
+    }
+
+    pub(super) fn reserve_capture_preparation(&mut self,now:u64,target:u64,travel:u64) {
+        self.reserve_primary_capture(now,target,travel,true);
+    }
+
+    fn reserve_primary_capture(&mut self,now:u64,target:u64,travel:u64,preparation:bool) {
+        self.capture_purchases.retain(|_,w|now<w.retry);
         if self.capture_purchase_due(now,target) {
+            // Preparatory protection is bounded by the same real production/
+            // journey window, and cannot renew on repeated target sightings.
             let until=now.saturating_add(travel.clamp(900,2250));
-            self.write_capture_reservation(target,false,(until,until.saturating_add(900)));
+            self.write_capture_reservation(target,false,CaptureWindow{
+                until,retry:until.saturating_add(900),preparation});
         }
     }
 
     pub(super) fn cancel_capture_purchase(&mut self,now:u64,target:u64) {
         if self.capture_purchase_live(now,target) {
-            self.capture_purchases.insert(target,(now,now.saturating_add(900)));
-            self.capture_related.insert(target,(now,now.saturating_add(900)));
+            let ended=CaptureWindow{until:now,retry:now.saturating_add(900),preparation:false};
+            self.capture_purchases.insert(target,ended);
+            self.capture_related.insert(target,ended);
         }
     }
 
@@ -1180,6 +1208,30 @@ mod tests {
         t.reserve_capture_purchase(103,8,900);
         t.settle_capture_proposal(true);
         assert!(t.capture_purchase_live(104,8));
+    }
+
+    #[test]
+    fn capital_preparation_lease_is_transactional_and_finite() {
+        let mut t=Tracker::new();
+        t.reserve_capture_purchase(100,7,900);
+        t.begin_capture_proposal();
+        t.reserve_capture_preparation(101,8,900);
+        assert!(t.capture_preparation_live(101,8));
+        assert!(!t.capture_preparation_live(101,7));
+        t.settle_capture_proposal(false);
+        assert!(!t.capture_primary_live(102,8));
+        assert!(t.capture_purchase_due(102,8));
+        t.begin_capture_proposal();
+        t.reserve_capture_preparation(200,8,900);
+        t.settle_capture_proposal(true);
+        t.reserve_capture_preparation(900,8,900);
+        assert!(t.capture_preparation_live(1099,8));
+        assert!(!t.capture_preparation_live(1100,8));
+        assert!(!t.capture_purchase_due(1999,8));
+        assert!(t.capture_purchase_due(2000,8));
+        t.reserve_capture_preparation(2000,8,900);
+        t.cancel_capture_purchase(2100,8);
+        assert!(!t.capture_preparation_live(2100,8));
     }
 
     #[test]

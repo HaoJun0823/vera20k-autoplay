@@ -14,9 +14,11 @@ class GateTests(unittest.TestCase):
                                  tick_source="terminal", tick=2000, seconds=20.0,
                                  skylyn_candidate=self.candidate)
                      for s, v in self.reference["smoke"].items()}
-        for row in self.rows.values():
-            if row["outcome"] == "timeout":
-                row["tick"] = b.CONFIG["ticks"]
+        for seed,row in self.rows.items():
+            reference = self.reference["smoke"][str(seed)]
+            row["tick"] = min(reference["tick"], self.reference["screen_tick_limit"])
+            if reference["tick"] > self.reference["screen_tick_limit"]:
+                row["outcome"] = "timeout"
 
     def evaluate(self):
         return g.evaluate(self.rows, self.reference, self.candidate)
@@ -24,6 +26,9 @@ class GateTests(unittest.TestCase):
     def test_frozen_baseline_and_relaxed_floor(self):
         self.assertEqual(b.sha(b.DEFAULT_MANIFEST), self.reference["manifest_sha256"])
         self.assertEqual(self.evaluate()["reference_outcomes"], {"won": 18, "lost": 5, "timeout": 1})
+        self.assertEqual(self.evaluate()["tick_limit"], 100000)
+        self.assertEqual(self.evaluate()["reference_dev_win_median_ticks"], 59280)
+        self.assertEqual(self.evaluate()["median_common_win_tick_delta"], 0)
         wins = [s for s, r in self.rows.items() if r["outcome"] == "won"]
         for s in wins[:2]:
             self.rows[s]["outcome"] = "lost"
@@ -41,9 +46,40 @@ class GateTests(unittest.TestCase):
         del self.rows[seed]
         self.assertFalse(self.evaluate()["gate_pass"])
 
+    def test_shortened_runner_config_is_separate_from_full_dev(self):
+        self.assertEqual(b.run_config(b.CONFIG, "smoke", 100000)["ticks"], 100000)
+        self.assertEqual(b.run_config(b.CONFIG, "dev", None)["ticks"], 200000)
+        with self.assertRaises(ValueError):
+            b.run_config(b.CONFIG, "dev", 100000)
+        with self.assertRaises(ValueError):
+            b.run_config(b.CONFIG, "smoke", -1)
+
     def test_semantic_and_legacy_stamps_and_mixed_rejection(self):
         new = f"auto play: skylyn_revision tick=0 candidate={self.candidate} parent=skylyn-native-organization contract=1\n"
         old = "auto play: skylyn_revision tick=0 candidate=AP-022 parent=AP-021 contract=1\n"
         self.assertEqual(b.skylyn_diagnostics(new)["skylyn_candidate"], self.candidate)
         self.assertEqual(b.skylyn_diagnostics(old)["skylyn_candidate"], "AP-022")
         self.assertIsNone(b.skylyn_diagnostics(new + old)["skylyn_candidate"])
+        self.assertIsNone(b.skylyn_diagnostics(new + new.replace(self.candidate, "broken"))["skylyn_candidate"])
+
+    def test_acquisition_effects_not_request_counts(self):
+        self.assertIsNone(b.acquisition_diagnostics("")["asset_hostile_owned"])
+        text = ("auto play: asset_control_metrics tick=1 schema=1\n"
+                "auto play: skylyn_capital_preparation_metrics tick=1 schema=1\n"
+                "auto play: skylyn_capital_preparation_proposed tick=20 target=7 type=ENGINEER window=900\n"
+                "auto play: skylyn_capital_preparation_proposed tick=40 target=8 type=ENGINEER window=900\n"
+                "auto play: stable_u19_engineer_receipt tick=45 type=17 proposal=20 observed=true\n"
+                "auto play: asset_control_confirmed tick=10 target=8 type=GATECH from_nonhostile=false income=false\n"
+                "auto play: ap011_enemy_capital_owned tick=10 target=8 type=GATECH\n"
+                "auto play: asset_control_confirmed tick=90 target=7 type=GAWEAP from_nonhostile=false income=false\n"
+                "auto play: ap011_enemy_capital_owned tick=90 target=7 type=GAWEAP\n"
+                "auto play: ap011_enemy_capital_owned tick=100 target=7 type=GAWEAP\n")
+        row = b.acquisition_diagnostics(text)
+        self.assertEqual(row["asset_hostile_owned"], 2)
+        self.assertEqual(row["asset_hostile_capital_owned"], 2)
+        self.assertEqual(row["capital_preparation_proposed"], 2)
+        self.assertEqual(row["capital_preparation_production_observed"], 1)
+        self.assertEqual(row["capital_preparation_production_unobserved"], 1)
+        self.assertEqual(row["capital_preparation_targets_later_owned"], 1)
+        self.assertEqual(b.acquisition_diagnostics("auto play: asset_control_metrics tick=1 schema=1")["asset_hostile_capital_owned"], 0)
+        self.assertIsNone(b.acquisition_diagnostics("auto play: asset_control_metrics tick=1 schema=1")["capital_preparation_proposed"])
