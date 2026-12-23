@@ -83,3 +83,22 @@ class GateTests(unittest.TestCase):
         self.assertEqual(row["capital_preparation_targets_later_owned"], 1)
         self.assertEqual(b.acquisition_diagnostics("auto play: asset_control_metrics tick=1 schema=1")["asset_hostile_capital_owned"], 0)
         self.assertIsNone(b.acquisition_diagnostics("auto play: asset_control_metrics tick=1 schema=1")["capital_preparation_proposed"])
+
+
+    def test_coordination_counts_require_schema_and_observed_effect(self):
+        events = ("auto play: skylyn_capital_pair_proposed tick=20 actor=5 target=7\n"
+                  "auto play: skylyn_capital_pair_proposed tick=20 actor=6 target=8\n"
+                  "auto play: skylyn_capital_pair_proposed tick=20 actor=5 target=7\n"
+                  "auto play: skylyn_capital_screen_handoff tick=30 from=7 to=8 front=2 rear=1 step=1\n"
+                  "auto play: skylyn_capital_screen_handoff tick=90 from=8 to=9 front=1 rear=0 step=2\n"
+                  "auto play: ap011_enemy_capital_owned tick=10 target=9 type=GATECH\n"
+                  "auto play: ap011_enemy_capital_owned tick=25 target=7 type=GAWEAP\n"
+                  "auto play: ap011_enemy_capital_owned tick=80 target=8 type=GAPILE\n")
+        self.assertIsNone(b.acquisition_diagnostics(events)["capital_pair_proposals"])
+        row = b.acquisition_diagnostics(
+            "auto play: skylyn_capital_coordination_metrics tick=1 schema=1\n" + events)
+        self.assertEqual(row["capital_pair_proposals"], 2)
+        self.assertEqual(row["capital_pair_distinct_targets"], 2)
+        self.assertEqual(row["capital_pair_targets_later_owned"], 2)
+        self.assertEqual(row["capital_screen_handoffs"], 2)
+        self.assertEqual(row["capital_screen_targets_later_owned"], 1)

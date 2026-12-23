@@ -352,7 +352,8 @@ impl Director {
             return CoalitionStatus::Unavailable;
         };
         match site.phase {
-            Phase::Owned => CoalitionStatus::Owned,
+            Phase::Owned if obs.owns_object(id)&&obs.health(id).is_some_and(|hp|hp>0) => CoalitionStatus::Owned,
+            Phase::Owned => CoalitionStatus::Unavailable,
             Phase::Recon => CoalitionStatus::Unseen,
             Phase::Secure if obs.is_cell_visible(site.cell.0,site.cell.1) =>
                 CoalitionStatus::Threatened,
@@ -363,6 +364,40 @@ impl Director {
             Phase::Secure | Phase::Ready | Phase::Capturing => CoalitionStatus::Unseen,
             Phase::Cooldown => CoalitionStatus::Unavailable,
         }
+    }
+
+    /// A completed local acquisition can continue only toward another
+    /// visible, live purchase window in the same geographic neighborhood.
+    /// No remote scoring or global new task; create_for still checks the
+    /// actual live cohort, route, threats and specialist continuation.
+    pub(super) fn local_capital_targets(&self,rules:&RuleSet,obs:&Observation<'_>,
+        from:(u16,u16),radius:i32,after:&BTreeMap<u64,u64>,tracked:&Tracker)
+        ->Vec<(u64,(u16,u16))>{
+        let now=obs.tick();
+        let mut ranked:Vec<_>=self.sites.iter().filter(|(id,site)|
+            matches!(site.phase,Phase::Ready|Phase::Secure)
+            &&site.hostile&&now>=site.retry_after&&now>=after.get(*id).copied().unwrap_or(0)
+            &&super::advance::cell_distance(from,site.cell)<=radius
+            &&tracked.capture_purchase_live(now,**id)
+            &&obs.is_cell_visible(site.cell.0,site.cell.1)&&obs.is_hostile(**id))
+            .filter_map(|(id,site)|{
+                let ty=obs.object_type(rules,site.type_id)?;
+                if !strategic_enemy_capital(rules,ty){return None;}
+                let e=EnemyEntity{entity_id:*id,cell:site.cell,type_id:site.type_id};
+                Some((!tracked.capture_primary_live(now,*id),
+                    std::cmp::Reverse(capture_priority(rules,obs,&e,from,false)),*id,site.cell))
+            }).collect();
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_,_,id,cell)|(id,cell)).collect()
+    }
+
+    /// Observed ownership and the original visible hostile asset class.
+    /// A planned Capture, remembered site, or last survey's Owned phase
+    /// alone cannot advance a local acquisition campaign.
+    pub(super) fn owned_hostile_capital(&self,rules:&RuleSet,obs:&Observation<'_>,id:u64)->bool {
+        obs.owns_object(id)&&obs.health(id).is_some_and(|hp|hp>0)
+            &&self.sites.get(&id).is_some_and(|site|site.hostile)
+            &&obs.entity_type(rules,id).is_some_and(|ty|strategic_enemy_capital(rules,ty))
     }
 
     /// Never ask production to buy an engineer using an unseen neutral
@@ -391,6 +426,7 @@ impl Director {
         if self.surveyed_at.is_none() {
             log::info!("auto play: asset_control_metrics tick={now} schema=1");
             log::info!("auto play: skylyn_capital_preparation_metrics tick={now} schema=1");
+            log::info!("auto play: skylyn_capital_coordination_metrics tick={now} schema=1");
         }
         self.surveyed_at = Some(now);
         let owned: BTreeSet<u64> = obs.own_entities().map(|entity| entity.entity_id).collect();
@@ -743,6 +779,40 @@ impl Director {
 #[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capital_coordination_local_follow_on_uses_live_visible_windows(){
+        let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[BuildingTypes]\n0=YARD\n[AI]\nBuildConst=YARD\n\
+             [YARD]\nStrength=500\nFoundation=2x2\nCapturable=yes\nFactory=BuildingType\n"
+        )).expect("local capital fixture");
+        let mut sim=crate::sim::arena_fixture::rival_arena_known(&rules,0xCA71);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        let local=sim.spawn_object("YARD","Russians",12,8,255,&rules).unwrap();
+        let related=sim.spawn_object("YARD","Russians",17,8,255,&rules).unwrap();
+        let remote=sim.spawn_object("YARD","Russians",28,28,255,&rules).unwrap();
+        let own=sim.spawn_object("YARD","Americans",5,5,255,&rules).unwrap();
+        let obs=Observation::new(&sim,owner);
+        let mut op=Director::default();
+        let mut tracker=Tracker::new();
+        op.observe(&rules,&obs,&Census::default(),&tracker);
+        tracker.reserve_capture_purchase(obs.tick(),local,900);
+        tracker.reserve_related_prize(obs.tick(),related,900);
+        tracker.reserve_capture_purchase(obs.tick(),remote,900);
+        let targets=op.local_capital_targets(&rules,&obs,(8,8),16,&BTreeMap::new(),&tracker);
+        assert_eq!(targets.iter().map(|(id,_)|*id).collect::<Vec<_>>(),vec![local,related]);
+        let retry=BTreeMap::from([(local,obs.tick().saturating_add(10))]);
+        assert_eq!(op.local_capital_targets(&rules,&obs,(8,8),16,&retry,&tracker)
+            .iter().map(|(id,_)|*id).collect::<Vec<_>>(),vec![related]);
+        // A stale survey's Owned label is not native ownership evidence.
+        op.sites.get_mut(&local).unwrap().phase=Phase::Owned;
+        assert_eq!(op.coalition_status(&obs,local),CoalitionStatus::Unavailable);
+        assert!(!op.owned_hostile_capital(&rules,&obs,local));
+        assert!(!op.owned_hostile_capital(&rules,&obs,own),
+            "an initially owned yard has no observed hostile acquisition history");
+    }
 
     #[test]
     fn strategic_yard_retains_value_at_realistic_reachable_land_distances() {

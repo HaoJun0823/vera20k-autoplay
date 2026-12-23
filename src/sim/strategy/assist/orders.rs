@@ -172,6 +172,126 @@ pub(super) fn observe_capture_receipts(brain:&mut AssistBrain,rules:&RuleSet,obs
     brain.capture_claims.retain(|id|brain.capturable_last.contains_key(id));
 }
 
+// A small, ephemeral assignment hint, never a second task owner. Earlier
+// targets are ranked by live commitment and value. Augmenting paths allow
+// a flexible engineer to serve another building instead of consuming the
+// only attainable prize of a less flexible engineer.
+fn match_capital_targets(edges:&[(u64,Vec<u64>)])->BTreeMap<u64,u64> {
+    fn augment(index:usize,edges:&[(u64,Vec<u64>)],assigned:&mut BTreeMap<u64,usize>,
+        visited:&mut BTreeSet<u64>)->bool {
+        // Keep the previous nearest useful assignments when a free
+        // alternative exists; only displace a pairing to unlock capacity.
+        for &actor in &edges[index].1 {
+            if !visited.contains(&actor)&&!assigned.contains_key(&actor){
+                visited.insert(actor);
+                assigned.insert(actor,index);
+                return true;
+            }
+        }
+        for &actor in &edges[index].1 {
+            if !visited.insert(actor){continue;}
+            let previous=assigned.get(&actor).copied();
+            if previous.is_none_or(|old|augment(old,edges,assigned,visited)) {
+                assigned.insert(actor,index);
+                return true;
+            }
+        }
+        false
+    }
+    let mut assigned=BTreeMap::new();
+    for index in 0..edges.len(){
+        augment(index,edges,&mut assigned,&mut BTreeSet::new());
+    }
+    assigned.into_iter().map(|(actor,index)|(actor,edges[index].0)).collect()
+}
+
+fn engineer_target_available(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    unit:&super::census::Unit,ty:&ObjectType,target:&EnemyEntity)->bool {
+    let tick=obs.tick();
+    let id=unit.entity_id;
+    let prize=target.entity_id;
+    obs.can_take_building(rules,id,prize)
+        && brain.asset_ops.permits_capture(id,prize)
+        && brain.safety.engineer_assignment(rules,obs,unit,prize)
+        && !brain.specialist_waypoints.iter().any(|(actor,(site,_,_,_,end))|
+            *actor!=id&&*site==prize&&tick<*end)
+        && engineer_building_approachable(rules,obs,ty.movement_zone,unit.cell,target)
+        && !brain.tracked.claimed_by_other(tick,TrackedKind::Capture,prize,id)
+        && !brain.tracked.tasks.reserved(JobKind::Engineer,prize,id)
+        && !brain.specialist_risk_after.get(&(id,prize)).is_some_and(|until|*until>tick)
+}
+
+fn capital_dispatch_hints(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    out:&Outbox,ready:&[EnemyEntity])->BTreeMap<u64,u64> {
+    let tick=obs.tick();
+    if ready.len()<2 || brain.director.under_attack_now()
+        || brain.director.recovering_income() || brain.board.core_at_risk(){
+        return BTreeMap::new();
+    }
+    // No global assignment: only an existing acquisition initiative with
+    // multiple currently safe local capital targets and spare engineers.
+    let capital=|site:&EnemyEntity|obs.is_hostile(site.entity_id)
+        &&obs.object_type(rules,site.type_id).is_some_and(|ty|
+            super::asset_ops::strategic_enemy_capital(rules,ty));
+    let anchor=ready.iter().filter(|site|capital(site)
+        &&(brain.tracked.capture_primary_live(tick,site.entity_id)
+            ||brain.joint_ops.screened_prize()==Some(site.entity_id)))
+        .min_by_key(|site|(brain.joint_ops.screened_prize()!=Some(site.entity_id),site.entity_id));
+    let Some(anchor)=anchor else{return BTreeMap::new();};
+    let mut targets:Vec<_>=ready.iter().filter(|site|capital(site)
+        &&cell_distance(site.cell,anchor.cell)<=16
+        &&(site.entity_id==anchor.entity_id
+            ||obs.visible_enemy_same_owner(site.entity_id,anchor.entity_id))).collect();
+    if targets.len()<2{return BTreeMap::new();}
+    let mut actors:Vec<_>=brain.census.units.iter().filter(|u|{
+        let id=u.entity_id;
+        u.traits.engineer&&!u.traits.spy&&u.controllable()&&!u.in_service()
+            &&!out.ordered_this_frame(id)&&!brain.tracked.held(tick,id)
+            &&brain.tracked.tasks.get(id).is_none()
+            &&brain.tracked.primary_goal(id).is_none()
+            &&!brain.safety.specialist_returning(id)
+            &&!brain.specialist_waypoints.contains_key(&id)
+            &&!brain.specialist_shuttles.values().any(|trip|trip.has_passenger(id))
+            &&!brain.campaign_repairs.values().any(|(actor,_,_)|*actor==id)
+            &&obs.destination(id).is_none()
+            &&super::safety::native_capture_target(obs,u).is_none()
+    }).collect();
+    if actors.len()<2{return BTreeMap::new();}
+    actors.sort_by_key(|u|(cell_distance(u.cell,anchor.cell),u.entity_id));
+    actors.truncate(4);
+    targets.sort_by_key(|site|(
+        brain.joint_ops.screened_prize()!=Some(site.entity_id),
+        !brain.tracked.capture_primary_live(tick,site.entity_id),
+        !brain.tracked.capture_purchase_live(tick,site.entity_id),
+        std::cmp::Reverse(super::asset_ops::capture_priority(rules,obs,site,anchor.cell,false)),
+        site.entity_id));
+    targets.truncate(6);
+    let edges:Vec<_>=targets.into_iter().map(|site|{
+        let mut feasible:Vec<_>=actors.iter().copied().filter(|u|
+            obs.object_type(rules,u.type_id).is_some_and(|ty|
+                ty.engineer&&!ty.agent&&engineer_target_available(brain,rules,obs,u,ty,site)))
+            .collect();
+        feasible.sort_by_key(|u|(cell_distance(u.cell,site.cell),u.entity_id));
+        (site.entity_id,feasible.into_iter().map(|u|u.entity_id).collect())
+    }).collect();
+    let plan=match_capital_targets(&edges);
+    if plan.len()<2{BTreeMap::new()}else{plan}
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn capital_coordination_matching_preserves_scarce_targets_and_priority(){
+    // Flexible 10 initially gets the first prize. The second can only be
+    // reached by 10; assigning it there leaves 11 to take the first.
+    let hints=match_capital_targets(&[(1,vec![10,11]),(2,vec![10]),(3,vec![10])]);
+    assert_eq!(hints,BTreeMap::from([(10,2),(11,1)]));
+    assert_eq!(match_capital_targets(&[(1,vec![10]),(2,vec![10])]),
+        BTreeMap::from([(10,1)]));
+    assert!(match_capital_targets(&[(1,vec![])]).is_empty());
+    assert_eq!(match_capital_targets(&[(1,vec![10,11]),(2,vec![10,11])]),
+        BTreeMap::from([(10,1),(11,2)]));
+}
+
 pub(super) fn captures(
     brain: &mut AssistBrain,
     rules: &RuleSet,
@@ -356,8 +476,15 @@ pub(super) fn captures(
             }
         }
     }
+    let hints=capital_dispatch_hints(brain,rules,obs,out,&eligible_engineer_targets);
+    // Matching is a preference only. Give those spare engineers first use
+    // of their feasible edges, then execute the untouched ordinary fallback.
+    // No synthetic reservation prevents a different actor from acting if an
+    // earlier hint is rejected by current safety or native admission.
+    let planned:Vec<_>=hints.keys().filter_map(|id|brain.census.unit(*id)).collect();
     let mut issued = 0;
-    for unit in &brain.census.units {
+    for unit in planned.into_iter().chain(brain.census.units.iter()
+        .filter(|u|!hints.contains_key(&u.entity_id))) {
         if issued >= FORCE_ORDERS_PER_FRAME {
             break;
         }
@@ -566,38 +693,8 @@ pub(super) fn captures(
             // One building takes one engineer. Without this both were sent at
             // the same derrick, the first took it, and the second arrived at a
             // building that was already ours and stood there.
-            let free: Vec<EnemyEntity> = eligible_engineer_targets
-                .iter()
-                .copied()
-                // Only the buildings this engineer's click takes: an ally's
-                // plant answers Repair, and a `Capturable=` wall that is not
-                // `Repairable=` answers nothing at all. The list itself is the
-                // type-level candidate set; the click is per engineer.
-                .filter(|target| obs.can_take_building(rules, unit.entity_id, target.entity_id))
-                // Respect V37's recovery window even in the legacy fallback.
-                // Only the original claimant may continue an active capture.
-                .filter(|target| brain.asset_ops.permits_capture(
-                    unit.entity_id, target.entity_id))
-                .filter(|target|brain.safety.engineer_assignment(rules,obs,unit,target.entity_id))
-                .filter(|target|!brain.specialist_waypoints.iter().any(|(actor,(site,_,_,_,end))|
-                    *actor!=unit.entity_id&&*site==target.entity_id&&tick<*end))
-                // A visible neutral factory across an impassable cliff is not
-                // an engineer mission. Evaluate the building entrance, not
-                // its blocked footprint cell.
-                .filter(|target| engineer_building_approachable(
-                    rules,obs,ty.movement_zone,unit.cell,target))
-                .filter(|target| {
-                    !brain.tracked.claimed_by_other(
-                        tick,
-                        TrackedKind::Capture,
-                        target.entity_id,
-                        unit.entity_id,
-                    ) && !brain.tracked.tasks.reserved(
-                        JobKind::Engineer, target.entity_id, unit.entity_id)
-                        && !brain.specialist_risk_after
-                            .get(&(unit.entity_id, target.entity_id))
-                            .is_some_and(|until| *until > tick)
-                })
+            let free: Vec<EnemyEntity> = eligible_engineer_targets.iter().copied()
+                .filter(|target|engineer_target_available(brain,rules,obs,unit,ty,target))
                 .collect();
             staged_target.and_then(|id|free.iter().find(|target|target.entity_id==id).copied())
                 .or_else(||brain.tracked.tasks.get(unit.entity_id)
@@ -611,6 +708,8 @@ pub(super) fn captures(
                 // reached, prefer its eligible prize over unrelated new work.
                 // All visibility, safety, ownership and entrance checks above
                 // still apply, and an existing engineer job keeps precedence.
+                .or_else(||hints.get(&unit.entity_id).and_then(|id|
+                    free.iter().find(|site|site.entity_id==*id).copied()))
                 .or_else(|| brain.joint_ops.screened_prize().and_then(|prize|
                     free.iter().find(|site|site.entity_id==prize).copied()))
                 .or_else(|| free.iter().filter(|site|
@@ -825,6 +924,9 @@ pub(super) fn captures(
             // Capture credit is established by the L2 receipt (or by an
             // observed native Capture), not this provisional request.
             brain.asset_ops.submitted(tick, unit.entity_id, target.entity_id);
+            if hints.get(&unit.entity_id)==Some(&target.entity_id) {
+                log::info!("auto play: skylyn_capital_pair_proposed tick={tick} actor={} target={}",unit.entity_id,target.entity_id);
+            }
         }
         issued += 1;
     }

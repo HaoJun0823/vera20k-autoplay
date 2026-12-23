@@ -1308,16 +1308,20 @@ fn contact_demand(rules:&RuleSet,obs:&Observation<'_>,contacts:&[GuardContact])-
 }
 
 pub(super) fn adopt_capture_screen(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
-    asset:u64,cell:(u16,u16),actors:impl Iterator<Item=u64>) {
-    if !obs.owns_object(asset){return;}
+    asset:u64,cell:(u16,u16),actors:impl Iterator<Item=u64>)->bool {
+    if !obs.owns_object(asset){return false;}
     let now=obs.tick();
     let visible:Vec<_>=obs.visible_enemy_entities().collect();
     let contacts=defence_contacts(rules,obs,cell,visible.iter().copied()
         .filter(|e|obs.attack_target(e.entity_id)==Some(asset)));
     let required=contact_demand(rules,obs,&contacts);
-    if required<=0{return;}
+    if required<=0{return true;}
     let mut points=brain.asset_guards.iter().filter(|(_,id)|**id==asset)
         .filter_map(|(actor,_)|brain.census.unit(*actor))
+        .filter(|u|u.controllable()&&!u.in_service()&&u.health_permille>=450
+            &&super::advance::cell_distance(u.cell,cell)<=10)
+        .filter(|u|contacts.iter().any(|e|!obs.visible_enemy_invulnerable(e.entity_id)
+            &&obs.can_hurt(rules,u.entity_id,e.entity_id)))
         .map(|u|u.points).fold(0i32,i32::saturating_add);
     let mut candidates:Vec<_>=actors.filter_map(|id|brain.census.unit(id).copied())
         .filter(|u|u.controllable()&&!u.in_service()&&u.health_permille>=450
@@ -1343,6 +1347,7 @@ pub(super) fn adopt_capture_screen(brain:&mut AssistBrain,rules:&RuleSet,obs:&Ob
         points=points.saturating_add(u.points);
         log::info!("auto play: stable_u15_asset_handoff tick={now} actor={} asset={asset} points={points} required={required}",u.entity_id);
     }
+    points>=required
 }
 
 fn observed_guard_demand(now:u64,current:Option<i32>,previous:Option<(i32,u64)>)->(i32,u64){

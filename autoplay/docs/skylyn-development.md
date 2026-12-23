@@ -413,3 +413,69 @@ organization binary (its old stamp is AP-022), then tune/expand the local
 acquisition policy without changing engine rules. The first increment does
 not promise V33-equivalent acquisition rate, a complete combined-arms
 capture campaign, or faster wall-clock simulation.
+
+## Strategic Asset Acquisition: local coordinated continuation
+
+**Candidate:** `skylyn-native-capital-coordination`, based on
+`skylyn-native-capital-acquisition` (tree
+`aa8900000ebd6d94767afa0a1d84ec619fe6b4d1`).
+This increment is intentional behavior work; the parent has not yet been
+native-compiled or match-validated in the supplied environment.
+
+Two local coordination gaps are addressed:
+
+- **Distinct specialist assignments.** A small transient matching preference
+  is evaluated only for an existing primary acquisition or screened joint
+  objective, at least two uncommitted engineers, and a cluster of currently
+  safe same-owner hostile capital buildings. Up to four spare engineers and
+  six targets are considered within 16 cells of the anchor. The actual
+  actor-target checks are the same function used by the ordinary capture
+  selector: current native capture legality, TaskLedger reservations,
+  visible safety, route and retry limits. Prioritize the screened prize,
+  paid primary goals and value; only rematch a useful earlier pairing if
+  this unlocks another attainable target. Never retask a committed engineer.
+  The preference evaporates with this think call; existing Capture proposals,
+  TaskLedger, admission receipts and observed ownership remain the single
+  authority for dispatch and effect. Infeasible suggestions never hold the
+  ordinary fallback hostage.
+- **Local screen continuation.** Once a hostile capital's ownership is
+  observed, the captured-site defence owner receives first claim on the
+  screen for actual visible contacts. Only if the resulting local defence
+  demand is met may the existing joint director reuse surviving eligible
+  members for another nearby live purchase/related window. Retire the
+  completed operation's exact admitted orders as before, preserve membership
+  for the new assignment, and do not take fresh members from the main army.
+  No home-rally round trip is forced. Each successor uses the current
+  original native clearance/assembly/strength/route checks, with the last
+  owned site as its local origin. If any check fails, release to ordinary
+  work. A remembered Owned phase without current ownership is not success.
+  Scope, recovery, core emergency and an active separate high-priority
+  operation block a new continuation. A chain may hand off at most twice
+  (three distinct objective attempts including the initial one), within
+  6,000 ticks of its start; the extended chain also withdraws at this limit.
+  A normal independent operation retains its established deadlines.
+
+These are bounded L2 preferences under the existing strategic acquisition
+purpose, not a new L1 decision per actor and not conformance claims. The
+local distance, capacity and time limits are early engineering choices, not
+SkyLyn invariants. A related prize is not proof of a paid engineer. The
+existing native target safety and legal action boundaries, direct-only
+preparation windows, tactical owners and user takeover remain in force.
+
+The report adds per-match distinct pair requests, distinct paired targets,
+later observed ownership of those targets, screen handoffs and later observed
+ownership of successor prizes. Later ownership is correlation and is not
+an individual-engineer or screen causality receipt. Old candidates with no
+coordination schema marker remain unmeasured, not zero.
+
+Focused native tests:
+`python -m tools.cargo_run -- test --locked -j 2 -p vera20k-sim-runtime --lib --features test-focus,tests-sim-p-s capital_coordination`.
+Cover scarce-edge matching and priority, nearby live windows versus retry
+and stale ownership, and the finite continuation conditions. Retain the
+previous `capital_preparation` tests. The Python diagnostic/benchmark tests
+require no native executable. Next real-host gate: build, run the fixed
+100,000-tick Smoke24 under the new semantic candidate stamp, review actual
+acquisition and handoff effects and inspect lost reference wins. Broader
+capital exploitation (foreign producer/technology utilization and
+organizational reinforcement) follows native results; do not silently
+interpret preparation or handoffs as proof of V33-equivalent play.

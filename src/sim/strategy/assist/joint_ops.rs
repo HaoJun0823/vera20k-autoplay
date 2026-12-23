@@ -3,8 +3,10 @@
 //! Capture/escort pipeline. The remaining Attack fist, the Defend squad,
 //! Harass and Scout continue doing their own jobs.
 //!
-//! There is exactly one operation per house, with durable actor membership and
-//! a fixed objective. Only native Move/Attack/AttackMove/Guard goals are sent;
+//! There is exactly one active operation per house, with durable actor
+//! membership and a fixed objective until observed completion or withdrawal.
+//! A completed hostile capital may hand surviving members to a nearby next
+//! operation without a trip to the home rally. Only native Move/Attack/AttackMove/Guard goals are sent;
 //! never create a building, teleport a soldier or attack an object in fog.
 //! In particular a submitted Capture is not an ownership receipt. Every order
 //! is checked by native admission and L2 feedback as usual.
@@ -40,6 +42,14 @@ const SCREEN_LIMIT: u64 = 1_050;
 const SCREEN_HARD_LIMIT: u64 = 2_700;
 const RETRY_DELAY: u64 = 1_350;
 const ORDERS_PER_FRAME: usize = 4;
+const LOCAL_CHAIN_MAX_HANDOFFS:u8=2;
+const LOCAL_CHAIN_LIMIT:u64=6_000;
+const LOCAL_CHAIN_RADIUS:i32=16;
+
+fn can_continue_chain(now:u64,started:u64,handoffs:u8,owned:bool,guarded:bool)->bool{
+    owned&&guarded&&handoffs<LOCAL_CHAIN_MAX_HANDOFFS
+        &&now.saturating_sub(started)<LOCAL_CHAIN_LIMIT
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum Stage {
@@ -48,6 +58,17 @@ enum Stage {
     Clear,
     Screen,
     Withdraw,
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn capital_coordination_chain_requires_owned_effect_guard_and_finite_budget(){
+    assert!(can_continue_chain(100,50,0,true,true));
+    assert!(!can_continue_chain(100,50,0,false,true));
+    assert!(!can_continue_chain(100,50,0,true,false));
+    assert!(can_continue_chain(6049,50,1,true,true));
+    assert!(!can_continue_chain(6050,50,1,true,true));
+    assert!(!can_continue_chain(100,50,2,true,true));
 }
 
 /// A connected outside wall post is a better assembly origin than a
@@ -99,6 +120,8 @@ fn wall_damage_advanced(old:Option<((u16,u16),u8)>,
 #[derive(Debug)]
 struct Operation {
     prize: u64,
+    chain_started:u64,
+    chain_handoffs:u8,
     cell: (u16,u16),
     rally: (u16,u16),
     changed:u64,
@@ -522,7 +545,8 @@ impl Director {
         log::info!("auto play: joint operation assembles prize={} cell={:?} rally={:?} front={} guns={}",
             prize, cell, post, assigned_front.len(), assigned_rear.len());
         Some(Operation {
-            prize,cell,rally:post,changed:obs.tick(),progress:obs.tick(),
+            prize,chain_started:obs.tick(),chain_handoffs:0,
+            cell,rally:post,changed:obs.tick(),progress:obs.tick(),
             best_distance:BTreeMap::new(),threat_hp:BTreeMap::new(),
             stage:Stage::Assemble,breach,last_breach_ask:0,wall_damage_stage:None,
             screen_posts:BTreeMap::new(),exit_reason:"not-yet-failed",
@@ -531,6 +555,44 @@ impl Director {
             owned_primaries:BTreeMap::new(),
             pending_orders:BTreeMap::new(),
         })
+    }
+
+    /// The previous operation has already retired its exact admitted
+    /// missions; captured-asset guards have first claim on the survivors.
+    /// Reuse only the remaining original cohort. No new detachment quota,
+    /// global scan owner or second issuer is introduced.
+    fn follow_on(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+        director:&Director,from:u64,cell:(u16,u16),members:&BTreeSet<u64>,
+        started:u64,handoffs:u8)->Option<Operation>{
+        if !obs.forces_enabled()||!obs.production_enabled()
+            ||brain.director.under_attack_now()||brain.director.recovering_under_fire()
+            ||brain.director.recovering_income()||brain.board.core_at_risk()
+            ||brain.mobilization.active()||brain.siege_charge.is_some()||brain.blackout.is_some()
+        {return None;}
+        let attack=brain.squads.squad(Role::Attack)?;
+        let eligible:Vec<_>=brain.census.units.iter().copied().filter(|u|
+            members.contains(&u.entity_id)&&attack.members.contains(&u.entity_id)
+            &&!brain.census.exclusive.contains(&u.entity_id)
+            &&!brain.asset_guards.contains_key(&u.entity_id)
+            &&Self::candidate(brain,obs,u,members)).collect();
+        if eligible.is_empty(){return None;}
+        let screen:Vec<_>=eligible.iter().filter(|u|
+            super::census::ground_combatant(rules,obs,u)
+            &&advance::fire_support::support_reach(rules,obs,u)<7)
+            .map(|u|u.cell).collect();
+        if screen.is_empty(){return None;}
+        let targets=brain.asset_ops.local_capital_targets(rules,obs,cell,
+            LOCAL_CHAIN_RADIUS,&director.retry_after,&brain.tracked);
+        for (prize,at) in targets.into_iter().filter(|(id,at)|
+            *id!=from&&screen.iter().any(|pos|advance::cell_distance(*pos,*at)<=24)).take(3){
+            if let Some(mut next)=Self::create_for(brain,rules,obs,cell,prize,at,
+                eligible.len(),eligible.clone()){
+                next.chain_started=started;
+                next.chain_handoffs=handoffs.saturating_add(1);
+                return Some(next);
+            }
+        }
+        None
     }
 
     pub(super) fn run(brain: &mut AssistBrain, rules: &RuleSet,
@@ -594,8 +656,9 @@ impl Director {
         // destroyed, badly damaged or otherwise unfit. Do not hold the army
         // for another full Screen/Clear timer with no executable front.
         let usable_front=roster.iter().any(|unit|op.front.contains(&unit.entity_id));
+        let chain_expired=op.chain_handoffs>0&&now.saturating_sub(op.chain_started)>=LOCAL_CHAIN_LIMIT;
         let revoked=home_emergency||!obs.forces_enabled()
-            ||!usable_front
+            ||!usable_front||chain_expired
             ||matches!(status,CoalitionStatus::Unavailable);
         // A remote operation does not automatically fail on a base raid,
         // a temporary dodge or an independent siege elsewhere.
@@ -605,10 +668,28 @@ impl Director {
                 director.active=Some(op);brain.joint_ops=director;return;
             }
         }
-        if obs.owns_object(op.prize)||status==CoalitionStatus::Owned {
-            super::advanced::adopt_capture_screen(brain,rules,obs,op.prize,op.cell,
+        if obs.owns_object(op.prize)&&obs.health(op.prize).is_some_and(|hp|hp>0) {
+            let previous=op.prize;
+            let cell=op.cell;
+            let started=op.chain_started;
+            let handoffs=op.chain_handoffs;
+            let members:BTreeSet<_>=op.front.union(&op.rear).copied().collect();
+            let owned=brain.asset_ops.owned_hostile_capital(rules,obs,previous);
+            let guarded=super::advanced::adopt_capture_screen(brain,rules,obs,previous,cell,
                 op.front.iter().copied());
             director.finish(brain,op,rules,obs,out,true,now);
+            if can_continue_chain(now,started,handoffs,owned,guarded) {
+                if let Some(next)=Self::follow_on(brain,rules,obs,&director,previous,cell,
+                    &members,started,handoffs){
+                    // Readiness was built before this handoff. Publish the
+                    // surviving members now so the ordinary army sees one
+                    // owner in this frame, even before the next joint click.
+                    brain.census.detached.extend(next.front.union(&next.rear).copied());
+                    log::info!("auto play: skylyn_capital_screen_handoff tick={now} from={previous} to={} front={} rear={} step={}",
+                        next.prize,next.front.len(),next.rear.len(),next.chain_handoffs);
+                    director.active=Some(next);
+                }
+            }
             brain.joint_ops = director;
             return;
         }
@@ -616,6 +697,7 @@ impl Director {
             let reason=if home_emergency{"base-defense-preempted"}
                 else if !obs.forces_enabled(){"forces-domain-disabled"}
                 else if !usable_front{"front-cohort-unusable"}
+                else if chain_expired{"local-acquisition-chain-expired"}
                 else if status==CoalitionStatus::Unavailable{"prize-unavailable"}
                 else{"prize-out-of-sight"};
             op.withdraw(reason,now);
@@ -1138,7 +1220,7 @@ mod tests {
     }
 
     fn receipt_operation()->Operation {
-        Operation{prize:21,cell:(40,40),rally:(20,20),changed:100,
+        Operation{prize:21,chain_started:100,chain_handoffs:0,cell:(40,40),rally:(20,20),changed:100,
             progress:100,best_distance:BTreeMap::new(),threat_hp:BTreeMap::new(),
             stage:Stage::Clear,breach:None,last_breach_ask:0,wall_damage_stage:None,
             screen_posts:BTreeMap::new(),exit_reason:"not-yet-failed",
@@ -1263,7 +1345,7 @@ mod tests {
 
     #[test]
     fn screen_deadline_is_refreshed_only_by_recorded_engineer_progress() {
-        let mut op=Operation{prize:21,cell:(40,40),rally:(20,20),changed:100,
+        let mut op=Operation{prize:21,chain_started:100,chain_handoffs:0,cell:(40,40),rally:(20,20),changed:100,
             progress:100,best_distance:BTreeMap::new(),threat_hp:BTreeMap::new(),
             stage:Stage::Screen,breach:None,last_breach_ask:0,wall_damage_stage:None,
             screen_posts:BTreeMap::new(),exit_reason:"not-yet-failed",front:BTreeSet::new(),
@@ -1305,7 +1387,7 @@ mod tests {
     #[test]
     fn a_goal_is_locked_to_one_prize_until_release() {
         let mut op = Operation {
-            prize:21,cell:(40,40),rally:(22,40),changed:10,progress:10,
+            prize:21,chain_started:10,chain_handoffs:0,cell:(40,40),rally:(22,40),changed:10,progress:10,
             best_distance:BTreeMap::new(),threat_hp:BTreeMap::new(),stage:Stage::Assemble,
             breach:None,last_breach_ask:0,wall_damage_stage:None,screen_posts:BTreeMap::new(),exit_reason:"not-yet-failed",front: [1,2,3].into_iter().collect(),
             rear: [4].into_iter().collect(), own_orders: BTreeMap::new(),

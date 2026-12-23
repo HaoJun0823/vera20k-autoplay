@@ -238,7 +238,10 @@ def skylyn_diagnostics(text: str) -> dict:
 ACQUISITION_FIELDS = ("asset_hostile_owned", "asset_hostile_capital_owned",
                       "capital_preparation_proposed", "capital_preparation_production_observed",
                       "capital_preparation_production_unobserved",
-                      "capital_preparation_targets_later_owned")
+                      "capital_preparation_targets_later_owned",
+                      "capital_pair_proposals", "capital_pair_distinct_targets",
+                      "capital_pair_targets_later_owned", "capital_screen_handoffs",
+                      "capital_screen_targets_later_owned")
 
 
 def acquisition_diagnostics(text: str) -> dict:
@@ -269,6 +272,22 @@ def acquisition_diagnostics(text: str) -> dict:
                       capital_preparation_production_observed=observed,
                       capital_preparation_production_unobserved=len(proposals)-observed,
                       capital_preparation_targets_later_owned=len(later))
+    if re.search(r"auto play: skylyn_capital_coordination_metrics tick=\d+ schema=1\b", text):
+        paired = {(int(t), int(actor), int(target)) for t, actor, target in re.findall(
+            r"auto play: skylyn_capital_pair_proposed tick=(\d+) actor=(\d+) target=(\d+)", text)}
+        handoffs = {(int(t), int(source), int(target)) for t, source, target in re.findall(
+            r"auto play: skylyn_capital_screen_handoff tick=(\d+) from=(\d+) to=(\d+)", text)}
+        owned = [(int(t), int(target)) for t, target in re.findall(
+            r"auto play: ap011_enemy_capital_owned tick=(\d+) target=(\d+) type=\S+", text)]
+        def later_owned(events):
+            return len({target for t, _, target in events
+                        if any(owned_target == target and owned_tick >= t
+                               for owned_tick, owned_target in owned)})
+        result.update(capital_pair_proposals=len(paired),
+                      capital_pair_distinct_targets=len({target for _, _, target in paired}),
+                      capital_pair_targets_later_owned=later_owned(paired),
+                      capital_screen_handoffs=len(handoffs),
+                      capital_screen_targets_later_owned=later_owned(handoffs))
     return result
 
 
