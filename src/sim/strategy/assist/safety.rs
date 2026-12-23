@@ -971,9 +971,12 @@ fn clear_task(brain: &mut AssistBrain, actor: u64) {
     // Do not discard a carrier's existing ferry ticket just because the
     // carrier is wounded: its passenger may already be aboard. The native
     // cargo and the ferry's existing lease/return logic remain authoritative.
+    let now=brain.last_tick;
     brain.specialist_shuttles.retain(|_,task|{
-        task.cancel_waiting(actor);
-        !task.is_empty()
+        task.cancel_waiting_observed(now,actor,"safety_release");
+        let keep=!task.is_empty();
+        if !keep{task.observe_closed(now,"safety_empty");}
+        keep
     });
 }
 
@@ -1969,7 +1972,7 @@ fn review_control_exposure(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observatio
         if u.slot==Slot::Ship{brain.maritime.tasks.remove(&id);}
         // Retain actual cargo, but abort this unsafe voyage instead of
         // fighting the same native route every time the ferry is reviewed.
-        if let Some(trip)=brain.specialist_shuttles.get_mut(&id){trip.abort_route();}
+        if let Some(trip)=brain.specialist_shuttles.get_mut(&id){trip.abort_route_observed(now);}
         brain.tracked.hold(id,now.saturating_add(30));
         if route_bad&&now%30==id%30{
             log::info!("auto play: ap012_native_control_route tick={now} actor={id} ship={} prefix={}",u.slot==Slot::Ship,route.len());

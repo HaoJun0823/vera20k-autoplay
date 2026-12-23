@@ -287,7 +287,7 @@ fn native_e2_head(
 }
 
 #[cfg(all(test, tests_sim_production))]
-use super::{PRODUCTION_STEPS, ProductionCategory};
+use super::ProductionCategory;
 
 #[cfg(all(test, tests_sim_production))]
 #[path = "factory_system_hold_tests.rs"]

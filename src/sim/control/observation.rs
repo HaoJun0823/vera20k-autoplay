@@ -5225,7 +5225,7 @@ mod v22_observation_regressions {
         let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules()
             else { return; };
         let Some(crate_id) = (0..=u8::MAX)
-            .find(|id| rules.overlay_registry().flags(*id)
+            .find(|id| rules.overlay_registry().flags(*id as u16)
                 .is_some_and(|flags| flags.crate_type))
         else { return; };
         let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0xA17);
@@ -5234,7 +5234,7 @@ mod v22_observation_regressions {
         *sim.overlay_grid_mut_for_test() =
             Some(crate::sim::overlay_grid::OverlayGrid::new(64, 64));
         sim.overlay_grid_mut_for_test().as_mut().unwrap()
-            .place_overlay(10, 10, crate_id, 0);
+            .place_overlay(10, 10, crate_id as u16, 0);
         sim.fog = crate::sim::vision::FogState::new(64, 64);
         sim.fog.reveal_cells_for_owner(owner, [(10, 10)]);
         let seen = Observation::new(&sim, owner);

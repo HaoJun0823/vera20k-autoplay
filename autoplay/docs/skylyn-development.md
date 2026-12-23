@@ -625,3 +625,18 @@ parameter looks theoretical or a new counter is zero. First establish
 whether the native candidate compiles and the short run is complete.
 Then decide from actual cases whether to improve acquisition, asset
 utilization, or organization.
+
+### Implemented observation increment (FERRY-001)
+
+The first diagnostic slice is now implemented in the native shuttle owner
+and daily report at code commit `e39dc9bab8cb82a2ffbbea30a8a6ee658f4015d6`.
+See [FERRY-001](skylyn-contributions/transport-service-observation.zh-CN.md)
+for evidence, route receipt, lifecycle schema, actual tests, and a candidate
+contribution record adjacent to that report. This increment changes no
+procurement or pool policy. The older CAP-001 gameplay result is still
+pending; use a new output directory for this combined candidate, never
+resume an older binary or claim the old match results as new execution.
+The required host logs must provide consistent new protocol evidence in
+observation mode; missing instrumentation or invalid trace is an evidence
+blocker distinct from strength. Native tests/build and actual gameplay
+remain pending in a capable host.

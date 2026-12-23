@@ -128,6 +128,265 @@ def transport_diagnostics(text: str) -> dict:
         len(boarded),boarded.count(("true","true")),count("p3_ferry_exit_unconfirmed"),
         count("p3_ferry_capture_handoff"),count("p3_ferry_combat_handoff"))))
 
+# Schema 1 is a diagnostic projection of the existing shuttle owner, not a
+# new allocator. Identities are scoped within one match log and house's brain
+# lifetime. A second schema marker for that house indicates an ambiguous
+# restart; do not combine the old and new namespaces.
+FERRY_SERVICE_FIELDS = (
+    "ferry_trace_errors", "ferry_appointments", "ferry_capture_appointments",
+    "ferry_combat_appointments", "ferry_provisional_appointments",
+    "ferry_transfer_admissions", "ferry_transfer_refusals", "ferry_reserved_passengers",
+    "ferry_boarded_passengers", "ferry_landed_passengers",
+    "ferry_connected_landings", "ferry_capture_handoffs",
+    "ferry_combat_handoffs", "ferry_boarding_refusals",
+    "ferry_handoff_refusals", "ferry_returning_appointments",
+    "ferry_closed_appointments", "ferry_open_appointments",
+    "ferry_released_passengers", "ferry_open_passenger_reservations",
+    "ferry_full_review_samples", "ferry_no_eligible_samples",
+    "ferry_peak_eligible_carriers", "ferry_objective_samples",
+    "ferry_no_objective_samples", "ferry_median_boarding_wait_ticks",
+    "ferry_median_delivery_ticks",
+)
+FERRY_REASON_FIELDS = ("ferry_close_reasons", "ferry_release_reasons", "ferry_return_reasons")
+FERRY_MARKER = "auto play: skylyn_ferry_service_metrics "
+FERRY_EVENT = "auto play: skylyn_ferry_service "
+FERRY_CAPACITY = "auto play: skylyn_ferry_capacity "
+FERRY_OBJECTIVES = "auto play: skylyn_ferry_objectives "
+FERRY_UNAVAILABLE = "auto play: skylyn_ferry_service_unavailable "
+FERRY_EVENT_RE = re.compile(
+    r"tick=(\d+) house=(\d+) trip=(\d+) carrier=(\d+) target=(\d+) "
+    r"event=([a-z_]+) actor=(None|Some\((\d+)\)) reason=([a-z_]+)$"
+)
+
+
+def ferry_service_diagnostics(text: str) -> dict:
+    """Replay observation events, never infer delivery from a proposal.
+
+    Repeated observations of one passenger are counted once per appointment.
+    A closed appointment releases its bookkeeping, even when actual cargo
+    remains. Open appointments at a terminal match are censored, not failures.
+    Reject incompatible or partial traces instead of publishing false zeros.
+    Availability is the existing full selection pass, not a maintained pool.
+    """
+    result = dict.fromkeys((*FERRY_SERVICE_FIELDS, *FERRY_REASON_FIELDS))
+    houses: dict[int, int] = {}
+    trips: dict[tuple[int, int], dict] = {}
+    capacities: dict[tuple[int, int], int] = {}
+    objectives: dict[tuple[int, int], int] = {}
+    live_carriers: set[tuple[int, int]] = set()
+    live_passengers: set[tuple[int, int]] = set()
+    close_reasons, release_reasons, return_reasons = Counter(), Counter(), Counter()
+    errors = 0
+    event_seen = False
+    for line in text.splitlines():
+        if FERRY_MARKER in line:
+            event_seen = True
+            match = re.fullmatch(r"tick=(\d+) house=(\d+) schema=1", line.split(FERRY_MARKER, 1)[1])
+            if match is None:
+                errors += 1
+                continue
+            tick, house = map(int, match.groups())
+            if house in houses:
+                errors += 1  # ambiguous restarted brain or mixed log
+            houses[house] = tick
+            continue
+        if FERRY_UNAVAILABLE in line:
+            event_seen = True
+            errors += 1
+            continue
+        if FERRY_CAPACITY in line:
+            event_seen = True
+            match = re.fullmatch(r"tick=(\d+) house=(\d+) eligible=(\d+) active=(\d+)",
+                                 line.split(FERRY_CAPACITY, 1)[1])
+            if not match:
+                errors += 1
+                continue
+            tick, house, eligible, _active = map(int, match.groups())
+            key = (house, tick)
+            if house not in houses or tick < houses[house] or key in capacities:
+                errors += 1
+                continue
+            capacities[key] = eligible
+            continue
+        if FERRY_OBJECTIVES in line:
+            event_seen = True
+            match = re.fullmatch(r"tick=(\d+) house=(\d+) candidates=(\d+)",
+                                 line.split(FERRY_OBJECTIVES, 1)[1])
+            if not match:
+                errors += 1
+                continue
+            tick, house, candidates = map(int, match.groups())
+            key = (house, tick)
+            if capacities.get(key, 0) == 0 or key in objectives:
+                errors += 1
+                continue
+            objectives[key] = candidates
+            continue
+        if FERRY_EVENT not in line:
+            continue
+        event_seen = True
+        match = FERRY_EVENT_RE.fullmatch(line.split(FERRY_EVENT, 1)[1])
+        if not match:
+            errors += 1
+            continue
+        tick, house, trip_id, carrier, target = map(int, match.groups()[:5])
+        event, _actor_form, actor_text, reason = match.groups()[5:]
+        actor = int(actor_text) if actor_text is not None else None
+        key = (house, trip_id)
+        if house not in houses or tick < houses[house] or trip_id == 0:
+            errors += 1
+            continue
+        if event == "created":
+            if key in trips or actor is not None or reason not in ("capture", "combat", "provisional_capture"):
+                errors += 1
+                continue
+            # No new allocation of the same carrier while the old trip is live.
+            resource = (house, carrier)
+            if resource in live_carriers or resource in live_passengers:
+                errors += 1
+                continue
+            live_carriers.add(resource)
+            trips[key] = dict(carrier=carrier, target=target, start=tick, last=tick,
+                              kind=reason, closed=False, returning=False,
+                              admitted=False, transfer_refused=False, passengers={})
+            continue
+        trip = trips.get(key)
+        if (trip is None or trip["closed"] or trip["carrier"] != carrier
+                or trip["target"] != target or tick < trip["last"]):
+            errors += 1
+            continue
+        trip["last"] = tick
+        people = trip["passengers"]
+        if event == "closed":
+            if actor is not None:
+                errors += 1
+                continue
+            trip["closed"] = True
+            close_reasons[reason] += 1
+            live_carriers.discard((house, carrier))
+            # Ending the organizational appointment relinquishes its
+            # outstanding reservations, not necessarily native cargo.
+            for member, person in people.items():
+                if not person["released"]:
+                    live_passengers.discard((house, member))
+                    release_reasons["trip_closed:" + reason] += 1
+                person["released"] = True
+            continue
+        if event == "returning":
+            if actor is not None or trip["returning"]:
+                errors += 1
+            trip["returning"] = True
+            return_reasons[reason] += 1
+            continue
+        if event == "departed":
+            if actor is not None:
+                errors += 1
+            continue  # selected phase, not movement effect
+        if actor is None:
+            errors += 1
+            continue
+        if event == "reserved":
+            if actor in people or tick != trip["start"]:
+                errors += 1
+                continue
+            # Check exclusive passenger allocation within this house.
+            resource = (house, actor)
+            if resource in live_carriers or resource in live_passengers:
+                errors += 1
+                continue
+            live_passengers.add(resource)
+            people[actor] = dict(boarded=None, landed=None, connected=False,
+                                 handoff=None, released=False,
+                                 boarding_refusals=0, handoff_refusals=0)
+            continue
+        person = people.get(actor)
+        if person is None or person["released"]:
+            errors += 1
+            continue
+        if event == "transfer_admitted":
+            if trip["kind"] != "provisional_capture" or trip["admitted"] or trip["transfer_refused"]:
+                errors += 1
+            trip["admitted"] = True
+        elif event == "transfer_refused":
+            if trip["kind"] != "provisional_capture" or trip["admitted"] or trip["transfer_refused"]:
+                errors += 1
+            trip["transfer_refused"] = True
+        elif event == "boarded":
+            if trip["kind"] == "provisional_capture" and not trip["admitted"]:
+                errors += 1
+            if person["boarded"] is None:
+                person["boarded"] = tick
+        elif event == "landed":
+            if person["boarded"] is None or reason not in ("connected", "proximity_only"):
+                errors += 1
+            if person["landed"] is None:
+                person["landed"] = tick
+            person["connected"] |= reason == "connected"
+        elif event in ("capture_handoff", "combat_handoff"):
+            valid_kind = ((event == "combat_handoff") == (trip["kind"] == "combat"))
+            if person["landed"] is None or person["handoff"] is not None or not valid_kind:
+                errors += 1
+            person["handoff"] = event
+        elif event == "released":
+            person["released"] = True
+            release_reasons[reason] += 1
+            live_passengers.discard((house, actor))
+        elif event in ("boarding_refused", "handoff_refused"):
+            # A refusal itself is a real native receipt, not a final failure.
+            person[event.replace("refused", "refusals")] += 1
+        else:
+            errors += 1
+    if not event_seen:
+        return result
+    # An empty creation must never count as an appointment. A handoff is an
+    # organizational transfer and must release the corresponding reservation.
+    for trip in trips.values():
+        if not trip["passengers"]:
+            errors += 1
+        for person in trip["passengers"].values():
+            if person["handoff"] is not None and not person["released"]:
+                errors += 1
+    errors += sum(n > 0 and key not in objectives for key, n in capacities.items())
+    result["ferry_trace_errors"] = errors
+    if errors or not houses:
+        return result
+    people = [(t, p) for t in trips.values() for p in t["passengers"].values()]
+    wait = [p["boarded"] - t["start"] for t, p in people if p["boarded"] is not None]
+    duration = [p["landed"] - t["start"] for t, p in people if p["landed"] is not None]
+    result.update(
+        ferry_appointments=len(trips),
+        ferry_capture_appointments=sum(t["kind"] != "combat" for t in trips.values()),
+        ferry_combat_appointments=sum(t["kind"] == "combat" for t in trips.values()),
+        ferry_provisional_appointments=sum(t["kind"] == "provisional_capture" for t in trips.values()),
+        ferry_transfer_admissions=sum(t["admitted"] for t in trips.values()),
+        ferry_transfer_refusals=sum(t["transfer_refused"] for t in trips.values()),
+        ferry_reserved_passengers=len(people),
+        ferry_boarded_passengers=len(wait),
+        ferry_landed_passengers=len(duration),
+        ferry_connected_landings=sum(p["connected"] for _, p in people),
+        ferry_capture_handoffs=sum(p["handoff"] == "capture_handoff" for _, p in people),
+        ferry_combat_handoffs=sum(p["handoff"] == "combat_handoff" for _, p in people),
+        ferry_boarding_refusals=sum(p["boarding_refusals"] for _, p in people),
+        ferry_handoff_refusals=sum(p["handoff_refusals"] for _, p in people),
+        ferry_returning_appointments=sum(t["returning"] for t in trips.values()),
+        ferry_closed_appointments=sum(t["closed"] for t in trips.values()),
+        ferry_open_appointments=sum(not t["closed"] for t in trips.values()),
+        ferry_released_passengers=sum(p["released"] for _, p in people),
+        ferry_open_passenger_reservations=sum(not p["released"] for _, p in people),
+        ferry_full_review_samples=len(capacities),
+        ferry_no_eligible_samples=sum(n == 0 for n in capacities.values()) if capacities else None,
+        ferry_peak_eligible_carriers=max(capacities.values(), default=None),
+        ferry_objective_samples=len(objectives),
+        ferry_no_objective_samples=sum(n == 0 for n in objectives.values()) if objectives else None,
+        ferry_median_boarding_wait_ticks=statistics.median(wait) if wait else None,
+        ferry_median_delivery_ticks=statistics.median(duration) if duration else None,
+        ferry_close_reasons=dict(sorted(close_reasons.items())),
+        ferry_release_reasons=dict(sorted(release_reasons.items())),
+        ferry_return_reasons=dict(sorted(return_reasons.items())),
+    )
+    return result
+
+
 P3_ECONOMY_FIELDS = ("p3_mine_district_reopens", "p3_mine_memory_evictions",
                   "p3_mine_quarantine_samples", "p3_expansion_plot_samples",
                   "p3_expansion_replans", "p3_expansion_deploy_requests")
@@ -336,7 +595,7 @@ def diagnostics(text: str) -> dict:
     feedback_observed = bool(feedback) or "auto play: combat_feedback tick=" in text
     policy_observed = "auto play: p3_standoff_policy enabled=" in text
     standoff = [int(v) for v in re.findall(r"auto play: p3_standoff_sample tick=\d+ eligible_pairs=(\d+)", text)]
-    return dict(**skylyn_diagnostics(text), **acquisition_diagnostics(text), **continuity_diagnostics(text), **core_diagnostics(text), **asset_diagnostics(text), **endgame_diagnostics(text), **transport_diagnostics(text), **economy_diagnostics(text), **recovery_diagnostics(text),
+    return dict(**skylyn_diagnostics(text), **acquisition_diagnostics(text), **continuity_diagnostics(text), **core_diagnostics(text), **asset_diagnostics(text), **endgame_diagnostics(text), **transport_diagnostics(text), **ferry_service_diagnostics(text), **economy_diagnostics(text), **recovery_diagnostics(text),
                 p3_standoff_samples=len(standoff) if policy_observed else None,
                 p3_standoff_peak_pairs=max(standoff, default=0) if policy_observed else None,
                 psychic_escape_requests=text.count("auto play: stable_u20_psychic_escape tick=") if safety_observed or policy_observed else None,
@@ -790,7 +1049,7 @@ def load_receipts(run_dir: Path, cases: list[dict], run_id: str) -> dict:
     return rows
 
 
-CSV_FIELDS = ("seed", "map", "local", "opponent", "outcome", "tick", "tick_source", "seconds", "exit_code", "opening_matches", "last_sample_tick", "own", "enemy", "credits", "power", "peak_pts", "last_yards", "negative_power_samples", "wall_warnings", "site_release_requests", "recovery_entries", "recovery_ready_exits", "recovery_timeout_exits", "wall_product_departures", *MOBILIZATION_FIELDS, *SAFETY_FIELDS, *READINESS_FIELDS, *CONVERGENCE_FIELDS, *FACTORY_FIELDS, *ASSAULT_FIELDS, *ECONOMY_FIELDS, *FEEDBACK_FIELDS, *P3_FIELDS, *CONTINUITY_FIELDS, *CORE_FIELDS, *ASSET_FIELDS, *ENDGAME_FIELDS, *TRANSPORT_FIELDS, *P3_ECONOMY_FIELDS, *RECOVERY_FIELDS, *SKYLYN_FIELDS, *ACQUISITION_FIELDS, "p3_recovery_revision", "p3_economy_revision", "p3_economy_observed", "p3_economy_verified", "p3_transport_observed", "p3_transport_verified", "p3_endgame_observed", "p3_endgame_verified", "p3_asset_observed", "p3_asset_verified", "p3_core_observed", "p3_core_verified", "p3_continuity_observed", "p3_continuity_verified", "ai_profile_requested", "ai_profile_observed", "profile_rules_hash", "profile_verified", "p3_policy_observed", "p3_policy_verified", "run_id", "log", "log_sha256", "p3_integration_observed", "p3_integration_verified")
+CSV_FIELDS = ("seed", "map", "local", "opponent", "outcome", "tick", "tick_source", "seconds", "exit_code", "opening_matches", "last_sample_tick", "own", "enemy", "credits", "power", "peak_pts", "last_yards", "negative_power_samples", "wall_warnings", "site_release_requests", "recovery_entries", "recovery_ready_exits", "recovery_timeout_exits", "wall_product_departures", *MOBILIZATION_FIELDS, *SAFETY_FIELDS, *READINESS_FIELDS, *CONVERGENCE_FIELDS, *FACTORY_FIELDS, *ASSAULT_FIELDS, *ECONOMY_FIELDS, *FEEDBACK_FIELDS, *P3_FIELDS, *CONTINUITY_FIELDS, *CORE_FIELDS, *ASSET_FIELDS, *ENDGAME_FIELDS, *TRANSPORT_FIELDS, *FERRY_SERVICE_FIELDS, *P3_ECONOMY_FIELDS, *RECOVERY_FIELDS, *SKYLYN_FIELDS, *ACQUISITION_FIELDS, "p3_recovery_revision", "p3_economy_revision", "p3_economy_observed", "p3_economy_verified", "p3_transport_observed", "p3_transport_verified", "p3_endgame_observed", "p3_endgame_verified", "p3_asset_observed", "p3_asset_verified", "p3_core_observed", "p3_core_verified", "p3_continuity_observed", "p3_continuity_verified", "ai_profile_requested", "ai_profile_observed", "profile_rules_hash", "profile_verified", "p3_policy_observed", "p3_policy_verified", "run_id", "log", "log_sha256", "p3_integration_observed", "p3_integration_verified")
 
 
 def export_csv(path: Path, rows: dict) -> None:

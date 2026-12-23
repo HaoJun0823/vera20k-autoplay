@@ -599,6 +599,9 @@ pub struct AssistBrain {
     /// One bounded engineer/spy ferry, whose carrier cannot be borrowed by
     /// the generic troop transport to rush an enemy base.
     pub(super) specialist_shuttles: BTreeMap<u64, orders::SpecialistShuttle>,
+    // Observation identities only: never used for eligibility or ordering.
+    ferry_observation_seq: u64,
+    ferry_observation_announced: bool,
     pub(super) ferry_retry:BTreeMap<u64,u64>,
     pub(super) ferry_buy_after:[u64;3],
     pub(super) maritime:naval::Director,
@@ -867,6 +870,8 @@ impl AssistBrain {
             repair_ifv_after: BTreeMap::new(),
             repair_ifv_pending: BTreeMap::new(),
             specialist_shuttles: BTreeMap::new(),
+            ferry_observation_seq: 0,
+            ferry_observation_announced: false,
             ferry_retry:BTreeMap::new(),
             ferry_buy_after:[0;3],
             maritime:naval::Director::default(),
@@ -1108,8 +1113,12 @@ impl AssistBrain {
     fn release_actor_to_player(&mut self, actor: u64) {
         self.operations.release_actor(actor);
         self.expansion_deploy_attempt.remove(&actor);
-        self.specialist_shuttles.retain(|carrier, task|
-            *carrier != actor && !task.has_passenger(actor));
+        let now=self.last_tick;
+        self.specialist_shuttles.retain(|carrier,task|{
+            let keep=*carrier!=actor && !task.has_passenger(actor);
+            if !keep{task.observe_closed(now,"player_scope");}
+            keep
+        });
         self.maritime.tasks.remove(&actor);
         self.maritime.attack_lease.remove(&actor);
         advanced::release_asset_guard(self, actor);
@@ -1933,7 +1942,7 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-capital-exploitation parent=skylyn-native-capital-coordination contract=1",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-capital-transport-evidence parent=skylyn-native-capital-exploitation contract=1",obs.tick());
             log::info!("auto play: ap020_revision tick={} revision=AP-020 parent=AP-019 batch=R5f uca={} sbe={} barracks_first={}",obs.tick(),tactics::uca_enabled(),sbe_enabled(),barracks_first_enabled());
         }
         if obs.tick() % 600 == 0 {
@@ -2297,9 +2306,13 @@ impl Brain for AssistBrain {
                 // Bounded retries release only the waiting passenger; real
                 // loaded cargo remains under the ferry owner.
                 if let Some(task)=self.specialist_shuttles.get_mut(&target) {
-                    task.boarding_refused(*actor);
+                    task.observe_boarding_refusal(now,*actor);
                 }
-                self.specialist_shuttles.retain(|_,task|!task.is_empty());
+                self.specialist_shuttles.retain(|_,task|{
+                    let keep=!task.is_empty();
+                    if !keep{task.observe_closed(now,"receipt_cleanup_empty");}
+                    keep
+                });
             }
             if self.trace == Some(*actor) {
                 log::info!("trace {actor}: {goal:?} refused by the world");

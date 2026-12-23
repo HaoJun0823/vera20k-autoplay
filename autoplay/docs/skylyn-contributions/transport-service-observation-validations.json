@@ -1,0 +1,81 @@
+[
+  {
+    "event_id": "ferry-001-baseline",
+    "contribution_id": "skylyn-vera20k:transport-service-observation",
+    "revision": 1,
+    "project": "skylyn-vera20k",
+    "kind": "LOCAL",
+    "status": "PASS",
+    "scope": "24 archived log identity checks; old results and missing marker interpretation",
+    "environment": "user host archive, offline Linux replay",
+    "source_identity": "5cfadb040357b5928cdc144a3b322c3c35b2f6af",
+    "procedure": "tools.skylyn_regression_gate.report on verified archive",
+    "inputs": {
+      "archive_sha256": "b3a792cd45892b05cf96263b5ba191c87a214469e1456a39e7a2cb580fc93507",
+      "suite": "Smoke24",
+      "ticks": 100000
+    },
+    "results": "24/24 logs verified; 18/5/1; all new ferry evidence unmeasured",
+    "limitations": "old run only; no new execution"
+  },
+  {
+    "event_id": "ferry-001-offline",
+    "contribution_id": "skylyn-vera20k:transport-service-observation",
+    "revision": 1,
+    "project": "skylyn-vera20k",
+    "kind": "LOCAL",
+    "status": "PASS",
+    "scope": "Python schema, parser and research orchestration",
+    "environment": "Linux Python",
+    "source_identity": "e39dc9bab8cb82a2ffbbea30a8a6ee658f4015d6",
+    "procedure": "python -m tools.skylyn_daily --stage tests --observe-only; same Python modules plus tools.tests.test_autoplay_p3_transport",
+    "inputs": "synthetic schema fixtures, existing Python regressions",
+    "results": "66 daily Python tests passed; 72 total including existing transport tests",
+    "limitations": "no Rust toolchain, no real new host, no shared host conformance"
+  },
+  {
+    "event_id": "ferry-001-native",
+    "contribution_id": "skylyn-vera20k:transport-service-observation",
+    "revision": 1,
+    "project": "skylyn-vera20k",
+    "kind": "LOCAL",
+    "status": "BLOCKED",
+    "scope": "native tests and build",
+    "environment": "Linux no cargo/rustc",
+    "source_identity": "e39dc9bab8cb82a2ffbbea30a8a6ee658f4015d6",
+    "procedure": "python -m tools.skylyn_daily --stage tests --observe-only",
+    "inputs": "11 pinned required native names",
+    "results": "blocked_toolchain, exit 2",
+    "limitations": "not a compilation or execution result"
+  },
+  {
+    "event_id": "ferry-001-host",
+    "contribution_id": "skylyn-vera20k:transport-service-observation",
+    "revision": 1,
+    "project": "skylyn-vera20k",
+    "kind": "LOCAL",
+    "status": "UNTESTED",
+    "scope": "new native gameplay/trace coverage and overhead",
+    "environment": "native host pending",
+    "source_identity": "e39dc9bab8cb82a2ffbbea30a8a6ee658f4015d6",
+    "procedure": "python -m tools.skylyn_daily --observe-only --ra2-dir <dir> --out <new dir>",
+    "inputs": "Smoke24; targeted cases in report",
+    "results": "pending",
+    "limitations": "no restoration, capacity policy or strength assertion"
+  },
+  {
+    "event_id": "ferry-001-transfer",
+    "contribution_id": "skylyn-vera20k:transport-service-observation",
+    "revision": 1,
+    "project": "independent host (unassigned)",
+    "kind": "TRANSFER",
+    "status": "UNTESTED",
+    "scope": "semantically equivalent service observation and release",
+    "environment": "consumer unassigned",
+    "source_identity": "e39dc9bab8cb82a2ffbbea30a8a6ee658f4015d6",
+    "procedure": "adapt cases via actual host interfaces",
+    "inputs": "RM-018 C05 and scenario links",
+    "results": "pending",
+    "limitations": "no consumer adoption or COMMON"
+  }
+]

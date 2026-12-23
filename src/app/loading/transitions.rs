@@ -1451,6 +1451,7 @@ mod game_speed_tests {
         let mut match_state = MatchState {
             campaign_names: Default::default(),
             session,
+            auto_play: None,
             network_wait: Default::default(),
             network_failure: None,
             live_network: Some(live),

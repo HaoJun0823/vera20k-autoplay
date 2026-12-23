@@ -30,6 +30,7 @@ PYTHON_TESTS = (
     "tools.tests.test_autoplay_candidate_check",
     "tools.tests.test_autoplay_recovery_report",
     "tools.tests.test_skylyn_daily",
+    "tools.tests.test_skylyn_ferry_service",
 )
 CARGO = [sys.executable, "-m", "tools.cargo_run"]
 
@@ -119,6 +120,15 @@ def run_smoke(root: Path, out: Path, receipt: dict) -> int:
     benchmark.atomic_json(out / "smoke-gate.json", result)
     receipt["smoke_gate_passed"] = result["gate_pass"] and runner_error is None
     receipt["smoke_summary"] = "smoke-gate.json"
+    if receipt.get("observe_only") and result["complete_valid_smoke"] and runner_error is None:
+        evidence = result.get("ferry_service_evidence", {})
+        if evidence.get("required") and not evidence.get("complete"):
+            receipt.update(status="observation_evidence_incomplete",
+                           error="transport lifecycle observation missing or inconsistent")
+            return 2
+        receipt["status"] = "observation_complete"
+        receipt["smoke_gate_passed"] = False
+        return 0
     if receipt["smoke_gate_passed"]:
         receipt["status"] = "screen_passed"
         return 0
@@ -191,7 +201,8 @@ def run_new(root: Path, out: Path, receipt: dict, plan: dict, stage: str,
 
 
 def execute(root: Path, out: Path, plan: dict, stage: str, ra2: Path | None,
-            jobs: int, build_jobs: int, resume: bool = False) -> int:
+            jobs: int, build_jobs: int, resume: bool = False,
+            observe_only: bool = False) -> int:
     if jobs < 1 or build_jobs < 1:
         raise ValueError("jobs and build-jobs must be positive")
     if resume:
@@ -224,7 +235,7 @@ def execute(root: Path, out: Path, plan: dict, stage: str, ra2: Path | None,
         receipt = {"schema": 1, "status": "starting", "steps": [], "python_tests_passed": False,
                    "native_tests_passed": False, "native_build_passed": False,
                    "ready_for_smoke": False, "smoke_gate_passed": None,
-                   "full_gameplay_verified": False}
+                   "full_gameplay_verified": False, "observe_only": observe_only}
         return run_new(root, out, receipt, plan, stage, ra2, jobs, build_jobs)
     except KeyboardInterrupt:
         if receipt is not None:
@@ -253,6 +264,8 @@ def main(argv=None) -> int:
     parser.add_argument("--jobs", type=int, default=8, help="parallel matches, fixed for this run")
     parser.add_argument("--build-jobs", type=int, default=2)
     parser.add_argument("--resume", action="store_true", help="reuse original smoke inputs, source, and preserved binary")
+    parser.add_argument("--observe-only", action="store_true",
+                        help="record transport lifecycle observation evidence; never treat smoke as a strength gate")
     args = parser.parse_args(argv)
     if args.resume and args.out is None:
         parser.error("--resume requires --out")
@@ -263,7 +276,8 @@ def main(argv=None) -> int:
     os.environ.setdefault("RUST_MIN_STACK", "134217728")
     try:
         plan = json.loads(native.PLAN.read_text(encoding="utf-8"))
-        return execute(ROOT, out, plan, args.stage, args.ra2_dir, args.jobs, args.build_jobs, args.resume)
+        return execute(ROOT, out, plan, args.stage, args.ra2_dir, args.jobs, args.build_jobs, args.resume,
+                        args.observe_only)
     except (OSError, ValueError, RuntimeError, KeyError, subprocess.CalledProcessError) as exc:
         print(f"SkyLyn daily validation: {exc}", file=sys.stderr)
         return 2

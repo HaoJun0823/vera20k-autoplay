@@ -42,7 +42,7 @@ fn u18_producer_options_are_read_only_and_respect_primary_peer_scope(){
     let ty=rules.object("MTNK").unwrap();
     let options=eligible_factories(&sim,&rules,owner,ty);
     assert!(options.contains(&first)&&options.contains(&second));
-    assert_eq!(find_factory(&sim,&rules,owner,ty,false,true,true),Some(first));
+    assert_eq!(sim.find_factory(&rules,owner,ty,false,true,true),Some(first));
     assert!(sim.production.is_primary_factory(first));
     assert!(!sim.production.is_primary_factory(second));
     {
@@ -55,7 +55,7 @@ fn u18_producer_options_are_read_only_and_respect_primary_peer_scope(){
     }
     assert!(sim.apply_command("Americans",
         &Command::TogglePrimaryFactory{entity_id:second},Some(&rules)));
-    assert_eq!(find_factory(&sim,&rules,owner,ty,false,true,true),Some(second));
+    assert_eq!(sim.find_factory(&rules,owner,ty,false,true,true),Some(second));
     assert_eq!(eligible_factories(&sim,&rules,owner,ty),options);
 }
 

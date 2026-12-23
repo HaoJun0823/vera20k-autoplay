@@ -20,7 +20,7 @@ class DailyTests(unittest.TestCase):
 
     def test_capital_plan_is_pinned_and_missing_ignored_tests_fail(self):
         expected = native.capital_tests(self.plan)
-        self.assertEqual(len(expected), 8)
+        self.assertEqual(len(expected), 10)
         for names in ([], ["capital_wrong!", "capital_x"],
                       ["capital_x", "capital_x"]):
             with self.assertRaises(ValueError):
@@ -140,6 +140,53 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(daily.execute(root, out, self.plan, "smoke", None, 8, 2, True), 2)
                 self.assertEqual((out / "receipt.json").read_bytes(), final)
                 self.assertEqual(len(calls), prior_calls + 1)
+
+    def test_observe_only_records_transport_evidence_without_strength_gate(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(daily, "clean_snapshot", return_value=self.source), \
+                patch.object(native, "policy_environment", return_value={}), \
+                patch.object(daily.shutil, "which", return_value="mock"), \
+                patch.object(native, "run_capital_tests") as tests, \
+                patch.object(daily.gate, "report", side_effect=[
+                    {"gate_pass": False, "complete_valid_smoke": False},
+                    {"gate_pass": False, "complete_valid_smoke": True,
+                     "ferry_service_evidence": {"required": True, "complete": False}},
+                    {"gate_pass": False, "complete_valid_smoke": True,
+                     "ferry_service_evidence": {"required": True, "complete": True}},
+                ]), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            root = Path(tmp)
+            ra2 = root / "retail"
+            ra2.mkdir()
+            out = root / "daily"
+            exe = root / "autoplay-match"
+            exe.write_bytes(b"fresh preserved artifact")
+
+            def fake_step(root, out, receipt, name, argv):
+                if name == "resolve-build":
+                    return str(exe) + "\n"
+                if name.startswith("smoke-run-"):
+                    daily.benchmark.atomic_json(out / "smoke/run.json", {
+                        "binary_sha256": native.file_sha(exe),
+                        "source_tree": self.source["tree"], "source_head": self.source["head"],
+                        "required_candidate": self.plan["candidate"],
+                    })
+                return ""
+
+            with patch.object(daily, "step", side_effect=fake_step):
+                self.assertEqual(daily.execute(root, out, self.plan, "smoke", ra2, 5, 2,
+                                              observe_only=True), 2)
+                self.assertEqual(json.loads((out / "receipt.json").read_text())["status"],
+                                 "smoke_incomplete_or_invalid")
+                self.assertEqual(daily.execute(root, out, self.plan, "smoke", ra2, 5, 2,
+                                              observe_only=True, resume=True), 2)
+                self.assertEqual(json.loads((out / "receipt.json").read_text())["status"],
+                                 "observation_evidence_incomplete")
+                self.assertEqual(daily.execute(root, out, self.plan, "smoke", ra2, 5, 2,
+                                              observe_only=True, resume=True), 0)
+                final = json.loads((out / "receipt.json").read_text())
+                self.assertEqual(final["status"], "observation_complete")
+                self.assertFalse(final["smoke_gate_passed"])
 
     def test_resume_rejects_directory_lock_without_touching_receipts(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):

@@ -1,0 +1,51 @@
+{
+  "id": "skylyn-vera20k:transport-service-observation",
+  "revision": 1,
+  "supersedes": null,
+  "title": "Transport service lifecycle observation and evidence validation",
+  "kind": "VALIDATION",
+  "origin": "skylyn-vera20k",
+  "maintainer_role": "VERA20k implementation maintainer (assignment pending)",
+  "spec_version": "2.0",
+  "publication_status": "PROPOSED",
+  "source": {
+    "commit": "e39dc9bab8cb82a2ffbbea30a8a6ee658f4015d6",
+    "tree": "b5990de6549a0f934819cc0579b11aa1f30048ba",
+    "repository": "vera20k-autoplay",
+    "path": "src/sim/strategy/assist/orders.rs",
+    "report": "autoplay/docs/skylyn-contributions/transport-service-observation.zh-CN.md"
+  },
+  "scope": [
+    "separate observation identity and organization allocation",
+    "actual boarding, landing, handoff and ledger release",
+    "trace consistency, request versus candidate distinction, missing evidence"
+  ],
+  "exclusions": [
+    "new prepared transport pool",
+    "V33 restoration or strength claim",
+    "runtime experience learning",
+    "native or independent host validation claim",
+    "retail assets and private logs"
+  ],
+  "dependencies": [],
+  "license": {
+    "status": "PENDING_REVIEW",
+    "redistribution_permission": "UNCONFIRMED",
+    "reference": null
+  },
+  "access": "restricted",
+  "evidence": [
+    "ferry-001-baseline",
+    "ferry-001-offline",
+    "ferry-001-native",
+    "ferry-001-host",
+    "ferry-001-transfer"
+  ],
+  "known_issues": [
+    "native compile and new real host untested",
+    "brain restart ambiguity yields unknown instead of merging",
+    "full selection sample is not actual ready capacity or service request",
+    "reservation close not proof of actual unload/return-to-pool",
+    "runtime overhead unmeasured"
+  ]
+}

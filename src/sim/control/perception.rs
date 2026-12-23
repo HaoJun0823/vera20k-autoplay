@@ -159,13 +159,13 @@ mod tests {
         let b = InternedId::from_index(2);
         let mut memory = Perception::new();
         memory.observe_for(a, 10, [enemy(7, (10, 10))].into_iter(), |_| true);
-        assert_eq!(memory.last_sighting(a, 11).unwrap().seen_at, 10);
-        assert!(memory.last_sighting(b, 11).is_none());
+        assert_eq!(memory.last_sighting(a, 11, 11).unwrap().seen_at, 10);
+        assert!(memory.last_sighting(b, 11, 11).is_none());
         memory.observe_for(b, 11, std::iter::empty(), |_| false);
-        assert!(memory.last_sighting(b, 11).is_none());
+        assert!(memory.last_sighting(b, 11, 11).is_none());
         memory.observe_for(b, 20, [enemy(7, (10, 10))].into_iter(), |_| true);
         memory.observe_for(b, 5, std::iter::empty(), |_| false);
-        assert!(memory.last_sighting(b, 5).is_none());
+        assert!(memory.last_sighting(b, 5, 5).is_none());
     }
 
     #[test]

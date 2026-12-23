@@ -24,7 +24,14 @@ TERMINAL = ("won", "lost", "timeout")
 def case_review(seed, row, baseline):
     """Descriptive review hints, never a requirement to capture or buy."""
     metrics = {key: row.get(key) for key in b.ACQUISITION_FIELDS}
+    service = {key: row.get(key) for key in (*b.FERRY_SERVICE_FIELDS,*b.FERRY_REASON_FIELDS)}
     tags = []
+    if service["ferry_trace_errors"] is None:
+        tags.append("ferry_service_unmeasured")
+    elif service["ferry_trace_errors"] > 0:
+        tags.append("ferry_service_trace_invalid")
+    elif service["ferry_appointments"] and service["ferry_landed_passengers"] == 0:
+        tags.append("ferry_appointments_without_observed_landing")
     if baseline["outcome"] == "won" and row["outcome"] != "won":
         tags.append("lost_reference_win")
     capital = metrics["asset_hostile_capital_owned"]
@@ -49,7 +56,7 @@ def case_review(seed, row, baseline):
         tags.append("front_proposal_without_observed_handoff")
     return dict(seed=seed, map=row["map"], local=row["local"], opponent=row["opponent"],
                 outcome=row["outcome"], tick=row["tick"], reference_outcome=baseline["outcome"],
-                reference_tick=baseline["tick"], acquisition=metrics, review_tags=tags)
+                reference_tick=baseline["tick"], acquisition=metrics, ferry_service=service, review_tags=tags)
 
 
 def evaluate(rows, reference, candidate, wins_min=None, tick_limit=None):
@@ -88,6 +95,14 @@ def evaluate(rows, reference, candidate, wins_min=None, tick_limit=None):
         values = [r[key] for r in valid.values() if r.get(key) is not None]
         return {"observed_cases": len(values), "total": sum(values) if values else None,
                 "matches_with_effect_or_event": sum(v > 0 for v in values) if values else None}
+    def reason_totals(key):
+        values = [r[key] for r in valid.values() if isinstance(r.get(key), dict)]
+        counts = Counter()
+        for value in values:
+            counts.update(value)
+        return {"observed_cases": len(values), "counts": dict(sorted(counts.items())) if values else None}
+    ferry_unmeasured = sorted(s for s, r in valid.items() if r.get("ferry_trace_errors") is None)
+    ferry_invalid = sorted(s for s, r in valid.items() if r.get("ferry_trace_errors") not in (0, None))
     common_wins = [s for s,r in valid.items() if r["outcome"] == "won" and baseline[s]["outcome"] == "won"]
     return {
         "gate_pass": not missing and not invalid and outcomes["won"] >= minimum,
@@ -111,6 +126,20 @@ def evaluate(rows, reference, candidate, wins_min=None, tick_limit=None):
         "median_win_ticks": statistics.median(r["tick"] for r in valid.values()
                                                if r["outcome"] == "won") if outcomes["won"] else None,
         "acquisition": {key: observed_metric(key) for key in b.ACQUISITION_FIELDS},
+        "ferry_service_evidence": {
+            "required": candidate == "skylyn-native-capital-transport-evidence",
+            "complete": not missing and not invalid and not ferry_unmeasured and not ferry_invalid,
+            "unmeasured": ferry_unmeasured,
+            "inconsistent_trace": ferry_invalid,
+        },
+        "ferry_service_reasons": {key: reason_totals(key) for key in b.FERRY_REASON_FIELDS},
+        "ferry_service": {
+            key: ({"observed_cases": len(values), "median_of_case_values": statistics.median(values) if values else None}
+                  if key in ("ferry_peak_eligible_carriers", "ferry_median_boarding_wait_ticks",
+                             "ferry_median_delivery_ticks") else observed_metric(key))
+            for key in b.FERRY_SERVICE_FIELDS
+            for values in [[r[key] for r in valid.values() if r.get(key) is not None]]
+        },
         "case_review": [case_review(s, valid[s], baseline[s]) for s in sorted(valid)],
         "invalid_case_review": [
             dict(seed=s, **{k: rows[s].get(k) for k in ("outcome", "tick", "tick_source",
@@ -149,6 +178,13 @@ def report(run_dir, manifest=b.DEFAULT_MANIFEST, reference_path=REFERENCE, wins_
     if {c["seed"] for c in smoke} != set(map(int, reference["smoke"])) or not {c["seed"] for c in smoke} <= {c["seed"] for c in target}:
         raise ValueError("run must contain frozen smoke suite")
     rows = b.load_receipts(run_dir, target, meta["run_id"])
+    for row in rows.values():
+        raw = (run_dir / row["log"]).read_bytes()
+        # Verify the bytes actually parsed, including a change between the
+        # initial receipt validation and this observation projection.
+        if hashlib.sha256(raw).hexdigest() != row["log_sha256"]:
+            raise ValueError("transport observation log changed during report")
+        row.update(b.ferry_service_diagnostics(raw.decode("utf-8", errors="replace")))
     result = evaluate(rows, reference, candidate, wins_min, tick_limit)
     result.update(candidate=candidate, source_head=meta["source_head"], source_tree=meta["source_tree"],
                   binary_sha256=meta["binary_sha256"], jobs=meta["jobs"], reference_tree=reference["reference_tree"])

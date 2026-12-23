@@ -1,5 +1,5 @@
 {
-  "candidate": "skylyn-native-capital-exploitation",
+  "candidate": "skylyn-native-capital-transport-evidence",
   "expected_test_names": [
     "ap003_only_screen_requests_the_engineer_handoff",
     "ap003_visible_garrison_without_authored_gun_blocks_capture",
@@ -197,7 +197,9 @@
     "capital_exploitation_roster_uses_live_acquired_factory_and_lab_without_foreign_yard",
     "capital_preparation_lease_is_transactional_and_finite",
     "capital_preparation_spares_only_prize_and_yields_to_scope",
-    "capital_preparation_stock_needs_a_distinct_commitment_for_second_engineer"
+    "capital_preparation_stock_needs_a_distinct_commitment_for_second_engineer",
+    "capital_transport_observation_identity_does_not_reuse_actor_target",
+    "capital_transport_observation_wrappers_preserve_cargo_reservation"
   ],
   "required_client_tests": [
     "autoplay_v4_borrowed_cameo_ids_match_saved_order",
