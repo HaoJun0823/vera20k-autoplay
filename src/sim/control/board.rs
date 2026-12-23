@@ -648,7 +648,8 @@ impl ControlBoard {
         // Facts remain in the engine, but an older authority generation may
         // not advance a withdrawn policy commitment.
         let total=executed.len();
-        executed.retain(|receipt| receipt.attempt.authority == self.authority_generation);
+        executed.retain(|receipt| receipt.dispatch_observation()
+            .is_current_authority(self.authority_generation));
         self.native_stale=self.native_stale.saturating_add((total-executed.len()) as u64);
         for receipt in &executed {
             match receipt.status {

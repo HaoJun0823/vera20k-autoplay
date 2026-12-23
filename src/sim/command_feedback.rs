@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use crate::sim::{command::Command, intern::InternedId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct AttemptId(pub u64);
+// Preserve the existing native API and sole allocator while sharing the
+// identity and outcome vocabulary with the portable core.
+pub use vera20k_skylyn_core::feedback::{AttemptId, ExecutionStatus};
+use vera20k_skylyn_core::feedback::DispatchObservation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attempt {
@@ -20,12 +22,6 @@ pub struct Admission {
     pub command: Command,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutionStatus {
-    Applied,
-    Refused,
-}
-
 #[derive(Debug, Clone)]
 pub struct Execution {
     pub attempt: Attempt,
@@ -35,6 +31,21 @@ pub struct Execution {
     /// The exact native product, if its identity was observed across dispatch.
     /// No identity is inferred from type, coordinates or a new unrelated actor.
     pub product: Option<u64>,
+}
+
+impl Execution {
+    /// Project an existing native dispatch without inventing a product,
+    /// issuing a new request, or changing the command's native owner.
+    pub(crate) fn dispatch_observation(&self) -> DispatchObservation {
+        DispatchObservation {
+            attempt: self.attempt.id,
+            issued_at: self.attempt.issued_at,
+            executed_at: self.tick,
+            authority_generation: self.attempt.authority,
+            status: self.status,
+            product: self.product,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +147,30 @@ impl Feedback {
 #[cfg(all(test, tests_sim_c_g))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_projection_retains_exact_native_product_and_attempt() {
+        let mut feedback = Feedback::default();
+        let owner = InternedId::from_index(1);
+        let attempt = feedback.allocate(owner, 10, 3);
+        feedback.record_execution(Execution {
+            attempt,
+            tick: 11,
+            command: Command::QueueProduction { type_id: InternedId::from_index(2) },
+            status: ExecutionStatus::Applied,
+            product: Some(42),
+        });
+        let receipts = feedback.drain(owner);
+        assert_eq!(receipts.len(), 1);
+        let projected = receipts[0].dispatch_observation();
+        assert_eq!(projected.attempt, attempt.id);
+        assert_eq!(projected.issued_at, 10);
+        assert_eq!(projected.executed_at, 11);
+        assert!(projected.is_current_authority(3));
+        assert!(!projected.is_current_authority(4));
+        assert_eq!(projected.applied_product(), Some(42));
+        assert!(feedback.drain(owner).is_empty());
+    }
     #[test]
     fn ap022_conversion_is_bound_to_exact_attempt_owner_and_native_source() {
         let mut f = Feedback::default();

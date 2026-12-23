@@ -1911,5 +1911,13 @@ fn ap022_native_dispatch_receipt_distinguishes_admission_from_execution() {
     assert_eq!(rows[0].command,payload);
     assert_eq!(rows[0].status,ExecutionStatus::Refused);
     assert!(rows[0].product.is_none());
+    let dispatch = rows[0].dispatch_observation();
+    assert_eq!(dispatch.attempt, receipts[0].attempt.id);
+    assert_eq!(dispatch.issued_at, receipts[0].attempt.issued_at);
+    assert_eq!(dispatch.executed_at, rows[0].tick);
+    assert_eq!(dispatch.status, ExecutionStatus::Refused);
+    assert!(dispatch.is_current_authority(7));
+    assert!(!dispatch.is_current_authority(8));
+    assert_eq!(dispatch.applied_product(), None);
     assert!(sim.command_feedback.drain(owner).is_empty());
 }

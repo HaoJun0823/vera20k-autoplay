@@ -190,13 +190,67 @@ The WASM target must be installed in the local toolchain. The portable
 target check is not a WASM runtime integration test. No formal matches
 are requested at this increment.
 
+## Completed increment: Native dispatch feedback and identity
+
+- Review donor `46e9df58764072cc172a8b0f28756c454531cff9:crates/skylyn-core/src/execution.rs`.
+  Its separation of native evidence from retry/stall policy is useful, but
+  `TravelEvidence`, `Motion`, `Recovery`, `RetryWindow`, `FrontWatch` and
+  `ApproachWatch` are not activated. They require actual matching native
+  samples and independent behavior validation. Do not transfer their limits
+  or create an extra task allocator.
+- Preserve the reference's existing transient native feedback owner:
+  `src/sim/command_feedback.rs` allocates attempt IDs, stores dispatches,
+  associates conversion evidence, and drains by owner. `ControlBoard`
+  rejects receipts from withdrawn authority generations. Admission,
+  actual dispatch, exact native product binding and later delivery are
+  different events. Native command decoding and queue handling stay unchanged.
+- Move the existing `AttemptId` and `ExecutionStatus` definitions into
+  `skylyn-core::feedback` and re-export through the old native path. This is
+  an extraction of the AP022 contract, informed by the donor's feedback
+  boundaries, not a wholesale copy of donor execution policy.
+- `Execution::dispatch_observation` projects the existing attempt, issue
+  tick, dispatch tick, authority generation, status and optional exact
+  native product. Owner/session scope must already have been established
+  by the host; the projection is neither a globally unique token nor a
+  wire ABI. The engine remains the only allocator and authority.
+- Two active consumers: `ControlBoard` applies the identical generation
+  equality filter; regional production uses the identical applied-and-known
+  product predicate. Preserve route matching, mutation/log order, delivery
+  ownership, and all retry/review policy. No task completion can follow from
+  a dispatch result alone.
+- Add portable predicate tests, a synthetic native ledger projection test,
+  and assertions in the existing actual-dispatch refusal test. Historical
+  numbered test identifiers remain temporarily because
+  `tools/autoplay_candidate_check.py` explicitly validates them; rename
+  them only with a coordinated checker and manifest migration. New tests
+  use semantic names.
+
+### Pending local gates (in addition to the previous increment)
+
+```powershell
+python -m tools.cargo_run -- test -p vera20k-skylyn-core --locked
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --locked --features test-focus,tests-sim-a-b ap022_native_dispatch_receipt_distinguishes_admission_from_execution
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --locked --features test-focus,tests-sim-c-g dispatch_projection_retains_exact_native_product_and_attempt
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --locked --features test-focus,tests-sim-c-g ap022_conversion_is_bound_to_exact_attempt_owner_and_native_source
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --locked --features test-focus,tests-sim-p-s ap021_delivery_quantity_survives_loss_of_undelivered_holders
+python -m tools.cargo_run -- check -p vera20k-sim-runtime --locked
+python -m tools.cargo_run -- check -p vera20k-skylyn-core --target wasm32-unknown-unknown --locked
+```
+
+The offline authoring environment cannot execute Rust builds or tests.
+The first formal benchmark remains deferred. This increment is not proof
+of runtime equivalence or portable actor/session identity.
+
 ## Next increment
 
-Confirm the pending gates. Audit the native request/receipt/identity path and
-the donor's minimal execution-feedback primitives. Keep native entity and
-authority identities unchanged until a precise generation/session mapping
-is established. Introduce a single typed feedback observation only where
-its semantics can be proven against existing native receipts; do not import
-retry, stall, task replacement, allocation or production policy. Continue
-mechanical naming cleanup independently of any behavior change. Preserve
-the existing diagnostic parsers until a coordinated schema migration.
+Audit the existing task and delivery ownership (`tasks`, `tracked`,
+`operations`, `regional_production`, `joint_ops`) against the donor's
+commitment and task-record contracts. Prioritize a small, behavior-neutral
+extraction of an already active organization algorithm rather than another
+unused abstraction; verify the same identity, quantity, handoff and
+cancellation semantics. Separately migrate the numbered candidate checker
+and test-plan naming using a backward-compatible historical reader and
+semantic candidate IDs, without weakening test discovery or provenance.
+Do not activate AP120's new assignment or procurement policy before the
+first benchmark. Resolve pending build/test gates before claiming a
+validated integrated candidate.

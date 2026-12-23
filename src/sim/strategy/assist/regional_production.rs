@@ -202,11 +202,11 @@ pub(super) fn bind_attempt(brain: &mut AssistBrain, type_id: InternedId,
 }
 
 pub(super) fn native_execution(brain: &mut AssistBrain, receipt: &crate::sim::command_feedback::Execution) {
-    use crate::sim::command_feedback::ExecutionStatus;
+    let dispatch = receipt.dispatch_observation();
     brain.regional_production.queued_routes.retain(|_, route| {
         if route.attempt != Some(receipt.attempt.id) { return true; }
         route.product = receipt.product;
-        let bound = receipt.status == ExecutionStatus::Applied && route.product.is_some();
+        let bound = dispatch.applied_product().is_some();
         log::info!("auto play: skylyn_production_receipt tick={} attempt={} producer={} bound={bound} product={:?}",
             receipt.tick, receipt.attempt.id.0, route.producer, route.product);
         bound
