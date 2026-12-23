@@ -1,0 +1,160 @@
+{
+  "schema": 1,
+  "reference_commit": "c5ead09aae",
+  "reference_tree": "792b3b4647d5bb66255ffe8bd24647700f03aa7e",
+  "reference_note": "Organization validation report confirms identical AP022 outcome per dev seed. Historical AP022 CSV is not a same-machine timing comparison.",
+  "historical_csv_sha256": "91318ac6b959e85b8fa610768e448bccba0cf361def16d67f126474ead44d70f",
+  "manifest_sha256": "04677fc00516a40ef6ec3b8364845f464b1d794b1765853d3b699ef6725b69cf",
+  "dev_outcomes": {
+    "won": 96,
+    "lost": 21,
+    "timeout": 3
+  },
+  "smoke": {
+    "20000": {
+      "map": "Arena.mmx",
+      "local": "greatbritain",
+      "opponent": "greatbritain",
+      "outcome": "won"
+    },
+    "20004": {
+      "map": "Arena.mmx",
+      "local": "america",
+      "opponent": "greatbritain",
+      "outcome": "won"
+    },
+    "20024": {
+      "map": "BayOPigs.mmx",
+      "local": "america",
+      "opponent": "greatbritain",
+      "outcome": "won"
+    },
+    "20035": {
+      "map": "Bermuda.mmx",
+      "local": "libya",
+      "opponent": "greatbritain",
+      "outcome": "lost"
+    },
+    "20069": {
+      "map": "Deadman.mmx",
+      "local": "yuri",
+      "opponent": "greatbritain",
+      "outcome": "won"
+    },
+    "20074": {
+      "map": "Death.mmx",
+      "local": "america",
+      "opponent": "greatbritain",
+      "outcome": "won"
+    },
+    "20145": {
+      "map": "EB5.mmx",
+      "local": "libya",
+      "opponent": "greatbritain",
+      "outcome": "won"
+    },
+    "20222": {
+      "map": "NewHghts.mmx",
+      "local": "france",
+      "opponent": "greatbritain",
+      "outcome": "won"
+    },
+    "20345": {
+      "map": "Tsunami.mmx",
+      "local": "libya",
+      "opponent": "greatbritain",
+      "outcome": "timeout"
+    },
+    "20444": {
+      "map": "Arena.mmx",
+      "local": "america",
+      "opponent": "yuri",
+      "outcome": "won"
+    },
+    "20521": {
+      "map": "Barrel.mmx",
+      "local": "germany",
+      "opponent": "libya",
+      "outcome": "lost"
+    },
+    "20551": {
+      "map": "Barrel.mmx",
+      "local": "iraq",
+      "opponent": "cuba",
+      "outcome": "won"
+    },
+    "20609": {
+      "map": "BayOPigs.mmx",
+      "local": "germany",
+      "opponent": "germany",
+      "outcome": "won"
+    },
+    "20679": {
+      "map": "Bermuda.mmx",
+      "local": "korea",
+      "opponent": "korea",
+      "outcome": "won"
+    },
+    "20688": {
+      "map": "Bermuda.mmx",
+      "local": "france",
+      "opponent": "korea",
+      "outcome": "won"
+    },
+    "20764": {
+      "map": "Break.mmx",
+      "local": "greatbritain",
+      "opponent": "libya",
+      "outcome": "won"
+    },
+    "20774": {
+      "map": "Break.mmx",
+      "local": "korea",
+      "opponent": "iraq",
+      "outcome": "won"
+    },
+    "20843": {
+      "map": "Break.mmx",
+      "local": "yuri",
+      "opponent": "germany",
+      "outcome": "won"
+    },
+    "20898": {
+      "map": "Carville.mmx",
+      "local": "libya",
+      "opponent": "america",
+      "outcome": "lost"
+    },
+    "20930": {
+      "map": "Carville.mmx",
+      "local": "cuba",
+      "opponent": "yuri",
+      "outcome": "lost"
+    },
+    "20997": {
+      "map": "Deadman.mmx",
+      "local": "iraq",
+      "opponent": "america",
+      "outcome": "lost"
+    },
+    "21004": {
+      "map": "Deadman.mmx",
+      "local": "russia",
+      "opponent": "france",
+      "outcome": "won"
+    },
+    "21085": {
+      "map": "Death.mmx",
+      "local": "iraq",
+      "opponent": "france",
+      "outcome": "won"
+    },
+    "21099": {
+      "map": "Death.mmx",
+      "local": "russia",
+      "opponent": "russia",
+      "outcome": "won"
+    }
+  },
+  "default_wins_min": 16
+}

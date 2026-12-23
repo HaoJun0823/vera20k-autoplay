@@ -204,6 +204,8 @@ def cell(case: dict) -> str:
     return f"{case['seed']}:{case['map']}:{case['local']}:{case['opponent']}"
 
 
+CANDIDATE_PATTERN = r"(?:AP-\d{3}|skylyn-native-[a-z0-9]+(?:-[a-z0-9]+)*)"
+
 SKYLYN_FIELDS = ("skylyn_candidate", "skylyn_candidate_observed", "skylyn_operation_opens",
                  "skylyn_operation_withdrawals", "skylyn_operation_deliveries",
                  "skylyn_operation_unconfirmed", "skylyn_backup_proposals",
@@ -213,7 +215,7 @@ SKYLYN_FIELDS = ("skylyn_candidate", "skylyn_candidate_observed", "skylyn_operat
 def skylyn_diagnostics(text: str) -> dict:
     """An explicit candidate stamp is distinct from historical strategy tags."""
     revisions = sorted(set(re.findall(
-        r"auto play: skylyn_revision tick=\d+ candidate=(AP-\d+)\b", text)))
+        rf"auto play: skylyn_revision tick=\d+ candidate=({CANDIDATE_PATTERN})(?=\s|$)", text)))
     if not revisions:
         return dict.fromkeys(SKYLYN_FIELDS)
     operation_states = re.findall(r"auto play: skylyn_operation tick=\d+ [^\n]*?state=(\w+)", text)
@@ -676,9 +678,10 @@ def source_provenance(source_dir: Path) -> dict:
         return subprocess.check_output(["git", *args], cwd=source_dir, stderr=subprocess.DEVNULL)
     try:
         return dict(source_dir=str(source_dir), source_head=git("rev-parse", "HEAD").decode().strip(),
+                    source_tree=git("rev-parse", "HEAD^{tree}").decode().strip(),
                     tracked_diff_sha256=hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "HEAD")).hexdigest())
     except (OSError, subprocess.CalledProcessError):
-        return dict(source_dir=str(source_dir), source_head=None, tracked_diff_sha256=None)
+        return dict(source_dir=str(source_dir), source_head=None, source_tree=None, tracked_diff_sha256=None)
 
 
 def input_fingerprint(ra2: Path) -> dict:
@@ -730,7 +733,7 @@ def execute(args) -> int:
     stage = "selected seeds" if custom_seeds is not None else args.stage or args.suite
     stage_seeds = {c["seed"] for c in stage_cases}
     required_candidate = getattr(args, "require_candidate", None)
-    if required_candidate is not None and not re.fullmatch(r"AP-\d{3}", required_candidate):
+    if required_candidate is not None and not re.fullmatch(CANDIDATE_PATTERN, required_candidate):
         raise ValueError("invalid SkyLyn candidate revision")
     required_revision = getattr(args, "require_recovery_revision", None)
     if required_revision not in (None, "preflight_v1"):
@@ -1007,7 +1010,7 @@ def main(argv=None):
                                 help="run only this subset of the fixed target suite; later stages reuse receipts")
             stages.add_argument("--stage-seeds", nargs="+", type=int,
                                 help="run these unique seeds within the fixed target suite; reuse receipts later")
-            p.add_argument("--require-candidate", metavar="AP-022",
+            p.add_argument("--require-candidate", metavar="CANDIDATE",
                            help="reject missing, mixed or mismatched explicit SkyLyn candidate receipts")
             p.add_argument("--require-recovery-revision", choices=("preflight_v1",),
                            help="reject missing or mismatched native recovery revision receipts")

@@ -38,17 +38,14 @@ Source archives for this migration (SHA-256):
 |---|---|---|
 | Foundation | Freeze reference/donor; audit existing code, terminology and host coupling; mechanically clean code in reversible slices. | Exact reference tree; reviewable diffs; focused checks on affected interfaces. |
 | Selective Integration | Import small, host-independent donor contracts and useful diagnostics/test infrastructure; map to existing native identities and receipts before activation. | Isolated contract tests, native build and relevant scenario tests; no duplicate command issuer or task/resource owner. |
-| First Benchmark | Freeze first integrated candidate; run paired Break13, then Dev120 if behavior is acceptable. | Raw results, provenance, production/organization/offense and runtime observations, not just wins. |
+| First Benchmark | Freeze first integrated candidate; run Smoke24 screening, then Dev120 at milestone if behavior is acceptable. | Raw results, provenance, production/organization/offense and runtime observations, not just wins. |
 | Portable Core | Extract policy from engine-bound types through versioned ports, preserve decision order and state; exercise a minimal real WASM path early. | Dependency guard; portable target compile; identical recorded inputs produce equivalent native/WASM output; bounded host interactions. |
 | SkyLyn Conformance | Migrate whole vertical behavior loops to L0–L4 responsibilities; review authority, persistence, feedback and autonomy. | Per-loop native effects and requirement-linked tests; no missing fallback or parallel ownership. |
 | Native Validation | Validate capability, gameplay, delegation, determinism, performance, MODs and independent holdout. | Paired experiments and raw diagnostics; report failures. |
 | WASM Integration | Deploy the same core using a replaceable adapter and verify lifecycle, capabilities, cost and native effects. | Native/WASM replay/effect comparison and measured boundary overhead. |
 | Research Release | Freeze code, toolchain, protocol, rules, benchmark manifests and analysis. | Reproducible evidence and scoped research claims. |
 
-No formal match benchmark is planned until the first useful donor integration
-and mechanical cleanup have landed. Before that, compilation, contract tests,
-recorded-input comparisons and small native scenarios are engineering gates,
-not formal benchmark results. Do not waive a failing gate to advance a milestone.
+The organization increment completed its first full Dev120 validation with no outcome change. Subsequent semantic increments use focused tests and the lightweight gate below before a milestone-scale benchmark. Do not waive broken authority, native effects or invalid evidence to advance.
 
 ## Foundation audit and preservation ledger
 
@@ -134,8 +131,30 @@ Use a frozen candidate commit and a frozen reference. Compare common map/seed,
 rules, AI profile, configuration, runner and hardware; preserve raw receipts,
 logs, binary hashes and exclusions. The supplied historical AP022 run is
 reference evidence, not a substitute for same-runner paired measurements.
-Run Break13 first; proceed to Dev120 only if no serious regression appears.
-Report timeouts, crashes and invalid runs separately.
+As agreed after the organization validation, ordinary iterations use the
+existing fixed **Smoke24** (a subset of Dev120, not a newly selected winning
+sample). The verified organization tree is
+`792b3b4647d5bb66255ffe8bd24647700f03aa7e` (user-side commit `c5ead09aae`).
+Its Dev120 outcomes are 96/21/3, identical by seed to historical AP022.
+The historical Smoke24 subset is 18/5/1. A provisional relaxed floor of
+16/24 wins, established before new candidate results, screens for major
+regressions; it is not a statistical proof of non-inferiority. The full
+Dev120 and independent holdout become milestone evidence, not routine
+iteration blockers. Report timeouts, crashes and invalid runs separately.
+Wall-clock caps are incomplete evidence; a simulated match timeout is a
+non-win. Never treat missing/incorrect receipts as losses or a passing gate.
+
+Use the semantic candidate stamp and recorded source tree and binary hash.
+Start with `--suite dev --stage smoke` so the same frozen run/binary can
+later extend to all 120 without replaying the first 24. Run
+`python -m tools.skylyn_regression_gate --run-dir <run-dir>` after Smoke24.
+The gate checks the original opponent profile, receipt/log integrity, fixed
+seeds, terminal results and opening, and reports median observed tick rate,
+median victory ticks and individual lost/gained reference wins. Throughput
+is a separate diagnostic until compared on the same host, inputs, settings
+and concurrency. Neither a high win count nor a fast match excuses a broken
+authority or capability invariant. The archived benchmark gate remains
+available for historical reports.
 
 Measure factory utilization/production delivery, miner progression, unused
 combat stock, reinforcement latency, cohesion by intended group, attack

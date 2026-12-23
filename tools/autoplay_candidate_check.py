@@ -115,7 +115,8 @@ def client_tests(plan: dict) -> set[str]:
     if len(names) != len(set(names)):
         raise ValueError("duplicate client integration tests")
     candidate = re.fullmatch(r"AP-(\d+)", str(plan.get("candidate", "")))
-    if candidate and int(candidate.group(1)) >= 20 and not REQUIRED_CLIENT <= set(names):
+    if (str(plan.get("candidate", "")).startswith("skylyn-native-")
+            or candidate and int(candidate.group(1)) >= 20) and not REQUIRED_CLIENT <= set(names):
         raise ValueError("AP-020 and later require the pinned AutoPlay client integration tests")
     return set(names)
 
@@ -127,7 +128,8 @@ def architecture_tests(plan: dict) -> set[str]:
     if len(names) != len(set(names)):
         raise ValueError("duplicate architecture tests")
     candidate = re.fullmatch(r"AP-(\d+)", str(plan.get("candidate", "")))
-    if candidate and int(candidate.group(1)) >= 19 and not REQUIRED_ARCHITECTURE <= set(names):
+    if (str(plan.get("candidate", "")).startswith("skylyn-native-")
+            or candidate and int(candidate.group(1)) >= 19) and not REQUIRED_ARCHITECTURE <= set(names):
         raise ValueError("AP-019 and later require the pinned architecture guard set")
     return {"architecture_guards::" + n for n in names}
 

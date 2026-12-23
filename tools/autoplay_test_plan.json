@@ -1,5 +1,5 @@
 {
-  "candidate": "AP-022",
+  "candidate": "skylyn-native-regression",
   "expected_test_names": [
     "ap003_only_screen_requests_the_engineer_handoff",
     "ap003_visible_garrison_without_authored_gun_blocks_capture",
