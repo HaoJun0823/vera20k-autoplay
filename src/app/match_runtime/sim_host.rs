@@ -246,6 +246,19 @@ impl SimHost {
         }
     }
 
+    /// Seal an admitted local server fixture after capturing its object frame.
+    /// Unlike menu previews, keep the complete world for the final witness
+    /// checks. All normal mutable access and lending use the now-empty home.
+    pub fn freeze_server_picture(&mut self) -> bool {
+        if self.lent || self.picture.is_some() || self.runtime.is_none() {
+            return false;
+        }
+        self.presentation = None;
+        self.spare = None;
+        self.picture = self.runtime.take().map(Box::new);
+        true
+    }
+
     pub fn has_picture_scene(&self) -> bool {
         self.picture.is_some()
     }

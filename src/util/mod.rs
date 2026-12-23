@@ -74,6 +74,8 @@ pub mod retail_trig;
 pub mod save_codec;
 pub mod sha1;
 pub mod sha256;
+pub mod watch_terrain;
+pub mod watch_pages;
 pub mod single_instance;
 pub mod small_ids;
 pub mod sparse;

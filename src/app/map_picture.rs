@@ -73,6 +73,10 @@ pub struct MapPictureRequest {
     max_size: (u32, u32),
     /// Where the start markers' JSON goes, when asked ([`session`]).
     markers: Option<PathBuf>,
+    /// Local, trusted DS-B2 receipt for a one-shot server scene witness.
+    server_checkpoint: Option<PathBuf>,
+    /// Local native map-art background and its projection identity.
+    watch_background: Option<PathBuf>,
     /// The parent game's temporary mod files, borrowed for this picture.
     pub prepared_mod: Option<PathBuf>,
     /// Whether the target map or active mod is encrypted and needs the
@@ -103,6 +107,8 @@ impl MapPictureRequest {
             area: PictureArea::Preview,
             max_size: canvas::MAX_PICTURE,
             markers: None,
+            server_checkpoint: None,
+            watch_background: None,
             prepared_mod: None,
             #[cfg(not(target_os = "android"))]
             needs_decoder: false,
@@ -134,6 +140,14 @@ impl MapPictureRequest {
 
     pub fn markers(&self) -> Option<&Path> {
         self.markers.as_deref()
+    }
+
+    pub fn server_checkpoint(&self) -> Option<&Path> {
+        self.server_checkpoint.as_deref()
+    }
+
+    pub fn watch_background(&self) -> Option<&Path> {
+        self.watch_background.as_deref()
     }
 
     /// The mod a run draws with: the switch it was started with, or with
@@ -274,8 +288,8 @@ pub fn parse_args(args: Vec<OsString>) -> Result<MapPictureRequest> {
         .context("missing map after --map-picture")?
         .into_string()
         .map_err(|_| anyhow::anyhow!("the map name is not valid UTF-8"))?;
-    let (mut sha256, mut output, mut area, mut max_size, mut markers, mut prepared_mod) =
-        (None, None, None, None, None, None);
+    let (mut sha256, mut output, mut area, mut max_size, mut markers, mut prepared_mod, mut server_checkpoint, mut watch_background) =
+        (None, None, None, None, None, None, None, None);
     while let Some(flag) = args.next() {
         // The parent's RA2 mode (`pictures::start`), which
         // `util::ra2_launch::configure` has already read.
@@ -292,6 +306,8 @@ pub fn parse_args(args: Vec<OsString>) -> Result<MapPictureRequest> {
             Some("--max-size") => &mut max_size,
             Some("--markers") => &mut markers,
             Some("--prepared-mod") => &mut prepared_mod,
+            Some("--server-checkpoint") => &mut server_checkpoint,
+            Some("--watch-background") => &mut watch_background,
             _ => bail!("unknown map-picture option {}", flag.to_string_lossy()),
         };
         ensure!(
@@ -300,14 +316,19 @@ pub fn parse_args(args: Vec<OsString>) -> Result<MapPictureRequest> {
             flag.to_string_lossy()
         );
     }
-    let sha256 = sha256
-        .context("missing --sha256")?
-        .into_string()
-        .map_err(|_| anyhow::anyhow!("--sha256 is not valid UTF-8"))?;
-    ensure!(
-        crate::map::source::valid_source_sha256(&sha256),
-        "--sha256 is not a SHA-256"
-    );
+    // Ordinary map previews keep their mandatory physical digest. The local
+    // checkpoint witness additionally checks the independently loaded map
+    // and rules identities inside the native checkpoint envelope.
+    let sha256 = match sha256 {
+        Some(value) => {
+            let value = value.into_string()
+                .map_err(|_| anyhow::anyhow!("--sha256 is not valid UTF-8"))?;
+            ensure!(crate::map::source::valid_source_sha256(&value), "--sha256 is not a SHA-256");
+            value
+        }
+        None if server_checkpoint.is_some() || watch_background.is_some() => String::new(),
+        None => bail!("missing --sha256"),
+    };
     let area = match area.as_ref().map(|area| area.to_str()) {
         None | Some(Some("preview")) => PictureArea::Preview,
         Some(Some("view")) => PictureArea::View,
@@ -318,6 +339,12 @@ pub fn parse_args(args: Vec<OsString>) -> Result<MapPictureRequest> {
         markers.is_none() || area == PictureArea::View,
         "--markers needs --area view"
     );
+    ensure!(server_checkpoint.is_none() || (area == PictureArea::View && markers.is_none() && prepared_mod.is_none() && !cfg!(any(target_os = "android", target_arch = "wasm32"))),
+        "--server-checkpoint requires desktop --area view, no markers or prepared mod");
+    ensure!(watch_background.is_none() || (server_checkpoint.is_none()
+        && area == PictureArea::View && markers.is_none() && prepared_mod.is_none()
+        && !cfg!(any(target_os = "android", target_arch = "wasm32"))),
+        "--watch-background requires desktop --area view, no checkpoint, markers or prepared mod");
     let max_size = match max_size {
         None => canvas::MAX_PICTURE,
         Some(size) => size
@@ -334,6 +361,8 @@ pub fn parse_args(args: Vec<OsString>) -> Result<MapPictureRequest> {
         area,
         max_size,
         markers: markers.map(PathBuf::from),
+        server_checkpoint: server_checkpoint.map(PathBuf::from),
+        watch_background: watch_background.map(PathBuf::from),
         prepared_mod: prepared_mod.map(PathBuf::from),
         #[cfg(not(target_os = "android"))]
         needs_decoder: false,
@@ -342,14 +371,17 @@ pub fn parse_args(args: Vec<OsString>) -> Result<MapPictureRequest> {
 
 impl MapPictureRequest {
     fn args(&self) -> Vec<OsString> {
-        let mut args: Vec<OsString> = vec![
-            FLAG.into(),
-            self.map.clone().into(),
-            "--sha256".into(),
-            self.sha256.clone().into(),
-            "--output".into(),
-            self.output.clone().into(),
-        ];
+        let mut args: Vec<OsString> = vec![FLAG.into(), self.map.clone().into()];
+        if !self.sha256.is_empty() {
+            args.extend([OsString::from("--sha256"), self.sha256.clone().into()]);
+        }
+        args.extend(["--output".into(), self.output.clone().into()]);
+        if let Some(receipt) = &self.server_checkpoint {
+            args.extend(["--server-checkpoint".into(), receipt.clone().into()]);
+        }
+        if let Some(metadata) = &self.watch_background {
+            args.extend(["--watch-background".into(), metadata.clone().into()]);
+        }
         if self.area == PictureArea::View {
             args.extend(["--area".into(), "view".into()]);
         }
@@ -527,6 +559,37 @@ mod tests {
 
         let mut bad = args;
         bad[3] = "not-a-digest".into();
+        assert!(parse_args(bad).is_err());
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    fn server_picture_is_explicit_and_not_a_menu_preview() {
+        let args = ["--map-picture", "Dustbowl.mmx", "--output", "scene.png",
+            "--area", "view", "--server-checkpoint", "checkpoint-1-90.json"]
+            .map(OsString::from).to_vec();
+        let request = parse_args(args.clone()).unwrap();
+        assert_eq!(request.server_checkpoint(), Some(Path::new("checkpoint-1-90.json")));
+        assert_eq!(parse_args(request.args()).unwrap(), request);
+        let mut bad = args.clone();
+        bad[5] = "preview".into();
+        assert!(parse_args(bad).is_err());
+        let mut normal = args;
+        normal.truncate(6);
+        assert!(parse_args(normal).is_err(), "ordinary preview still needs a digest");
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    fn watch_background_is_not_a_checkpoint_or_menu_request() {
+        let args = ["--map-picture", "Dustbowl.mmx", "--output", "map.png",
+            "--area", "view", "--watch-background", "map.json"]
+            .map(OsString::from).to_vec();
+        let request = parse_args(args.clone()).unwrap();
+        assert_eq!(request.watch_background(), Some(Path::new("map.json")));
+        assert_eq!(parse_args(request.args()).unwrap(), request);
+        let mut bad = args;
+        bad.extend(["--server-checkpoint".into(), "checkpoint.json".into()]);
         assert!(parse_args(bad).is_err());
     }
 

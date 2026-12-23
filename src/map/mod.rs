@@ -51,6 +51,7 @@ pub mod resolved_terrain;
 pub mod rmg;
 pub mod tags;
 pub mod terrain;
+pub mod watch_terrain;
 pub mod theater;
 pub mod tiberium_cell;
 pub mod tile_variant_selector;

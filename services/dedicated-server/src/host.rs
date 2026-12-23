@@ -180,7 +180,7 @@ impl Host {
             "phase":self.phase.label(), "tick":self.journal.frontier(), "operation_in_flight":self.flight.is_some(),
             "durable_tick":self.durable_tick, "durable_steps":self.durable_steps,
             "journal_steps":self.journal.steps.len(), "restart_failures":self.failures,
-            "observer_frames_sent":sent, "observer_frames_dropped":dropped, "fault":self.fault,
+            "observer_frames_sent":sent, "observer_frames_dropped":dropped, "observer_transport":self.watch.metrics(), "fault":self.fault,
             "automatic_reset_used":self.automatic_reset_used,
             "journal_segments":self.journal.segment_count(), "checkpoint_count":self.journal.checkpoints.len(),
             "checkpoint_recovery":self.options.checkpoint_recovery,
@@ -190,6 +190,7 @@ impl Host {
     }
 
     fn publish(&mut self) {
+        let started=Instant::now();
         let live = matches!(self.phase, Phase::Running | Phase::Paused | Phase::Ended);
         // Do not publish state from a partially replayed worker. Explicit
         // recovering/faulted status datagrams contain no stale scene.
@@ -198,7 +199,8 @@ impl Host {
             "generation":self.generation, "phase":self.phase.label(), "tick":self.journal.frontier(),
             "observer":if live { self.view.as_ref() } else { None },
         });
-        self.watch.publish(self.journal.manifest.instance, self.generation, self.journal.frontier(), &body);
+        self.watch.publish(self.journal.manifest.instance, self.generation, self.journal.frontier(), body);
+        self.watch.record_host_publish(started.elapsed());
         self.next_watch = Instant::now() + Duration::from_secs(1);
     }
 

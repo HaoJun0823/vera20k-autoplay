@@ -19,6 +19,7 @@
 //!   in production; its tests may drive those layers through dev-dependencies.
 
 pub mod command_exchange;
+pub mod dedicated_watch;
 pub mod event_packet;
 pub mod global;
 pub mod live_commands;

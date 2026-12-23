@@ -258,3 +258,141 @@ directory. Do not use this script against an existing match.
 All real-native checks must pass before enabling DS-B2 for actual matches.
 No 20,000-unit or complex-Mod claim, no remote player authority/GUI, no
 production throughput guarantee and no unlimited log capacity is implied.
+
+## DS-C4: live cell overlay projection
+
+The optional native watcher now requires a regenerated schema-2
+`--watch-background` PNG/metadata pair. The frozen native MapPicture omits
+cell overlay bodies and their shadows (and overlay sparkle effects); the
+existing ordinary MapPicture and checkpoint witness paths are unchanged.
+Static terrain/TMP, authored terrain objects and smudges remain in the PNG.
+
+The server publishes the bounded complete current overlay layer alongside
+actor and effect projections, not the private simulation checkpoint. Resource
+density/display identity, wall/crate bodies and high-/low-bridge overlay
+identities and frames are read from the live cell grid, with current terrain
+anchors. Resource and bridge raw-state fingerprints support diagnostics.
+A separate art catalog prevents overlay types from using actor catalog slots.
+A cache keyed by overlay and terrain write counters avoids rescanning unchanged
+cells; server checkpoint restore explicitly invalidates it. Every accepted
+baseline replaces the entire overlay layer, including empty state.
+
+The viewer requires a C4 server and matching locally installed retail assets
+for actual art. It reuses the GPU batch and bounded local sprite cache;
+no local Simulation, input, checkpoint or asset transfer is needed.
+Missing/deferred/clipped sprites and omitted rows are counted. A baseline
+can carry at most 4096 overlay rows; VDS1 still caps the entire frame at
+512 KiB. An oversized whole picture is dropped by the existing sender.
+Neither limit is a claim about 20,000-unit scale.
+
+The short `tools/live_watch_smoke.py` gate now requires two same-generation
+GPU witnesses with resource art, later live effect art, a changed authoritative
+resource fingerprint and a changed visible resource submission fingerprint,
+and continued worker progression despite deliberate UDP loss. Bridge changes
+are reported when observed but are not forced by this stock smoke. This is not
+proof of exact harvesting behavior, high-bridge underpass occlusion, dynamic
+TMP terrain replacement, destroyed terrain objects, native shadows/lighting,
+shroud, or player joining. Those remain presentation/transport work.
+
+## DS-C5: native TMP ground and map-revision reuse
+
+Regenerate the watch PNG/metadata with the same `--watch-background` helper.
+Schema 3 embeds a compact source-derived immutable ground template, extracted
+by the same GPU-free map projection as the worker. Its structural SHA-256
+binds cell positions, tile/subtile and level; process-local cosmetic TMP
+variant differences do not invalidate the local base. The server projects the
+native tactical tile/variant/height for changed cells and publishes the
+complete replacement set relative to this base, including empty replacement.
+Native saved terrain mutations and initial differences are tracked and a
+periodic full audit also covers otherwise unrecorded changes. A mismatching
+template, missing cell, or incomplete ground patch is refused, not painted
+over the old PNG. The watcher requires `--ra2-dir` for actual native art.
+
+The live watcher builds an independent presentation-only TerrainDrawGrid
+and native TMP tile atlas (including Z-depth); uses map-authored normal
+lighting/tint at current levels; and draws the ground directly. The static
+PNG is kept only for waiting/recovery display and view geometry. Stock live
+terrain objects/spawners and flat smudge origins have independent local SHP
+art and are replaced rather than baked. Partial/uneven smudges, Phobos shape
+branches, dynamic lights/shadows, and cross-unit native Z/A-buffer ordering
+are still limited. An observed changed TMP state is separate from a visual
+bridge destruction/repair proof.
+
+VDS1 adds a generation-scoped map revision covering ground, overlays and
+scenery. On change or every fifth picture the sender includes a complete
+map keyframe; otherwise the actor/effect picture carries only its revision.
+The receiver publishes a reference only after a matching validated complete
+keyframe. Losing a keyframe skips dependent pictures, not game ticks;
+periodic keyframes recover without ACKs. No stale map layer can be mixed into
+a newer revision. Packet, instance and generation validation otherwise stay
+the same. Ground patch limit 4096, scenery limit 2048; prior overlay limit
+4096 and whole-VDS1 limit 512 KiB remain. Animated scenery changes may cause
+extra keyframes. This is a diagnostic bounded reference scheme, not an
+independently chunked production map/actor transport and not bandwidth/TPS
+evidence on a large battle. Worker projection and private IPC still emit
+complete current layers.
+
+The C5 live gate checks native TMP/Z draw, complete ground identity, actual
+GPU readback and the earlier resource/effect/UDP loss witnesses in a single
+bounded stock game. It reports changed ground patch fingerprints and map
+keyframe/reference counts/bytes. A stock match need not deform any TMP; do
+not label a static native ground witness as successful terrain destruction.
+
+## DS-C6: paged observer transport (private prototype)
+
+VDS2 is a new wire version, not an interoperable VDS1 publisher. Pair the
+server with the C6 watcher; the watcher retains legacy VDS1 decoding for
+existing fixtures. Schema-3 local immutable ground/art metadata is unchanged.
+
+A compressed scene manifest (`VDS2`) defines the native tick, generation,
+phase, catalogs, map revision and ordered SHA-256 page references. Separate
+map (`VDM2`) and actor/effect (`VDA2`) messages use the same 44-byte identity
+header and independently bounded 1200-byte UDP datagrams. Ground and overlay
+rows are grouped into 32x32 map regions and up to 64 rows per page, then
+restored to native row-major order. Actor/effect/scenery arrays use stable
+source-order pages of up to 64 rows. An unchanged map page can serve a later
+manifest by exact content identity, within the same instance and worker
+generation; changed, emptied or removed rows never implicitly persist.
+No ACK, client command, asset download or simulation barrier exists.
+
+The receiver may retain valid independent pages across scene loss or
+reordering; it publishes only when the current manifest's complete arrays
+are reconstructed and the existing typed baseline/map validation succeeds.
+Periodic full map page repeats (every five successful publication sequences,
+or on first successful publication) support late joins and lost map pages.
+An unlucky join may wait more than five seconds: this is not a guaranteed
+delivery protocol. The immutable map base stays local as in C5. Map metadata
+and actor art/effect catalogs remain in each manifest.
+
+Bounds: 1 MiB compressed/inflated manifest, 64 KiB compressed/inflated page,
+8 MiB reconstructed scene accounting, 8192 references per manifest, 16
+incomplete messages, two separate 16 MiB raw page caches with 16384-entry
+caps. These are wire-data bounds, not total heap-size guarantees. Actor cap
+20,000, map projection caps from C5, and private worker IPC cap 8 MiB remain.
+The sender has one pending picture and one in flight, a 3 MiB on-wire
+picture budget, approximate 4 MiB/s paced UDP and a 900 ms publication
+deadline; overload abandons a picture rather than blocking the host.
+UDP/IP overhead is not included in byte counters. This is a local diagnostic
+budget, not a public QoS guarantee. The desktop receiver drains the socket
+and reconstructs scenes on its own thread, handing the latest committed
+picture to the GPU loop through a single replaceable inbox.
+
+Host status `observer_transport` reports map and actor page sends, skipped
+map pages, bytes actually sent, raw serialization input, summed/max encode,
+send and host publication time, queue drops and budget drops. GPU witness
+JSON reports page/manifest bytes received, referenced cached pages, missing
+scenes, maximum ingress and render times, and overwritten viewer pictures.
+C5 map revision counts still reflect committed map identity changes/reuse;
+legacy C5 keyframe/reference byte fields are zero on VDS2. Use the paged
+metrics instead. A missed whole manifest is not counted as a missing
+assembled scene. Measurements are diagnostic, not TPS measurements.
+
+Limitations: all actor pages are still published each picture, worker capture
+and IPC still copy full views, the map/actor page cache does not provide
+reliable delivery under persistent loss, and large/crowded maps may hit
+unchanged projection/IPC/art caps. There is no per-player interest filtering,
+binary actor delta, fog, auth, command session, reconnect seat, or full
+Tactical parity. At elevated loss a complete actor scene can still be rare.
+Do not claim 20,000-unit real-time performance based on transport fixtures.
+The next gate is one bounded actual service+watcher match and recovery
+smoke, then the small playable authoritative client vertical slice.

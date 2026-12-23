@@ -16,6 +16,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from watch_pages import PagedIngress, LANES
 
 HEADER = struct.Struct("!4sQQQQHHI")
 PAYLOAD = 1200 - HEADER.size
@@ -95,6 +96,7 @@ def baseline(sock: socket.socket, predicate, timeout=60):
     deadline = time.monotonic() + timeout
     current = None
     parts: dict[int, bytes] = {}
+    paged = PagedIngress()
     while time.monotonic() < deadline:
         sock.settimeout(min(0.5, max(0.01, deadline-time.monotonic())))
         try:
@@ -104,6 +106,11 @@ def baseline(sock: socket.socket, predicate, timeout=60):
         if not HEADER.size <= len(data) <= 1200:
             continue
         magic, instance, generation, seq, tick, index, count, size = HEADER.unpack_from(data)
+        if magic in LANES:
+            value = paged.ingest(data)
+            if value is not None and predicate(value):
+                return value
+            continue
         if magic != b"VDS1" or not 1 <= size <= MAX_FRAME or count != (size+PAYLOAD-1)//PAYLOAD or not 0 <= index < count:
             continue
         chunk = data[HEADER.size:]

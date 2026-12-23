@@ -2048,6 +2048,29 @@ pub fn composite_unit_vxl_cpu(
     composite_parts(&layers, params, vpl, None, hd)
 }
 
+/// Remote observer art: reuse the native CPU raster and depth compositing
+/// while allowing a separately captured turret direction. This deliberately
+/// does not claim TechnoClass-relative turret offsets/pitch or the full
+/// tactical draw graph. Normal gameplay callers are unchanged.
+pub fn composite_observer_vxl_cpu(
+    assets: &AssetManager,
+    body: &VxlFile,
+    body_hva: Option<&HvaFile>,
+    image: &str,
+    body_params: &VxlRenderParams,
+    turret_facing: u8,
+    vpl: Option<&VplFile>,
+) -> VxlSprite {
+    let mut layers = vec![vxl_raster::render_vxl(body, body_hva, body_params, vpl, false)];
+    for layer in [VxlLayer::Turret, VxlLayer::Barrel] {
+        if let Some(part) = VoxelPart::load(assets, &voxel_gun_basename(image, layer, 0), false) {
+            let params = VxlRenderParams { frame: 0, facing: turret_facing, ..Default::default() };
+            layers.push(vxl_raster::render_vxl(part.vxl(), part.hva(), &params, vpl, false));
+        }
+    }
+    composite_vxl_layers(&layers)
+}
+
 /// The parts, body first, rasterized and depth-composited; one part is its
 /// own image. `depth` rasterizes each part in turn on the shared depth map.
 fn composite_parts(

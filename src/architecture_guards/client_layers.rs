@@ -211,6 +211,7 @@ const CLIENT_LAYERS: &[(&str, Layer)] = &[
     ("app/loading/progress_state.rs", Layer::Pages),
     ("app/loading/pump/screen.rs", Layer::Entry),
     ("app/loading/render", Layer::Pages),
+    ("app/map_picture_server_fixture.rs", Layer::Entry),
     ("app/map_picture_session.rs", Layer::Entry),
     ("app/match_audio.rs", Layer::Match),
     ("app/match_bootstrap.rs", Layer::Match),

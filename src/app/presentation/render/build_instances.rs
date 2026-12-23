@@ -394,6 +394,11 @@ pub(super) fn build_world_instances(
         settings,
         &mut bridge_body_shadow,
     );
+    if platform.capture.watch_overlay_free() {
+        cell_bodies.clear();
+        cell_body_draws.clear();
+        bridge_body_shadow.clear();
+    }
 
     // Smudges: static crater/scorch decals on top of terrain, under entities.
     // Registered SmudgeType SHPs share the live OverlayAtlas and Cell light
@@ -1161,7 +1166,8 @@ pub(super) fn build_world_instances(
         }
     }
 
-    let cell_sparkles = build_pixel_fx_sparkle_instances(match_state, diagnostic_ms, [sw, sh]);
+    let cell_sparkles = if platform.capture.watch_overlay_free() { Vec::new() }
+        else { build_pixel_fx_sparkle_instances(match_state, diagnostic_ms, [sw, sh]) };
 
     // One-time first-frame statistics.
     static LOGGED: std::sync::Once = std::sync::Once::new();

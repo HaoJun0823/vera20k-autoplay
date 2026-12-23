@@ -114,6 +114,8 @@ pub struct CaptureRun {
     /// A frozen map helper. Other captures can draw as a map picture
     /// while still needing an interactive world and the full art library.
     world_only_preview: bool,
+    /// DS-C4 backdrop excludes all mutable overlay bodies and their shadows.
+    watch_overlay_free: bool,
     /// Only the dedicated picture helper ever installs a non-ticking world.
     scenario_purpose: crate::sim::runtime::ScenarioPurpose,
 }
@@ -151,6 +153,7 @@ impl CaptureRun {
         self.scenario_purpose = purpose;
         self.presentation.map_picture = true;
         self.world_only_preview = world_only_preview;
+        self.watch_overlay_free = false;
     }
 
     /// Only a still picture whose world will never advance can omit match UI
@@ -158,6 +161,12 @@ impl CaptureRun {
     pub fn world_only_preview(&self) -> bool {
         self.world_only_preview
     }
+
+    pub fn set_watch_overlay_free(&mut self, enabled: bool) {
+        self.watch_overlay_free = enabled;
+    }
+
+    pub fn watch_overlay_free(&self) -> bool { self.watch_overlay_free }
 
     pub fn scenario_purpose(&self) -> crate::sim::runtime::ScenarioPurpose {
         self.scenario_purpose
@@ -287,6 +296,7 @@ impl PlatformState {
                 client_size: capture_client_size,
                 presentation: CapturePresentation::default(),
                 world_only_preview: false,
+                watch_overlay_free: false,
                 scenario_purpose: crate::sim::runtime::ScenarioPurpose::Play,
             },
             launch_window: LaunchWindow {

@@ -83,6 +83,24 @@ struct ServerCheckpointOwned {
 }
 
 impl Simulation {
+    /// Fixed logical RNG encoding shared by the private server checkpoint
+    /// and its trusted local native-renderer witness.
+    pub fn server_checkpoint_rng_receipt(&self) -> Vec<u8> {
+        // Fixed little-endian logical cursor encoding, independent of Debug
+        // formatting and without formatting thousands of digits each batch.
+        let rng = self.rng_state();
+        let mut bytes = Vec::new();
+        for state in [&rng.scenario, &rng.main, &rng.mapgen] {
+            bytes.push(state.disabled);
+            bytes.extend_from_slice(&state.index_a.to_le_bytes());
+            bytes.extend_from_slice(&state.index_b.to_le_bytes());
+            for word in &state.words {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
     /// Capture at a committed headless frame boundary, never during native
     /// execution. Main RNG and retained custom continuation are explicitly
     /// serialized even for a stock-rules scenario.

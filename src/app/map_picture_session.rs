@@ -12,6 +12,10 @@
 
 use anyhow::{Context, Result, bail, ensure};
 
+#[path = "map_picture_server_fixture.rs"]
+mod server_fixture;
+use server_fixture::ServerFixture;
+
 use crate::app::map_picture::canvas::{
     Canvas, Field, Picture, Place, Resource, Tile, WorldRect, tiles,
 };
@@ -68,6 +72,8 @@ struct Plan {
 /// A map-picture run's state across the event loop's pumps.
 pub(crate) struct MapPictureSession {
     request: MapPictureRequest,
+    server_fixture: Option<ServerFixture>,
+    watch_background_identity: Option<(u64, String)>,
     started_at: Instant,
     /// `[Header]`'s preview rectangle, when the map has one.
     header: Option<crate::map::preview::PreviewSourceBounds>,
@@ -85,6 +91,8 @@ impl MapPictureSession {
     pub(crate) fn new(request: MapPictureRequest) -> Self {
         Self {
             request,
+            server_fixture: None,
+            watch_background_identity: None,
             started_at: Instant::now(),
             header: None,
             own: None,
@@ -126,10 +134,19 @@ impl MapPictureSession {
             .physical_identity()
             .context("the map is not a file")?;
         ensure!(
-            sha256.eq_ignore_ascii_case(self.request.sha256()),
+            ((self.request.server_checkpoint().is_some() || self.request.watch_background().is_some())
+                && self.request.sha256().is_empty())
+                || sha256.eq_ignore_ascii_case(self.request.sha256()),
             "{} changed since its picture was asked for",
             self.request.map()
         );
+        if let Some(metadata) = self.request.watch_background() {
+            ensure!(!mod_active && !crate::util::ra2_launch::enabled(),
+                "watch background requires stock YR");
+            ensure!(metadata != self.request.output() && !metadata.exists()
+                && !self.request.output().exists(), "watch background requires fresh, distinct output files");
+            self.watch_background_identity = Some((loaded.ini.content_hash(), sha256.to_owned()));
+        }
         self.header =
             crate::map::scenario_menu::preview_source_bounds_from_verified_source(&loaded.ini);
         if self.request.area() == PictureArea::Preview {
@@ -142,32 +159,50 @@ impl MapPictureSession {
                 .zip(preview);
         }
 
-        let mut session = crate::app::initialize::quickplay_launch_session(
-            self.request.map().to_owned(),
-            maps.modes(),
-        )
-        .context("the game has no Battle mode")?;
-        session.options.shroud = false;
-        session.options.fog_of_war = false;
+        let session = if let Some(receipt) = self.request.server_checkpoint() {
+            ensure!(!mod_active && !crate::util::ra2_launch::enabled(),
+                "DS-C1 supports only the stock YR observer fixture");
+            ensure!(!self.request.output().exists()
+                && !server_fixture::evidence_path(self.request.output()).exists(),
+                "server picture needs fresh output files");
+            let fixture = ServerFixture::load(receipt, self.request.map(),
+                loaded.ini.content_hash(), sha256)?;
+            let session = fixture.launch();
+            self.server_fixture = Some(fixture);
+            session
+        } else {
+            let mut session = crate::app::initialize::quickplay_launch_session(
+                self.request.map().to_owned(), maps.modes(),
+            ).context("the game has no Battle mode")?;
+            session.options.shroud = false;
+            session.options.fog_of_war = false;
+            session
+        };
         crate::app::frontend::skirmish_session::prepare_external_skirmish_countries(
             process_assets,
             &session,
         );
         // A fixed seed, so a map always gets the same picture.
         let seed = crate::app::match_bootstrap::MatchSeed {
-            value: 0,
+            value: self.server_fixture.as_ref().map_or(0, ServerFixture::seed),
             source: crate::app::match_bootstrap::MatchSeedSource::Controlled,
             seed_authority_certifying: false,
         };
-        let purpose = preview_purpose(
-            &loaded.ini,
-            !mod_active && !picture_art && !crate::render::hd_art::pack_available(),
-        );
-        let world_only = purpose == crate::sim::runtime::ScenarioPurpose::MapPicture;
-        if world_only {
+        let purpose = if self.server_fixture.is_some() {
+            crate::sim::runtime::ScenarioPurpose::Play
+        } else {
+            preview_purpose(&loaded.ini,
+                !mod_active && !picture_art && !crate::render::hd_art::pack_available())
+        };
+        let static_preview = purpose == crate::sim::runtime::ScenarioPurpose::MapPicture;
+        let world_only = static_preview || self.server_fixture.is_some();
+        if static_preview {
             batch.use_static_preview_atlases();
         }
+        ensure!(self.request.watch_background().is_none() || static_preview,
+            "watch background requires a frozen native MapPicture preview");
         platform.capture.start_map_picture(world_only, purpose);
+        platform.capture.set_watch_overlay_free(self.request.watch_background().is_some());
         log::info!("Map preview: world only={world_only}");
         Ok(LoadingRequest::unverified_legacy_skirmish(session, seed))
     }
@@ -194,6 +229,17 @@ impl MapPictureSession {
             _ => bail!("{} did not load", self.request.map()),
         }
         if self.plan.is_none() {
+            if let Some(fixture) = &mut self.server_fixture {
+                use crate::app::match_runtime::sim_host::SimWrite;
+                let host = &mut match_state.sim_runtime;
+                fixture.restore(host.write_sim(SimWrite::Lifecycle)
+                    .context("missing fresh native fixture runtime")?)?;
+                let frame = match_state.match_presentation.frame(host)
+                    .context("server picture requires a native object frame")?;
+                frame.display_members(&host.runtime().context("missing server scene")?.simulation);
+                ensure!(host.freeze_server_picture(), "could not seal server picture");
+                fixture.verify_frozen(host)?;
+            }
             self.plan = Some(self.plan(platform, renderer, screen, match_state, settings)?);
             if platform.capture.scenario_purpose()
                 == crate::sim::runtime::ScenarioPurpose::MapPicture
@@ -218,6 +264,11 @@ impl MapPictureSession {
             // (`loading::transitions`); it rests on the sidebar instead,
             // outside every frame's battlefield.
             match_state.input.set_cursor_position((FRAME.0 - 80) as f32, (FRAME.1 - 44) as f32);
+        }
+        if self.server_fixture.is_some() {
+            ensure!(match_state.sim_runtime.has_picture_scene()
+                && match_state.sim_runtime.home_runtime().is_none(),
+                "server picture lost immutable ownership");
         }
         let plan = self.plan.as_ref().expect("planned above");
         let camera = plan.tiles[self.next_tile].camera;
@@ -428,7 +479,33 @@ impl MapPictureSession {
                     .context("the picture shows nothing of its place")?
             }
         };
+        if let Some(fixture) = &self.server_fixture {
+            fixture.verify_frozen(&match_state.sim_runtime)?;
+        }
         crate::app::map_picture::write_png(self.request.output(), width, height, &rgb)?;
+        if let Some(fixture) = &self.server_fixture {
+            fixture.finish(&match_state.sim_runtime, self.request.output(), width, height)?;
+        }
+        if let Some(path) = self.request.watch_background() {
+            let (map_hash, map_sha256) = self.watch_background_identity.as_ref()
+                .context("missing watch background identity")?;
+            let template = match_state.sim_runtime.runtime()
+                .and_then(|rt| rt.presentation_terrain())
+                .context("watch ground requires an immutable map terrain template")?;
+            let ground = crate::map::watch_terrain::capture_ground_base(template)
+                .context("watch ground template exceeds limits or is invalid")?;
+            let png = std::fs::read(self.request.output())?;
+            let json = serde_json::json!({
+                "schema":3, "kind":"native_watch_background", "overlay_free":true,
+                "ground":ground, "map":self.request.map(),
+                "map_hash":format!("{map_hash:016x}"), "map_sha256":map_sha256,
+                "area":[area.x, area.y, area.w, area.h], "factor":factor,
+                "width":width, "height":height, "png_sha256":crate::util::sha256::sha256_hex(&png),
+            });
+            let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            serde_json::to_writer(&file, &json)?;
+            file.sync_all()?;
+        }
         if let Some(path) = self.request.markers() {
             write_markers(path, match_state, process_assets, area, factor)?;
         }
