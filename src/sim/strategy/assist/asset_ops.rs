@@ -122,26 +122,34 @@ pub(super) fn live_acquired_capital(brain:&AssistBrain,rules:&RuleSet,obs:&Obser
         &&obs.entity_type(rules,id).is_some_and(|ty|strategic_enemy_capital(rules,ty))
 }
 
-/// Delegated preparation policy for a nearby hostile production/technology
-/// prize. A real ground screen justifies the *option* to capture, not a
-/// promise that the engineer can safely enter now. This policy grants no
-/// authority, no movement order, and does not protect armed installations.
-pub(super) fn capital_preparation_candidate(rules:&RuleSet,obs:&Observation<'_>,
-    census:&Census,target:&EnemyEntity)->bool {
+/// R02: a visible native capital prospect may justify preparing a resource
+/// before the army or power budget reaches the site. This does NOT approve
+/// Capture, reserve a target, protect it from fire, or assert a route.
+pub(super) fn capital_preparation_prospect(rules:&RuleSet,obs:&Observation<'_>,
+    target:&EnemyEntity)->bool {
     if !obs.forces_enabled() || !obs.production_enabled()
         || !obs.is_cell_visible(target.cell.0,target.cell.1)
         || !obs.is_hostile(target.entity_id) {return false;}
+    let Some(contact)=obs.current_contact(rules,target.entity_id) else{return false;};
+    if contact.cell!=target.cell || contact.type_id!=target.type_id {return false;}
     let Some(ty)=obs.object_type(rules,target.type_id) else{return false;};
-    if !strategic_enemy_capital(rules,ty) || ty.is_base_defense
-        || ty.super_weapon.is_some() || ty.super_weapon2.is_some()
-        || ty.weapon_list.iter().any(Option::is_some)
-        || ty.elite_weapon_list.iter().any(Option::is_some)
-    {return false;}
-    // Count available land combatants at the actual site, not a remote army
-    // or a single scout. Four is an initial tuning prior, not a safety proof.
-    census.units.iter().filter(|u|census.available(u)
-        && u.cell.0.abs_diff(target.cell.0).max(u.cell.1.abs_diff(target.cell.1))<=24
-        && super::census::ground_combatant(rules,obs,u)).take(4).count()>=4
+    strategic_enemy_capital(rules,ty) && ty.capturable && !ty.is_base_defense
+        && (if rules.ares() {ty.building_type_ext().engineer_repairable(ty.repairable)}
+            else {ty.repairable})
+        && !ty.is_1x1_with_undeploy() && !ty.bridge_repair_hut && !ty.can_be_occupied
+        && ty.super_weapon.is_none() && ty.super_weapon2.is_none()
+        && !ty.weapon_list.iter().any(Option::is_some)
+        && !ty.elite_weapon_list.iter().any(Option::is_some)
+}
+
+/// Retain the existing local screen requirement for protecting a *funded*
+/// preparation. It is a combat-policy condition, not a procurement gate.
+pub(super) fn capital_preparation_candidate(rules:&RuleSet,obs:&Observation<'_>,
+    census:&Census,target:&EnemyEntity)->bool {
+    capital_preparation_prospect(rules,obs,target)
+        && census.units.iter().filter(|u|census.available(u)
+            && u.cell.0.abs_diff(target.cell.0).max(u.cell.1.abs_diff(target.cell.1))<=24
+            && super::census::ground_combatant(rules,obs,u)).take(4).count()>=4
 }
 
 /// Capability discovery is cheaper and less restrictive than deployment.
@@ -249,7 +257,8 @@ fn capital_opportunity_suspension_preserves_commitment_and_deadline() {
     brain.rebuild_census(&rules,&obs);
     brain.asset_ops.observe(&rules,&obs,&brain.census,&brain.tracked);
     let until=brain.asset_ops.opportunities[&yard].until;
-    assert!(orders::active_capture_prize(&brain,&rules,&obs,site));
+    // The prospect alone owns no combat veto.
+    assert!(!orders::active_capture_prize(&brain,&rules,&obs,site));
 
     let now=obs.tick();
     // Existing L2 purchase ledger remains the only commitment owner.
@@ -282,7 +291,7 @@ fn capital_opportunity_suspension_preserves_commitment_and_deadline() {
     assert!(!brain.tracked.capture_purchase_due(now,yard));
 
     // A retired survey entry, without actual invalidation evidence, retains
-    // its deadline but cannot authorize even direct prize protection.
+    // its deadline but cannot authorize new planning work.
     let previous=brain.asset_ops.sites.remove(&yard).unwrap();
     assert!(!brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
     brain.asset_ops.review_opportunities(&rules,&obs,&brain.census);
@@ -442,6 +451,50 @@ pub(super) fn capture_priority(rules:&RuleSet,obs:&Observation<'_>,
         - capture_travel_penalty(strategic,distance)
 }
 
+/// A full generator's worth of existing surplus makes a hostile, ordinary
+/// rule-declared *power-only* generator a low-value new engineering job.
+/// Keep neutral/public assets, special facilities and the recovery path. Do not infer that a
+/// visible building is the last enemy building: fog is not evidence.
+fn surplus_power_only(rules:&RuleSet,ty:&ObjectType,power_balance:i32)->bool {
+    ty.power>0 && power_balance>=ty.power
+        && rules.build_power_types.iter().any(|id|*id==ty.id)
+        && !orders::public_map_technology(ty) && !strategic_enemy_capital(rules,ty)
+        && ty.factory_type().is_none() && !ty.radar && !ty.spy_sat
+        && !ty.hospital && !ty.unit_repair && !ty.resource_destination
+        && !ty.refinery && !ty.ore_purifier && !ty.factory_plant && !ty.cloning
+        && ty.produce_cash_amount<=0 && ty.super_weapon.is_none() && ty.super_weapon2.is_none()
+        && !ty.is_base_defense && !ty.can_be_occupied && !ty.bridge_repair_hut
+        && !ty.weapon_list.iter().any(Option::is_some)
+        && !ty.elite_weapon_list.iter().any(Option::is_some)
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn r02_capture_value_preserves_power_recovery_and_special_capital() {
+    let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[BuildingTypes]\n0=PLANT\n1=RADARPLANT\n2=PUBLIC\n3=YARD\n\
+         [AI]\nBuildPower=PLANT,RADARPLANT,PUBLIC,YARD\nBuildConst=YARD\n\
+         [PLANT]\nTechLevel=1\nStrength=500\nFoundation=2x2\nPower=200\nCapturable=yes\nRepairable=yes\n\
+         [RADARPLANT]\nTechLevel=1\nStrength=500\nFoundation=2x2\nPower=200\nRadar=yes\nCapturable=yes\nRepairable=yes\n\
+         [PUBLIC]\nTechLevel=-1\nStrength=500\nFoundation=2x2\nPower=200\nCapturable=yes\nUnsellable=yes\n\
+         [YARD]\nTechLevel=1\nStrength=500\nFoundation=2x2\nPower=200\nCapturable=yes\nRepairable=yes\nFactory=BuildingType\n"
+    )).expect("power capture value fixture");
+    let plant=rules.object("PLANT").unwrap();
+    assert!(!surplus_power_only(&rules,plant,-1));
+    assert!(!surplus_power_only(&rules,plant,0));
+    assert!(!surplus_power_only(&rules,plant,199));
+    assert!(surplus_power_only(&rules,plant,200));
+    for name in ["RADARPLANT","PUBLIC","YARD"] {
+        assert!(!surplus_power_only(&rules,rules.object(name).unwrap(),1000));
+    }
+}
+
+pub(super) fn new_capture_worthwhile(rules:&RuleSet,obs:&Observation<'_>,
+    target:&EnemyEntity)->bool {
+    obs.object_type(rules,target.type_id).is_some_and(|ty|
+        !obs.is_hostile(target.entity_id) || !surplus_power_only(rules,ty,obs.power_balance()))
+}
+
 pub(super) fn capture_opportunity(brain:&AssistBrain,rules:&RuleSet,
     obs:&Observation<'_>,target:&EnemyEntity,visible:&[EnemyEntity])->bool
 {
@@ -449,6 +502,7 @@ pub(super) fn capture_opportunity(brain:&AssistBrain,rules:&RuleSet,
     // own this decision. A fixed two-idle-guard quota cannot override a
     // safe legal opportunity merely because a remote home raid exists.
     obs.is_cell_visible(target.cell.0,target.cell.1)
+        && new_capture_worthwhile(rules,obs,target)
         && super::site_risk::capture_site_safe(&brain.census,rules,obs,target.entity_id,visible)
 }
 
@@ -561,8 +615,8 @@ impl Director {
         self.opportunities.values().any(|w|w.live(now))
     }
 
-    /// A currently visible potential asset may be spared before an engineer
-    /// has been purchased. Does not claim an actor or admit Capture.
+    /// A bounded, currently eligible planning prospect. Does not protect
+    /// the target, claim an actor, or admit Capture.
     pub(super) fn opportunity_live(&self,rules:&RuleSet,obs:&Observation<'_>,
         census:&Census,target:&EnemyEntity)->bool {
         self.opportunities.get(&target.entity_id).is_some_and(|w|w.live(obs.tick()))
@@ -671,6 +725,8 @@ impl Director {
                 && obs.is_cell_visible(site.cell.0,site.cell.1)
         ).filter_map(|(id,site)|{
             let ty=obs.object_type(rules,site.type_id)?;
+            let e=EnemyEntity{entity_id:*id,type_id:site.type_id,cell:site.cell};
+            if !new_capture_worthwhile(rules,obs,&e){return None;}
             let local=front.iter().filter(|at|squared_distance(**at,site.cell)<=24*24)
                 .take(3).count();
             if !coalition_candidate(site.phase,site.hostile&&obs.is_hostile(*id),
@@ -691,7 +747,6 @@ impl Director {
                     && (ty.produce_cash_amount>0 || ty.hospital || ty.unit_repair
                         ||super::capture_access::visible_wall_near(rules,obs,*id)))
                     .then_some(site.value.score()))?;
-            let e=EnemyEntity{entity_id:*id,type_id:site.type_id,cell:site.cell};
             let score=capture_priority(rules,obs,&e,from,false)
                 +priority*50-distance/24;
             Some((std::cmp::Reverse(score),*id,site.cell))

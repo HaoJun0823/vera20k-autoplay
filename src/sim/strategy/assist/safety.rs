@@ -1302,6 +1302,11 @@ pub(super) fn recall_orphans(brain:&mut AssistBrain,rules:&RuleSet,
         let id=unit.entity_id;
         let service=obs.own_repair_service(rules,id) || brain.safety.wounded.contains(&id);
         let occupied=brain.tracked.tasks.get(id).is_some()
+            // A receipt-backed, still valid prepared capital offer is
+            // legitimate staging work, not an unowned idle specialist.
+            // The actual safety/failed-specialist checks still apply.
+            || (unit.traits.engineer
+                && orders::prepared_capital_goal(brain,rules,obs,&unit).is_some())
             // A native object-target mission may have no cell destination
             // and outlive its bookkeeping lease. The final safety review
             // still cancels unsafe entry; orphan recall is not that review.
@@ -1493,6 +1498,26 @@ pub(super) fn recall_orphans(brain:&mut AssistBrain,rules:&RuleSet,
     }
 }
 
+/// Conservative first firing post for the ordinary front review: do not
+/// ask a ranged gun to pass through its intended target's own envelope.
+/// Native reach/route, a legal target and remembered control remain separate.
+fn first_direct_fire_post(rules:&RuleSet,obs:&Observation<'_>,unit:&Unit,target:u64)->Option<Cell>{
+    let id=unit.entity_id;
+    if !obs.visible_enemy_contains(target) || !obs.is_hostile(target)
+        || obs.visible_enemy_invulnerable(target) || obs.out_of_ammo(id)
+        || obs.engage(rules,id,target)!=Engage::OutOfRange
+        || !obs.can_hurt(rules,id,target) || obs.is_deployed(id)
+        || !orders::admits(rules,obs,id,&Goal::Attack{target})
+        || !ground_recovery_unit(rules,obs,unit)
+        || !obs.entity_type(rules,target).is_some_and(|ty|ty.category==ObjectCategory::Building)
+        || !tactics::unambiguous_live_weapon(rules,obs,id) {return None;}
+    let fire=obs.fire_estimate(rules,id,target);
+    if fire.uncertain || fire.output90_milli==0 || fire.direct_reach_cells<=1 {return None;}
+    let cell=obs.observed_object_cell(target)?;
+    let post=approach_post(unit.cell,cell,fire.direct_reach_cells);
+    (post!=unit.cell && valid_cell(rules,obs,unit,post)).then_some(post)
+}
+
 /// Ordinary front-line actors do not acquire a raider lease merely by staging.
 /// Outside an approved operation, however, they must not independently pursue
 /// a target into a live heavy gunline. Keep actual local defensive shots and
@@ -1508,6 +1533,12 @@ fn front_bad(rules: &RuleSet, obs: &Observation<'_>, unit: &Unit,
                 && (tactics::psychic_immune(rules,obs,unit.entity_id)
                     || tactics::controller_covering(rules,obs,unit.cell).is_none())
             { return false; }
+            // A direct long-range weapon approaches its first firing post,
+            // not the center of the defended building. Apply only to a
+            // known single live weapon; real route/control reviews remain.
+            if let Some(post)=first_direct_fire_post(rules,obs,unit,target) {
+                return !safe_leg(guns,unit.cell,post,false);
+            }
             unsafe_goal(rules,obs,unit,guns,goal)
         }
         Goal::AttackMove {..} | Goal::Move {..} | Goal::GuardAt {..}
@@ -1558,6 +1589,66 @@ pub(super) fn supported_ready_fire(brain:&AssistBrain,rules:&RuleSet,obs:&Observ
             .filter(|other|brain.census.main_available(other)
                 || matches!(goal,Goal::Attack{target} if brain.tracked.tasks.get(other.entity_id)
                     .is_some_and(|j|j.kind==super::tasks::JobKind::Counter&&j.target==Some(target)))),goal)
+}
+
+/// R03: one read-only interpretation of a currently useful ordinary direct
+/// contact. This is a trade estimate, not command permission, a task, a
+/// future firing-position claim or a controller exception. Retain existing
+/// emergency/repair ownership and require current native reach.
+pub(super) fn ready_ordinary_exchange(brain:&AssistBrain,rules:&RuleSet,
+    obs:&Observation<'_>,unit:&Unit,target:u64)->bool {
+    ready_ordinary_exchange_with(brain,rules,obs,unit,target,|_|true)
+}
+
+fn ready_ordinary_exchange_with(brain:&AssistBrain,rules:&RuleSet,
+    obs:&Observation<'_>,unit:&Unit,target:u64,support_allowed:impl Fn(u64)->bool)->bool{
+    let id=unit.entity_id;
+    if !obs.forces_enabled() || !brain.census.main_available(unit)
+        || !ground_recovery_unit(rules,obs,unit) || unit.health_permille<=600
+        || unit.traits.engineer || unit.traits.spy || unit.traits.suicide
+        || brain.tracked.tasks.get(id).is_some() || brain.safety.reserved(rules,obs,unit)
+        || brain.tracked.held(obs.tick(),id)
+        || brain.avoid_retreat_until.get(&id).is_some_and(|end|obs.tick()<*end)
+        || brain.charge_released.contains_key(&id) || brain.joint_ops.reserves(id)
+        || brain.census.factory_handoffs.contains_key(&id)
+        || super::advance::charge_member(brain,obs.tick(),id)
+        || super::super_ops::transitioning(brain,obs,id)
+        || brain.director.recovering_under_fire() || brain.mobilization.active()
+        || obs.own_repair_service(rules,id) || obs.has_parasite(id)
+        || !obs.visible_enemy_contains(target) || !obs.is_hostile(target)
+        || obs.visible_enemy_invulnerable(target) || obs.out_of_ammo(id)
+        || obs.visible_liberation_target(target).is_some()
+        || obs.engage(rules,id,target)!=Engage::Ready
+        || !obs.can_hurt(rules,id,target) || !orders::admits(rules,obs,id,&Goal::Attack{target})
+        || !brain.safety.known_control_leg(rules,obs,id,unit.cell,unit.cell,false)
+        || super::advanced::protect_controlled_friend(brain,rules,obs,id,target)
+    {return false;}
+    // Do not claim the fire cycle of a protected prize. The actual capture,
+    // collateral, projectile and controller reviews still run independently.
+    let Some(contact)=obs.current_contact(rules,target)else{return false;};
+    if orders::active_capture_prize(brain,rules,obs,EnemyEntity{
+        entity_id:target,type_id:contact.type_id,cell:contact.cell}) {return false;}
+    let fire=obs.fire_estimate(rules,id,target);
+    if fire.uncertain || fire.output90_milli==0 {return false;}
+    tactics::favourable_ready_trade(rules,obs,id,target,unit.cell,
+        brain.census.units.iter().filter(|u|brain.census.main_available(u)
+            && distance(u.cell,unit.cell)<=12
+            && !brain.tracked.held(obs.tick(),u.entity_id)
+            && brain.tracked.tasks.get(u.entity_id).is_none()
+            && support_allowed(u.entity_id))
+            .map(|u|u.entity_id))
+}
+
+/// A ready native Attack, unlike a distant target pointer on a Move, is
+/// evidence of useful work. An explicit movement/retreat keeps its owner.
+pub(super) fn current_ordinary_exchange(brain:&AssistBrain,rules:&RuleSet,
+    obs:&Observation<'_>,unit:&Unit)->Option<u64> {
+    let id=unit.entity_id;
+    if unit.mission.known()!=Some(MissionType::Attack)
+        || obs.destination(id).is_some_and(|p|p!=unit.cell) {return None;}
+    let target=obs.attack_target(id)?;
+    if obs.own_destination_object(id).is_some_and(|dest|dest!=target){return None;}
+    ready_ordinary_exchange(brain,rules,obs,unit,target).then_some(target)
 }
 
 /// Psychic control is not a hit-point trade. Apply this check to all
@@ -1739,6 +1830,25 @@ fn ready_counter_commitments(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
         }
     }
     commits
+}
+
+/// In an overlapping conventional gunline, a legitimate outward leg may
+/// reduce total exposure without leaving every envelope at each individual
+/// step. A lateral plateau is allowed only if no individual exposure
+/// deepens; the caller requires the actual destination to reduce exposure.
+/// Refuse any new envelope. Psychic control retains its strict predicate.
+fn front_escape_prefix_safe(guns:&[Envelope],from:Cell,route:&[Cell])->bool{
+    let mut at=from;
+    for &next in route {
+        if next==at{continue;}
+        let sideways=exposure(guns,next)==exposure(guns,at)
+            && guns.iter().all(|g|if distance(g.at,at)<=g.reach{
+                distance(g.at,next)>=distance(g.at,at)
+            }else{!tactics::path_enters_control_box(at,next,g.at,g.reach)});
+        if !safe_leg(guns,at,next,true)&&!escape_reduces(guns,at,next)&&!sideways{return false;}
+        at=next;
+    }
+    true
 }
 
 fn route_prefix_safe(guns:&[Envelope],from:Cell,route:&[Cell],escape:bool)->bool{
@@ -2037,7 +2147,8 @@ fn review_control_exposure(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observatio
 
 fn review_front(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation<'_>,
     proposed: &BTreeMap<u64,Goal>, replacements: &mut BTreeMap<u64,Option<Goal>>,
-    ready_counters:&BTreeMap<u64,BTreeSet<u64>>,standoff:&BTreeSet<(u64,u64)>) {
+    ready_counters:&BTreeMap<u64,BTreeSet<u64>>,standoff:&BTreeSet<(u64,u64)>,
+    exchanges:&mut BTreeMap<(u64,u64),bool>,preserved:&mut BTreeSet<u64>) {
     let tick = obs.tick();
     let batteries: Vec<_> = obs.visible_enemy_entities().filter(|e|
         obs.object_type(rules,e.type_id).is_some_and(|ty|
@@ -2092,18 +2203,46 @@ fn review_front(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation<'_>,
         let released=brain.charge_released.get(&id).copied();
         let committed_counter=|g:Goal|matches!(g,Goal::Attack{target}
             if standoff.contains(&(id,target))||ready_counters.get(&target).is_some_and(|ids|ids.contains(&id)));
+        let exposed=covered(guns,unit.cell);
+        let prefix=if !guns.is_empty()&&native.is_some(){obs.own_route_prefix(id)}else{Vec::new()};
+        let reduced_escape=matches!(native,Some(Goal::Move{cell}) if exposed
+            && valid_cell(rules,obs,unit,cell)&&escape_reduces(guns,unit.cell,cell)
+            && front_escape_prefix_safe(guns,unit.cell,&prefix));
+        let prefix_bad=!guns.is_empty() && native.is_some() && !reduced_escape
+            && !route_prefix_safe(guns,unit.cell,&prefix,true);
+        // Compute each relevant pair once for the final front+isolated
+        // review. This is a current observation, not a cohort or a lease.
+        let mut legacy_battery=BTreeSet::new();
+        let mut examined=BTreeSet::new();
+        for g in [native,next].into_iter().flatten(){
+            let Goal::Attack{target}=g else{continue;};
+            if !examined.insert(target)||released==Some(target)||committed_counter(g)
+                || (!exposed&&!prefix_bad&&!front_bad(rules,obs,unit,guns,g)) {continue;}
+            if supported_ready_fire(brain,rules,obs,unit,g){legacy_battery.insert(target);}
+            if !legacy_battery.contains(&target){
+                // A NEW conventional front exposure exemption must not rely
+                // on a different actor later being removed by the same review.
+                // The dedicated, preexisting battery/counter logic remains.
+                let safe=ready_ordinary_exchange_with(brain,rules,obs,unit,target,|_|false);
+                if safe {exchanges.insert((id,target),true);}
+            }
+        }
+        let ready_fire=|g:Goal|matches!(g,Goal::Attack{target}
+            if released!=Some(target) && (legacy_battery.contains(&target)
+                || exchanges.get(&(id,target))==Some(&true)));
         let bad=|g: Goal| {
             let ended=matches!(g,Goal::Attack {target} if Some(target)==released);
             !committed_counter(g) && (ended || (!guns.is_empty() && front_bad(rules,obs,unit,guns,g)
                 && !matches!(g,Goal::Move {cell} if covered(guns,unit.cell)
                     && escape_reduces(guns,unit.cell,cell) && valid_cell(rules,obs,unit,cell))
-                && !supported_ready_fire(brain,rules,obs,unit,g)))
+                && !ready_fire(g)))
         };
-        let route_bad=!guns.is_empty()&&native.is_some_and(|g|
-            !committed_counter(g)&&!supported_ready_fire(brain,rules,obs,unit,g))
-            &&!route_prefix_safe(guns,unit.cell,&obs.own_route_prefix(id),true);
+        // A conventional favourable exchange cannot authorize a bad
+        // continuing native route. Existing special battery/counter
+        // semantics are unchanged. A NEW ready shot can supersede that route.
+        let route_bad=prefix_bad&&native.is_some_and(|g|!committed_counter(g)
+            &&!matches!(g,Goal::Attack{target} if legacy_battery.contains(&target)));
         let next_bad=next.is_some_and(|g|bad(g)||(route_bad&&Some(g)==native));
-        let exposed=covered(guns,unit.cell);
         // A stopped tank under an operational battery is not safely staged.
         // Keep a real local mobile defensive shot while healthy, or a legal
         // outward move. Otherwise escape even if no new Attack was proposed.
@@ -2120,20 +2259,29 @@ fn review_front(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation<'_>,
         let native_bad=route_bad||native.is_some_and(|g| bad(g))
             || (exposed && !native.is_some_and(|g| committed_counter(g)
                 ||mobile_shot(g)||leaving(g)
-                || supported_ready_fire(brain,rules,obs,unit,g)));
-        if !next_bad && !native_bad { continue; }
+                || ready_fire(g)));
+        if !next_bad && !native_bad {
+            if exposed && native.is_some_and(ready_fire) && tick%150==id%150{
+                log::info!("auto play: r03_front_ready_retained tick={tick} actor={id} native={native:?}");
+            }
+            continue;
+        }
         if next_bad && !native_bad {
             if let Some(g)=next.filter(|g|Some(*g)!=native){
                 brain.tracked.discard_unsubmitted(tick,id,g);
             }
+            // The next reviewer must still see the real native action;
+            // None means the proposal lost, not "all safety work finished".
+            preserved.insert(id);
             replacements.insert(id,None);
+            log::debug!("auto play: r03_front_proposal_only tick={tick} actor={id} native={native:?} proposed={next:?}");
             continue;
         }
         // A safe explicit replacement already supersedes the old pursuit;
         // Stop by itself does not get a tank out of a cannon envelope.
         if native_bad && !next_bad && next.is_some_and(|g| if exposed {
             committed_counter(g)||mobile_shot(g)||leaving(g)
-                ||supported_ready_fire(brain,rules,obs,unit,g)
+                ||ready_fire(g)
         } else { matches!(g,Goal::Move {..}|Goal::Attack {..}|Goal::AttackMove {..}|Goal::Stop) }) { continue; }
         // An already-idle gun with no escape post is not being saved by
         // another Stop. Still reject an unsafe proposed attack; do not
@@ -2172,7 +2320,7 @@ fn review_front(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation<'_>,
         } else { Some(Goal::Stop) };
         if brain.safety.blocked_at.get(&id).is_none_or(|at| tick.saturating_sub(*at)>=ABORT_FRAMES) {
             brain.safety.blocked_at.insert(id,tick);
-            log::info!("auto play: front_guard_veto tick={tick} actor={id} infantry={} released={} proposed={next:?} native={native:?}",unit.slot==Slot::Infantry,released.is_some());
+            log::info!("auto play: front_guard_veto tick={tick} actor={id} infantry={} released={} next_bad={next_bad} native_bad={native_bad} exposed={exposed} route_bad={route_bad} replacement={replacement:?} proposed={next:?} native={native:?}",unit.slot==Slot::Infantry,released.is_some());
         }
         let replacement=replacement.filter(|g| Some(*g)!=native
             && safety_request_due(brain.safety.requested.get(&id),*g,tick));
@@ -2248,7 +2396,8 @@ fn unreachable_attack(rules:&RuleSet,obs:&Observation<'_>,u:&Unit,goal:Goal)->bo
 /// Local force continuity: a remote army cannot protect a lone vehicle.
 fn review_isolated(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     proposed:&BTreeMap<u64,Goal>,replacements:&mut BTreeMap<u64,Option<Goal>>,
-    ready_counters:&BTreeMap<u64,BTreeSet<u64>>,standoff:&BTreeSet<(u64,u64)>) {
+    ready_counters:&BTreeMap<u64,BTreeSet<u64>>,standoff:&BTreeSet<(u64,u64)>,
+    exchanges:&mut BTreeMap<(u64,u64),bool>,preserved:&BTreeSet<u64>) {
     let tick=obs.tick();
     // Keep the final check bounded; unreachable new orders are checked every
     // frame, mobile threat comparisons on the ordinary short cadence.
@@ -2256,26 +2405,31 @@ fn review_isolated(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     let units:Vec<_>=brain.census.units.iter().filter(|u|
         u.controllable() && u.traits.combat && !u.traits.engineer
         && !u.in_service() && ground_recovery_unit(rules,obs,u)
-        && !replacements.contains_key(&u.entity_id)
+        && (!replacements.contains_key(&u.entity_id)||preserved.contains(&u.entity_id))
         && !super::advance::siege_member(brain,tick,u.entity_id)
         && !obs.own_repair_service(rules,u.entity_id)
         && !super::orders::committed_garrison_entry(&brain.tracked,rules,obs,u.entity_id)
     ).cloned().collect();
     for unit in &units {
         let id=unit.entity_id;
-        let next=proposed.get(&id).copied();
+        let next=if preserved.contains(&id){None}else{proposed.get(&id).copied()};
         let native=native_goal(obs,unit);
         let attack=|g:Goal|matches!(g,Goal::Attack{..}|Goal::AttackMove{..});
-        let losing=|g:Goal|matches!(g,Goal::Attack{target}
+        let mut losing=|g:Goal|matches!(g,Goal::Attack{target}
             if !standoff.contains(&(id,target))
                 && !ready_counters.get(&target).is_some_and(|ids|ids.contains(&id))
                 && obs.observed_object_cell(target).is_some()
                 && !super::super_ops::protected_commitment(brain,obs,id,target)
                 && tactics::unfavourable_direct_trade(rules,obs,id,target)
                 && !tactics::supported_direct_trade(&brain.census,rules,obs,id,target,unit.cell)
-                && !tactics::finish_window(rules,obs,id,target,unit.cell,&visible));
-        let next_duel=next.is_some_and(losing);
-        let native_duel=(tick%15==id%15 || next_duel) && native.is_some_and(losing);
+                && !tactics::finish_window(rules,obs,id,target,unit.cell,&visible)
+                && !*exchanges.entry((id,target)).or_insert_with(||
+                    ready_ordinary_exchange_with(brain,rules,obs,unit,target,|other|
+                        !replacements.get(&other).is_some_and(Option::is_some)
+                        && proposed.get(&other).is_none_or(|g|*g==Goal::Attack{target}))));
+        let next_duel=next.is_some_and(&mut losing);
+        let native_duel=(tick%15==id%15 || next_duel || preserved.contains(&id))
+            && native.is_some_and(&mut losing);
         let next_bad=next_duel || next.is_some_and(|g|unreachable_attack(rules,obs,unit,g));
         let native_bad=native_duel || native.is_some_and(|g|unreachable_attack(rules,obs,unit,g));
         // A new sound order may replace a bad native pursuit. A bad new
@@ -2287,7 +2441,7 @@ fn review_isolated(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
                 distance(at,unit.cell)<=tactics::actual_threat_reach(rules,obs,target,id)+2)));
         let protected=matches!(next.or(native),Some(Goal::Attack{target})
             if super::super_ops::protected_commitment(brain,obs,id,target));
-        if !protected&&tick%15==id%15&&next.or(native).is_some_and(attack) {
+        if !protected&&(tick%15==id%15||preserved.contains(&id))&&next.or(native).is_some_and(attack) {
             let threats:Vec<_>=visible.iter().filter(|e|
                 obs.object_type(rules,e.type_id).is_some_and(|ty|ty.category!=ObjectCategory::Building)
                 && obs.can_hurt(rules,e.entity_id,id)
@@ -2324,7 +2478,7 @@ fn review_isolated(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         } else if native_bad {Some(Goal::Stop)} else {None};
         if brain.safety.blocked_at.get(&id).is_none_or(|at|tick.saturating_sub(*at)>=90) {
             brain.safety.blocked_at.insert(id,tick);
-            log::info!("auto play: v57_local_veto tick={tick} actor={id} unreachable={} isolated={overmatched}",next_bad||native_bad);
+            log::info!("auto play: v57_local_veto tick={tick} actor={id} unreachable={} isolated={overmatched} next_duel={next_duel} native_duel={native_duel} after_proposal_only={} replacement={replacement:?}",next.is_some_and(|g|unreachable_attack(rules,obs,unit,g))||native.is_some_and(|g|unreachable_attack(rules,obs,unit,g)),preserved.contains(&id));
         }
         replacements.insert(id,replacement.filter(|g|Some(*g)!=native
             && safety_request_due(brain.safety.requested.get(&id),*g,tick)));
@@ -3174,8 +3328,20 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
     }
     let ready_counters=ready_counter_commitments(brain,rules,obs,&proposed,&replacements);
     review_air_strikes(brain,rules,obs,&proposed,&mut replacements);
-    review_front(brain,rules,obs,&proposed,&mut replacements,&ready_counters,&standoff);
-    review_isolated(brain,rules,obs,&proposed,&mut replacements,&ready_counters,&standoff);
+    let mut exchanges=BTreeMap::new();
+    let mut preserved=BTreeSet::new();
+    review_front(brain,rules,obs,&proposed,&mut replacements,&ready_counters,&standoff,
+        &mut exchanges,&mut preserved);
+    // Positive front exchange quotes are lead-only; they do not assume
+    // another actor survives final review. The isolated review may include
+    // already committed, still eligible support and independently checks
+    // concentrated local fire.
+    review_isolated(brain,rules,obs,&proposed,&mut replacements,&ready_counters,&standoff,
+        &mut exchanges,&preserved);
+    if tick%150==0 && (!exchanges.is_empty()||!preserved.is_empty()){
+        log::info!("auto play: r03_exchange_review tick={tick} pairs={} favourable={} proposal_only={}",
+            exchanges.len(),exchanges.values().filter(|v|**v).count(),preserved.len());
+    }
     // The preliminary Counter cohort is a provisional fire estimate. A later
     // local-threat or front veto may remove a shooter; the old estimate then
     // overstates the fire available before the controller can react. Only
@@ -3473,6 +3639,92 @@ mod tests {
         assert!(firing_here(&rules,&obs,unit,tower));
         assert!(supported_ready_fire(&brain,&rules,&obs,unit,Goal::Attack {target:tower}));
     }
+    #[test]
+    fn r03_direct_gun_approaches_firing_post_not_building_center(){
+        let (mut sim,rules)=scene();
+        let owner=sim.interner.intern("Americans");
+        let arty=sim.spawn_object("ARTY","Americans",4,20,255,&rules).unwrap();
+        let tank=sim.spawn_object("TANK","Americans",10,23,255,&rules).unwrap();
+        let tower=sim.spawn_object("TOWER","Russians",19,20,255,&rules).unwrap();
+        let obs=Observation::new(&sim,owner);
+        let mut brain=AssistBrain::new(0xA436);
+        brain.rebuild_census(&rules,&obs);
+        let unit=brain.census.unit(arty).unwrap();
+        let short=brain.census.unit(tank).unwrap();
+        let goal=Goal::Attack{target:tower};
+        let guns=[Envelope{at:(19,20),reach:6}];
+        assert_eq!(obs.engage(&rules,arty,tower),Engage::OutOfRange);
+        let post=first_direct_fire_post(&rules,&obs,unit,tower).expect("known direct gun");
+        assert!(!covered(&guns,post));
+        assert!(!front_bad(&rules,&obs,unit,&guns,goal));
+        assert!(front_bad(&rules,&obs,short,&guns,goal),"short gun still enters the battery");
+        let blocked=[guns[0],Envelope{at:(6,20),reach:1}];
+        assert!(front_bad(&rules,&obs,unit,&blocked,goal),"an independent gun still blocks the firing approach");
+        assert!(!route_prefix_safe(&blocked,unit.cell,&[(5,20),(6,20)],true));
+    }
+
+    #[test]
+    fn r03_ready_exchange_respects_control_memory_scope_and_lethal_fire(){
+        let (mut sim,rules)=scene();
+        let owner=sim.interner.intern("Americans");
+        let arty=sim.spawn_object("ARTY","Americans",10,20,255,&rules).unwrap();
+        let tower=sim.spawn_object("TOWER","Russians",19,20,255,&rules).unwrap();
+        let obs=Observation::new(&sim,owner);
+        let mut brain=AssistBrain::new(0xA436);
+        brain.rebuild_census(&rules,&obs);
+        let unit=*brain.census.unit(arty).unwrap();
+        assert_eq!(obs.engage(&rules,arty,tower),Engage::Ready);
+        assert!(ready_ordinary_exchange_with(&brain,&rules,&obs,&unit,tower,|_|false),
+            "a real safe single gun needs no hypothetical support");
+        let revoked=Observation::new(&sim,owner).with_work_scope(true,false,true);
+        assert!(!ready_ordinary_exchange(&brain,&rules,&revoked,&unit,tower));
+        brain.safety.control_guns.push((99,Envelope{at:(10,21),reach:3}));
+        assert!(!ready_ordinary_exchange(&brain,&rules,&obs,&unit,tower));
+        brain.safety.control_guns.clear();
+        brain.avoid_retreat_until.insert(arty,obs.tick()+60);
+        assert!(!ready_ordinary_exchange(&brain,&rules,&obs,&unit,tower));
+        brain.avoid_retreat_until.clear();
+        // A new independent lethal gun covers the same firing position.
+        sim.spawn_object("TOWER","Russians",10,16,255,&rules).unwrap();
+        let obs=Observation::new(&sim,owner);
+        brain.rebuild_census(&rules,&obs);
+        assert!(!ready_ordinary_exchange(&brain,&rules,&obs,brain.census.unit(arty).unwrap(),tower));
+    }
+
+    #[test]
+    fn r03_rejected_new_proposal_does_not_skip_dangerous_native_duel(){
+        let (mut sim,rules)=scene();
+        let owner=sim.interner.intern("Americans");
+        let tank=sim.spawn_object("TANK","Americans",16,20,255,&rules).unwrap();
+        let tower=sim.spawn_object("TOWER","Russians",19,20,255,&rules).unwrap();
+        assert!(sim.apply_command("Americans",&Goal::Attack{target:tower}.command(tank),Some(&rules)));
+        let obs=Observation::new(&sim,owner);
+        let mut brain=AssistBrain::new(0xA436);
+        brain.rebuild_census(&rules,&obs);
+        assert_eq!(native_goal(&obs,brain.census.unit(tank).unwrap()),Some(Goal::Attack{target:tower}));
+        assert!(tactics::unfavourable_direct_trade(&rules,&obs,tank,tower));
+        let proposed=BTreeMap::from([(tank,Goal::AttackMove{cell:(19,20)})]);
+        let mut replacements=BTreeMap::from([(tank,None)]);
+        let preserved=BTreeSet::from([tank]);
+        review_isolated(&mut brain,&rules,&obs,&proposed,&mut replacements,
+            &BTreeMap::new(),&BTreeSet::new(),&mut BTreeMap::new(),&preserved);
+        assert!(matches!(replacements.get(&tank),Some(Some(Goal::Stop|Goal::Move{..}))),
+            "rejecting a new march must not mask an actual dangerous duel");
+    }
+
+    #[test]
+    fn r03_overlapping_escape_prefix_may_be_lateral_but_not_enter_more_fire(){
+        let guns=[Envelope{at:(20,20),reach:6},Envelope{at:(30,20),reach:6}];
+        let start=(25,20);
+        let route=[(25,21),(25,22),(25,23),(25,24),(25,25),(25,26),(25,27)];
+        assert!(escape_reduces(&guns,start,route[6]));
+        assert!(front_escape_prefix_safe(&guns,start,&route));
+        assert!(!route_prefix_safe(&guns,start,&route,true));
+        assert!(!front_escape_prefix_safe(&guns,start,&[(24,20)]));
+        let more=[guns[0],guns[1],Envelope{at:(25,29),reach:4}];
+        assert!(!front_escape_prefix_safe(&more,start,&route));
+    }
+
     #[test]
     fn overlapping_escape_must_reduce_exposure_without_new_battery() {
         let guns=[Envelope {at:(20,20),reach:6},Envelope {at:(30,20),reach:6}];

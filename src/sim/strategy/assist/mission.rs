@@ -265,44 +265,33 @@ fn soft_fire_order(goal:Goal,kind:Option<TrackedKind>)->bool {
 
 /// Protect a recently admitted, matching, currently fireable native attack
 /// against an unrelated soft ordinary order. Ready means fireable reach,
-/// NOT a confirmed hit. recent_native_attack's existing 45-tick bound
-/// prevents a stale attack pointer from creating an indefinite new lease.
+/// NOT a confirmed hit. Keep the existing 45-tick receipt OR a live ordinary
+/// job whose existing movement/weapon-progress watchdog has not expired.
 /// Final safety still evaluates the retained native goal and may replace it.
 pub(super) fn review_soft_fire(brain:&mut AssistBrain,rules:&RuleSet,
     obs:&Observation<'_>,out:&mut Outbox) {
-    use crate::sim::control::observation::Engage;
-    use crate::sim::mission::MissionType;
     let now=obs.tick();
     let mut suppressed=std::collections::BTreeSet::new();
     for order in &out.orders {
         let id=order.actor;
-        if !matches!(order.goal,Goal::AttackMove{..}|Goal::Guard|Goal::GuardAt{..})
-            ||!super::advance::ordinary::member(brain,id)
+        let kind=brain.tracked.recorded_kind_for(now,id,order.goal);
+        let assembly=matches!((order.goal,kind),(Goal::Move{cell},Some(TrackedKind::Move))
+            if super::advance::ordinary::soft_assembly_move(brain,id,cell));
+        if !super::advance::ordinary::member(brain,id)
             ||!brain.tracked.proposal_matches(now,id,order.goal)
-            ||!soft_fire_order(order.goal,brain.tracked.recorded_kind_for(now,id,order.goal))
+            ||!(assembly||soft_fire_order(order.goal,kind))
             ||brain.tracked.tasks.get(id).is_some()||brain.tracked.held(now,id)
             ||retreat_held(now,brain.avoid_retreat_until.get(&id).copied())
             ||out.attachments.iter().any(|a|a.actor==id)
         {continue;}
         let Some(u)=brain.census.unit(id)else{continue;};
-        if !brain.census.main_available(u)||!u.controllable()||u.in_service()
-            ||u.health_permille<=600||!u.traits.combat
-            ||u.mission.known()!=Some(MissionType::Attack)
-            ||obs.own_warp_in_progress(id)||obs.own_repair_service(rules,id)
-            ||obs.out_of_ammo(id)
-        {continue;}
-        let Some(target)=obs.attack_target(id)else{continue;};
+        let Some(target)=super::safety::current_ordinary_exchange(brain,rules,obs,u)else{continue;};
         if !brain.tracked.recent_native_attack(now,id,target)
-            ||!obs.visible_enemy_contains(target)||!obs.is_hostile(target)
-            ||!obs.health(target).is_some_and(|hp|hp>0)
-            ||obs.engage(rules,id,target)!=Engage::Ready
-            ||!obs.can_hurt(rules,id,target)
-            ||!super::orders::admits(rules,obs,id,&Goal::Attack{target})
-            ||super::advanced::protect_controlled_friend(brain,rules,obs,id,target)
+            && !super::advance::ordinary::live_fire_job(brain,now,id,target)
         {continue;}
         suppressed.insert(id);
-        if brain.trace==Some(id) {
-            log::info!("auto play: p3_continuity_fire_hold tick={now} actor={id} target={target} soft={:?}",order.goal);
+        if brain.trace==Some(id) || now%150==id%150 {
+            log::info!("auto play: r03_soft_fire_preserved tick={now} actor={id} target={target} soft={:?} assembly={assembly}",order.goal);
         }
     }
     if suppressed.is_empty(){return;}

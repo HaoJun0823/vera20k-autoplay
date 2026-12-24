@@ -229,6 +229,7 @@ pub(super) fn run(
             && super::tactics::unfavourable_direct_trade(rules, obs, item.entity_id, enemy)
             && !super::tactics::supported_direct_trade(&brain.census, rules, obs,
                 item.entity_id, enemy, item.cell)
+            && !super::safety::ready_ordinary_exchange(brain,rules,obs,&item.unit,enemy)
         {
             let home = brain.census.rally.or(brain.census.base_cell)
                 .filter(|cell| super::orders::reachable(rules, obs, item.entity_id, *cell)

@@ -678,7 +678,24 @@ pub(super) fn run(
             issued += 1;
             continue;
         }
-        let threats = index.near(unit.cell, LOOK_CELLS);
+        let threats:Vec<_> = index.near(unit.cell, LOOK_CELLS).into_iter().filter_map(|mut threat|{
+            let actor=unit.entity_id;
+            let enemy=threat.entity_id;
+            if obs.entity_type(rules,enemy).is_some_and(|ty|ty.category==ObjectCategory::Building)
+                && !obs.visible_enemy_building_operational(rules,enemy) {return None;}
+            let fire=obs.fire_estimate(rules,enemy,actor);
+            let reach=super::tactics::danger_reach_against(rules,obs,enemy,actor)
+                .max(super::tactics::actor_control_reach(rules,obs,enemy)
+                    .filter(|_|!super::tactics::psychic_immune(rules,obs,actor)).unwrap_or(0));
+            if !fire.uncertain{
+                if reach<=0{return None;}
+                threat.reach=reach;
+            }else{
+                // Unknown/special mechanisms keep the old broad bound.
+                threat.reach=threat.reach.max(reach);
+            }
+            Some(threat)
+        }).collect();
         if threats.is_empty() {
             continue;
         }

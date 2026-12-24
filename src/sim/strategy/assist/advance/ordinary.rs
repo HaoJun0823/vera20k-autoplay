@@ -397,6 +397,16 @@ pub(in crate::sim::strategy::assist) fn committed_elsewhere(
         .is_some_and(|front|cell_distance(front.cell,at)>squads::PUSH_MEET_CELLS)
 }
 
+pub(in crate::sim::strategy::assist) fn soft_assembly_move(brain:&AssistBrain,actor:u64,cell:(u16,u16))->bool {
+    !brain.ordinary.returning.contains_key(&actor)
+        && brain.ordinary.gathering.get(&actor).is_some_and(|(target,post,_,_)|
+            *post==cell && brain.ordinary.fronts.get(&actor)==Some(target))
+}
+
+pub(in crate::sim::strategy::assist) fn live_fire_job(brain:&AssistBrain,now:u64,actor:u64,target:u64)->bool {
+    brain.ordinary.jobs.get(&actor).is_some_and(|job|job.target==target && !job.stalled(now))
+}
+
 pub(in crate::sim::strategy::assist) fn assigned_target(brain:&AssistBrain,actor:u64)->Option<u64> {
     brain.ordinary.fronts.get(&actor).copied()
 }
@@ -700,7 +710,8 @@ fn route_possible(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit
 fn route_ok(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,u:&Unit,e:EnemyEntity)->bool {
     route_possible(brain,rules,obs,u,e)
         && (!tactics::unfavourable_direct_trade(rules,obs,u.entity_id,e.entity_id)
-            || tactics::supported_direct_trade(&brain.census,rules,obs,u.entity_id,e.entity_id,u.cell))
+            || tactics::supported_direct_trade(&brain.census,rules,obs,u.entity_id,e.entity_id,u.cell)
+            || safety::ready_ordinary_exchange(brain,rules,obs,u,e.entity_id))
 }
 
 /// Live long-range/control batteries retain the specialist owner. Short
@@ -1534,14 +1545,25 @@ pub(in crate::sim::strategy::assist) fn run(
             let arrived=cell_distance(u.cell,post)<=1;
             let emergency=native_ready && native.is_some_and(|e|
                 home_threat(brain,rules,obs,e) || obs.attack_target(e.entity_id)==Some(id));
-            if arrived || now>=until || emergency {
+            // A return reservation is not evidence that the actor actually
+            // began to withdraw. A rejected/stale movement must not cancel
+            // a later stationary effective attack. An observed return and
+            // all emergency withdrawals retain their original ownership.
+            let recovered_fire=native_ready && !arrived && obs.destination(id).is_none()
+                && !brain.tracked.held(now,id)
+                && brain.avoid_retreat_until.get(&id).is_none_or(|end|now>=*end)
+                && safety::current_ordinary_exchange(brain,rules,obs,u).is_some();
+            if arrived || now>=until || emergency || recovered_fire {
                 brain.ordinary.returning.remove(&id);
                 log::info!("auto play: stable_m1_return_end tick={now} actor={id} arrived={arrived} emergency={emergency}");
                 brain.tracked.void(id,TrackedKind::Move);
                 if brain.tracked.primary_goal(id)==Some(Goal::Move{cell:post}) {
                     brain.tracked.forget_primary(id);
                 }
-                if !arrived && !emergency && native_ready
+                if recovered_fire {
+                    log::info!("auto play: r03_return_released_for_fire tick={now} actor={id} target={:?}",native.map(|e|e.entity_id));
+                }
+                if !arrived && !emergency && !recovered_fire && native_ready
                     && native.is_some_and(|e|blocked(brain,now,id,e.entity_id)) {
                     if orders::issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,
                         id,TrackedKind::Move,None,None,Goal::Stop) {issued+=1;}
@@ -2122,6 +2144,24 @@ mod tests {
         job.sample(1000,470,(11,10),(29,10),None,None,false);
         assert_eq!(job.progress,700); // enemy movement alone cannot credit
         assert!(job.stalled(1600));
+    }
+
+    #[test]
+    fn r03_soft_assembly_and_fire_job_have_exact_purpose_and_expiration(){
+        let mut brain=AssistBrain::new(1);
+        brain.ordinary.fronts.insert(7,8);
+        brain.ordinary.gathering.insert(7,(8,(20,20),10,100));
+        assert!(soft_assembly_move(&brain,7,(20,20)));
+        assert!(!soft_assembly_move(&brain,7,(21,20)));
+        brain.ordinary.returning.insert(7,((20,20),150));
+        assert!(!soft_assembly_move(&brain,7,(20,20)));
+        brain.ordinary.returning.remove(&7);
+        brain.ordinary.fronts.insert(7,9);
+        assert!(!soft_assembly_move(&brain,7,(20,20)));
+        brain.ordinary.jobs.insert(7,Job::new(100,8,500,(10,10),(11,10),Some(15),None));
+        assert!(live_fire_job(&brain,500,7,8));
+        assert!(!live_fire_job(&brain,500,7,9));
+        assert!(!live_fire_job(&brain,1000,7,8));
     }
 
     #[test]

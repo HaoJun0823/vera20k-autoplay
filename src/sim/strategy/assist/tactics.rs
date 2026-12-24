@@ -403,7 +403,7 @@ pub(super) fn weak_native_shot(rules:&RuleSet,obs:&Observation<'_>,actor:u64,tar
 /// Voluntary replacement needs stronger evidence than ordinary ranking.
 /// Do not treat a hypothetical second slot's higher output as proof of what
 /// the actor will actually fire. A Gunner uses the one current native slot.
-fn unambiguous_live_weapon(rules:&RuleSet,obs:&Observation<'_>,actor:u64)->bool {
+pub(super) fn unambiguous_live_weapon(rules:&RuleSet,obs:&Observation<'_>,actor:u64)->bool {
     let Some(ty)=obs.entity_type(rules,actor) else{return false;};
     if ty.gunner {return obs.active_gunner_weapon(rules,actor).is_some_and(|w|!w.never_use);}
     let count=ty.weapon_record_count();

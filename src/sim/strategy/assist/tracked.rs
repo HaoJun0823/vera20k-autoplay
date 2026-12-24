@@ -412,6 +412,20 @@ impl Tracker {
         self.capture_purchases.get(&target).is_some_and(|w|w.preparation && now<w.until)
     }
 
+    /// Requested/admitted production and a time window are not a resource
+    /// receipt. Return only an unspent exactly-bound primary product.
+    /// Related prospects never own a product.
+    pub(super) fn capture_purchase_product(&self,house:InternedId,now:u64,target:u64)
+        ->Option<(u64,InternedId)> {
+        if !self.capture_primary_live(now,target){return None;}
+        let purchase=self.capture_purchases.get(&target)?.purchase?;
+        if purchase.house!=house {return None;}
+        match purchase.state {
+            EngineerPurchaseState::Bound(actor)=>Some((actor,purchase.type_id)),
+            _=>None,
+        }
+    }
+
     pub(super) fn begin_capture_proposal(&mut self){
         debug_assert!(self.capture_provisional.is_none());
         self.capture_provisional=Some(Vec::new());
@@ -1439,7 +1453,10 @@ mod tests {
         tracker.begin_capture_proposal();
         tracker.reserve_capture_preparation(10, 70, 900);
         assert!(tracker.mark_engineer_purchase(house, 10, engineer, 70));
+        assert_eq!(tracker.capture_purchase_product(house,10,70),None);
         tracker.reserve_capture_purchase(10, 71, 900);
+        tracker.reserve_related_prize(10,72,900);
+        assert_eq!(tracker.capture_purchase_product(house,10,72),None);
         assert!(!tracker.mark_engineer_purchase(house, 10, engineer, 71));
         let attempt = Attempt { id: AttemptId(3), owner: house, issued_at: 10, authority: 1 };
         let command = Command::QueueProduction { type_id: engineer };
@@ -1454,12 +1471,16 @@ mod tests {
         tracker.engineer_purchase_executed(&receipt);
         assert_eq!(tracker.engineer_delivery_offers(house, 11).count(), 0);
         tracker.engineer_purchase_admitted(&Admission { attempt, command: command.clone() });
+        assert_eq!(tracker.capture_purchase_product(house,11,70),None);
         tracker.engineer_purchase_executed(&Execution {
             attempt: Attempt { authority: 2, ..attempt }, ..receipt.clone() });
         assert_eq!(tracker.engineer_delivery_offers(house, 11).count(), 0);
         tracker.engineer_purchase_executed(&receipt);
         tracker.settle_capture_proposal(false); // polling missed an exact applied product
         assert_eq!(tracker.engineer_delivery_target(house, 11, 42, engineer), Some(70));
+        assert_eq!(tracker.capture_purchase_product(house,11,70),Some((42,engineer)));
+        assert_eq!(tracker.capture_purchase_product(other,11,70),None);
+        assert_eq!(tracker.capture_purchase_product(house,910,70),None);
         assert_eq!(tracker.engineer_delivery_target(house, 11, 42, wrong_ty), None);
         assert_eq!(tracker.engineer_delivery_target(other, 11, 42, engineer), None);
         assert!(!tracker.capture_primary_live(11, 71));
@@ -1474,6 +1495,7 @@ mod tests {
         let job = tracker.deliver_engineer_offer(house, 11, 42, engineer, 70,
             (20, 20), (10, 10)).expect("resource is assigned to its original purpose");
         assert_eq!(job.target, Some(70));
+        assert_eq!(tracker.capture_purchase_product(house,11,70),None);
         assert_eq!(tracker.tasks.get(42).map(|j| j.id), Some(job.id));
         tracker.tasks.release(42);
         tracker.engineer_purchase_executed(&receipt);

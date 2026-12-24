@@ -363,6 +363,13 @@ pub(in crate::sim::strategy::assist) fn defend(
         }) else { continue; };
         let _ = screen;
         if obs.attack_target(gun.entity_id) == Some(enemy.entity_id) { continue; }
+        // Evaluate continuity only when there is a real competing target,
+        // not on every frame of every defensive gun's reload cycle.
+        if !brain.director.under_attack_now() && !brain.board.core_at_risk()
+            && (live_battery_shot(rules,obs,gun)
+                || super::super::safety::current_ordinary_exchange(brain,rules,obs,gun).is_some()) {
+            continue;
+        }
         if super::super::orders::issue_tracked(
             &mut brain.tracked, brain.trace, out, rules, obs, gun.entity_id,
             super::super::tracked::TrackedKind::Attack,

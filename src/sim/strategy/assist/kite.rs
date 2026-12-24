@@ -353,10 +353,15 @@ pub(super) fn choose_step(
         if !threats.is_empty()
             && brain.safety.known_control_leg(rules, obs, unit.entity_id,
                 unit.cell, unit.cell, false)
-            && super::tactics::favourable_ready_trade(rules,obs,unit.entity_id,target,
-                unit.cell,brain.census.units.iter().filter(|u|u.controllable()
-                    && u.traits.combat && !u.in_service()
-                    && chebyshev(u.cell,unit.cell)<=12).map(|u|u.entity_id))
+            && (if super::advance::ordinary::member(brain,unit.entity_id)
+                && unit.health_permille>600 {
+                super::safety::ready_ordinary_exchange(brain,rules,obs,unit,target)
+            } else {
+                super::tactics::favourable_ready_trade(rules,obs,unit.entity_id,target,
+                    unit.cell,brain.census.units.iter().filter(|u|u.controllable()
+                        && u.traits.combat && !u.in_service()
+                        && chebyshev(u.cell,unit.cell)<=12).map(|u|u.entity_id))
+            })
         {
             return None;
         }

@@ -368,6 +368,66 @@ fn capital_coordination_matching_preserves_scarce_targets_and_priority(){
         BTreeMap::from([(10,1),(11,2)]));
 }
 
+/// The existing exact preparation offer is a finite resource purpose,
+/// not just a sort preference. Preserve it while the visible capital is
+/// valid and no emergency or actual competing claim takes precedence.
+/// This is a read of the existing Tracker; no new ledger or Capture permit.
+pub(super) fn prepared_capital_goal(brain:&AssistBrain,rules:&RuleSet,
+    obs:&Observation<'_>,unit:&super::census::Unit)->Option<EnemyEntity> {
+    let id=unit.entity_id;
+    let now=obs.tick();
+    if !unit.traits.engineer || !unit.controllable() || unit.in_service()
+        || brain.tracked.tasks.get(id).is_some()
+        || brain.director.under_attack_now() || brain.director.recovering_income()
+        || brain.board.core_at_risk() {return None;}
+    let target=brain.tracked.engineer_delivery_target(obs.house(),now,id,unit.type_id)?;
+    if !brain.tracked.capture_preparation_live(now,target) {return None;}
+    let contact=obs.current_contact(rules,target)?;
+    let site=EnemyEntity{entity_id:target,type_id:contact.type_id,cell:contact.cell};
+    if !super::asset_ops::capital_preparation_prospect(rules,obs,&site)
+        || brain.tracked.tasks.reserved(JobKind::Engineer,target,id)
+        || brain.specialist_shuttles.values().any(|trip|
+            trip.capture_prize(obs)==Some(target)&&!trip.has_passenger(id))
+        || brain.census.units.iter().any(|other|other.entity_id!=id && other.traits.engineer
+            && super::safety::native_capture_target(obs,other)==Some(target)) {return None;}
+    Some(site)
+}
+
+/// Advance a prepared engineer to a currently safe position *behind* a
+/// friendly local screen. No target click, acquisition-capacity reservation
+/// or fire-protection upgrade; the finite purchase window still owns it.
+fn prepared_stage_post(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    unit:&super::census::Unit,site:EnemyEntity,visible:&[EnemyEntity])->Option<(u16,u16)> {
+    let id=unit.entity_id;
+    let from=unit.cell;
+    let target_distance=cell_distance(from,site.cell);
+    let guns=super::safety::envelopes(rules,obs,id,visible,true);
+    let mut screens:Vec<_>=brain.census.units.iter().filter(|u|
+        brain.census.available(u) && super::census::ground_combatant(rules,obs,u)
+        && cell_distance(from,u.cell)<=24
+        && cell_distance(u.cell,site.cell)+4<=target_distance).collect();
+    screens.sort_by_key(|u|(cell_distance(u.cell,site.cell),u.entity_id));
+    let mut best=None;
+    for screen in screens.into_iter().take(4) {
+        for (dx,dy) in [(3i32,0),(-3,0),(0,3),(0,-3),(3,3),(-3,3),(3,-3),(-3,-3)] {
+            let (Ok(x),Ok(y))=(u16::try_from(i32::from(screen.cell.0)+dx),
+                u16::try_from(i32::from(screen.cell.1)+dy))else{continue;};
+            let post=(x,y);
+            let remaining=cell_distance(post,site.cell);
+            if remaining+4>target_distance || remaining<cell_distance(screen.cell,site.cell)
+                || cell_distance(from,post)>24 || !obs.is_cell_visible(x,y)
+                || !obs.is_cell_in_playfield(x,y) || !obs.is_ground_walkable(x,y)
+                || !reachable(rules,obs,id,post)
+                || !brain.safety.specialist_route(false,from,post)
+                || !brain.safety.known_control_leg(rules,obs,id,from,post,false)
+                || !super::safety::safe_leg(&guns,from,post,false) {continue;}
+            let score=(remaining,cell_distance(from,post),post);
+            if best.is_none_or(|old|score<old){best=Some(score);}
+        }
+    }
+    best.map(|(_,_,post)|post)
+}
+
 pub(super) fn captures(
     brain: &mut AssistBrain,
     rules: &RuleSet,
@@ -738,6 +798,9 @@ pub(super) fn captures(
             }
         }
         // A spy takes what is worth most; anyone else takes what is nearest.
+        let prepared=if ty.engineer&&!ty.agent {
+            prepared_capital_goal(brain,rules,obs,unit)
+        }else{None};
         let chosen = if ty.agent {
             let staged=staged_target.and_then(|id|spy_targets.iter().find(|(site,_)|
                 site.entity_id==id && obs.can_take_building(rules,unit.entity_id,id))
@@ -775,6 +838,7 @@ pub(super) fn captures(
             // the same derrick, the first took it, and the second arrived at a
             // building that was already ours and stood there.
             let free: Vec<EnemyEntity> = eligible_engineer_targets.iter().copied()
+                .filter(|target|prepared.is_none_or(|site|site.entity_id==target.entity_id))
                 .filter(|target|engineer_target_available(brain,rules,obs,unit,ty,target))
                 .collect();
             staged_target.and_then(|id|free.iter().find(|target|target.entity_id==id).copied())
@@ -838,7 +902,8 @@ pub(super) fn captures(
                 brain.specialist_waypoint_scan_after.insert(id,tick.saturating_add(90));
                 let risk=super::safety::CaptureRisk::read(rules,obs,id,unit.cell,&site_threats);
                 let mut sites:Vec<_>=eligible_engineer_targets.iter().filter(|site|
-                    brain.asset_ops.permits_capture(id,site.entity_id)
+                    prepared.is_none_or(|goal|goal.entity_id==site.entity_id)
+                    && brain.asset_ops.permits_capture(id,site.entity_id)
                     &&obs.can_take_building(rules,id,site.entity_id)
                     &&!brain.tracked.tasks.reserved(JobKind::Engineer,site.entity_id,id)
                     &&!brain.tracked.claimed_by_other(tick,TrackedKind::Capture,site.entity_id,id)
@@ -870,6 +935,24 @@ pub(super) fn captures(
                         continue;
                     }
                 }
+            }
+            if let Some(site)=prepared {
+                let id=unit.entity_id;
+                // Keep a real forward walk and let the transport pass adopt
+                // this passenger when a legal ferry becomes available.
+                if tick%30==id%30 && obs.destination(id).is_none()
+                    && brain.tracked.tasks.get(id).is_none()
+                    && let Some(post)=prepared_stage_post(brain,rules,obs,unit,site,&site_threats)
+                    && issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+                        TrackedKind::Move,None,Some(post),Goal::Move{cell:post}) {
+                    issued+=1;
+                    log::info!("auto play: r02_prepared_stage tick={tick} actor={id} target={} post={post:?}",site.entity_id);
+                } else if tick%600==id%600 {
+                    log::info!("auto play: r02_prepared_wait tick={tick} actor={id} target={}",site.entity_id);
+                }
+                // The bounded offer is retained instead of silently spending
+                // its engineer on an unrelated oil/utility destination.
+                continue;
             }
             if ty.engineer && tick<=12_000 && tick%30==0
                 && !unit.in_service() && obs.destination(unit.entity_id).is_none()
@@ -1244,12 +1327,13 @@ fn v92_public_oil_fire_veto_does_not_depend_on_house_flags() {
 
 #[cfg(all(test, tests_sim_p_s))]
 #[test]
-fn capital_preparation_spares_only_prize_and_yields_to_scope() {
+fn r02_capital_preparation_spares_only_receipted_prize_and_yields_to_scope() {
     let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
-        "[VehicleTypes]\n0=TANK\n[BuildingTypes]\n0=YARD\n1=TOWER\n\
+        "[VehicleTypes]\n0=TANK\n[InfantryTypes]\n0=ENG\n[BuildingTypes]\n0=YARD\n1=TOWER\n\
          [AI]\nBuildConst=YARD\n\
          [TANK]\nStrength=100\nSpeed=5\nPrimary=Gun\nArmor=none\n\
          Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [ENG]\nStrength=100\nSpeed=5\nEngineer=yes\nArmor=none\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
          [YARD]\nStrength=500\nFoundation=2x2\nCapturable=yes\nRepairable=yes\nFactory=BuildingType\n\
          [TOWER]\nStrength=500\nFoundation=1x1\nPrimary=Gun\nIsBaseDefense=yes\n\
          [Gun]\nDamage=20\nROF=20\nRange=6\nWarhead=SA\nProjectile=Bullet\n\
@@ -1266,6 +1350,7 @@ fn capital_preparation_spares_only_prize_and_yields_to_scope() {
     }
     let yard=sim.spawn_object("YARD","Russians",20,20,255,&rules).unwrap();
     let defense=sim.spawn_object("TOWER","Russians",23,20,255,&rules).unwrap();
+    let engineer=sim.spawn_object("ENG","Americans",9,20,255,&rules).unwrap();
     let obs=Observation::new(&sim,owner);
     let site=obs.visible_enemy_entities().find(|e|e.entity_id==yard).expect("visible yard");
     let mut brain=AssistBrain::new(0xA437);
@@ -1274,11 +1359,15 @@ fn capital_preparation_spares_only_prize_and_yields_to_scope() {
     assert!(!reclamation_reserved(&rules,&obs,&brain.census,&brain.tracked,site));
     brain.asset_ops.observe(&rules,&obs,&brain.census,&brain.tracked);
     assert!(brain.asset_ops.opportunity_live(&rules,&obs,&brain.census,&site));
-    assert!(active_capture_prize(&brain,&rules,&obs,site));
+    assert!(!active_capture_prize(&brain,&rules,&obs,site));
+    assert!(super::asset_ops::capital_preparation_prospect(&rules,&obs,&site));
+    assert!(!super::asset_ops::capital_preparation_candidate(&rules,&obs, &super::census::Census::default(),&site));
     assert!(!committed_capture_prize(&brain,&rules,&obs,site));
+    brain.tracked.reserve_related_prize(obs.tick(),yard,900);
+    assert!(!reclamation_reserved(&rules,&obs,&brain.census,&brain.tracked,site));
     for (goal,keep) in [
-        (Goal::Attack{target:yard},false),
-        (Goal::AttackCell{cell:site.cell},false),
+        (Goal::Attack{target:yard},true),
+        (Goal::AttackCell{cell:site.cell},true),
         (Goal::Attack{target:defense},true),
         (Goal::AttackCell{cell:(23,20)},true),
     ] {
@@ -1291,8 +1380,24 @@ fn capital_preparation_spares_only_prize_and_yields_to_scope() {
     assert!(!active_capture_prize(&brain,&rules,&no_forces,site));
     brain.tracked.begin_capture_proposal();
     brain.tracked.reserve_capture_preparation(obs.tick(),yard,900);
+    let type_id=brain.census.unit(engineer).unwrap().type_id;
+    assert!(brain.tracked.mark_engineer_purchase(owner,obs.tick(),type_id,yard));
+    assert!(!reclamation_reserved(&rules,&obs,&brain.census,&brain.tracked,site));
+    use crate::sim::command_feedback::{Admission,Attempt,AttemptId,Execution,ExecutionStatus};
+    let attempt=Attempt{id:AttemptId(3),owner,issued_at:obs.tick(),authority:1};
+    let command=Command::QueueProduction{type_id};
+    brain.tracked.engineer_purchase_admitted(&Admission{attempt,command:command.clone()});
+    assert!(!reclamation_reserved(&rules,&obs,&brain.census,&brain.tracked,site));
+    brain.tracked.engineer_purchase_executed(&Execution{attempt,tick:obs.tick(),command,
+        status:ExecutionStatus::Applied,product:Some(engineer)});
     brain.tracked.settle_capture_proposal(true);
     assert!(reclamation_reserved(&rules,&obs,&brain.census,&brain.tracked,site));
+    // The exact field product has a bounded purpose, independent of direct
+    // capture availability and unrelated ready targets.
+    assert_eq!(prepared_capital_goal(&brain,&rules,&obs,brain.census.unit(engineer).unwrap())
+        .map(|goal|goal.entity_id),Some(yard));
+    assert_eq!(prepared_capital_goal(&brain,&rules,&no_forces,brain.census.unit(engineer).unwrap())
+        .map(|goal|goal.entity_id),None);
     for (goal,keep) in [
         (Goal::Attack{target:yard},false),
         (Goal::AttackCell{cell:site.cell},false),
@@ -1310,6 +1415,14 @@ fn capital_preparation_spares_only_prize_and_yields_to_scope() {
     let manual=Observation::new(&sim,owner).with_manual_scope(&handed);
     brain.rebuild_census(&rules,&manual);
     assert!(!reclamation_reserved(&rules,&manual,&brain.census,&brain.tracked,site));
+    let manual_engineer=BTreeSet::from([engineer]);
+    let manual=Observation::new(&sim,owner).with_manual_scope(&manual_engineer);
+    brain.rebuild_census(&rules,&manual);
+    assert!(!reclamation_reserved(&rules,&manual,&brain.census,&brain.tracked,site));
+    brain.rebuild_census(&rules,&obs);
+    brain.tracked.retire_engineer_offer(engineer);
+    assert!(!reclamation_reserved(&rules,&obs,&brain.census,&brain.tracked,site));
+    assert!(prepared_capital_goal(&brain,&rules,&obs,brain.census.unit(engineer).unwrap()).is_none());
 }
 
 pub(super) fn protected_neutral(rules:&RuleSet,obs:&Observation<'_>,id:u64)->bool {
@@ -1356,26 +1469,11 @@ pub(super) fn review_capture_prizes(brain:&mut AssistBrain,rules:&RuleSet,
         if active_capture_prize(brain,rules,obs,*e)
             || protected_neutral(rules,obs,e.entity_id) {
             protected.insert(e.entity_id,e.cell);
-            // A prospective prize has direct protection only. Continue to
-            // clear nearby threats; a real task can upgrade the reservation.
-            if brain.asset_ops.opportunity_live(rules,obs,&brain.census,e)
-                && !committed_capture_prize(brain,rules,obs,*e) {
-                preparation_only.insert(e.entity_id);
-                if let Some(ty)=obs.object_type(rules,e.type_id) {
-                    for (dx,dy) in ty.foundation.cell_offsets() {
-                        if let (Ok(x),Ok(y))=(u16::try_from(i32::from(e.cell.0)+i32::from(dx)),
-                            u16::try_from(i32::from(e.cell.1)+i32::from(dy))) {
-                            public_footprints.insert((x,y));
-                        }
-                    }
-                }
-            }
-            // A live preparation purchase window offers a chance to acquire this capital, not
-            // yet a specialist in the blast zone. Preserve the actual
+            // A receipt-backed preparation may protect its capital, but is
+            // not yet a specialist in the blast zone. Preserve the actual
             // building, but continue attacks on its defenders/clearance.
             // Real native capture/spy claims retain full protection.
-            if brain.tracked.capture_preparation_live(obs.tick(),e.entity_id)
-                && super::asset_ops::capital_preparation_candidate(rules,obs,&brain.census,e)
+            if purchase_prize_backed(rules,obs,&brain.census,&brain.tracked,*e)
                 && !engineer_claimed(rules,obs,&brain.census,&brain.tracked,*e)
                 && !spy_infiltration_reserved(rules,obs,&brain.census,&brain.tracked,*e)
                 && brain.joint_ops.prize()!=Some(e.entity_id)
@@ -1395,7 +1493,8 @@ pub(super) fn review_capture_prizes(brain:&mut AssistBrain,rules:&RuleSet,
             }
             if obs.object_type(rules,e.type_id).is_some_and(public_capture_asset)
                 && !engineer_claimed(rules,obs,&brain.census,&brain.tracked,*e)
-                && !brain.tracked.capture_purchase_live(obs.tick(),e.entity_id) {
+                && !purchase_prize_backed(rules,obs,&brain.census,&brain.tracked,*e)
+                && !spy_infiltration_reserved(rules,obs,&brain.census,&brain.tracked,*e) {
                 // Direct attacks remain forbidden, but ordinary fighting
                 // against its defenders must not be frozen before an
                 // engineer has a real operation. Active claims keep the
@@ -1403,6 +1502,10 @@ pub(super) fn review_capture_prizes(brain:&mut AssistBrain,rules:&RuleSet,
                 direct_only.insert(e.entity_id);
             }
         }
+    }
+    if obs.tick()%600==0 && !preparation_only.is_empty() {
+        log::info!("auto play: r02_purchase_protection tick={} backed_targets={:?}",
+            obs.tick(),preparation_only);
     }
     // Same-frame Capture orders may not yet be reflected in the ledger.
     for order in &out.orders {
@@ -3262,8 +3365,9 @@ fn joint_prize_matches(prize:Option<u64>,target:u64,visible:bool,
 
 pub(super) fn active_capture_prize(brain:&AssistBrain,rules:&RuleSet,
     obs:&Observation<'_>,target:EnemyEntity)->bool {
+    // A planning opportunity itself cannot veto attacks. Protect only an
+    // existing capture/clearance commitment or a receipt-backed purchase.
     committed_capture_prize(brain,rules,obs,target)
-        ||brain.asset_ops.opportunity_live(rules,obs,&brain.census,&target)
 }
 
 fn committed_capture_prize(brain:&AssistBrain,rules:&RuleSet,
@@ -3325,53 +3429,44 @@ fn rc12_r4_specialist_waypoint_cannot_hold_building_after_stall_or_expiry() {
     assert!(specialist_detour_live(1000,950,1350));
 }
 
+/// A bounded primary purchase backs fire protection only with the exact
+/// still-owned product. Related prospects, nonexecuted orders, and exhausted
+/// offers never own a combat veto. Actual capture/spy tasks are separate.
+fn purchase_prize_backed(rules:&RuleSet,obs:&Observation<'_>,
+    census:&super::census::Census,tracked:&super::tracked::Tracker,target:EnemyEntity)->bool {
+    if !obs.forces_enabled() || !obs.is_cell_visible(target.cell.0,target.cell.1)
+        || !super::asset_ops::new_capture_worthwhile(rules,obs,&target) {return false;}
+    let Some((actor,ty))=tracked.capture_purchase_product(obs.house(),obs.tick(),target.entity_id)
+        else{return false;};
+    if !obs.owns_object(actor) || obs.owned_by_hand(actor)
+        || !obs.health(actor).is_some_and(|hp|hp>0)
+        || !obs.entity_type(rules,actor).zip(obs.object_type(rules,ty))
+            .is_some_and(|(actual,expected)|actual.engineer && actual.id==expected.id)
+        || tracked.tasks.get(actor).is_some() {return false;}
+    if tracked.capture_preparation_live(obs.tick(),target.entity_id) {
+        return super::asset_ops::capital_preparation_candidate(rules,obs,census,&target);
+    }
+    // A regular purchase was for a currently usable route. Recheck that
+    // real actor's actual approach, not a hypothetical producer's exit.
+    obs.can_take_building(rules,actor,target.entity_id)
+        && super::safety::specialist_approach_safe(rules,obs,actor,target.entity_id)
+        && super::site_risk::capture_site_safe(census,rules,obs,target.entity_id,
+            &obs.visible_enemy_snapshot())
+}
+
 pub(super) fn reclamation_reserved(
     rules: &RuleSet, obs: &Observation<'_>,
     census: &super::census::Census, tracked: &super::tracked::Tracker,
     target: EnemyEntity,
 ) -> bool {
-    // Protect *every* rule-capturable enemy building with an active engineer
-    // mission: enemy-owned civilian tech, factories and captured laboratories
-    // included. The previous public-only filter allowed friendly tanks to
-    // destroy a lab while its engineer was already inside the last approach.
-    if engineer_claimed(rules, obs, census, tracked, target)
-        || spy_infiltration_reserved(rules,obs,census,tracked,target) { return true; }
-    let Some(ty) = obs.object_type(rules, target.type_id) else { return false; };
-    if !obs.is_cell_visible(target.cell.0, target.cell.1) {return false;}
-    // Public map identity is independent of ownership and temporary
-    // scenario capture settings. Military factories still require a claim.
-    if public_map_technology(ty) {return true;}
-    if !ty.capturable {return false;}
-    if tracked.capture_preparation_live(obs.tick(),target.entity_id) {
-        return super::asset_ops::capital_preparation_candidate(rules,obs,census,&target);
-    }
-    // A defenceless foreign yard, barracks, factory or battle lab is a new
-    // production tree, not disposable rubble. Protect strategic capturable
-    // buildings BEFORE an engineer happens to acquire a Capture intent.
-    // This also protects harmless enemy-owned former neutral tech structures.
-    if !tracked.capture_purchase_live(obs.tick(),target.entity_id) {
-        return false;
-    }
-    // A hypothetical future capture is not an indefinite ceasefire. The old
-    // fallback protected this prize whenever *any* other enemy existed, even
-    // if nobody could buy/reach an engineer. Preserve a real active claim
-    // above, or a nearby free engineer with a currently safe legal approach.
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
-    if !super::site_risk::capture_site_safe(census,rules,obs,target.entity_id,&visible) {
-        return false;
-    }
-    if tracked.capture_purchase_live(obs.tick(),target.entity_id) {
-        return super::build::all_class_types(rules,obs,ObjectCategory::Infantry)
-            .any(|(engineer,_)|engineer.engineer
-                && obs.can_build(rules,engineer,false)!=CanBuild::No
-                && obs.has_producer(rules,engineer)
-                && engineer_recruitment_route(rules,obs,engineer,&target,&visible));
-    }
-    // A free engineer is not yet a reservation. Orders::captures executes
-    // before the normal attack planner, so a legal live assignment will
-    // already have claimed its actual target. No indefinite global ceasefire.
-    false
-
+    // Keep observed capture/spy claims, neutral/public technology, and
+    // the exact live purchase. A prospective opportunity is not a task.
+    if engineer_claimed(rules,obs,census,tracked,target)
+        || spy_infiltration_reserved(rules,obs,census,tracked,target) {return true;}
+    let Some(ty)=obs.object_type(rules,target.type_id) else{return false;};
+    if !obs.is_cell_visible(target.cell.0,target.cell.1) {return false;}
+    public_map_technology(ty)
+        || (ty.capturable && purchase_prize_backed(rules,obs,census,tracked,target))
 }
 
 /// What a building is worth to the house that captures it, in the same
@@ -5829,7 +5924,9 @@ pub(super) fn ferry_passenger_for(brain:&AssistBrain,rules:&RuleSet,obs:&Observa
 {
     if capture!=unit.traits.engineer{return false;}
     if capture {
-        !brain.safety.specialist_returning(unit.entity_id)
+        prepared_capital_goal(brain,rules,obs,unit)
+            .is_none_or(|goal|goal.entity_id==site.entity_id)
+            &&!brain.safety.specialist_returning(unit.entity_id)
             &&!brain.specialist_waypoints.contains_key(&unit.entity_id)
             &&!brain.tracked.tasks.reserved(JobKind::Engineer,site.entity_id,unit.entity_id)
             &&brain.asset_ops.permits_capture(unit.entity_id,site.entity_id)
