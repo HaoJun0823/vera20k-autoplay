@@ -283,7 +283,7 @@ fn log_note() -> String {
 /// the local simulation frozen, but explain why instead of a silent black screen.
 /// Only interactive launches may wait for a dialog.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) fn report_spatial_preview_failure(error: &str) {
+pub fn report_spatial_preview_failure(error: &str) {
     if FATAL_MESSAGES.load(Ordering::Acquire) {
         show_error("Spatial Federation preview",
             &format!("Server preview stopped. Local gameplay remains disabled. Return to the menu and check the server log.\n\n{error}"));
