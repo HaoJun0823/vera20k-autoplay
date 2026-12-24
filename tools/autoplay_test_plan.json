@@ -1,5 +1,5 @@
 {
-  "candidate": "skylyn-native-capital-opportunity-reconciled",
+  "candidate": "skylyn-native-capital-recovery-01-miner-delivery",
   "expected_test_names": [
     "ap003_only_screen_requests_the_engineer_handoff",
     "ap003_visible_garrison_without_authored_gun_blocks_capture",
@@ -199,6 +199,8 @@
     "capital_preparation_lease_is_transactional_and_finite",
     "capital_preparation_spares_only_prize_and_yields_to_scope",
     "capital_preparation_stock_needs_a_distinct_commitment_for_second_engineer",
+    "capital_recovery_miner_cursor_is_mission_and_seat_scoped",
+    "capital_recovery_native_miner_delivery_is_not_an_ore_expedition",
     "capital_transport_observation_identity_does_not_reuse_actor_target",
     "capital_transport_observation_wrappers_preserve_cargo_reservation"
   ],

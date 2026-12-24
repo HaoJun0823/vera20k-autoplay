@@ -1775,6 +1775,21 @@ impl<'a> Observation<'a> {
             .then(|| crate::sim::world::autoplay_compat::techno_refund_sim(self.sim, rules, actor))?
     }
 
+    /// The committed native Harvest cursor of an owned miner. In particular,
+    /// finding a refinery and the dock handoff can have a cell NavCom or none.
+    /// Other missions reuse the cursor with a different meaning.
+    pub(crate) fn own_miner_state(&self, id: u64) -> Option<crate::sim::miner::MinerState> {
+        let e = self.sim.entities().get(id)?;
+        if e.owner() != self.house || self.eh(e).current() <= 0 {
+            return None;
+        }
+        let mission = self.em(e);
+        if mission.current().known() != Some(crate::sim::mission::MissionType::Harvest) {
+            return None;
+        }
+        e.miner_state(self.sim.miner(id), mission)
+    }
+
     /// Whether a harvester's hold is full: it should be on its way to a
     /// refinery, not standing where it filled.
     pub fn miner_cargo_full(&self, entity_id: u64) -> Option<bool> {

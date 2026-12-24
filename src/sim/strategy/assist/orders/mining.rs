@@ -412,16 +412,23 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
         let guns=super::super::safety::envelopes(rules,obs,id,&visible,true);
         let dest=obs.destination(id);
         let harvesting=u.mission.known()==Some(MissionType::Harvest);
-        let returning=obs.own_destination_object(id).is_some_and(|bay|
-            obs.owns_object(bay) && obs.entity_type(rules,bay).is_some_and(|t|t.resource_destination));
-        // Native docking, chrono return, loading and unloading do not get
-        // replaced with a district assignment. A real threat may still use
-        // the existing emergency escape and final safety reviews.
-        if returning {
+        use crate::sim::miner::MinerState;
+        let phase=obs.own_miner_state(id);
+        let returning=matches!(phase,Some(MinerState::ReturnToRefinery|MinerState::Dock))
+            || obs.own_destination_object(id).is_some_and(|bay|
+                obs.owns_object(bay) && obs.entity_type(rules,bay).is_some_and(|t|t.resource_destination));
+        // Search/cut with a full hold also belongs to native Harvest until
+        // it advances to finding home. Neither a non-ore staging cell nor
+        // a temporarily absent refinery NavCom is evidence of idle mining.
+        let full_pending=matches!(phase,Some(MinerState::SearchOre|MinerState::Harvest))
+            && obs.miner_cargo_full(id)==Some(true);
+        // Native return and docking must not be replaced by district work.
+        // The existing emergency escape and final safety reviews still run.
+        if returning || full_pending {
             brain.mining.clear_journey(id);
             brain.mining.standby.remove(&id);
             brain.mining.idle_since.remove(&id);
-            if let Some(post)=dest {
+            if let Some(post)=dest.filter(|_|returning) {
                 let sample=brain.mining.samples.entry(id)
                     .or_insert_with(||MineSample::new(now,post,from,cargo));
                 sample.observe(now,post,from,cargo);
@@ -676,6 +683,91 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
 #[cfg(all(test,tests_sim_p_s))]
 mod field_feedback_tests {
     use super::*;
+
+    // Synthetic clear-ground rules: no retail INI, replay or external assets.
+    // A stale ore expedition conflicts with the native refinery staging cell.
+    fn recovery_fixture(
+        mission: MissionType, phase: crate::sim::miner::MinerState,
+        nav: Option<Cell>, cargo: usize,
+    ) -> (crate::sim::world::Simulation, RuleSet, u64) {
+        use crate::sim::miner::{CargoBale, ResourceType};
+        use crate::sim::mission::MissionId;
+        let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[VehicleTypes]\n0=TESTMINER\n[BuildingTypes]\n0=TESTREF\n\
+             [TESTMINER]\nStrength=100\nSpeed=5\nHarvester=yes\nResourceGatherer=yes\n\
+             Storage=40\nDock=TESTREF\nSpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+             [TESTREF]\nStrength=500\nFoundation=2x2\nResourceDestination=yes\n",
+        )).expect("miner fixture rules");
+        let mut sim=crate::sim::arena_fixture::rival_arena_known(&rules,0xD311);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        sim.spawn_object("TESTREF","Americans",8,8,255,&rules).expect("refinery");
+        let id=sim.spawn_object("TESTMINER","Americans",16,16,255,&rules).expect("miner");
+        let frame=sim.session().binary_frame();
+        sim.substrate.mission_assign_exact(id,MissionId::from_known(mission),frame).unwrap();
+        sim.substrate.entities.mission_mut_for_test(id).unwrap().set_handler_state(phase.cursor());
+        sim.substrate.entities.get_mut(id).unwrap().navigation.set_nav_com_for_test(
+            nav.map(|(x,y)|crate::sim::components::NavTargetRef::cell(x,y)));
+        sim.update_miner_for_test(id,|miner|miner.set_cargo_for_test(vec![
+            CargoBale{tiberium_type:crate::rules::tiberium_type::TiberiumTypeId(0),
+                resource_type:ResourceType::Ore,value:25};cargo
+        ])).expect("native hold");
+        (sim,rules,id)
+    }
+
+    #[test]
+    fn capital_recovery_native_miner_delivery_is_not_an_ore_expedition() {
+        use crate::sim::miner::MinerState;
+        let post=(14,14);
+        for (phase,nav,cargo) in [
+            (MinerState::ReturnToRefinery,Some(post),9),
+            (MinerState::ReturnToRefinery,None,40),
+            (MinerState::Dock,None,40),
+            (MinerState::SearchOre,Some(post),40),
+            (MinerState::Harvest,Some(post),40),
+        ] {
+            let (sim,rules,id)=recovery_fixture(MissionType::Harvest,phase,nav,cargo);
+            let owner=sim.interner.get("Americans").unwrap();
+            let obs=Observation::new(&sim,owner);
+            assert_eq!(obs.tick()%15,0);
+            assert_eq!(obs.own_miner_state(id),Some(phase));
+            assert_eq!(obs.destination(id),nav);
+            assert_eq!(obs.own_destination_object(id),None);
+            assert_eq!(obs.miner_cargo_full(id),Some(cargo==40));
+            let mut brain=AssistBrain::new(0xD311);
+            brain.census.refresh(&crate::rules::unit_role::RoleTable::build(&rules),&rules,&obs);
+            assert!(!brain.census.refinery_cells.is_empty());
+            assert!(brain.census.units.iter().any(|u|u.entity_id==id
+                && ore_truck(&rules,&obs,u) && u.controllable()));
+            brain.mining.journeys.insert(id,(post,(16,16),0));
+            brain.mining.standby.insert(id,post);
+            let mut out=Outbox::default();
+            harvesters(&mut brain,&rules,&obs,&mut out);
+            assert!(!out.orders.iter().any(|o|o.actor==id),"{phase:?}: native delivery interrupted");
+            assert!(!brain.mining.journeys.contains_key(&id));
+            assert!(!brain.mining.standby.contains_key(&id));
+            assert!(!brain.mining.rejected.contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn capital_recovery_miner_cursor_is_mission_and_seat_scoped() {
+        use crate::sim::miner::MinerState;
+        let post=(14,14);
+        let (sim,rules,id)=recovery_fixture(MissionType::Guard,MinerState::ReturnToRefinery,Some(post),0);
+        let obs=Observation::new(&sim,sim.interner.get("Americans").unwrap());
+        assert_eq!(obs.own_miner_state(id),None,"Guard cursor is not a Harvest cursor");
+        let mut brain=AssistBrain::new(0xD311);
+        brain.census.refresh(&crate::rules::unit_role::RoleTable::build(&rules),&rules,&obs);
+        brain.mining.journeys.insert(id,(post,(16,16),0));
+        let mut out=Outbox::default();
+        harvesters(&mut brain,&rules,&obs,&mut out);
+        assert!(out.orders.iter().any(|o|o.actor==id && o.goal==Goal::Stop),
+            "an ordinary failed ore expedition may still be interrupted");
+        let (sim,_,id)=recovery_fixture(MissionType::Harvest,MinerState::ReturnToRefinery,None,40);
+        let other=Observation::new(&sim,sim.interner.get("Russians").unwrap());
+        assert_eq!(other.own_miner_state(id),None,"no foreign miner cursor");
+    }
 
     #[test]
     fn ap020_p3_mine_clear_requires_separated_positive_observations(){

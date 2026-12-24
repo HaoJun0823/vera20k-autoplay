@@ -1942,7 +1942,7 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-capital-opportunity-reconciled parent=skylyn-native-capital-transport-evidence contract=1",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-capital-recovery-01-miner-delivery parent=skylyn-native-capital-opportunity-reconciled contract=1",obs.tick());
             log::info!("auto play: ap020_revision tick={} revision=AP-020 parent=AP-019 batch=R5f uca={} sbe={} barracks_first={}",obs.tick(),tactics::uca_enabled(),sbe_enabled(),barracks_first_enabled());
         }
         if obs.tick() % 600 == 0 {
