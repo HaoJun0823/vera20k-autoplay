@@ -14,6 +14,7 @@ pub enum Request {
     BuildOptions,
     Placement { type_name: String, x: u16, y: u16 },
     Cell { x: u16, y: u16 },
+    View { rect: super::view::ViewRect },
     Quit,
     Order { order: Order },
 }
@@ -22,38 +23,47 @@ pub enum Request {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Order {
     Move {
+        #[serde(deserialize_with = "deserialize_id")]
         unit: u64,
         x: u16,
         y: u16,
     },
     Stop {
+        #[serde(deserialize_with = "deserialize_id")]
         unit: u64,
     },
     Attack {
+        #[serde(deserialize_with = "deserialize_id")]
         unit: u64,
+        #[serde(deserialize_with = "deserialize_id")]
         target: u64,
     },
     AttackMove {
+        #[serde(deserialize_with = "deserialize_id")]
         unit: u64,
         x: u16,
         y: u16,
     },
     AttackCell {
+        #[serde(deserialize_with = "deserialize_id")]
         unit: u64,
         x: u16,
         y: u16,
     },
     Guard {
+        #[serde(deserialize_with = "deserialize_id")]
         unit: u64,
         x: u16,
         y: u16,
     },
     Deploy {
+        #[serde(deserialize_with = "deserialize_id")]
         unit: u64,
     },
     Rally {
         x: u16,
         y: u16,
+        #[serde(deserialize_with = "deserialize_ids")]
         producers: Vec<u64>,
     },
     Build {
@@ -73,16 +83,21 @@ pub enum Order {
         category: ProductionCategory,
     },
     Sell {
+        #[serde(deserialize_with = "deserialize_id")]
         building: u64,
     },
     Repair {
+        #[serde(deserialize_with = "deserialize_id")]
         building: u64,
     },
     Unload {
+        #[serde(deserialize_with = "deserialize_id")]
         transport: u64,
     },
     Capture {
+        #[serde(deserialize_with = "deserialize_id")]
         unit: u64,
+        #[serde(deserialize_with = "deserialize_id")]
         building: u64,
     },
     SuperWeapon {
@@ -90,6 +105,35 @@ pub enum Order {
         x: u16,
         y: u16,
     },
+}
+
+// The spatial presentation protocol carries decimal text IDs so a JS
+// gateway cannot round an identity. Keep legacy numeric orders compatible.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireId {
+    Number(u64),
+    Text(String),
+}
+impl WireId {
+    fn exact<E: serde::de::Error>(self) -> Result<u64, E> {
+        match self {
+            Self::Number(id) => Ok(id),
+            Self::Text(text) => {
+                let id = text.parse::<u64>().map_err(E::custom)?;
+                if id.to_string() != text {
+                    return Err(E::custom("noncanonical object ID"));
+                }
+                Ok(id)
+            }
+        }
+    }
+}
+fn deserialize_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    WireId::deserialize(d)?.exact()
+}
+fn deserialize_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+    Vec::<WireId>::deserialize(d)?.into_iter().map(WireId::exact).collect()
 }
 
 impl Order {

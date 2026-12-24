@@ -50,6 +50,8 @@ pub struct Session {
     house: InternedId,
     max_ticks: Option<u64>,
     spectate: bool,
+    map_source_sha256: Option<String>,
+    rules_hash: String,
 }
 
 impl Session {
@@ -91,7 +93,15 @@ impl Session {
             .current_house()
             .filter(|id| sim.houses().contains_key(id))
             .ok_or("skirmish did not load a local house")?;
+        use crate::map::source::LoadedMapSource;
+        let map_source_sha256 = match &loaded.source {
+            LoadedMapSource::Loose { source_sha256, .. }
+            | LoadedMapSource::Mix { source_sha256, .. }
+            | LoadedMapSource::Bundled { source_sha256, .. } => Some(source_sha256.clone()),
+            _ => None,
+        };
         let mut session = Self::from_runtime(loaded.runtime, house, options.max_ticks);
+        session.map_source_sha256 = map_source_sha256;
         session.spectate = options.spectate;
         let ready = Event::Ready {
             schema: SCHEMA,
@@ -117,11 +127,14 @@ impl Session {
         runtime
             .simulation
             .hash_state_every(std::num::NonZeroU64::MAX);
+        let rules_hash = format!("{:016x}", runtime.resources.rules.simulation_config_hash());
         Self {
             runtime,
             house,
             max_ticks,
             spectate: false,
+            map_source_sha256: None,
+            rules_hash,
         }
     }
 
@@ -152,6 +165,7 @@ impl Session {
             Request::Order { order } => self.queue(order),
             Request::Placement { type_name, x, y } => self.placement(&type_name, x, y),
             Request::Cell { x, y } => self.cell(x, y),
+            Request::View { rect } => self.frame_view(rect).map(|view| Event::View { view }),
         };
         result.unwrap_or_else(|message| Event::Error {
             message,
@@ -301,9 +315,27 @@ impl Session {
     }
 
     fn build_options(&self) -> Event {
+        Event::BuildOptions {
+            options: self.observe_build_options(),
+        }
+    }
+
+    pub(super) fn viewer_house(&self) -> InternedId {
+        self.house
+    }
+
+    pub(super) fn map_source_sha256(&self) -> Option<&str> {
+        self.map_source_sha256.as_deref()
+    }
+
+    pub(super) fn view_rules_hash(&self) -> String {
+        self.rules_hash.clone()
+    }
+
+    pub(super) fn observe_build_options(&self) -> Vec<BuildOption> {
         let sim = self.sim();
         let names = sim.interner();
-        let options = build_options_for_owner(
+        build_options_for_owner(
             sim,
             &self.runtime.resources.rules,
             names.resolve(self.house),
@@ -315,8 +347,7 @@ impl Session {
             category: option.queue_category,
             cost: option.cost,
         })
-        .collect();
-        Event::BuildOptions { options }
+        .collect()
     }
 
     fn placement(&self, name: &str, x: u16, y: u16) -> Result<Event, String> {
@@ -373,7 +404,7 @@ impl Session {
         })
     }
 
-    fn observe(&self) -> Observation {
+    pub(super) fn observe_house(&self) -> House {
         let sim = self.sim();
         let names = sim.interner();
         let economy = sim.houses().get(&self.house).map(|house| house.economy());
@@ -382,13 +413,18 @@ impl Session {
             &self.runtime.resources.rules,
             names.resolve(self.house),
         );
-        let house = House {
+        House {
             name: sim.house_display_name(self.house).to_owned(),
             credits: economy.map_or(0, |economy| economy.credits()),
             spent_credits: economy.map_or(0, |economy| economy.spent_credits()),
             power_output,
             power_drain,
-        };
+        }
+    }
+
+    fn observe(&self) -> Observation {
+        let sim = self.sim();
+        let names = sim.interner();
         let mut units = Vec::new();
         let mut contacts = Vec::new();
         for (id, entity, hot) in sim.entities().iter_with_hot() {
@@ -413,8 +449,27 @@ impl Session {
                 health: hot.health().current(),
             });
         }
+        let (map_width, map_height) = sim
+            .resolved_terrain()
+            .map_or((0, 0), |terrain| (terrain.width(), terrain.height()));
+        Observation {
+            tick: sim.session().tick(),
+            binary_frame: sim.session().binary_frame(),
+            state_hash: format!("{:016x}", sim.state_hash()),
+            map_width,
+            map_height,
+            house: self.observe_house(),
+            units,
+            contacts,
+            factories: self.observe_factories(),
+        }
+    }
+
+    pub(super) fn observe_factories(&self) -> Vec<Factory> {
+        let sim = self.sim();
+        let names = sim.interner();
         let registry = sim.production().factories();
-        let factories = FACTORY_CATEGORIES
+        FACTORY_CATEGORIES
             .into_iter()
             .filter_map(|category| {
                 let view = registry.view(self.house, category)?;
@@ -431,20 +486,6 @@ impl Session {
                         .collect(),
                 })
             })
-            .collect();
-        let (map_width, map_height) = sim
-            .resolved_terrain()
-            .map_or((0, 0), |terrain| (terrain.width(), terrain.height()));
-        Observation {
-            tick: sim.session().tick(),
-            binary_frame: sim.session().binary_frame(),
-            state_hash: format!("{:016x}", sim.state_hash()),
-            map_width,
-            map_height,
-            house,
-            units,
-            contacts,
-            factories,
-        }
+            .collect()
     }
 }

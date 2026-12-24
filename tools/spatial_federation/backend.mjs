@@ -62,7 +62,7 @@ export class NativeBackend {
       if (end < 0) break;
       if (!this.#pending) return this.#fail(new Error('unsolicited native worker response'));
       let event;
-      try { event = parseSafeJson(this.#line + this.#decoder.end()); }
+      try { event = parseNativeJson(this.#line + this.#decoder.end()); }
       catch (error) { return this.#fail(new Error(`invalid native worker JSON: ${error.message}`)); }
       this.#line = ''; this.#bytes = 0;
       const { resolve, timer } = this.#pending;
@@ -93,6 +93,20 @@ function observation(event) {
   return value;
 }
 
+// Native observations still use numeric u64 IDs in the legacy CLI. V8's
+// reviver source preserves their original digits; all other unsafe numeric
+// fields remain rejected. Client orders should use canonical decimal text.
+export function parseNativeJson(text) {
+  return JSON.parse(text, (key, value, context) => {
+    if (typeof value === 'number' && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) {
+      const raw = context?.source;
+      if (key === 'id' && typeof raw === 'string' && /^(0|[1-9]\d{0,19})$/.test(raw) && BigInt(raw) <= 0xffffffffffffffffn) return raw;
+      throw new Error('unsafe JSON numeric value');
+    }
+    return value;
+  });
+}
+
 // One authoritative clock. Orders and queries serialize with ticks; polling
 // the cached committed observation never steps the native simulation.
 export class MatchClock {
@@ -117,7 +131,7 @@ export class MatchClock {
   }
   submit(request) {
     if (this.#phase !== 'running') return Promise.reject(new Error('match is not running'));
-    if (!request || !['order', 'build_options', 'placement', 'cell'].includes(request.cmd)) return Promise.reject(new Error('unsupported client request'));
+    if (!request || !['order', 'build_options', 'placement', 'cell', 'view'].includes(request.cmd)) return Promise.reject(new Error('unsupported client request'));
     if (this.#queue.length >= this.#limit) return Promise.reject(new Error('command queue full'));
     return new Promise((resolve, reject) => this.#queue.push({ request, resolve, reject }));
   }
@@ -143,9 +157,9 @@ export class MatchClock {
         try {
           const event = await this.#backend.request(item.request);
           if (this.#phase !== 'running') throw new Error('match stopped');
-          const expected = { order: 'queued', build_options: 'build_options', placement: 'placement', cell: 'cell' }[item.request.cmd];
+          const expected = { order: 'queued', build_options: 'build_options', placement: 'placement', cell: 'cell', view: 'view' }[item.request.cmd];
           if (event?.event === 'error' && event.fatal === false) { item.resolve(event); continue; }
-          if (event?.event !== expected || (expected === 'queued' && event.tick !== this.#state.tick)) throw new Error('invalid native command receipt');
+          if (event?.event !== expected || (expected === 'queued' && event.tick !== this.#state.tick) || (expected === 'view' && event.view?.tick !== this.#state.tick)) throw new Error('invalid native command receipt');
           item.resolve(expected === 'queued' ? { ...event, sequence: ++this.#sequence } : event);
         } catch (error) { item.reject(error); throw error; }
       }

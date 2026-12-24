@@ -20,6 +20,8 @@ else {
     } else if (req.cmd === 'order') {
       if (req.order?.action === 'reject') emit({ event: 'error', fatal: false, message: 'fixture refusal' });
       else emit({ event: 'queued', tick });
+    } else if (req.cmd === 'view') {
+      emit({ event: 'view', view: { schema: 'vera20k.spatial.view.v1', tick: tick + (mode === 'wrong-view' ? 1 : 0), binary_frame: tick, map_width: 512, map_height: 512, map_source_sha256: 'a'.repeat(64), rules_hash: 'b'.repeat(16), rect: req.rect, house: {}, factories: [], build_options: [], actors: [], cells: [] } });
     } else if (req.cmd === 'build_options') emit({ event: 'build_options', options: [] });
     else emit({ event: 'error', fatal: false, message: 'fixture unsupported' });
   }

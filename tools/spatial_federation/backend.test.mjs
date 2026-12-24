@@ -64,3 +64,20 @@ test('unsafe u64 JSON numbers fail rather than alias entity identities', () => {
   assert.throws(() => parseSafeJson('{"id":9007199254740993}'), /unsafe/);
   assert.equal(parseSafeJson('{"id":9007199254740991}').id, Number.MAX_SAFE_INTEGER);
 });
+
+
+test('view query shares the authoritative clock and does not advance it', async t => {
+  const match = clock(t); await match.start();
+  const rect = { x: 0, y: 0, width: 8, height: 8 };
+  const [view, order] = await Promise.all([
+    match.submit({ cmd: 'view', rect }), match.submit({ cmd: 'order', order: { action: 'deploy', unit: '18446744073709551615' } }),
+  ]);
+  assert.equal(view.view.tick, order.tick);
+  assert.deepEqual(view.view.rect, rect);
+});
+test('uncommitted native view is refused and faults the backend', async t => {
+  const match = clock(t, ['--mode', 'wrong-view']); await match.start();
+  await assert.rejects(match.submit({ cmd: 'view', rect: { x: 0, y: 0, width: 8, height: 8 } }), /invalid native command receipt/);
+  assert.equal(match.status().phase, 'faulted');
+  assert.equal(match.status().observation.tick, 0);
+});

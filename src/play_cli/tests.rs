@@ -285,3 +285,39 @@ fn skipping_frame_hashes_leaves_the_observations_unchanged() {
     assert!(hashing.sim().next_frame_hashes_state());
     assert!(!quiet.sim().next_frame_hashes_state());
 }
+
+#[test]
+fn spatial_order_ids_preserve_full_width_and_legacy_numbers() {
+    for value in ["18446744073709551615", "\"18446744073709551615\""] {
+        let request = serde_json::from_str::<Request>(&format!(
+            r#"{{"cmd":"order","order":{{"action":"deploy","unit":{value}}}}}"#
+        )).unwrap();
+        assert!(matches!(request, Request::Order { order: Order::Deploy { unit: u64::MAX } }));
+    }
+    for value in ["\"18446744073709551616\"", "\"01\"", "\"-1\""] {
+        assert!(serde_json::from_str::<Request>(&format!(
+            r#"{{"cmd":"order","order":{{"action":"deploy","unit":{value}}}}}"#
+        )).is_err());
+    }
+}
+
+#[test]
+fn spatial_view_rect_checks_bounds_without_wraparound() {
+    use super::view::ViewRect;
+    assert!(ViewRect { x: 448, y: 448, width: 64, height: 64 }.valid(512, 512));
+    assert!(!ViewRect { x: 449, y: 448, width: 64, height: 64 }.valid(512, 512));
+    assert!(!ViewRect { x: 0, y: 0, width: 65, height: 64 }.valid(512, 512));
+    assert!(!ViewRect { x: 65535, y: 0, width: 1, height: 1 }.valid(65535, 512));
+    assert!(!ViewRect { x: 0, y: 0, width: 0, height: 1 }.valid(512, 512));
+}
+
+#[test]
+fn spatial_view_without_terrain_fails_without_advancing() {
+    let mut session = session();
+    let tick = session.sim().session().tick();
+    let result = session.handle(Request::View { rect: super::view::ViewRect {
+        x: 0, y: 0, width: 1, height: 1,
+    }});
+    assert!(matches!(result, Event::Error { fatal: false, .. }));
+    assert_eq!(session.sim().session().tick(), tick);
+}

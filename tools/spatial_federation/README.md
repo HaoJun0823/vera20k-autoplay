@@ -1,8 +1,8 @@
-# Spatial Federation: native backend development harness (F1a)
+# Spatial Federation: native backend development harness (F1a / F1b-view)
 
 See [roadmap](../../docs/en/spatial-federation/README.md) and [checkpoint](../../docs/en/spatial-federation/CHECKPOINT.md). This is an optional **local diagnostic adapter**, not yet a graphical game client, a regional simulation, or a production server. It uses the actual upstream `vera20k-play` native skirmish CLI; it does not implement any game rules in JS. No existing relay or normal game startup is modified.
 
-The host owns a single native child and advances it autonomously in batches of three ticks, targeting 45 TPS without catch-up bursts. Commands are serialized with ticks in a bounded queue (64 pending, at most 8 per batch); clients cannot issue tick/quit. A queued receipt means native admission, not proof that gameplay took effect. Polling returns the last committed observation, never advances the match. On fault the adapter stops and retains the last known observation. There is no same-match recovery, public deployment or durable command journal. This one-match diagnostic host ends on operator shutdown; after natural finish it retains the final state until shutdown. Startup/fault validation is bounded; the JS adapter rejects unsafe numeric IDs instead of rounding. It is not a replacement for full-width Rust IDs.
+The host owns a single native child and advances it autonomously in batches of three ticks, targeting 45 TPS without catch-up bursts. Commands are serialized with ticks in a bounded queue (64 pending, at most 8 per batch); clients cannot issue tick/quit. A queued receipt means native admission, not proof that gameplay took effect. Polling returns the last committed observation, never advances the match. On fault the adapter stops and retains the last known observation. There is no same-match recovery, public deployment or durable command journal. This one-match diagnostic host ends on operator shutdown; after natural finish it retains the final state until shutdown. Startup/fault validation is bounded; the adapter preserves unsafe native numeric object IDs as exact decimal text using Node 22’s JSON reviver source, and rejects other unsafe numbers. New orders may send decimal string IDs.
 
 ## Native run (local Windows example; not yet executed in the delivery environment)
 
@@ -32,10 +32,24 @@ Invoke-RestMethod "$url/request" -Method Post -Headers $headers -ContentType 'ap
 
 `GET /state` returns `phase` (starting/running/finished/faulted/stopped), optional error or finish reason, and the latest native observation. `POST /request` accepts the native `order`, `build_options`, `placement`, and `cell` requests documented in [play CLI](../../src/play_cli/README.md). The initial schema/map/seed are checked against the worker's ready event, but this is not a map-content digest handshake. This is trusted operator diagnostics only: the underlying contacts projection has known fog/disguise limitations. No CORS, no public bind; keep the token private. A slow or absent client does not gate the simulation, but worker observation serialization is on the critical path; do not use this adapter to measure federation speed or as the final GUI protocol.
 
+## F1b-view: bounded native presentation (implementation, pending Rust validation)
+
+The new `view` request reads native actor positions (including sub-cell leptons and elevation), facing, health, ownership, cell fog, visible overlays, House, factories and build options at one committed tick. `map_source_sha256` identifies the exact loaded map source bytes and `rules_hash` identifies the native rules compatibility hash. The latter is not a complete asset or Mod digest. No game rules are run by this query. It is separate from the old `state` response. Rectangles use native `rx/ry` coordinates, not the old sliced-map coordinates. Maximum 4096 cells and 4096 actors; oversize queries are refused, not silently truncated. Invalid terrain cells are omitted. Buildings are currently selected by their anchor cell, not complete footprint.
+
+With the same loopback token, `POST /view` accepts:
+
+```json
+{"rect":{"x":0,"y":0,"width":64,"height":64},"baseline":null}
+```
+
+Reply contains a monotonically increasing `revision`, `baseline`, native `tick`, map/rules identities and rectangle, latest House/factory/build-option fields, plus `actors` and `cells` collections of `{upsert, remove}`. Actor removals are decimal ID strings; cell removals are `x,y` strings. A `null` baseline requires replacing the complete view. A client supplies its last successfully applied revision to receive a delta. An unknown baseline or changed rectangle gives a fresh picture. There is one acknowledged baseline per trusted local session; overlapping polls are refused. A lost response can be repaired with `baseline:null`. Entity removals mean departure from the view, not necessarily death. The client must compare map/rules identities before rendering and clear all cached rows on a fresh picture. Example deploy: `{"cmd":"order","order":{"action":"deploy","unit":"18446744073709551615"}}` (illustrative ID only; use the server's actual ID).
+
+**Not a GUI or public-player protocol yet.** Contacts still have the native CLI's fog/disguise limitation, and the view is not a full presentation frame: no animation/effect/audio events, precise building footprint interest, memory of last-seen overlays or sidebar per-factory projection yet. No client tick gate or native renderer hookup. Each native view still scans the actor store and calculates build options; the older tick path also hashes/serializes observations, so this is not a performance implementation. The gateway only sends changed actor/cell rows to its consumer; the native child still returns the bounded full view. Do not expose publicly. Native code is not yet compiled in this environment.
+
 ## Focused tests
 
 ```sh
-node --test tools/spatial_federation/backend.test.mjs tools/dedicated_lockstep/match.test.mjs tools/dedicated_lockstep/host.test.mjs
+node --test tools/spatial_federation/*.test.mjs tools/dedicated_lockstep/match.test.mjs tools/dedicated_lockstep/host.test.mjs
 ```
 
-The new tests spawn a protocol fixture, not the native binary. They establish process lifecycle, independent ticking, ordering, queue bounds, failure and exact JSON numeric safety only. The next increment must execute with real assets and implement native presentation / command routing; no GUI claim yet.
+The backend tests spawn a protocol fixture, not the native binary; view tests also exercise delta and identity validation directly. They establish process lifecycle, independent ticking, ordering, queue bounds, failure and exact JSON numeric safety only. The next increment must execute with real assets and implement native presentation / command routing; no GUI claim yet.

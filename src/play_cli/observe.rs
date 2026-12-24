@@ -18,6 +18,9 @@ pub enum Event {
     State {
         observation: Observation,
     },
+    View {
+        view: super::view::FrameView,
+    },
     Queued {
         tick: u64,
     },
