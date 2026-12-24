@@ -1,4 +1,4 @@
-# Spatial Federation: native backend development harness (F1a / F1b-view)
+# Spatial Federation: native backend development harness (F1a / F1b-receiver)
 
 See [roadmap](../../docs/en/spatial-federation/README.md) and [checkpoint](../../docs/en/spatial-federation/CHECKPOINT.md). This is an optional **local diagnostic adapter**, not yet a graphical game client, a regional simulation, or a production server. It uses the actual upstream `vera20k-play` native skirmish CLI; it does not implement any game rules in JS. No existing relay or normal game startup is modified.
 
@@ -46,10 +46,14 @@ Reply contains a monotonically increasing `revision`, `baseline`, native `tick`,
 
 **Not a GUI or public-player protocol yet.** Contacts still have the native CLI's fog/disguise limitation, and the view is not a full presentation frame: no animation/effect/audio events, precise building footprint interest, memory of last-seen overlays or sidebar per-factory projection yet. No client tick gate or native renderer hookup. Each native view still scans the actor store and calculates build options; the older tick path also hashes/serializes observations, so this is not a performance implementation. The gateway only sends changed actor/cell rows to its consumer; the native child still returns the bounded full view. Do not expose publicly. Native code is not yet compiled in this environment.
 
+## F1b-receiver: client-side Rust contract (not GUI attachment)
+
+`src/app/match_runtime/spatial_replica.rs` is the client match-layer receiver. `ExpectedWorld` must come from independently loaded local map/rules, not the server's own claim. `Replica::apply` validates all upserts/removals, identity, requested rectangle, revision and baseline before mutation. `ActorId` is a native u64 represented by canonical decimal text on the wire. `spatial_connection.rs` (desktop only) provides bounded blocking loopback HTTP polling and order submission for a future I/O worker; do not call from the GUI/sim thread. It refuses commands before a successful verified poll, and never retries an ambiguous order response. Queued receipts are not execution; poll subsequent committed state for the outcome. The first supported order vocabulary includes deploy, move, attack, stop, build, place and place_mobile. No GUI caller is installed yet, no server-side exactly-once command protocol or session resume, no secure public transport. `gateway.test.mjs` uses the actual HTTP handler and a fixture child that mimics a later deployment state transition, not real native gameplay.
+
 ## Focused tests
 
 ```sh
 node --test tools/spatial_federation/*.test.mjs tools/dedicated_lockstep/match.test.mjs tools/dedicated_lockstep/host.test.mjs
 ```
 
-The backend tests spawn a protocol fixture, not the native binary; view tests also exercise delta and identity validation directly. They establish process lifecycle, independent ticking, ordering, queue bounds, failure and exact JSON numeric safety only. The next increment must execute with real assets and implement native presentation / command routing; no GUI claim yet.
+The backend tests spawn a protocol fixture, not the native binary; view tests also exercise delta and identity validation directly. They establish process lifecycle, independent ticking, ordering, queue bounds, failure and exact JSON numeric safety only. The Rust receiver and transport tests require a Rust toolchain; the next increment must compile the native code and connect the real presentation/input owners. No GUI claim yet.

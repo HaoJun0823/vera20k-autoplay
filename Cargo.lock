@@ -4065,6 +4065,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "ureq",
  "vera20k-app-leaf",
  "vera20k-audio",
  "vera20k-gui",

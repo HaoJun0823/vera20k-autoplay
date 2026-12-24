@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Optional spatial server presentation receiver. This is not a Simulation:
+//! it cannot tick, spawn native actors or authorize a gameplay operation.
+//! The desktop transport owns it until a whole validated picture is published.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::map::entities::EntityCategory;
+use crate::sim::production::{BuildQueueState, ProductionCategory};
+
+pub const MAX_ROWS: usize = 4096;
+pub const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_WIRE_COUNTER: u64 = 9_007_199_254_740_991;
+const SCHEMA: &str = "vera20k.spatial.view.v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ActorId(pub u64);
+
+impl TryFrom<String> for ActorId {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let id = text.parse::<u64>().map_err(|_| "invalid actor identity")?;
+        if id.to_string() != text {
+            return Err("noncanonical actor identity");
+        }
+        Ok(Self(id))
+    }
+}
+
+impl From<ActorId> for String {
+    fn from(id: ActorId) -> Self {
+        id.0.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Rect {
+    pub fn valid(self, width: u16, height: u16) -> bool {
+        self.width > 0
+            && self.height > 0
+            && usize::from(self.width) * usize::from(self.height) <= MAX_ROWS
+            && self.x.checked_add(self.width).is_some_and(|end| end <= width)
+            && self.y.checked_add(self.height).is_some_and(|end| end <= height)
+    }
+
+    fn contains(self, (x, y): (u16, u16)) -> bool {
+        x.checked_sub(self.x).is_some_and(|dx| dx < self.width)
+            && y.checked_sub(self.y).is_some_and(|dy| dy < self.height)
+    }
+}
+
+/// These values must come from the client's locally loaded map and rules,
+/// not from the first network response. This handshake does not cover art.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedWorld {
+    pub map_source_sha256: String,
+    pub rules_hash: String,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl ExpectedWorld {
+    pub fn valid(&self) -> bool {
+        self.width > 0 && self.height > 0
+            && hex(&self.map_source_sha256, 64) && hex(&self.rules_hash, 16)
+    }
+}
+
+fn hex(text: &str, size: usize) -> bool {
+    text.len() == size && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Actor {
+    pub id: ActorId,
+    pub owner_key: String,
+    pub owner: String,
+    pub owned: bool,
+    pub type_name: String,
+    pub category: EntityCategory,
+    pub x: u16,
+    pub y: u16,
+    pub world: [i32; 3],
+    pub level: u8,
+    pub facing: u16,
+    pub health: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Overlay {
+    pub kind: Option<u16>,
+    pub data: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Cell {
+    pub x: u16,
+    pub y: u16,
+    pub revealed: bool,
+    pub visible: bool,
+    pub level: Option<u8>,
+    pub land_type: Option<u8>,
+    pub overlay: Option<Overlay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct House {
+    pub name: String,
+    pub credits: i32,
+    pub spent_credits: i32,
+    pub power_output: i32,
+    pub power_drain: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Factory {
+    pub category: ProductionCategory,
+    pub type_name: String,
+    pub progress: u16,
+    pub state: BuildQueueState,
+    pub queue: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BuildOption {
+    pub type_name: String,
+    pub category: ProductionCategory,
+    pub cost: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Header {
+    pub revision: u64,
+    pub baseline: Option<u64>,
+    pub tick: u64,
+    pub binary_frame: u32,
+    pub rect: Rect,
+    pub house: House,
+    pub factories: Vec<Factory>,
+    pub build_options: Vec<BuildOption>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Changes<T, K> {
+    upsert: Vec<T>,
+    remove: Vec<K>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Patch {
+    schema: String,
+    map_source_sha256: String,
+    rules_hash: String,
+    map_width: u16,
+    map_height: u16,
+    #[serde(flatten)]
+    header: Header,
+    actors: Changes<Actor, ActorId>,
+    cells: Changes<Cell, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Replica {
+    header: Option<Header>,
+    actors: BTreeMap<ActorId, Actor>,
+    cells: BTreeMap<(u16, u16), Cell>,
+}
+
+impl Replica {
+    pub fn header(&self) -> Option<&Header> { self.header.as_ref() }
+    pub fn actors(&self) -> &BTreeMap<ActorId, Actor> { &self.actors }
+    pub fn cells(&self) -> &BTreeMap<(u16, u16), Cell> { &self.cells }
+    pub fn baseline(&self) -> Option<u64> { self.header.as_ref().map(|h| h.revision) }
+
+    /// Validate the complete patch before touching any published row. A bad
+    /// packet never advances the acknowledged revision, nor partially changes
+    /// the picture. A removal only means a row left this interest rectangle.
+    pub fn apply(&mut self, expected: &ExpectedWorld, requested: Rect, patch: Patch) -> Result<(), &'static str> {
+        let Patch { schema, map_source_sha256, rules_hash, map_width, map_height, header, actors, cells } = patch;
+        if schema != SCHEMA || !expected.valid()
+            || !map_source_sha256.eq_ignore_ascii_case(&expected.map_source_sha256)
+            || !rules_hash.eq_ignore_ascii_case(&expected.rules_hash)
+            || (map_width, map_height) != (expected.width, expected.height)
+            || header.rect != requested || !requested.valid(map_width, map_height)
+        {
+            return Err("view content or interest mismatch");
+        }
+        if header.revision == 0 || header.revision > MAX_WIRE_COUNTER || header.tick > MAX_WIRE_COUNTER
+            || self.header.as_ref().is_some_and(|old| header.revision <= old.revision || header.tick < old.tick)
+        {
+            return Err("view revision or tick regressed");
+        }
+        let reset = header.baseline.is_none();
+        if !reset && !self.header.as_ref().is_some_and(|old| Some(old.revision) == header.baseline && old.rect == requested) {
+            return Err("view baseline mismatch");
+        }
+        let actor_keys = actors.upsert.iter().map(|a| a.id);
+        if actors.upsert.iter().any(|a| !requested.contains((a.x, a.y)) || a.type_name.is_empty()) {
+            return Err("invalid actor row");
+        }
+        if cells.upsert.iter().any(|c| !requested.contains((c.x, c.y))) {
+            return Err("invalid cell row");
+        }
+        let cell_removals = cells.remove.iter().map(|key| parse_cell(key)).collect::<Result<Vec<_>, _>>()?;
+        if cell_removals.iter().any(|&key| !requested.contains(key)) {
+            return Err("invalid cell removal");
+        }
+        validate_changes(&self.actors, reset, actor_keys, &actors.remove, MAX_ROWS)?;
+        validate_changes(&self.cells, reset, cells.upsert.iter().map(|c| (c.x, c.y)), &cell_removals,
+            usize::from(requested.width) * usize::from(requested.height))?;
+        // From here all operations are infallible (except allocation failure).
+        if reset { self.actors.clear(); self.cells.clear(); }
+        for id in actors.remove { self.actors.remove(&id); }
+        for row in actors.upsert { self.actors.insert(row.id, row); }
+        for key in cell_removals { self.cells.remove(&key); }
+        for row in cells.upsert { self.cells.insert((row.x, row.y), row); }
+        self.header = Some(header);
+        Ok(())
+    }
+}
+
+fn parse_cell(text: &str) -> Result<(u16, u16), &'static str> {
+    let (x, y) = text.split_once(',').ok_or("invalid cell identity")?;
+    let x = x.parse::<u16>().map_err(|_| "invalid cell x")?;
+    let y = y.parse::<u16>().map_err(|_| "invalid cell y")?;
+    if format!("{x},{y}") != text { return Err("noncanonical cell identity"); }
+    Ok((x, y))
+}
+
+fn validate_changes<K: Copy + Ord, V>(old: &BTreeMap<K, V>, reset: bool,
+    upserts: impl Iterator<Item = K>, removals: &[K], limit: usize) -> Result<(), &'static str> {
+    if removals.len() > limit || (reset && !removals.is_empty()) { return Err("invalid removal budget"); }
+    let mut touched = BTreeSet::new();
+    let mut count = if reset { 0 } else { old.len() };
+    for key in removals {
+        if !old.contains_key(key) || !touched.insert(*key) { return Err("unknown or duplicate removal"); }
+        count -= 1;
+    }
+    let mut upsert_count = 0;
+    for key in upserts {
+        upsert_count += 1;
+        if upsert_count > limit || !touched.insert(key) { return Err("duplicate row or row budget exceeded"); }
+        if reset || !old.contains_key(&key) { count += 1; }
+    }
+    if count > limit { return Err("replica row budget exceeded"); }
+    Ok(())
+}
+
+/// The first player-visible command chain. Serialize IDs as decimal strings;
+/// the authoritative native backend, not this projection, admits orders.
+#[derive(Debug, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Order {
+    Deploy { unit: ActorId },
+    Move { unit: ActorId, x: u16, y: u16 },
+    Attack { unit: ActorId, target: ActorId },
+    Stop { unit: ActorId },
+    Build { type_name: String },
+    Place { type_name: String, x: u16, y: u16 },
+    PlaceMobile { category: ProductionCategory },
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum OrderReply {
+    /// Native admission only, NOT execution or proof of a gameplay result.
+    Queued { tick: u64, sequence: u64 },
+    Error { message: String, fatal: bool },
+}
+
+#[cfg(all(test, tests_app_match))]
+#[path = "spatial_replica_tests.rs"]
+mod tests;
