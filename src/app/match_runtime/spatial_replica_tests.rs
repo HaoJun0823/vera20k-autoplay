@@ -135,3 +135,12 @@ fn transport_does_not_retry_uncertain_deploy() {
     assert!(client.issue(&order).unwrap_err().contains("previous order outcome"));
     worker.join().unwrap();
 }
+
+#[test]
+fn native_orders_preserve_server_ids_and_reject_local_only_commands() {
+    use crate::sim::command::Command;
+    let order = order_from_command(&Command::Move { entity_id: u64::MAX, target_rx: 4, target_ry: 5 }, |_| None).unwrap();
+    assert_eq!(serde_json::to_value(order).unwrap(), json!({"action":"move","unit":"18446744073709551615","x":4,"y":5}));
+    assert!(order_from_command(&Command::Select { entity_ids: vec![1], additive: false }, |_| None).is_err());
+    assert!(order_from_command(&Command::SetGameSpeed { speed: 3 }, |_| None).is_err());
+}

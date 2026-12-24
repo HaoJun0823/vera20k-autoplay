@@ -92,6 +92,8 @@ pub mod app {
         pub mod spatial_replica;
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         pub mod spatial_connection;
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        pub mod spatial_io;
         pub mod sound_dispatch;
         pub mod startup;
         pub mod tactical_queries;

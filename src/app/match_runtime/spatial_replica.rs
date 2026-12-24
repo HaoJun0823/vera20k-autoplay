@@ -272,6 +272,28 @@ pub enum Order {
     PlaceMobile { category: ProductionCategory },
 }
 
+/// Translate only commands with an exact native CLI counterpart. The caller
+/// resolves local interned type IDs to names; never transmit interned indexes.
+/// Selection is presentation-local, not an authority command. Unsupported
+/// commands must not fall through to the local simulation in attach mode.
+pub fn order_from_command(
+    command: &crate::sim::command::Command,
+    type_name: impl Fn(crate::sim::intern::InternedId) -> Option<String>,
+) -> Result<Order, &'static str> {
+    use crate::sim::command::Command;
+    let name = |id| type_name(id).filter(|name| !name.is_empty()).ok_or("unknown local type identity");
+    match command {
+        Command::DeployMcv { entity_id } => Ok(Order::Deploy { unit: ActorId(*entity_id) }),
+        Command::Move { entity_id, target_rx, target_ry } => Ok(Order::Move { unit: ActorId(*entity_id), x: *target_rx, y: *target_ry }),
+        Command::Attack { attacker_id, target_id } => Ok(Order::Attack { unit: ActorId(*attacker_id), target: ActorId(*target_id) }),
+        Command::Stop { entity_id } => Ok(Order::Stop { unit: ActorId(*entity_id) }),
+        Command::QueueProduction { type_id } => Ok(Order::Build { type_name: name(*type_id)? }),
+        Command::PlaceReadyBuilding { type_id, rx, ry } => Ok(Order::Place { type_name: name(*type_id)?, x: *rx, y: *ry }),
+        Command::PlaceProducedMobile { category } => Ok(Order::PlaceMobile { category: *category }),
+        _ => Err("command not supported by spatial attachment"),
+    }
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum OrderReply {
