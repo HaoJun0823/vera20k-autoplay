@@ -617,6 +617,142 @@ pub struct OwnEntity {
     pub orderable: bool,
 }
 
+/// Actual own mission slots. Queued/effective is not the committed current
+/// mission. None on the outer field means no native mission row was present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeMissionState {
+    pub current: MissionId,
+    pub queued: MissionId,
+    pub suspended: MissionId,
+    pub effective: MissionId,
+}
+
+/// Local ownership/admissibility facts, not a grant to send an order.
+/// Board domains are separate switches and do not prove per-action authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeOrderScope {
+    pub native_orderable: bool,
+    pub orderable: bool,
+    pub excluded_by_hand_or_team: bool,
+    pub forces_enabled: bool,
+    pub production_enabled: bool,
+    pub abilities_enabled: bool,
+}
+
+/// Own stored actor facts. A carried/limbo actor can have a state but no
+/// currently occupied map cell. Foreign/unknown actors have no such record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActorState {
+    pub actor: u64,
+    pub type_id: InternedId,
+    pub cell: Option<(u16,u16)>,
+    pub health: Option<i32>,
+    pub in_limbo: Option<bool>,
+    pub mission: Option<NativeMissionState>,
+    pub scope: NativeOrderScope,
+    pub deployed: bool,
+    pub warping: bool,
+    pub passenger_count: u32,
+    pub inside_transport: Option<u64>,
+}
+
+/// Retained native NavCom and mission facts, not velocity, route, arrival,
+/// or a proof that the controller may overwrite the current mission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovementState {
+    pub actor: u64,
+    pub cell: Option<(u16,u16)>,
+    pub mission: Option<NativeMissionState>,
+    pub scope: NativeOrderScope,
+    pub navigation: Option<crate::sim::components::NavTargetRef>,
+    /// Native ILocomotion Is_Moving (not Is_Moving_Now, velocity or progress).
+    /// None includes no applicable locomotor or unmodeled runtime.
+    pub locomotor_is_moving: Option<bool>,
+    /// Native attack pointer exists (entity OR cell). None if core missing.
+    pub has_fire_target: Option<bool>,
+}
+
+/// Owned native core timer and ammo only; no foreign attack target lookup.
+/// A negative ammunition count means unlimited, 0 means empty, None means
+/// no observed ammo record. Target is the actor's retained pointer, not
+/// a newly observed contact or proof of firing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeaponCycle {
+    pub actor: u64,
+    pub native_frame: i32,
+    pub rearm_start_frame: i32,
+    pub rearm_duration: i32,
+    /// Retained native firing index (can also change on gunner/spawn events).
+    /// It is not a remaining-shot counter or proof of a completed volley.
+    pub burst_index: i32,
+    pub remaining_ticks: u32,
+    pub timer_ready: bool,
+    pub ammo: Option<i32>,
+    pub out_of_ammo: bool,
+    pub target: Option<crate::sim::combat::TargetKind>,
+}
+
+/// Existing manager's retained counts, not the number of additional targets
+/// it can capture. Extensions can count victim size rather than nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlManagerFacts {
+    pub node_count: i32,
+    pub max_control: i32,
+    pub infinite: bool,
+}
+
+/// Visible cell's native retained radiation value; no site center, creator,
+/// or hidden-site identity. In Phobos the native sum is grouped/clamped per
+/// radiation type by the receiver, so there is no single stock damage level.
+#[derive(Debug, Clone, Copy)]
+pub struct RadiationAt {
+    pub cell: (u16,u16),
+    pub raw_level: f64,
+    pub stock_clamped_level: Option<i32>,
+}
+
+/// Selected own persistent effect facts, not a complete status-machine or
+/// future-damage model. None for missing type immunity evidence. The radiation
+/// flags are raw inputs; rank/module immunity, flight, timing, and building
+/// receiver semantics are separate. bomb_seen=false is not absence of a bomb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectState {
+    pub actor: u64,
+    pub cell: Option<(u16,u16)>,
+    pub mind_controlled: bool,
+    pub permanent_control: bool,
+    pub house_controlled: bool,
+    pub control_immune: Option<bool>,
+    pub controller: Option<ControlManagerFacts>,
+    pub parasite_attached: bool,
+    pub temporal_targeted: bool,
+    pub warp_in_progress: bool,
+    pub invulnerability_left: u64,
+    pub bomb_seen: bool,
+    pub emp_remaining: i32,
+    pub berserk_active: bool,
+    pub berserk_timer: i32,
+    pub type_radiation_immune: Option<bool>,
+    pub mover_radiation_immune: bool,
+}
+
+/// Retained own CargoClass fields, independent of Building occupants.
+/// Native signed total_size is not passenger count or remaining free seats.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct CargoFacts {
+    pub count: u32,
+    pub total_size: i32,
+    pub stored_capacity: u32,
+}
+
+/// Actual native ammo storage. A negative count is unlimited; the maximum
+/// is the retained construction/conversion value, not a forecast of refill.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct AmmoFacts {
+    pub current: i32,
+    pub stored_max: i32,
+}
+
 /// A finished building of the observed house that is waiting for a placement
 /// cell — the product `Command::PlaceReadyBuilding` places. A house can hold
 /// one per factory category, so `ready_buildings` yields them all.
@@ -1568,6 +1704,238 @@ impl<'a> Observation<'a> {
                 orderable: self.sim.order_actor_admits(entity.stable_id())
                     && entity.seldom.slave.owner().is_none(),
             })
+    }
+
+    /// O(1) own row; do not enumerate the census or inspect foreign actor data.
+    pub(crate) fn own_actor_state(&self,actor:u64)->Option<ActorState> {
+        let entity=self.sim.entities().get(actor)?;
+        if entity.owner()!=self.house {return None;}
+        let native_orderable=self.sim.order_actor_admits(actor);
+        let scope=NativeOrderScope{
+            native_orderable,
+            orderable:native_orderable && entity.seldom.slave.owner().is_none(),
+            excluded_by_hand_or_team:self.owned_by_hand(actor),
+            forces_enabled:self.forces_enabled(),
+            production_enabled:self.production_enabled(),
+            abilities_enabled:self.abilities_enabled(),
+        };
+        let mission=self.sim.entities().mission(actor).map(|m| NativeMissionState{
+            current:m.current(),queued:m.queued(),suspended:m.suspended(),effective:m.effective(),
+        });
+        Some(ActorState{
+            actor,type_id:entity.type_ref(),cell:self.observed_object_cell(actor),
+            health:self.sim.entities().health(actor).map(|hp|hp.current()),
+            in_limbo:self.sim.entities().status(actor).map(|s|s.lifecycle().in_limbo()),
+            mission,scope,deployed:entity.is_deployed(),warping:self.own_warp_in_progress(actor),
+            passenger_count:entity.passenger_role().passenger_count(),
+            inside_transport:entity.passenger_role().inside_transport_id(),
+        })
+    }
+
+    /// Share the exact mission/ownership snapshot. A native object target
+    /// may be a retained pointer; do not dereference it for a position.
+    pub(crate) fn own_movement_state(&self,actor:u64)->Option<MovementState> {
+        let state=self.own_actor_state(actor)?;
+        let entity=self.sim.entities().get(actor)?;
+        Some(MovementState{actor,cell:state.cell,mission:state.mission,scope:state.scope,
+            navigation:entity.navigation.nav_com(),
+            locomotor_is_moving:crate::sim::movement::motion_query::is_moving(entity),
+            has_fire_target:self.sim.entities().core_of(actor)
+                .map(|core|core.attack_target().target().is_some())})
+    }
+
+    /// Read the native rearm timer directly, using the same binary frame as
+    /// weapon_ready / own_rearm_start. No timer is started or reset here.
+    pub(crate) fn own_weapon_cycle(&self,actor:u64)->Option<WeaponCycle> {
+        let entity=self.sim.entities().get(actor)?;
+        if entity.owner()!=self.house {return None;}
+        let core=self.sim.entities().core_of(actor)?;
+        let native_frame=self.sim.session().binary_frame() as i32;
+        let timer=core.rearm_timer();
+        let remaining_ticks=timer.remaining(native_frame).max(0) as u32;
+        let ammo=self.own_ammo(actor);
+        Some(WeaponCycle{actor,native_frame,rearm_start_frame:timer.start_frame(),
+            rearm_duration:timer.duration(),burst_index:entity.seldom.weapon_burst.index(),
+            remaining_ticks,timer_ready:remaining_ticks==0,ammo,
+            out_of_ammo:ammo==Some(0),target:core.attack_target().target()})
+    }
+
+    /// No global radiation-site enumeration or foreign source attribution.
+    /// Check the visibility/coordinate boundary before reading the native
+    /// cell storage; a hidden cell behaves exactly like an unknown cell.
+    pub(crate) fn visible_radiation_at(&self,rules:&RuleSet,cell:(u16,u16))->Option<RadiationAt> {
+        let (x,y)=cell;
+        let (w,h)=self.map_extent();
+        if x>=w || y>=h || !self.is_cell_visible(x,y) {return None;}
+        let terrain=self.sim.resolved_terrain()?;
+        // Do not expose padded fog cells or stamp the canonical dummy
+        // CellClass through a supposedly read-only playfield probe.
+        terrain.cell(x,y)?;
+        if let Some(bounds)=self.sim.playfield_bounds() {
+            let cells=crate::map::resolved_terrain::NativeCellQuery::isolated(terrain);
+            if !crate::sim::cell_rect::cell_is_in_playfield_height_aware_in_query(
+                (i32::from(x),i32::from(y)),Some(bounds),Some(terrain),Some(&cells)) {
+                return None;
+            }
+        }
+        let raw_level=self.sim.radiation().cell_level(cell);
+        if !raw_level.is_finite() {return None;}
+        Some(RadiationAt{cell,raw_level,stock_clamped_level:(!rules.phobos())
+            .then(||crate::sim::radiation::clamp_level(raw_level,rules.radiation.level_max))})
+    }
+
+    /// Native flight predicate with an isolated dummy-cell identity; a
+    /// target probe cannot stamp shared lockstep CellClass fallback state.
+    pub(crate) fn observed_high_flying(&self,rules:&RuleSet,actor:u64)->Option<bool> {
+        self.current_contact(rules,actor)?;
+        let (entity,core)=self.sim.entities().get_with_core(actor)?;
+        let terrain=self.sim.resolved_terrain()?;
+        let cells=crate::map::resolved_terrain::NativeCellQuery::isolated(terrain);
+        Some(crate::sim::movement::air_movement::is_high_flying_in_query(
+            entity,core.status(),&cells,Some((rules,self.sim.interner()))))
+    }
+
+    /// Read existing sparse effect owners without inspecting a foreign
+    /// controller/victim or granting access to any retained object pointer.
+    pub(crate) fn own_effect_state(&self,rules:&RuleSet,actor:u64)->Option<EffectState> {
+        let (entity,core)=self.sim.entities().get_with_core(actor)?;
+        if entity.owner()!=self.house {return None;}
+        let ty=self.sim.object_type(entity.type_ref(),rules);
+        let control=&entity.seldom.mind_control;
+        let berserk=entity.berserk();
+        Some(EffectState{
+            actor,cell:self.observed_object_cell(actor),
+            mind_controlled:control.is_mind_controlled(),permanent_control:control.permanent(),
+            house_controlled:control.house_controller().is_some(),
+            control_immune:ty.map(|_|self.own_control_immune(rules,actor)),
+            controller:entity.capture_manager().map(|m|ControlManagerFacts{
+                node_count:m.count(),max_control:m.max_control(),infinite:m.infinite()}),
+            parasite_attached:self.has_parasite(actor),
+            temporal_targeted:entity.temporal().chain_head().is_some(),
+            warp_in_progress:self.own_warp_in_progress(actor),
+            invulnerability_left:self.own_invulnerability_left(actor),
+            bomb_seen:self.own_visible_bomb(actor),
+            emp_remaining:entity.attachments().emp().remaining(),
+            berserk_active:berserk.is_active(),berserk_timer:berserk.timer(),
+            type_radiation_immune:ty.map(|t|t.immune_to_radiation),
+            mover_radiation_immune:core.mover_facts().immune_to_radiation(),
+        })
+    }
+
+    /// No passenger ID list escapes the observer. Cargo and the building
+    /// occupant vector have separate native owners.
+    pub(crate) fn own_cargo_facts(&self,carrier:u64)->Option<CargoFacts> {
+        let e=self.sim.entities().get(carrier)?;
+        if e.owner()!=self.house{return None;}
+        let cargo=e.passenger_role().cargo()?;
+        Some(CargoFacts{count:cargo.count(),total_size:cargo.total_size(),stored_capacity:cargo.capacity()})
+    }
+
+    pub(crate) fn own_cargo_member(&self,carrier:u64,passenger:u64)->Option<bool> {
+        if !self.owns_object(passenger){return None;}
+        let e=self.sim.entities().get(carrier)?;
+        if e.owner()!=self.house{return None;}
+        Some(e.passenger_role().cargo().is_some_and(|c|c.passengers().contains(&passenger)))
+    }
+
+    pub(crate) fn own_occupant_count(&self,building:u64)->Option<i32> {
+        let e=self.sim.entities().get(building)?;
+        if e.owner()!=self.house{return None;}
+        Some(e.passenger_role().occupants().count())
+    }
+
+    pub(crate) fn own_occupant_member(&self,building:u64,infantry:u64)->Option<bool> {
+        if !self.owns_object(infantry){return None;}
+        let e=self.sim.entities().get(building)?;
+        if e.owner()!=self.house{return None;}
+        Some(e.passenger_role().occupants().ids().contains(&infantry))
+    }
+
+    /// The existing client predicate isolates the shared native dummy cell.
+    /// Do not pass foreign carriers, or interpret a garrison as cargo.
+    pub(crate) fn own_transport_predicate(&self,rules:&RuleSet,passenger:u64,carrier:u64)->Option<bool> {
+        if !self.current_contact(rules,passenger)?.own || !self.current_contact(rules,carrier)?.own {
+            return None;
+        }
+        let ty=self.entity_type(rules,carrier)?;
+        if ty.can_be_occupied{return None;}
+        Some(self.sim.can_enter_transport(rules,passenger,carrier))
+    }
+
+    /// Current contact boundary before asking the existing isolated client
+    /// garrison predicate. Foreign occupant count/IDs are never emitted.
+    pub(crate) fn current_garrison_predicate(&self,rules:&RuleSet,infantry:u64,building:u64)->Option<bool> {
+        if !self.current_contact(rules,infantry)?.own{return None;}
+        self.current_contact(rules,building)?;
+        let (p,b)=(self.sim.entities().get(infantry)?,self.sim.entities().get(building)?);
+        let (pt,bt)=(self.sim.object_type(p.type_ref(),rules)?,self.sim.object_type(b.type_ref(),rules)?);
+        if pt.category!=ObjectCategory::Infantry || bt.category!=ObjectCategory::Building{return None;}
+        self.sim.entities().core_of(building)?;
+        self.sim.entities().mission(building)?;
+        Some(self.sim.can_dock_occupier_garrison(p,b,pt,bt,b.passenger_role().occupants(),rules))
+    }
+
+    /// Check actual allocated coordinates and live vision before invoking
+    /// a placement predicate. Reject native stride aliases rather than
+    /// revealing occupancy on a different (possibly unseen) cell.
+    pub(crate) fn visible_real_deploy_cell(&self,cell:(u16,u16))->bool {
+        let (x,y)=cell;
+        if x>i16::MAX as u16 || y>i16::MAX as u16 || !self.is_cell_visible(x,y){return false;}
+        let Some(terrain)=self.sim.resolved_terrain() else{return false;};
+        let Some(index)=terrain.native_fixed_cell_index(x as i16,y as i16) else{return false;};
+        let actual=&terrain.cells()[index];
+        (actual.rx,actual.ry)==cell
+    }
+
+    /// Same placement owner and lift as deploy_site_admits_at, with an
+    /// isolated cell context. Only Query's prechecked visible footprint
+    /// enters this seam; no placement or movement is executed.
+    pub(crate) fn own_isolated_deploy_placement(&self,rules:&RuleSet,actor:u64,
+        yard:&ObjectType,origin:(i16,i16))->Option<bool> {
+        if !self.owns_object(actor){return None;}
+        let terrain=self.sim.resolved_terrain()?;
+        let cells=crate::map::resolved_terrain::NativeCellQuery::isolated(terrain);
+        let lifted=crate::sim::build_site::LiftedUnit::of(self.sim,actor);
+        Some(crate::sim::world::autoplay_compat::can_place_building_at_sim(
+            self.sim,rules,None,yard,origin,None,Some(&cells),Some(&lifted)))
+    }
+
+    pub(crate) fn own_service_ammo(&self,actor:u64)->Option<AmmoFacts> {
+        let e=self.sim.entities().get(actor)?;
+        if e.owner()!=self.house{return None;}
+        let a=e.ammo()?;
+        Some(AmmoFacts{current:a.current(),stored_max:a.max()})
+    }
+
+    /// Own explicit airfield candidate: compare retained pointers without
+    /// following an unrelated dock or searching all buildings.
+    pub(crate) fn own_air_dock_relation(&self,actor:u64,site:u64)->Option<(Option<bool>,bool,usize)> {
+        let (a,b)=(self.sim.entities().get(actor)?,self.sim.entities().get(site)?);
+        if a.owner()!=self.house || b.owner()!=self.house{return None;}
+        Some((a.ammo().map(|ammo|ammo.dock()==Some(site)),
+            a.seldom.radio_contacts.slot(0)==Some(site),b.seldom.radio_contacts.capacity()))
+    }
+
+    /// Caller has paid building radio capacity. Only a match for the own
+    /// actor is returned, no list of other clients or slot availability.
+    pub(crate) fn own_site_radio_slot(&self,site:u64,actor:u64)->Option<usize> {
+        if !self.owns_object(actor){return None;}
+        let b=self.sim.entities().get(site)?;
+        if b.owner()!=self.house{return None;}
+        b.seldom.radio_contacts.find_slot(actor)
+    }
+
+
+
+    /// Keep both actual native fire results; engage_error(None) is ambiguous
+    /// (Ok and missing). Only evaluate a current legal target from an own
+    /// actor. The outer None does not distinguish hidden/missing targets.
+    pub(crate) fn own_fire_predicates(&self,rules:&RuleSet,actor:u64,target:u64)
+        ->Option<(Option<FireError>,Option<FireError>)> {
+        if !self.current_contact(rules,actor).is_some_and(|c|c.own)
+            || self.current_contact(rules,target).is_none() {return None;}
+        Some((self.native_fire_error(rules,actor,target,false),
+            self.native_fire_error(rules,actor,target,true)))
     }
 
     /// Where one object stands and what it is, by id.

@@ -12,6 +12,18 @@ use crate::sim::control::perception::{Perception, Remembered};
 use crate::sim::intern::InternedId;
 use crate::sim::production::CanBuild;
 
+pub mod registry;
+pub use registry::ToolId;
+pub mod instance;
+pub mod hazard;
+pub mod composite;
+pub use composite::{CargoFacts, AmmoFacts, TransportQuote, GarrisonQuote, DeploymentCheck,
+    DeploymentStatus, DeploymentQuote, ServiceCheck, ServiceEvidence, ServiceQuote, RoutePrefixQuote};
+pub use hazard::{WeaponHazard, WarheadHazardFlags, ComplexHazardModes, HazardSource, HazardSourcePage,
+    WeaponEffectQuote, ControlManagerFacts, RadiationAt, EffectState};
+pub use instance::{ActorState, NativeMissionState, NativeOrderScope, MovementState,
+    WeaponCycle, InstanceCapability, ActionCheck, AdmissionQuote, CheckOutcome, CheckReason};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
     pub viewer: InternedId,
@@ -41,10 +53,19 @@ pub enum Coverage {
 
 #[derive(Debug, Clone)]
 pub struct Answer<T> {
+    pub tool: ToolId,
     pub stamp: Stamp,
     pub evidence: Evidence,
     pub coverage: Coverage,
     pub value: Option<T>,
+}
+
+impl<T> Answer<T> {
+    /// Metadata identifies the implemented entry point. Coverage describes
+    /// only this invocation; it does not grant native admission.
+    pub fn descriptor(&self) -> &'static registry::ToolDescriptor {
+        self.tool.descriptor()
+    }
 }
 
 /// Charge before doing work; independently supplied by each caller.
@@ -197,8 +218,8 @@ impl<'a, 'world> Query<'a, 'world> {
         Stamp { viewer: self.obs.house(), tick: self.obs.tick(), rule_source_hash: self.rules.source_ini_hash() }
     }
     pub fn remaining(&self) -> usize { self.budget.remaining() }
-    fn answer<T>(&self, evidence: Evidence, coverage: Coverage, value: Option<T>) -> Answer<T> {
-        Answer { stamp: self.stamp(), evidence, coverage, value }
+    fn answer<T>(&self, tool: ToolId, evidence: Evidence, coverage: Coverage, value: Option<T>) -> Answer<T> {
+        Answer { tool, stamp: self.stamp(), evidence, coverage, value }
     }
 
     /// Describe a type from a previously compiled table. Mismatched effective
@@ -207,33 +228,33 @@ impl<'a, 'world> Query<'a, 'world> {
         -> Answer<&'k CapabilityProfile>
     {
         let evidence = Evidence::ResolvedRules;
-        if !self.budget.take(1) { return self.answer(evidence, Coverage::BudgetExhausted, None); }
+        if !self.budget.take(1) { return self.answer(ToolId::Describe, evidence, Coverage::BudgetExhausted, None); }
         if knowledge.rule_identity != self.rules.simulation_config_hash() {
-            return self.answer(evidence, Coverage::Unknown, None);
+            return self.answer(ToolId::Describe, evidence, Coverage::Unknown, None);
         }
         let value = knowledge.profile(key);
-        self.answer(evidence, if value.is_some() { Coverage::Complete } else { Coverage::Unknown }, value)
+        self.answer(ToolId::Describe, evidence, if value.is_some() { Coverage::Complete } else { Coverage::Unknown }, value)
     }
 
     pub fn contact(&mut self, memory: Option<&Perception>, actor: u64) -> Answer<Contact> {
         let e = Evidence::CurrentObservation;
-        if !self.budget.take(1) { return self.answer(e, Coverage::BudgetExhausted, None); }
+        if !self.budget.take(1) { return self.answer(ToolId::Contact, e, Coverage::BudgetExhausted, None); }
         if let Some(value) = self.obs.current_contact(self.rules, actor) {
-            return self.answer(e, Coverage::Complete, Some(Contact::Current(value)));
+            return self.answer(ToolId::Contact, e, Coverage::Complete, Some(Contact::Current(value)));
         }
         if let Some(sighting) = memory.and_then(|p| p.last_sighting(self.obs.house(), actor, self.obs.tick()))
             .filter(|s| !self.obs.is_cell_visible(s.entity.cell.0, s.entity.cell.1))
         {
-            return self.answer(Evidence::RememberedObservation, Coverage::Partial,
+            return self.answer(ToolId::Contact, Evidence::RememberedObservation, Coverage::Partial,
                 Some(Contact::Remembered(sighting)));
         }
-        self.answer(e, Coverage::Unknown, None)
+        self.answer(ToolId::Contact, e, Coverage::Unknown, None)
     }
 
     pub fn economy(&mut self) -> Answer<EconomyQuote> {
         let e = Evidence::NativeRead;
-        if !self.budget.take(4) { return self.answer(e, Coverage::BudgetExhausted, None); }
-        self.answer(e, Coverage::Complete, Some(EconomyQuote {
+        if !self.budget.take(4) { return self.answer(ToolId::Economy, e, Coverage::BudgetExhausted, None); }
+        self.answer(ToolId::Economy, e, Coverage::Complete, Some(EconomyQuote {
             credits: self.obs.credits(), spent: self.obs.spent_credits(),
             unpaid_production: self.obs.production_commitment(self.rules),
             remaining_repairs: self.obs.repair_commitment(self.rules),
@@ -242,28 +263,28 @@ impl<'a, 'world> Query<'a, 'world> {
 
     pub fn build_quote(&mut self, type_id: InternedId) -> Answer<BuildQuote> {
         let e = Evidence::NativeRead;
-        if !self.budget.take(3) { return self.answer(e, Coverage::BudgetExhausted, None); }
+        if !self.budget.take(3) { return self.answer(ToolId::BuildQuote, e, Coverage::BudgetExhausted, None); }
         let Some(ty) = self.obs.object_type(self.rules, type_id) else {
-            return self.answer(e, Coverage::Unknown, None);
+            return self.answer(ToolId::BuildQuote, e, Coverage::Unknown, None);
         };
         let quote = BuildQuote {
             eligibility: self.obs.can_build(self.rules, ty, true),
             producer: self.obs.current_producer(self.rules, ty),
             price: self.obs.cost_of(self.rules, ty),
         };
-        self.answer(e, Coverage::Complete, Some(quote))
+        self.answer(ToolId::BuildQuote, e, Coverage::Complete, Some(quote))
     }
 
     /// Read processed slots of one visible instance, including elite and the
     /// native gunner selection. A missing record is not a zero-effect weapon.
     pub fn effective_weapons(&mut self, actor: u64) -> Answer<EffectiveWeapons> {
         let e = Evidence::NativeRead;
-        if !self.budget.take(1) { return self.answer(e, Coverage::BudgetExhausted, None); }
+        if !self.budget.take(1) { return self.answer(ToolId::EffectiveWeapons, e, Coverage::BudgetExhausted, None); }
         let Some(contact) = self.obs.current_contact(self.rules, actor) else {
-            return self.answer(e, Coverage::Unknown, None);
+            return self.answer(ToolId::EffectiveWeapons, e, Coverage::Unknown, None);
         };
         let Some(ty) = self.obs.object_type(self.rules, contact.type_id) else {
-            return self.answer(e, Coverage::Unknown, None);
+            return self.answer(ToolId::EffectiveWeapons, e, Coverage::Unknown, None);
         };
         let count = if ty.gunner { 1 } else { ty.weapon_mode_count().max(
             if ty.category == ObjectCategory::Building { 2 } else { 0 }) };
@@ -272,7 +293,7 @@ impl<'a, 'world> Query<'a, 'world> {
             || ty.spawns.is_some() || ty.naval { Coverage::Partial } else { Coverage::Complete };
         for slot in 0..count {
             if !self.budget.take(1) {
-                return self.answer(e, Coverage::BudgetExhausted, Some(value));
+                return self.answer(ToolId::EffectiveWeapons, e, Coverage::BudgetExhausted, Some(value));
             }
             if let Some(weapon) = self.obs.observed_actor_weapon(self.rules, actor, slot) {
                 let effect = weapon_effect(self.rules, weapon);
@@ -282,23 +303,23 @@ impl<'a, 'world> Query<'a, 'world> {
                 coverage = Coverage::Partial;
             }
         }
-        self.answer(e, coverage, Some(value))
+        self.answer(ToolId::EffectiveWeapons, e, coverage, Some(value))
     }
 
     /// Estimate / forecast against a current contact, not remembered coordinates.
     /// The underlying native estimate uses mutually exclusive weapon modes.
     pub fn fire(&mut self, actor: u64, target: u64) -> Answer<FireQuote> {
         let e = Evidence::Model;
-        if !self.budget.take(3) { return self.answer(e, Coverage::BudgetExhausted, None); }
+        if !self.budget.take(3) { return self.answer(ToolId::Fire, e, Coverage::BudgetExhausted, None); }
         let (Some(firer), Some(victim)) =
             (self.obs.current_contact(self.rules, actor), self.obs.current_contact(self.rules, target)) else {
-            return self.answer(e, Coverage::Unknown, None);
+            return self.answer(ToolId::Fire, e, Coverage::Unknown, None);
         };
-        if !firer.own && !victim.own { return self.answer(e, Coverage::Unknown, None); }
+        if !firer.own && !victim.own { return self.answer(ToolId::Fire, e, Coverage::Unknown, None); }
         let model = self.obs.fire_estimate(self.rules, actor, target);
         let engagement = self.obs.engage(self.rules, actor, target);
         let finish_ticks = if model.uncertain || engagement == Engage::Cannot { None } else { model.finish_ticks(victim.health) };
-        self.answer(e, if model.uncertain { Coverage::Partial } else { Coverage::Complete },
+        self.answer(ToolId::Fire, e, if model.uncertain { Coverage::Partial } else { Coverage::Complete },
             Some(FireQuote { engagement, model, finish_ticks }))
     }
 
@@ -314,7 +335,7 @@ impl<'a, 'world> Query<'a, 'world> {
         let mut seen = std::collections::BTreeSet::new();
         for actor in std::iter::once(lead).chain(allies) {
             if !self.budget.take(1) {
-                return self.answer(e, Coverage::BudgetExhausted, Some(quote));
+                return self.answer(ToolId::RegionalFire, e, Coverage::BudgetExhausted, Some(quote));
             }
             if !seen.insert(actor) { continue; }
             let Some(contact) = self.obs.current_contact(self.rules, actor) else {
@@ -327,7 +348,7 @@ impl<'a, 'world> Query<'a, 'world> {
             { continue; }
             let answer = self.fire(actor, target);
             if answer.coverage == Coverage::BudgetExhausted {
-                return self.answer(e, Coverage::BudgetExhausted, Some(quote));
+                return self.answer(ToolId::RegionalFire, e, Coverage::BudgetExhausted, Some(quote));
             }
             let Some(fire) = answer.value else {
                 quote.unresolved_actors += 1; continue;
@@ -341,7 +362,7 @@ impl<'a, 'world> Query<'a, 'world> {
             quote.output90_milli = quote.output90_milli.saturating_add(fire.model.output90_milli);
             if actor == lead { quote.lead_ready = true; }
         }
-        self.answer(e, if quote.unresolved_actors == 0 { Coverage::Complete } else { Coverage::Partial },
+        self.answer(ToolId::RegionalFire, e, if quote.unresolved_actors == 0 { Coverage::Complete } else { Coverage::Partial },
             Some(quote))
     }
 
@@ -351,14 +372,14 @@ impl<'a, 'world> Query<'a, 'world> {
         -> Answer<CorridorQuote> {
         let evidence=Evidence::Model;
         if surface==CorridorSurface::Air {
-            if !self.budget.take(2) {return self.answer(evidence,Coverage::BudgetExhausted,None);}
+            if !self.budget.take(2) {return self.answer(ToolId::Corridor, evidence,Coverage::BudgetExhausted,None);}
             if ![from,to].into_iter().all(|(x,y)|self.obs.is_cell_in_playfield(x,y)
-                &&self.obs.is_cell_visible(x,y)) {return self.answer(evidence,Coverage::Unknown,None);}
-            return self.answer(evidence,Coverage::Partial,Some(CorridorQuote{
+                &&self.obs.is_cell_visible(x,y)) {return self.answer(ToolId::Corridor, evidence,Coverage::Unknown,None);}
+            return self.answer(ToolId::Corridor, evidence,Coverage::Partial,Some(CorridorQuote{
                 distance_cells:from.0.abs_diff(to.0).max(from.1.abs_diff(to.1)),inspected_cells:2}));
         }
         if surface==CorridorSurface::Ground && !self.obs.has_ground_grid() {
-            return self.answer(evidence,Coverage::Unknown,None);
+            return self.answer(ToolId::Corridor, evidence,Coverage::Unknown,None);
         }
         let obs=self.obs;
         let (coverage,value)=observed_corridor(&mut self.budget,from,to,|(x,y)|{
@@ -366,7 +387,7 @@ impl<'a, 'world> Query<'a, 'world> {
             Some(match surface {CorridorSurface::Ground=>obs.is_ground_walkable(x,y),
                 CorridorSurface::Water=>obs.known_water_cell(x,y),CorridorSurface::Air=>false})
         });
-        self.answer(evidence,coverage,value)
+        self.answer(ToolId::Corridor, evidence,coverage,value)
     }
 
     /// Search explicit candidate cells; do not call the native placement
@@ -376,16 +397,16 @@ impl<'a, 'world> Query<'a, 'world> {
     {
         let e = Evidence::NativeRead;
         let Some(ty) = self.obs.object_type(self.rules, type_id) else {
-            return self.answer(e, Coverage::Unknown, None);
+            return self.answer(ToolId::Sites, e, Coverage::Unknown, None);
         };
         if ty.category != ObjectCategory::Building || !ty.foundation.valid() || offset > candidates.len() {
-            return self.answer(e, Coverage::Unknown, None);
+            return self.answer(ToolId::Sites, e, Coverage::Unknown, None);
         }
         let mut sites = Vec::new();
         let mut partial = false;
         for (i, &cell) in candidates.iter().enumerate().skip(offset) {
             if !self.budget.take(1) {
-                return self.answer(e, Coverage::BudgetExhausted, Some(SitePage { sites, next: Some(i) }));
+                return self.answer(ToolId::Sites, e, Coverage::BudgetExhausted, Some(SitePage { sites, next: Some(i) }));
             }
             let mut visible = true;
             // One candidate unit costs at most this many local geometry
@@ -412,7 +433,7 @@ impl<'a, 'world> Query<'a, 'world> {
             } else { partial = true; None };
             sites.push(SiteAssessment { cell, admits });
         }
-        self.answer(e, if partial { Coverage::Partial } else { Coverage::Complete },
+        self.answer(ToolId::Sites, e, if partial { Coverage::Partial } else { Coverage::Complete },
             Some(SitePage { sites, next: None }))
     }
 
@@ -420,22 +441,22 @@ impl<'a, 'world> Query<'a, 'world> {
     /// detection and timing require additional domain models: partial result.
     pub fn infiltration(&mut self, actor: u64, target: u64) -> Answer<InfiltrationQuote> {
         let e = Evidence::NativeRead;
-        if !self.budget.take(3) { return self.answer(e, Coverage::BudgetExhausted, None); }
+        if !self.budget.take(3) { return self.answer(ToolId::Infiltration, e, Coverage::BudgetExhausted, None); }
         let (Some(spy), Some(site)) =
             (self.obs.current_contact(self.rules, actor), self.obs.current_contact(self.rules, target)) else {
-            return self.answer(e, Coverage::Unknown, None);
+            return self.answer(ToolId::Infiltration, e, Coverage::Unknown, None);
         };
-        if !spy.own || !self.obs.is_hostile(target) { return self.answer(e, Coverage::Unknown, None); }
+        if !spy.own || !self.obs.is_hostile(target) { return self.answer(ToolId::Infiltration, e, Coverage::Unknown, None); }
         let Some(ty) = self.obs.object_type(self.rules, spy.type_id) else {
-            return self.answer(e, Coverage::Unknown, None);
+            return self.answer(ToolId::Infiltration, e, Coverage::Unknown, None);
         };
         let Some(building) = self.obs.object_type(self.rules, site.type_id) else {
-            return self.answer(e, Coverage::Unknown, None);
+            return self.answer(ToolId::Infiltration, e, Coverage::Unknown, None);
         };
         let native_entrance = ty.agent && ty.infiltrate && building.spyable
             && building.category == ObjectCategory::Building
             && self.obs.can_take_building(self.rules, actor, target);
-        self.answer(e, Coverage::Partial, Some(InfiltrationQuote {
+        self.answer(ToolId::Infiltration, e, Coverage::Partial, Some(InfiltrationQuote {
             native_entrance, from: spy.cell, target: site.cell,
             distance_cells: spy.cell.0.abs_diff(site.cell.0).max(spy.cell.1.abs_diff(site.cell.1)),
         }))
@@ -445,6 +466,65 @@ impl<'a, 'world> Query<'a, 'world> {
 #[cfg(all(test, tests_sim_c_g))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l0_01_registry_query_result_ids_follow_entry_points() {
+        use crate::rules::unit_role::RoleTable;
+        use crate::sim::arena_fixture::{clear_ground_ini, rival_arena};
+        let rules = RuleSet::from_ini(&clear_ground_ini(
+            "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=300\nSpeed=5\nPrimary=Gun\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[Gun]\nDamage=30\nROF=20\nRange=6\nWarhead=Hit\nProjectile=Bullet\n[Bullet]\nAG=yes\nAA=no\nInviso=yes\n[Hit]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n"
+        )).expect("synthetic rules");
+        let knowledge = Knowledge::compile(&rules, &RoleTable::build(&rules));
+        let mut sim = rival_arena(&rules, 0xA201);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let owner = sim.interner.intern("Americans");
+        let unknown = sim.interner.intern("L0_UNKNOWN_TYPE");
+        let observation = Observation::new(&sim, owner);
+        let mut query = Query::new(&observation, &rules, QueryBudget::new(0));
+
+        macro_rules! check_empty {
+            ($expected:ident, $expr:expr) => {{
+                let answer = $expr;
+                assert_eq!(answer.tool, ToolId::$expected);
+                assert_eq!(answer.descriptor().id, ToolId::$expected);
+                assert!(answer.value.is_none());
+                assert!(matches!(answer.coverage, Coverage::Unknown | Coverage::BudgetExhausted));
+            }};
+        }
+        check_empty!(Describe, query.describe(&knowledge, "TANK"));
+        check_empty!(Contact, query.contact(None, u64::MAX));
+        check_empty!(Economy, query.economy());
+        check_empty!(BuildQuote, query.build_quote(unknown));
+        check_empty!(EffectiveWeapons, query.effective_weapons(u64::MAX));
+        check_empty!(Fire, query.fire(u64::MAX, u64::MAX));
+        // RegionalFire returns a partial default accumulator when budget
+        // exhausts before any actor. It is deliberately not complete.
+        let regional = query.regional_fire(u64::MAX,u64::MAX,(0,0),2,std::iter::empty());
+        assert_eq!(regional.tool, ToolId::RegionalFire);
+        assert_eq!(regional.coverage, Coverage::BudgetExhausted);
+        assert!(regional.value.is_some());
+        check_empty!(Corridor, query.corridor(CorridorSurface::Air,(0,0),(1,1)));
+        check_empty!(Sites, query.sites(unknown,&[],0));
+        check_empty!(Infiltration, query.infiltration(u64::MAX,u64::MAX));
+
+        assert_eq!(query.remaining(), 0);
+
+        let mut query = Query::new(&observation, &rules, QueryBudget::new(4));
+        let economy = query.economy();
+        assert_eq!(economy.tool, ToolId::Economy);
+        assert_eq!(economy.coverage, Coverage::Complete);
+        assert!(economy.value.is_some());
+        assert_eq!(query.remaining(), 0);
+
+        let mut query = Query::new(&observation, &rules, QueryBudget::new(1));
+        let unknown_contact = query.contact(None,u64::MAX);
+        assert_eq!(unknown_contact.tool, ToolId::Contact);
+        assert_eq!(unknown_contact.coverage, Coverage::Unknown);
+        assert!(unknown_contact.value.is_none());
+        assert!(registry::resolve_tool("l0.host.contact").is_some());
+        assert!(registry::resolve_tool("l0.host.not_a_tool").is_none());
+    }
 
     #[test]
     fn ap022_corridor_hidden_boundary_and_budget_stay_unknown() {
