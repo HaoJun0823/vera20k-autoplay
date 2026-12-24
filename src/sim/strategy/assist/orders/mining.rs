@@ -227,7 +227,7 @@ pub(in crate::sim::strategy::assist) fn ore_truck(rules:&RuleSet,obs:&Observatio
     unit:&super::super::census::Unit)->bool {
     unit.traits.harvester
         && obs.object_type(rules,unit.type_id).is_some_and(|ty|
-            ty.category==ObjectCategory::Vehicle && ty.enslaves.is_none())
+            ty.category==ObjectCategory::Vehicle && ty.enslaves.is_none() && !ty.weeder)
 }
 
 /// Interrupt only threatened miners, at most two per frame. The temporary
@@ -316,6 +316,26 @@ fn ore_rank(from:(u16,u16),field:(u16,u16),haul:i32,workers:usize)
         .saturating_add((workers.min(8) as i32)*6),field)
 }
 
+/// The old service/distance/crowding order stays primary. Prefer a richer
+/// observed tile only within a bounded local score adjustment. Unknown type
+/// has no fabricated cash value, and remote territory does not win on price.
+fn mineral_rank(from:Cell,field:Cell,haul:i32,workers:usize,
+    fact:Option<&crate::sim::control::knowledge_query::MineralFact>)
+    ->(bool,i32,Cell){
+    let (remote,cost,cell)=ore_rank(from,field,haul,workers);
+    // This is a reversible dispatch preference, not a native revenue model.
+    // Cap at twelve distance-score units; a normal unknown tile stays neutral.
+    let bonus=fact.and_then(|f|f.gross_credits()).unwrap_or(0).clamp(0,240)/20;
+    (remote,cost.saturating_sub(bonus as i32),cell)
+}
+
+/// Explicit Dock= compatibility, not an actual radio handshake or free slot.
+/// Legacy fallback for an empty list leaves special Ares/native handling
+/// unchanged. Keep deterministic nearest-cell ranking in the caller.
+fn compatible_dock(docks:&[String],building:&str)->bool{
+    docks.iter().any(|name|name.eq_ignore_ascii_case(building))
+}
+
 /// One bounded waypoint around a blocked direct leg. Both legs must pass
 /// the existing mining safety/connectivity gate; no danger waiver and no
 /// invented ore. Never use this for a loaded miner or native dock mission.
@@ -350,6 +370,33 @@ fn approach_progress(now:u64,from:(u16,u16),best:(u16,u16),target:(u16,u16),
 #[cfg(all(test,tests_sim_p_s))]
 mod stable_u1_mining_tests {
     use super::*;
+    #[test]
+    fn skylyn_economy_local_ranking_uses_value_without_overriding_service_radius(){
+        use crate::sim::control::knowledge_query::{MineralFact,MineralTypeFacts};
+        let base=MineralFact{overlay:102,stage:5,observed_at:10,
+            mineral:Some(MineralTypeFacts{type_index:0,credits_per_bale:20,
+                growth_timer_input:2200,growth_percentage_bits:0,
+                spread_timer_input:2200,spread_percentage_bits:0})};
+        let rich=MineralFact{mineral:Some(MineralTypeFacts{credits_per_bale:60,
+            ..base.mineral.unwrap()}),..base};
+        let from=(20,20);
+        assert!(mineral_rank(from,(22,20),5,0,Some(&rich))
+            <mineral_rank(from,(21,20),5,0,Some(&base)));
+        assert!(mineral_rank(from,(21,20),5,0,None)
+            <mineral_rank(from,(30,20),25,0,Some(&rich)));
+        assert_eq!(mineral_rank(from,(21,20),5,0,None),
+            ore_rank(from,(21,20),5,0));
+    }
+
+    #[test]
+    fn skylyn_economy_dock_compatibility_follows_authored_types(){
+        let docks=vec!["MODREF".to_string(),"NAREFN".to_string()];
+        assert!(compatible_dock(&docks,"modref"));
+        assert!(compatible_dock(&docks,"NAREFN"));
+        assert!(!compatible_dock(&docks,"GAREFN"));
+        assert!(!compatible_dock(&[],"MODREF"));
+    }
+
     #[test]
     fn local_ore_beats_a_remote_uncovered_field() {
         assert!(ore_rank((20,20),(22,21),5,3)
@@ -421,7 +468,14 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
     if units.is_empty() || brain.census.refinery_cells.is_empty(){return;}
     let visible:Vec<_>=obs.visible_enemy_entities().collect();
     let fields=brain.ore_scan.as_ref().map(|s|s.fields.clone()).unwrap_or_default();
-    let bays=brain.census.refinery_cells.clone();
+    // Own live building facts once per dispatch pass, not per candidate.
+    // The native ore truck can have a different Dock= list after tech capture.
+    let own_docks:Vec<_>=obs.own_entities().filter(|e|e.health>0&&e.orderable
+        &&e.mission.known()!=Some(MissionType::Selling))
+        .filter_map(|e|obs.object_type(rules,e.type_id)
+            .filter(|ty|ty.category==ObjectCategory::Building)
+            .map(|ty|(ty.id.as_str(),e.cell))).collect();
+    let legacy_bays=brain.census.refinery_cells.clone();
     for u in units {
         let id=u.entity_id;
         if u.in_service() || u.mission.known()==Some(MissionType::Unload)
@@ -438,7 +492,9 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
         let dest=obs.destination(id);
         let harvesting=u.mission.known()==Some(MissionType::Harvest);
         let returning=obs.own_destination_object(id).is_some_and(|bay|
-            obs.owns_object(bay) && obs.entity_type(rules,bay).is_some_and(|t|t.resource_destination));
+            obs.owns_object(bay) && obs.entity_type(rules,bay).is_some_and(|t|
+                t.resource_destination || t.category==ObjectCategory::Building
+                    &&compatible_dock(&ty.dock,&t.id)));
         // Native docking, chrono return, loading and unloading do not get
         // replaced with a district assignment. A real threat may still use
         // the existing emergency escape and final safety reviews.
@@ -466,8 +522,24 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
             known && obs.is_ground_walkable(at.0,at.1)
                 && mining_leg_safe(brain,obs,zone,from,at,&guns)
         };
+        let bays=if ty.dock.is_empty(){legacy_bays.clone()}else{
+            own_docks.iter().filter(|(name,_)|compatible_dock(&ty.dock,name))
+                .map(|(_,cell)|*cell).collect::<Vec<_>>()
+        };
+        // No compatible known bay is not a reason to interrupt a native
+        // Harvest/return. Recovery/production can restore the service later.
+        if bays.is_empty(){continue;}
         let haul=|at:(u16,u16)|bays.iter().map(|bay|
             cell_distance(*bay,at)).min().unwrap_or(i32::MAX/4);
+        // Stage zero still marks a possible regrowth location. Do not
+        // launch a new empty-truck expedition solely for that marker.
+        // The native active Harvest FSM below retains its own search cycle.
+        let stocked=|brain:&AssistBrain,at:Cell|{
+            let stage=if obs.is_cell_visible(at.0,at.1){
+                obs.overlay_data_at(at.0,at.1)
+            }else{brain.ore_known.get(&at).copied()};
+            stage.is_some_and(|n|n>0)
+        };
 
         // An active native Harvest is not a free truck. Accept it if
         // its actual destination is safe, or if it is collecting at its
@@ -478,7 +550,7 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
             now<*end && cell_distance(*bad,native_field)<=8);
         let native_work=harvesting && (cargo>0 || !rejected)
             && !brain.mining.raid_at(native_field) && (
-            dest.is_some_and(|at|safe(brain,at) && haul(at)<=64)
+            dest.is_some_and(|at|safe(brain,at) && (cargo>0 || haul(at)<=64))
             || dest.is_none() && safe(brain,from));
         if native_work {
             let field=dest.unwrap_or(from);
@@ -639,13 +711,13 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
             .map(|at|{
                 let workers=brain.mining.fields.iter().filter(|(other,field)|
                     **other!=id && cell_distance(**field,at)<=4).count();
-                (ore_rank(from,at,haul(at),workers),at)
+                (mineral_rank(from,at,haul(at),workers,brain.ore_facts.get(&at)),at)
             })
             .collect();
         candidates.sort_by_key(|(rank,_)|*rank);
         // Risk/connectivity is checked lazily in the ranked list, not for
         // every remote cell on every productive miner's frame.
-        let mut candidate=candidates.into_iter().find(|(_,at)|safe(brain,*at))
+        let mut candidate=candidates.into_iter().find(|(_,at)|stocked(brain,*at)&&safe(brain,*at))
             .map(|(_,at)|at);
         // A snapshot's list may omit a currently workable ore tile even
         // while our legally observed memory still contains it. Sample that
@@ -657,8 +729,8 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
                     && cell_distance(from,*at)<=super::super::ore::REMOTE_WORK_CELLS
                     && !brain.mining.rejected.get(&id).is_some_and(|(bad,end)|
                         now<*end && cell_distance(*bad,*at)<=8)
-                    && safe(brain,*at))
-                .min_by_key(|at|(ore_rank(from,*at,haul(*at),0),*at));
+                    && stocked(brain,*at) && safe(brain,*at))
+                .min_by_key(|at|(mineral_rank(from,*at,haul(*at),0,brain.ore_facts.get(at)),*at));
             if let Some(field)=candidate {
                 log::info!("auto play: u28_miner_ore_memory_recovery tick={now} actor={id} field={field:?}");
             }
@@ -673,13 +745,13 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
                 .is_some_and(|post|cell_distance(from,*post)<=2)) {
             let mut fields:Vec<_>=brain.ore_known.keys().copied().filter(|at|
                 haul(*at)<=64&&cell_distance(from,*at)<=super::super::ore::REMOTE_WORK_CELLS
-                &&obs.is_ground_walkable(at.0,at.1)
+                &&obs.is_ground_walkable(at.0,at.1) && stocked(brain,*at)
                 &&(!obs.is_cell_visible(at.0,at.1)||super::super::ore::at(rules,obs,*at))
                 &&!hostile_mining_ground(brain,*at)&&!brain.mining.raid_at(*at)
                 &&!brain.mining.rejected.get(&id).is_some_and(|(bad,end)|
                     now<*end&&cell_distance(*bad,*at)<=8))
                 .collect();
-            fields.sort_by_key(|at|ore_rank(from,*at,haul(*at),0));
+            fields.sort_by_key(|at|mineral_rank(from,*at,haul(*at),0,brain.ore_facts.get(at)));
             let recovery=fields.into_iter().take(4).find_map(|field|{
                 let middle=((u32::from(from.0)+u32::from(field.0))/2,
                     (u32::from(from.1)+u32::from(field.1))/2);

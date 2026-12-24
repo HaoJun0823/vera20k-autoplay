@@ -67,6 +67,7 @@ A/B interfaces. They are not a list of recommended features to enable.
 
 | Variable | Convention / default | Purpose |
 |---|---|---|
+| `AUTOPLAY_ACTOR_CONTINUITY` | Default-on; exact `0` disables | Short native tactical move continuity (distinct from mission/P3 policy); candidate and benchmark receipts record the explicit setting |
 | `AUTOPLAY_UCA` | Default-on | Existing local combat assessment and target/slow-fire ranking |
 | `AUTOPLAY_SBE` | Default-on | Existing SBE policy; retain legacy rollback and receipt |
 | `AUTOPLAY_BARRACKS_FIRST` | Opt-in / off | Existing barracks-first opening experiment |

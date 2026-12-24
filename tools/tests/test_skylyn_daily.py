@@ -17,6 +17,18 @@ class DailyTests(unittest.TestCase):
     def setUp(self):
         self.plan = json.loads(native.PLAN.read_text(encoding="utf-8"))
         self.source = {"head": "a" * 40, "tree": "b" * 40, "clean": True}
+        # The orchestration fixtures have ephemeral roots, not Rust source trees.
+        # Source validation of the real manifest is tested separately.
+        check = native.check_source_only
+        check_mock = patch.object(native, "check_source_only",
+                                  side_effect=lambda _root, plan: check(native.ROOT, plan))
+        check_mock.start()
+        self.addCleanup(check_mock.stop)
+        def fake_semantic(_root, _out, receipt, groups, **_kwargs):
+            receipt["passed_semantic_tests"] = {k: len(v) for k,v in groups.items()}
+        self.semantic_mock = patch.object(native, "run_semantic_tests", side_effect=fake_semantic)
+        self.semantic_run = self.semantic_mock.start()
+        self.addCleanup(self.semantic_mock.stop)
 
     def test_capital_plan_is_pinned_and_missing_ignored_tests_fail(self):
         expected = native.capital_tests(self.plan)
@@ -68,6 +80,7 @@ class DailyTests(unittest.TestCase):
             self.assertIsNone(receipt["smoke_gate_passed"])
             self.assertEqual(step.call_count, 1)
             tests.assert_not_called()
+            self.semantic_run.assert_not_called()
             self.assertFalse((out / "RUNNING.lock").exists())
 
     def test_test_stage_does_not_build_or_run_matches(self):
@@ -89,6 +102,9 @@ class DailyTests(unittest.TestCase):
             self.assertEqual([c.args[3] for c in step.call_args_list],
                              ["python-tests", "cargo-version", "rustc-version", "space-preview"])
             self.assertEqual(tests.call_args.kwargs["jobs"], 2)
+            self.semantic_run.assert_called_once()
+            self.assertEqual(receipt["passed_semantic_tests"],
+                             {k: len(v) for k,v in native.semantic_tests(self.plan).items()})
 
     def test_smoke_uses_preserved_binary_and_resume_never_rebuilds(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -229,6 +245,20 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(final["status"], "observation_complete")
                 self.assertTrue(final["smoke_gate_passed"])
                 self.assertEqual(tests.call_count, 1)
+
+    def test_resume_rejects_capital_only_receipt_for_current_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()), patch.object(daily, "run_smoke") as smoke:
+            out = Path(tmp) / "daily"
+            out.mkdir()
+            receipt = out / "receipt.json"
+            receipt.write_text(json.dumps({"schema": 1, "candidate": self.plan["candidate"],
+                "ready_for_smoke": True, "native_tests_passed": True, "native_build_passed": True}))
+            original = receipt.read_bytes()
+            self.assertEqual(daily.execute(Path(tmp), out, self.plan, "smoke", None, 8, 2, True), 2)
+            smoke.assert_not_called()
+            self.assertEqual(receipt.read_bytes(), original)
+            self.assertFalse((out / "RUNNING.lock").exists())
 
     def test_resume_rejects_directory_lock_without_touching_receipts(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):

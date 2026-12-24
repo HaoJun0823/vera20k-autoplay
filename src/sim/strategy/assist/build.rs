@@ -1104,6 +1104,57 @@ fn safe_service_yards(brain:&AssistBrain,risk:&super::site_risk::YardSurvey)
             && risk.settled_site(&brain.census,None,*at,8)).collect()
 }
 
+/// Prefer a working seam that has not already been covered by an existing bay.
+/// This is only a bounded placement ranking input: native legality and the
+/// established service-yard, strike, spacing and lane checks still own the site.
+/// A known empty patch or a raid-quarantined patch is not a purchase benefit.
+fn refinery_patch_preferences(patches:&[super::ore::Patch],bays:&[(u16,u16)],
+    anchors:&[(u16,u16)],radius:i32)->Vec<((u16,u16),u32)>{
+    let mut rows:Vec<_>=patches.iter().filter(|p|p.stock>0
+        && anchors.iter().any(|a|super::advance::cell_distance(*a,p.cell)<=radius+12))
+        .map(|p|{
+            let covered=bays.iter().any(|b|super::advance::cell_distance(*b,p.cell)<=radius);
+            (p.cell,if covered{p.stock.div_ceil(2)}else{p.stock})
+        }).collect();
+    rows.sort_by_key(|(cell,stock)|(std::cmp::Reverse(*stock),*cell));
+    // Bound the cost of the existing per-foundation coverage scorer.
+    rows.truncate(24);
+    rows
+}
+
+fn resource_placement<'a,'b>(placement:Placement<'a,'b>,brain:&AssistBrain,
+    rules:&RuleSet,ty:&ObjectType,safe_yards:&[(u16,u16)])->Placement<'a,'b>{
+    if !ty.resource_destination{return placement;}
+    let Some(survey)=brain.ore_scan.as_ref()else{return placement;};
+    if ty.enslaves.is_some(){
+        // Preserve the specialist's original work radius.
+        return placement.serving_known_ore(
+            survey.patches.iter().filter(|p|p.stock>0
+                &&super::ore::workable_cell(brain,p.cell)).map(|p|(p.cell,p.stock)),
+            rules.general.slave_miner_slave_scan/256);
+    }
+    // Do not add a whole-scan preference to mandatory opening/recovery bays.
+    if brain.census.refineries==0||brain.director.recovering_income(){return placement;}
+    let radius=(rules.general.tiberium_long_scan/256).clamp(8,24);
+    let anchors:Vec<_>=brain.census.base_cell.into_iter()
+        .chain(safe_yards.iter().copied()).collect();
+    let workable:Vec<_>=survey.patches.iter().copied().filter(|p|
+        super::ore::workable_cell(brain,p.cell)).collect();
+    let rows=refinery_patch_preferences(&workable,&brain.census.refinery_cells,&anchors,radius);
+    if rows.is_empty(){placement}else{placement.serving_known_ore(rows,radius)}
+}
+
+#[cfg(all(test, tests_sim_p_s))]
+#[test]
+fn skylyn_front_refinery_preference_values_unserved_working_seam(){
+    use super::ore::Patch;
+    let patches=[Patch{cell:(15,10),stock:80},Patch{cell:(34,10),stock:80},
+        Patch{cell:(12,12),stock:0},Patch{cell:(90,90),stock:1000}];
+    let rows=refinery_patch_preferences(&patches,&[(10,10)],&[(20,10)],12);
+    assert_eq!(rows,vec![((34,10),80),((15,10),40)]);
+    assert!(refinery_patch_preferences(&patches,&[],&[],12).is_empty());
+}
+
 #[cfg(all(test, tests_sim_p_s))]
 #[test]
 fn v91_service_infrastructure_needs_a_real_safe_yard() {
@@ -1213,17 +1264,8 @@ fn place_finished(
         ){
             placement=placement.defending_front(home,threat);
         }
-        // An Enslaves= refinery must be close enough to a legally observed
-        // seam for its spawned workers to collect. General structures keep
-        // the ordinary safe layout; this is not a hardcoded Yuri type name.
-        if obs.object_type(rules, type_id).is_some_and(|ty|
-            ty.resource_destination && ty.enslaves.is_some())
-            && let Some(survey) = brain.ore_scan.as_ref()
-        {
-            placement = placement.serving_known_ore(
-                survey.patches.iter().map(|p| (p.cell, p.stock)),
-                rules.general.slave_miner_slave_scan / 256,
-            );
+        if let Some(ty)=obs.object_type(rules,type_id){
+            placement=resource_placement(placement,brain,rules,ty,&safe_yards);
         }
 
         match job.phase {
@@ -2067,18 +2109,7 @@ fn build_next<'r>(
         ) {
             placement = placement.defending_front(home, threat);
         }
-        // An Enslaves= refinery must be close enough to a legally observed
-        // seam for its spawned workers to collect. General structures keep
-        // the ordinary safe layout; this is not a hardcoded Yuri type name.
-        if obs.object_type(rules, type_id).is_some_and(|ty|
-            ty.resource_destination && ty.enslaves.is_some())
-            && let Some(survey) = brain.ore_scan.as_ref()
-        {
-            placement = placement.serving_known_ore(
-                survey.patches.iter().map(|p| (p.cell, p.stock)),
-                rules.general.slave_miner_slave_scan / 256,
-            );
-        }
+        placement=resource_placement(placement,brain,rules,ty,&safe_yards);
         let core=protected_core_structure(rules,ty)
             .then(||super::site_risk::YardSurvey::read(rules,obs,ty,None));
         placement=placement.exit_scan_from(brain.site_exit_page.get(&type_id).copied().unwrap_or(0));

@@ -205,6 +205,10 @@ fn match_capital_targets(edges:&[(u64,Vec<u64>)])->BTreeMap<u64,u64> {
     assigned.into_iter().map(|(actor,index)|(actor,edges[index].0)).collect()
 }
 
+fn capture_assignment_matches(committed:Option<u64>,candidate:u64)->bool{
+    committed.is_none_or(|target|target==candidate)
+}
+
 fn engineer_target_available(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     unit:&super::census::Unit,ty:&ObjectType,target:&EnemyEntity)->bool {
     let tick=obs.tick();
@@ -477,9 +481,12 @@ pub(super) fn captures(
         brain.spy_target_retry.entry(site).or_insert(tick.saturating_add(180));
     }
     brain.spy_uniform_retry.retain(|agent,_| alive.contains(agent));
-    brain.specialist_waypoints.retain(|actor,_|
+    brain.specialist_waypoints.retain(|actor,(target,post,_,_,_)|
         alive.contains(actor)&&!brain.safety.specialist_returning(*actor)
-            &&!obs.owned_by_hand(*actor));
+            &&!obs.owned_by_hand(*actor)
+            && brain.census.unit(*actor).is_some_and(|u|
+                !u.traits.engineer||u.traits.spy||brain.tracked.tasks.get(*actor).is_some_and(|j|
+                    j.kind==JobKind::Engineer&&j.target==Some(*target)&&j.engineer_post==Some(*post))));
     brain.specialist_waypoint_scan_after.retain(|agent,end|alive.contains(agent) && tick<*end);
     let visible_spy_cells: BTreeSet<(u16, u16)> = obs.spyable_buildings(rules)
         .filter(|e|obs.is_cell_visible(e.cell.0,e.cell.1)
@@ -583,7 +590,7 @@ pub(super) fn captures(
         // Entrance and live uniform checks are performed for each spy.
         // An engineer already claiming this prize should take ownership,
         // rather than have a spy enter it at the same moment.
-        .filter(|(target, _)| !engineer_claimed(
+        .filter(|(target, _)| !engineer_resource_claimed(
             rules, obs, &brain.census, &brain.tracked, *target))
         // A second spy should choose another live target briefly after the
         // first disappears, but never mark money/power as one-time effects.
@@ -675,7 +682,8 @@ pub(super) fn captures(
                         &&eligible_engineer_targets.iter().any(|e|e.entity_id==target)};
                 let direct=site_ok&&if ty.agent{
                     spy_capture_route_safe(rules,obs,id,unit.cell,target,None,&spy_guns)
-                }else{brain.safety.engineer_assignment(rules,obs,unit,target)};
+                }else{eligible_engineer_targets.iter().any(|site|site.entity_id==target
+                    &&engineer_target_available(brain,rules,obs,unit,ty,site))};
                 let current_leg=if ty.agent{spy_leg_safe(&spy_guns,unit.cell,post,false)}
                     else{super::safety::capture_leg_safe(rules,obs,id,unit.cell,post,&site_threats)};
                 let valid=tick<end && tick.saturating_sub(progress)<300
@@ -694,6 +702,9 @@ pub(super) fn captures(
                     continue;
                 }
                 brain.specialist_waypoints.remove(&id);
+                if ty.engineer&&!ty.agent {
+                    brain.tracked.tasks.clear_engineer_post(id,target,post,unit.cell);
+                }
                 if direct&&!brain.tracked.tasks.reserved(kind,target,id)
                     &&obs.observed_object_cell(target).is_some_and(|cell|
                         brain.safety.specialist_route(ty.agent,unit.cell,cell)){
@@ -735,7 +746,7 @@ pub(super) fn captures(
             let desired = disguise_sites.iter()
                 .filter(|(site, _)| obs.can_take_building(
                     rules, unit.entity_id, site.entity_id))
-                .filter(|(site,_)|!engineer_claimed(rules,obs,&brain.census,&brain.tracked,*site))
+                .filter(|(site,_)|!engineer_resource_claimed(rules,obs,&brain.census,&brain.tracked,*site))
                 .max_by_key(|(site, value)| (
                     obs.spy_uniform_matches_visible_enemy(unit.entity_id,site.entity_id),
                     spy_target_score(brain,rules,obs,site,*value,tick,unit.cell),
@@ -798,6 +809,10 @@ pub(super) fn captures(
             }
         }
         // A spy takes what is worth most; anyone else takes what is nearest.
+        let committed=if ty.engineer&&!ty.agent {
+            brain.tracked.tasks.get(unit.entity_id).filter(|j|j.kind==JobKind::Engineer)
+                .and_then(|j|j.target)
+        }else{None};
         let prepared=if ty.engineer&&!ty.agent {
             prepared_capital_goal(brain,rules,obs,unit)
         }else{None};
@@ -838,6 +853,7 @@ pub(super) fn captures(
             // the same derrick, the first took it, and the second arrived at a
             // building that was already ours and stood there.
             let free: Vec<EnemyEntity> = eligible_engineer_targets.iter().copied()
+                .filter(|target|capture_assignment_matches(committed,target.entity_id))
                 .filter(|target|prepared.is_none_or(|site|site.entity_id==target.entity_id))
                 .filter(|target|engineer_target_available(brain,rules,obs,unit,ty,target))
                 .collect();
@@ -902,7 +918,8 @@ pub(super) fn captures(
                 brain.specialist_waypoint_scan_after.insert(id,tick.saturating_add(90));
                 let risk=super::safety::CaptureRisk::read(rules,obs,id,unit.cell,&site_threats);
                 let mut sites:Vec<_>=eligible_engineer_targets.iter().filter(|site|
-                    prepared.is_none_or(|goal|goal.entity_id==site.entity_id)
+                    capture_assignment_matches(committed,site.entity_id)
+                    && prepared.is_none_or(|goal|goal.entity_id==site.entity_id)
                     && brain.asset_ops.permits_capture(id,site.entity_id)
                     &&obs.can_take_building(rules,id,site.entity_id)
                     &&!brain.tracked.tasks.reserved(JobKind::Engineer,site.entity_id,id)
@@ -918,17 +935,21 @@ pub(super) fn captures(
                     std::cmp::Reverse(super::asset_ops::capture_priority(
                         rules,obs,site,unit.cell,brain.census.refineries<2)),
                     squared_distance(unit.cell,site.cell),site.entity_id));
-                if let Some((target,post))=sites.into_iter().take(4).find_map(|site|
+                if let Some((target,cell,post))=sites.into_iter().take(4).find_map(|site|
                     specialist_detour(rules,obs,unit.cell,site.entity_id,ty.movement_zone,
                         |from,to|risk.route(from,to)&&brain.safety.specialist_route(false,from,to))
-                        .map(|post|(site.entity_id,post))){
+                        .map(|post|(site.entity_id,site.cell,post))){
                     let capacity = capacity.get_or_insert_with(||
                         super::plan::capture_capacity(rules, obs, &brain.census, Some(out)));
+                    let goal=Goal::Move{cell:post};
                     if super::plan::can_acquire_target(capacity, rules, obs, target)
-                        && issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
-                            TrackedKind::Move,None,Some(post),Goal::Move{cell:post}){
+                        && brain.tracked.tasks.engineer_detour(tick,id,target,cell,post,unit.cell){
+                        if !issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+                            TrackedKind::Move,None,Some(post),goal){
+                            brain.tracked.tasks.settle_request(tick,id,goal,false);
+                            continue;
+                        }
                         let _ = super::plan::reserve_acquire_target(capacity, rules, obs, target);
-                        brain.tracked.tasks.release(id);
                         brain.specialist_waypoints.insert(id,(target,post,unit.cell,tick,tick.saturating_add(900)));
                         issued+=1;
                         log::debug!("auto play: stable_u22_engineer_detour tick={tick} actor={id} target={target} post={post:?}");
@@ -1478,8 +1499,8 @@ pub(super) fn review_capture_prizes(brain:&mut AssistBrain,rules:&RuleSet,
                 && !spy_infiltration_reserved(rules,obs,&brain.census,&brain.tracked,*e)
                 && brain.joint_ops.prize()!=Some(e.entity_id)
                 && !brain.specialist_shuttles.values().any(|trip|trip.capture_prize(obs)==Some(e.entity_id))
-                && !brain.specialist_waypoints.iter().any(|(&actor,&(site,_,_,progress,end))|
-                    site==e.entity_id && specialty_hold_matches(brain,rules,obs,*e,actor,progress,end)) {
+                && !brain.specialist_waypoints.iter().any(|(&actor,&(site,post,_,progress,end))|
+                    site==e.entity_id && specialty_hold_matches(brain,rules,obs,*e,actor,post,progress,end)) {
                 preparation_only.insert(e.entity_id);
                 // AttackCell on the actual footprint is also direct damage.
                 if let Some(ty)=obs.object_type(rules,e.type_id) {
@@ -2060,8 +2081,10 @@ fn ore_garrison_buckets(
     known: &std::collections::BTreeMap<(u16, u16), u8>,
 ) -> std::collections::BTreeMap<(u16, u16), usize> {
     let mut buckets = std::collections::BTreeMap::new();
-    for &(x, y) in known.keys() {
-        *buckets.entry((x / 8, y / 8)).or_insert(0) += 1;
+    for (&(x,y),&stage) in known {
+        if stage>0{
+            *buckets.entry((x/8,y/8)).or_insert(0)+=1;
+        }
     }
     buckets
 }
@@ -2104,9 +2127,9 @@ fn ore_fire_cover(known:&BTreeMap<(u16,u16),u8>,cell:(u16,u16),reach:i32)->(usiz
     if reach==0 {return (0,0);}
     let r=reach as u16;
     known.range((cell.0.saturating_sub(r),0)..=(cell.0.saturating_add(r),u16::MAX))
-        .filter(|(at,_)|squared_distance(**at,cell)<=reach*reach)
+        .filter(|(at,stage)|**stage>0&&squared_distance(**at,cell)<=reach*reach)
         .fold((0usize,0usize),|(count,stock),(_,stage)|
-            (count+1,stock.saturating_add(usize::from(*stage)+1)))
+            (count+1,stock.saturating_add(usize::from(*stage))))
 }
 
 pub(super) fn occupier_range(rules:&RuleSet,ty:&ObjectType)->i32 {
@@ -2337,6 +2360,32 @@ pub(super) fn campaign_repair_needed(brain:&AssistBrain,rules:&RuleSet,
 /// occupied building. Check only known ore/our captured strategic assets,
 /// actual open neutral/owned seats, and a plausible reachable barracks exit.
 /// The new soldier still goes through native CanBeOccupiedBy and final review.
+/// One seat reservation view for procurement and entry. Multiple facts for
+/// the same actor/site do not consume multiple native seats.
+fn record_pending_garrison(pending:&mut BTreeMap<u64,BTreeSet<u64>>,actor:u64,
+    job:Option<u64>,native:Option<u64>){
+    for site in [job,native].into_iter().flatten(){
+        pending.entry(site).or_default().insert(actor);
+    }
+}
+
+fn garrison_pending(brain:&AssistBrain,obs:&Observation<'_>)
+    ->BTreeMap<u64,BTreeSet<u64>>{
+    let mut pending_by_site:std::collections::BTreeMap<u64,BTreeSet<u64>>=
+        std::collections::BTreeMap::new();
+    for unit in brain.census.units.iter().filter(|u|u.traits.occupier
+        && obs.inside_transport(u.entity_id).is_none()) {
+        let id=unit.entity_id;
+        // Union the durable reservation and actual native entry. Counting
+        // max of two different sets can oversubscribe a building's seats.
+        let job=brain.tracked.tasks.get(id).filter(|j|j.kind==JobKind::Garrison)
+            .and_then(|j|j.target);
+        let native=super::safety::native_capture_target(obs,unit);
+        record_pending_garrison(&mut pending_by_site,id,job,native);
+    }
+    pending_by_site
+}
+
 pub(super) fn garrison_recruitment_site(brain:&AssistBrain,rules:&RuleSet,
     obs:&Observation<'_>,soldier:&ObjectType)->Option<u64> {
     let own:Vec<_>=obs.own_entities().filter(|o|o.orderable).collect();
@@ -2358,6 +2407,8 @@ pub(super) fn garrison_recruitment_site(brain:&AssistBrain,rules:&RuleSet,
     let field=|cell|ore_fire_cover(&brain.ore_known,cell,reach);
     let mobile=brain.census.available_ground_fighters(rules,obs);
     let reserve=defence_mobile_reserve(brain,mobile,visible.len());
+    let pending_by_site=garrison_pending(brain,obs);
+    let pending=|site|pending_by_site.get(&site).map_or(0,BTreeSet::len);
     let mut candidates:Vec<_>=obs.occupiable_buildings(rules).filter(|b|
         obs.is_cell_visible(b.cell.0,b.cell.1)
             && (obs.owns_object(b.building_id) || neutral.contains(&b.building_id))
@@ -2368,13 +2419,13 @@ pub(super) fn garrison_recruitment_site(brain:&AssistBrain,rules:&RuleSet,
             && (!regional || (reach>0 && (field(b.cell).0>=4 || tactical(b.cell)
                 || within(assets.iter().copied(),b.cell,reach))))
             && obs.passengers(b.building_id)
-                +brain.tracked.tasks.pending_at(JobKind::Garrison,b.building_id)
+                +pending(b.building_id)
                     <regional_seat_demand(contacts(b.cell),field(b.cell).0,
                         within(assets.iter().copied(),b.cell,reach),false,
                         garrison_mobile_budget(mobile,reserve,contacts(b.cell))
                             .saturating_add(obs.passengers(b.building_id)).saturating_add(1),
                         b.room as usize+obs.passengers(b.building_id))
-            && b.room as usize>brain.tracked.tasks.pending_at(JobKind::Garrison,b.building_id)
+            && b.room as usize>pending(b.building_id)
             && brain.garrison_release_after.get(&b.building_id).is_none_or(|until|obs.tick()>=*until)
             && (within(assets.iter().copied(),b.cell,10)
                 || valuable_cover(brain,rules,obs,b.cell,&visible)
@@ -2574,20 +2625,7 @@ pub(super) fn garrison(
     front_ids.extend(billets.iter().filter(|b|prep_cover(b.cell)).map(|b|b.building_id));
     // Garrison capacity belongs to *buildings*, not a global population cap.
     // Count active Capture missions against the empty seats before arrival.
-    let mut pending_by_site:std::collections::BTreeMap<u64,BTreeSet<u64>>=
-        std::collections::BTreeMap::new();
-    for unit in brain.census.units.iter().filter(|u|u.traits.occupier
-        && obs.inside_transport(u.entity_id).is_none()) {
-        let id=unit.entity_id;
-        // Union the durable reservation and actual native entry. Counting
-        // max of two different sets can oversubscribe a building's seats.
-        let job=brain.tracked.tasks.get(id).filter(|j|j.kind==JobKind::Garrison)
-            .and_then(|j|j.target);
-        let native=super::safety::native_capture_target(obs,unit);
-        for site in [job,native].into_iter().flatten() {
-            pending_by_site.entry(site).or_default().insert(id);
-        }
-    }
+    let pending_by_site=garrison_pending(brain,obs);
     let pending_actors:BTreeSet<u64>=pending_by_site.values().flatten().copied().collect();
     let mobile=brain.census.available_ground_fighters(rules,obs);
     let mobile_floor=defence_mobile_reserve(brain,mobile,visible.len());
@@ -3288,17 +3326,44 @@ pub(super) fn strategic_public_asset(ty: &ObjectType) -> bool {
 /// claim that the production/capture layers use, now visible to *all* guns.
 /// A claimant must still exist and be legally able to capture the target;
 /// an expired, killed or manually controlled engineer cannot freeze a match.
+fn native_engineer_claim_matches(native:Option<u64>,primary:Option<Goal>,
+    task:Option<u64>,target:u64)->bool{
+    native==Some(target)&&(primary==Some(Goal::Capture{target})||task==Some(target))
+}
+
 pub(super) fn engineer_claimed(
     rules: &RuleSet, obs: &Observation<'_>, census: &super::census::Census,
     tracked: &super::tracked::Tracker, target: EnemyEntity,
 ) -> bool {
-    if !obs.is_cell_visible(target.cell.0, target.cell.1)
+    engineer_claim(rules,obs,census,tracked,target,true)
+}
+
+/// An unretired native click still consumes the actor even after its bounded
+/// ceasefire has ended. Procurement and dispatch must not double-assign it.
+pub(super) fn engineer_resource_claimed(
+    rules: &RuleSet, obs: &Observation<'_>, census: &super::census::Census,
+    tracked: &super::tracked::Tracker, target: EnemyEntity,
+) -> bool {
+    engineer_claim(rules,obs,census,tracked,target,false)
+}
+
+fn engineer_claim(
+    rules: &RuleSet, obs: &Observation<'_>, census: &super::census::Census,
+    tracked: &super::tracked::Tracker, target: EnemyEntity,bounded_fire:bool,
+) -> bool {
+    if !obs.forces_enabled() || !obs.is_cell_visible(target.cell.0, target.cell.1)
+        || obs.owns_object(target.entity_id)
         || obs.object_type(rules, target.type_id).is_none_or(|ty| !ty.capturable)
     { return false; }
     census.ferry_capture_prizes.contains(&target.entity_id)
         || census.units.iter().any(|unit| {
-        unit.traits.engineer && unit.controllable()
-            && (super::safety::native_capture_target(obs,unit)==Some(target.entity_id)
+        unit.traits.engineer && !unit.traits.spy && unit.controllable()
+            && !obs.owned_by_hand(unit.entity_id)
+            && ((!bounded_fire&&super::safety::native_capture_target(obs,unit)==Some(target.entity_id))
+                || native_engineer_claim_matches(super::safety::native_capture_target(obs,unit),
+                    tracked.primary_goal(unit.entity_id),
+                    tracked.tasks.get(unit.entity_id).filter(|job|job.kind==JobKind::Engineer)
+                        .and_then(|job|job.target),target.entity_id)
                 || (tracked.tasks.get(unit.entity_id).is_some_and(|job|
                     job.kind==JobKind::Engineer && job.target==Some(target.entity_id))
                     && obs.can_take_building(rules, unit.entity_id, target.entity_id)
@@ -3351,10 +3416,13 @@ fn specialist_detour_live(now:u64,progress:u64,deadline:u64)->bool {
 }
 
 fn specialty_hold_matches(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
-    target:EnemyEntity,actor:u64,progress:u64,end:u64)->bool {
-    specialist_detour_live(obs.tick(),progress,end)
+    target:EnemyEntity,actor:u64,post:(u16,u16),progress:u64,end:u64)->bool {
+    obs.forces_enabled() && !obs.owned_by_hand(actor) && !obs.owns_object(target.entity_id)
+        && specialist_detour_live(obs.tick(),progress,end)
         && brain.census.unit(actor).is_some_and(|u|
-            u.controllable()&&(u.traits.engineer||u.traits.spy))
+            u.controllable()&&(u.traits.spy||u.traits.engineer&&brain.tracked.tasks.get(actor)
+                .is_some_and(|j|j.kind==JobKind::Engineer&&j.target==Some(target.entity_id)
+                    &&j.engineer_post==Some(post))))
         && obs.can_take_building(rules,actor,target.entity_id)
 }
 
@@ -3386,8 +3454,8 @@ fn committed_capture_prize(brain:&AssistBrain,rules:&RuleSet,
         &&brain.specialist_shuttles.values().any(|trip|
             trip.capture_prize(obs)==Some(target.entity_id));
     let approaching=obs.is_cell_visible(target.cell.0,target.cell.1)
-        &&brain.specialist_waypoints.iter().any(|(&actor,&(site,_,_,progress,end))|
-            site==target.entity_id && specialty_hold_matches(brain,rules,obs,target,actor,progress,end));
+        &&brain.specialist_waypoints.iter().any(|(&actor,&(site,post,_,progress,end))|
+            site==target.entity_id && specialty_hold_matches(brain,rules,obs,target,actor,post,progress,end));
     ferry || approaching || joint_prize_matches(brain.joint_ops.prize(),target.entity_id,
         obs.is_cell_visible(target.cell.0,target.cell.1),
         obs.object_type(rules,target.type_id).is_some_and(|ty|
@@ -3405,6 +3473,18 @@ fn rc12_r4_joint_prize_hold_requires_live_visible_unowned_capture_site() {
     assert!(!joint_prize_matches(Some(42),42,false,true,false));
     assert!(!joint_prize_matches(Some(42),42,true,false,false));
     assert!(!joint_prize_matches(Some(42),42,true,true,true));
+}
+
+#[cfg(all(test, tests_sim_p_s))]
+#[test]
+fn skylyn_capture_existing_assignment_and_expired_native_claim(){
+    assert!(capture_assignment_matches(None,80));
+    assert!(capture_assignment_matches(Some(80),80));
+    assert!(!capture_assignment_matches(Some(80),81));
+    assert!(native_engineer_claim_matches(Some(80),None,Some(80),80));
+    assert!(native_engineer_claim_matches(Some(80),Some(Goal::Capture{target:80}),None,80));
+    assert!(!native_engineer_claim_matches(Some(80),None,None,80));
+    assert!(!native_engineer_claim_matches(Some(80),Some(Goal::Move{cell:(5,5)}),Some(81),80));
 }
 
 #[cfg(all(test, tests_sim_p_s))]
@@ -5876,7 +5956,7 @@ pub(super) fn ferry_objectives(brain:&AssistBrain,rules:&RuleSet,obs:&Observatio
     let home=brain.census.base_cell.unwrap_or((0,0));
     let mut sites:Vec<_>=obs.capturable_buildings(rules).filter(|e|
         obs.is_cell_visible(e.cell.0,e.cell.1) && brain.asset_ops.permits_capture(0,e.entity_id)
-        && !engineer_claimed(rules,obs,&brain.census,&brain.tracked,*e)
+        && !engineer_resource_claimed(rules,obs,&brain.census,&brain.tracked,*e)
         && !brain.specialist_shuttles.values().any(|trip|trip.capture_prize(obs)==Some(e.entity_id))
         && super::asset_ops::capture_opportunity(brain,rules,obs,e,visible)).collect();
     let screened=brain.joint_ops.screened_prize();
@@ -6493,7 +6573,7 @@ pub(super) fn specialist_transports(
             &&(!ty.gunner||(brain.census.main_available(u)
                 &&brain.tracked.tasks.get(u.entity_id).is_none()
                 &&!brain.joint_ops.reserves(u.entity_id)
-                &&!brain.repair_ifv_pending.contains_key(&u.entity_id)
+                &&!brain.repair_ifv_pending.get(&u.entity_id).is_some_and(|until|now<*until)
                 &&!brain.tracked.pending_enterers(now,u.entity_id).any(|_|true)
                 &&obs.attack_target(u.entity_id).is_none()
                 &&(obs.destination(u.entity_id).is_none()
@@ -8074,6 +8154,27 @@ mod v41_defense_regression_tests {
 mod v82_garrison_tests {
     use super::*;
     #[test]
+    fn skylyn_front_garrison_pending_union_counts_real_actors_once_per_site(){
+        let mut pending=BTreeMap::new();
+        record_pending_garrison(&mut pending,7,Some(80),Some(80));
+        record_pending_garrison(&mut pending,8,None,Some(80));
+        record_pending_garrison(&mut pending,9,Some(80),None);
+        record_pending_garrison(&mut pending,10,Some(81),None);
+        assert_eq!(pending.get(&80),Some(&BTreeSet::from([7,8,9])));
+        assert_eq!(pending.get(&81),Some(&BTreeSet::from([10])));
+        assert_eq!(2usize.saturating_sub(pending[&80].len()),0);
+    }
+
+    #[test]
+    fn skylyn_front_garrison_ore_demand_excludes_empty_density_markers(){
+        let known=BTreeMap::from([((40,40),0u8),((41,40),0),((42,40),4)]);
+        assert_eq!(ore_fire_cover(&known,(40,40),6),(1,4));
+        assert_eq!(ore_garrison_score(&ore_garrison_buckets(&known),(40,40)),1);
+        assert_eq!(regional_seat_demand(0,1,false,false,20,10),0);
+        assert_eq!(regional_seat_demand(2,1,false,false,20,10),4);
+    }
+
+    #[test]
     fn irrelevant_cover_has_no_seat_demand_even_with_a_large_army() {
         assert_eq!(regional_seat_demand(0,0,false,false,30,10),0);
         assert_eq!(regional_seat_demand(3,0,false,false,30,10),6);
@@ -8081,7 +8182,7 @@ mod v82_garrison_tests {
     #[test]
     fn ore_cover_is_not_nine_whole_buckets() {
         let known=BTreeMap::from([((40,40),2u8),((44,40),3),((46,46),12),((55,40),12)]);
-        assert_eq!(ore_fire_cover(&known,(40,40),6),(2,7));
+        assert_eq!(ore_fire_cover(&known,(40,40),6),(2,5));
         assert_eq!(ore_fire_cover(&known,(40,40),0),(0,0));
     }
 }

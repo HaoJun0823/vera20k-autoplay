@@ -48,6 +48,7 @@ pub(super) fn passenger_value(
 ) -> i64 {
     match UnitProfile::of(carrier).seat_use {
         SeatUse::Gunner => {
+            if carrier.gunner_turrets.is_charge_turret(){return 0;}
             let Some(weapon) = gunner_weapon(rules, carrier, passenger) else { return 0; };
             // Value the change of mode, not just the loaded gun in isolation.
             let empty=carrier.weapon_at(0).and_then(|id|rules.weapon(id));
@@ -65,6 +66,49 @@ pub(super) fn passenger_value(
         let weapon = rules.weapon(passenger.weapon_at(slot)?)?;
         Some(score_on_visible_front(rules, obs, weapon, at))
     }).max().unwrap_or(0)
+}
+
+/// Live pair: the native conditional weapon at the chassis' actual rank,
+/// not the hypothetical fresh type slot. The quote is read-only and bounded;
+/// its positive predicate is not a seat reservation or an Enter receipt.
+pub(super) fn live_combination(rules:&RuleSet,obs:&Observation<'_>,passenger:u64,carrier:u64)
+    ->Option<crate::sim::control::knowledge_query::CombinationQuote>{
+    use crate::sim::control::knowledge_query::{Coverage,Query,QueryBudget};
+    let mut q=Query::new(obs,rules,QueryBudget::new(9usize.saturating_add(obs.passengers(carrier))));
+    let answer=q.combination_quote(passenger,carrier);
+    if answer.coverage==Coverage::BudgetExhausted{return None;}
+    let quote=answer.value?;
+    if !quote.transport.passenger.scope.orderable
+        || quote.transport.passenger.scope.excluded_by_hand_or_team
+        || !quote.transport.carrier.scope.orderable
+        || quote.transport.carrier.scope.excluded_by_hand_or_team
+        || quote.transport.native_can_enter!=Some(true)
+        || quote.transport.linked_to_carrier{return None;}
+    Some(quote)
+}
+
+pub(super) fn live_passenger_value(rules:&RuleSet,obs:&Observation<'_>,
+    carrier:u64,passenger:u64,at:(u16,u16))->i64{
+    let Some(quote)=live_combination(rules,obs,passenger,carrier)else{return 0;};
+    if quote.transport.gunner {
+        let Some(mode)=quote.gunner_mode else{return 0;};
+        let Some(weapon)=mode.conditional_weapon.as_ref()
+            .filter(|w|w.effect==WeaponEffect::Direct).and_then(|w|rules.weapon(&w.id))
+            else{return 0;};
+        let current=mode.current_weapon.as_ref().and_then(|w|rules.weapon(&w.id));
+        return gunner_gain(rules,obs,weapon,current,at);
+    }
+    // OpenTopped remains a type-level fire estimate, not a turret swap.
+    // The live native transport predicate has already checked this pair.
+    let (Some(ct),Some(pt))=(obs.object_type(rules,quote.transport.carrier.type_id),
+        obs.object_type(rules,quote.transport.passenger.type_id)) else{return 0;};
+    passenger_value(rules,obs,ct,pt,at)
+}
+
+pub(super) fn live_repair_pair(rules:&RuleSet,obs:&Observation<'_>,passenger:u64,carrier:u64)->bool{
+    live_combination(rules,obs,passenger,carrier)
+        .and_then(|q|q.gunner_mode).and_then(|m|m.conditional_weapon)
+        .is_some_and(|w|w.effect==WeaponEffect::Repair&&w.damage<0)
 }
 
 fn gunner_gain(
@@ -103,6 +147,40 @@ fn score_on_visible_front(
 #[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skylyn_special_live_combination_uses_native_mode_and_owned_pair(){
+        let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(concat!(
+            "[InfantryTypes]\n0=RIDER\n1=MECH\n",
+            "[VehicleTypes]\n0=HULL\n",
+            "[RIDER]\nStrength=100\nSpeed=4\nSize=1\nIFVMode=1\nPrimary=GunA\n",
+            "[MECH]\nStrength=100\nSpeed=4\nSize=1\nIFVMode=2\nEngineer=yes\n",
+            "[HULL]\nStrength=400\nSpeed=6\nPassengers=1\nSizeLimit=2\nGunner=yes\nTurretCount=3\nWeapon1=GunA\nWeapon2=GunB\nWeapon3=FixGun\n",
+            "Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+            "[GunA]\nDamage=10\nROF=30\nRange=3\nWarhead=Hit\nProjectile=Bullet\n",
+            "[GunB]\nDamage=80\nROF=30\nRange=5\nWarhead=Hit\nProjectile=Bullet\n",
+            "[FixGun]\nDamage=-20\nROF=30\nRange=2\nWarhead=Hit\nProjectile=Bullet\n",
+            "[Bullet]\nAG=yes\nInviso=yes\n[Hit]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+            "[Clear]\nBuildable=yes\nFoot=100%\nTrack=100%\nWheel=100%\n"
+        ))).unwrap();
+        let mut sim=crate::sim::arena_fixture::rival_arena_known(&rules,0xA461);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        let hull=sim.spawn_object("HULL","Americans",10,10,0,&rules).unwrap();
+        let rider=sim.spawn_object("RIDER","Americans",11,10,0,&rules).unwrap();
+        let mechanic=sim.spawn_object("MECH","Americans",10,11,0,&rules).unwrap();
+        let hostile=sim.spawn_object("RIDER","Russians",14,10,0,&rules).unwrap();
+        let obs=Observation::new(&sim,owner);
+        let before=sim.state_hash();
+        let combo=live_combination(&rules,&obs,rider,hull).expect("native boarding pair");
+        assert_eq!(combo.gunner_mode.unwrap().conditional_weapon_number,Some(1));
+        assert!(live_passenger_value(&rules,&obs,hull,rider,(10,10))>0);
+        assert!(live_repair_pair(&rules,&obs,mechanic,hull));
+        assert_eq!(live_passenger_value(&rules,&obs,hull,mechanic,(10,10)),0);
+        assert!(live_combination(&rules,&obs,hostile,hull).is_none());
+        assert_eq!(sim.state_hash(),before);
+    }
 
     #[test]
     fn gunner_uses_passengers_mode_not_every_weapon_on_the_chassis() {

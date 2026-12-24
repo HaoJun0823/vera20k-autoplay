@@ -1859,6 +1859,26 @@ fn guarded_prize(rules: &RuleSet, ty: &crate::rules::object_type::ObjectType) ->
 // Garrison release is owned by the native damage/occupancy engine.
 // A shortage of mobile defenders must not itself cause Unload.
 
+/// Discretionary boarding borrows only actually uncommitted actors. This
+/// is a read of the existing organization/task owners, not another lease.
+pub(super) fn combo_spare(brain:&AssistBrain,obs:&Observation<'_>,unit:&super::census::Unit)->bool{
+    let id=unit.entity_id;
+    unit.controllable()&&!unit.in_service()
+        &&obs.inside_transport(id).is_none()
+        &&!brain.tracked.held(obs.tick(),id)
+        &&brain.tracked.tasks.get(id).is_none()
+        &&!matches!(brain.tracked.primary_goal(id),Some(Goal::Capture{..}|Goal::Enter{..}|Goal::Grind{..}))
+        &&super::safety::native_capture_target(obs,unit).is_none()
+        &&!brain.joint_ops.reserves(id)
+        &&!brain.specialist_shuttles.contains_key(&id)
+        &&!brain.specialist_shuttles.values().any(|trip|trip.has_passenger(id))
+        &&!brain.crate_claims.contains_key(&id)
+        &&!brain.crate_returns.contains_key(&id)
+        &&!brain.asset_guards.contains_key(&id)
+        &&!brain.cover_detail.values().any(|(actor,_,_)|*actor==id)
+        &&obs.attack_target(id).is_none()
+}
+
 /// Reconfigure one safe, GI-loaded gunner IFV as a mechanic carrier.
 /// Without this step a base that already filled all its IFVs with riflemen
 /// could never create the requested engineer IFV, regardless of how many
@@ -1870,9 +1890,10 @@ pub(super) fn free_repair_ifv_seat(
 ) {
     if brain.director.under_attack_now() || brain.director.recovering_income() { return; }
     let Some(base) = brain.census.base_cell else { return; };
-    let available_engineers = brain.census.units.iter().filter(|unit|
-        unit.controllable() && unit.traits.engineer && !unit.in_service()
-            && obs.inside_transport(unit.entity_id).is_none()).count();
+    let free_engineer=|unit:&super::census::Unit|
+        super::composition::spare_capture_engineer(brain,obs,unit)
+            &&combo_spare(brain,obs,unit)&&!ordered_this_frame(out,unit.entity_id);
+    let available_engineers=brain.census.units.iter().filter(|u|free_engineer(u)).count();
     if available_engineers < 2 { return; }
     let wounded = brain.census.units.iter().any(|unit|
         unit.traits.combat && unit.health_permille < 850
@@ -1888,23 +1909,32 @@ pub(super) fn free_repair_ifv_seat(
     { return; }
     let aa_stock = super::composition::boarding_air_stock(brain,rules,obs);
     let has_empty_chassis = brain.census.units.iter().any(|unit| {
-        obs.entity_type(rules, unit.entity_id).is_some_and(|ty| ty.gunner)
+        combo_spare(brain,obs,unit)
+            && obs.entity_type(rules, unit.entity_id).is_some_and(|ty| ty.gunner)
             && obs.passengers(unit.entity_id) == 0
+            && !brain.tracked.pending_enterers(obs.tick(),unit.entity_id)
+                .any(|rider|obs.inside_transport(rider)!=Some(unit.entity_id))
             && !super::composition::preserve_air_carrier(rules,obs,unit,aa_stock)
             && squared_distance(base, unit.cell) <= 18 * 18
+            &&brain.census.units.iter().any(|eng|free_engineer(eng)
+                &&squared_distance(eng.cell,unit.cell)<=24*24
+                &&super::combinations::live_repair_pair(rules,obs,eng.entity_id,unit.entity_id))
     });
     if has_empty_chassis { return; }
     let Some(carrier) = brain.census.units.iter().filter(|unit|
-        unit.controllable() && !unit.in_service()
-            && !brain.specialist_shuttles.contains_key(&unit.entity_id)
+        combo_spare(brain,obs,unit)
             && !ordered_this_frame(out,unit.entity_id)
-            && !brain.tracked.held(obs.tick(),unit.entity_id)
-            && obs.attack_target(unit.entity_id).is_none()
+            && !brain.tracked.pending_enterers(obs.tick(),unit.entity_id)
+                .any(|rider|obs.inside_transport(rider)!=Some(unit.entity_id))
             && squared_distance(base,unit.cell) <= 18 * 18
             && obs.passengers(unit.entity_id) > 0
-            && obs.entity_type(rules,unit.entity_id).is_some_and(|ty| ty.gunner)
+            && obs.entity_type(rules,unit.entity_id).is_some_and(|ty| ty.gunner
+                &&brain.census.units.iter().any(|eng|
+                    free_engineer(eng)&&squared_distance(eng.cell,unit.cell)<=24*24
+                    &&obs.entity_type(rules,eng.entity_id)
+                        .is_some_and(|kind|gunner_repairs(rules,ty,kind.ifv_mode))))
             && !super::composition::preserve_air_carrier(rules,obs,unit,aa_stock)
-            && !brain.repair_ifv_pending.contains_key(&unit.entity_id)
+            && !brain.repair_ifv_pending.get(&unit.entity_id).is_some_and(|until|obs.tick()<*until)
             && obs.nearest_visible_enemy_sq(unit.cell,9).is_none())
         .min_by_key(|unit|unit.entity_id) else { return; };
     if issue_tracked(&mut brain.tracked, brain.trace, out, rules, obs,
@@ -1924,7 +1954,6 @@ pub(super) fn combat_carriers(brain: &mut AssistBrain, rules: &RuleSet,
     obs: &Observation<'_>, out: &mut Outbox) {
     if brain.director.recovering_income() || brain.director.under_attack_now()
         || obs.tick() < brain.combat_board_after { return; }
-    brain.repair_ifv_pending.retain(|_, until| *until > obs.tick());
     let reserves = brain.squads.squad(Role::Defend)
         .map(|s| s.members.clone()).unwrap_or_default();
     // Mechanics are a separate service, not two riflemen borrowed from the
@@ -1933,22 +1962,25 @@ pub(super) fn combat_carriers(brain: &mut AssistBrain, rules: &RuleSet,
         .map(|s| s.members.clone()).unwrap_or_default();
     // Once a mechanic is riding a repair IFV, another vehicle must not spend
     // the next engineer. This specialist remains behind the main tank wave.
-    let repair_carrier_exists = brain.census.units.iter().any(|u| {
-        obs.entity_type(rules, u.entity_id).is_some_and(|carrier_ty| {
-            carrier_ty.gunner && brain.census.units.iter().any(|passenger| {
-                obs.inside_transport(passenger.entity_id) == Some(u.entity_id)
-                    && obs.entity_type(rules, passenger.entity_id).is_some_and(|kind|
-                        gunner_repairs(rules, carrier_ty, kind.ifv_mode))
-            })
-        })
-    });
+    let repair_carrier_exists = brain.census.units.iter().any(|u|
+        repair_ifv_loaded(rules,obs,&brain.census,u.entity_id));
     let pending_mechanic = brain.repair_ifv_pending.iter()
         .filter(|(id,until)|obs.tick()<**until && obs.owns_object(**id))
         .map(|(&id,_)|id).min();
     let mut aa_stock = None;
+    let repair_modes=std::cell::OnceCell::<std::collections::BTreeSet<i32>>::new();
+    let rows=&brain.census.units;
+    let supports_repair=|ty:&crate::rules::object_type::ObjectType|{
+        ty.gunner&&repair_modes.get_or_init(||{
+            rows.iter().filter(|u|u.traits.engineer&&!u.traits.spy)
+                .filter_map(|u|obs.entity_type(rules,u.entity_id).map(|k|k.ifv_mode))
+                .chain(super::build::class_types(rules,obs,ObjectCategory::Infantry)
+                    .filter(|(kind,_)|kind.engineer&&!kind.agent)
+                    .map(|(kind,_)|kind.ifv_mode)).collect()
+        }).iter().any(|&mode|gunner_repairs(rules,ty,mode))
+    };
     for carrier in &brain.census.units {
-        if !carrier.controllable() || carrier.in_service()
-            || brain.specialist_shuttles.contains_key(&carrier.entity_id)
+        if !combo_spare(brain,obs,carrier)
             || ordered_this_frame(out, carrier.entity_id) { continue; }
         let Some(ty) = obs.entity_type(rules, carrier.entity_id) else { continue; };
         if ty.category != ObjectCategory::Vehicle || ty.naval
@@ -1983,9 +2015,10 @@ pub(super) fn combat_carriers(brain: &mut AssistBrain, rules: &RuleSet,
                 && obs.entity_type(rules, u.entity_id)
                     .is_some_and(|kind| kind.category == ObjectCategory::Vehicle)
         }).count();
-        let engineer_count = brain.census.units.iter().filter(|u| {
-            u.traits.engineer && u.controllable() && !u.in_service()
-        }).count();
+        let engineer_count = brain.census.units.iter().filter(|u|
+            super::composition::spare_capture_engineer(brain,obs,u)
+                && combo_spare(brain,obs,u)
+                && !ordered_this_frame(out,u.entity_id)).count();
         let tank_force = brain.census.units.iter().filter(|u| u.traits.combat
             && obs.entity_type(rules,u.entity_id).is_some_and(|kind|
                 kind.category == ObjectCategory::Vehicle)).count();
@@ -1998,12 +2031,16 @@ pub(super) fn combat_carriers(brain: &mut AssistBrain, rules: &RuleSet,
         // with riflemen first, and the mechanic never gets a slot.
         let selected_repair_carrier = ty.gunner && !repair_carrier_exists
             && (prepare_repair || pending_mechanic==Some(carrier.entity_id)) && home
+            && supports_repair(ty)
             && super::composition::repair_carrier_allowed(brain,rules,obs,carrier,stock)
             && match pending_mechanic {
                 Some(id) => id==carrier.entity_id,
                 None => brain.census.units.iter().filter(|unit| {
-                    unit.controllable() && !unit.in_service()
-                        && obs.entity_type(rules, unit.entity_id).is_some_and(|kind| kind.gunner)
+                    combo_spare(brain,obs,unit)
+                        && !ordered_this_frame(out,unit.entity_id)
+                        && !brain.tracked.pending_enterers(obs.tick(),unit.entity_id)
+                            .any(|rider|obs.inside_transport(rider)!=Some(unit.entity_id))
+                        && obs.entity_type(rules, unit.entity_id).is_some_and(|kind|supports_repair(kind))
                         && super::composition::repair_carrier_allowed(brain,rules,obs,unit,stock)
                         && brain.census.base_cell.is_some_and(|base|
                             squared_distance(base, unit.cell) <= 18 * 18)
@@ -2018,14 +2055,12 @@ pub(super) fn combat_carriers(brain: &mut AssistBrain, rules: &RuleSet,
                     squared_distance(home, carrier.cell) <= 18 * 18))
             && obs.attack_target(carrier.entity_id).is_none() {
             let engineer = brain.census.units.iter()
-                .filter(|u| u.traits.engineer && u.controllable() && !u.in_service()
-                    && !brain.specialist_shuttles.values().any(|trip|trip.has_passenger(u.entity_id))
+                .filter(|u| super::composition::spare_capture_engineer(brain,obs,u)
+                    && combo_spare(brain,obs,u)
                     && !ordered_this_frame(out, u.entity_id)
-                    && !brain.tracked.held(obs.tick(), u.entity_id)
-                    && obs.can_enter_transport(rules, u.entity_id, carrier.entity_id)
                     && squared_distance(u.cell, carrier.cell) <= 24 * 24)
-                .filter(|u| obs.entity_type(rules, u.entity_id)
-                    .is_some_and(|engineer_ty| gunner_repairs(rules, ty, engineer_ty.ifv_mode)))
+                .filter(|u|super::combinations::live_repair_pair(
+                    rules,obs,u.entity_id,carrier.entity_id))
                 .min_by_key(|u| (squared_distance(u.cell, carrier.cell), u.entity_id));
             if let Some(engineer) = engineer {
                 let near = squared_distance(engineer.cell, carrier.cell)
@@ -2035,7 +2070,9 @@ pub(super) fn combat_carriers(brain: &mut AssistBrain, rules: &RuleSet,
                         engineer.entity_id, TrackedKind::Enter, Some(carrier.entity_id),
                         Some(carrier.cell), Goal::Enter { target: carrier.entity_id })
                 } else if !brain.tracked.held(obs.tick(), carrier.entity_id)
-                    && obs.nearest_visible_enemy_sq(engineer.cell,8).is_none() {
+                    && obs.nearest_visible_enemy_sq(engineer.cell,8).is_none()
+                    && obs.can_reach(ty.movement_zone,carrier.cell,engineer.cell)
+                    && !super::advance::ordinary::committed_elsewhere(brain,carrier.entity_id,engineer.cell) {
                     // The IFV is faster than a fragile engineer. Drive the
                     // empty carrier to the protected infantry instead of
                     // asking an engineer to cross the battlefield alone.
@@ -2059,62 +2096,29 @@ pub(super) fn combat_carriers(brain: &mut AssistBrain, rules: &RuleSet,
         // Never immediately fill a selected mechanic seat with a GI when the
         // engineer is not within reach this frame. The long rendezvous is a
         // mission, not an invitation to change the chassis weapon again.
-        if selected_repair_carrier || brain.repair_ifv_pending.contains_key(&carrier.entity_id)
+        if selected_repair_carrier || brain.repair_ifv_pending.get(&carrier.entity_id).is_some_and(|until|obs.tick()<*until)
             || reserves.len() < 2
             || (ty.gunner && super::composition::preserve_air_carrier(rules,obs,carrier,stock)) {
             continue;
         }
-        // A Battle-Fortress style platform gets no firepower from seats that
-        // never fill. Bring the *vehicle* to nearby reserved infantry while
-        // safe, then use the native Enter order in range. Never march an
-        // unsupported rifleman across an active battle to a front-line hull.
-        if ty.open_topped && obs.passengers(carrier.entity_id) < ty.passengers as usize
-            && !brain.director.under_attack_now()
-            && brain.census.base_cell.is_some_and(|home|
-                squared_distance(home, carrier.cell) <= 20 * 20)
-            && !brain.tracked.held(obs.tick(), carrier.entity_id)
-        {
-            let rendezvous = brain.census.units.iter()
-                .filter(|inf| inf.slot == super::census::Slot::Infantry
-                    && reserves.contains(&inf.entity_id) && inf.controllable()
-                    && inf.traits.combat && !inf.in_service()
-                    && !ordered_this_frame(out, inf.entity_id)
-                    && !brain.tracked.held(obs.tick(), inf.entity_id)
-                    && obs.can_enter_transport(rules, inf.entity_id, carrier.entity_id)
-                    && squared_distance(inf.cell, carrier.cell) <= 18 * 18
-                    && squared_distance(inf.cell, carrier.cell) >
-                        CARRIER_BOARD_RANGE * CARRIER_BOARD_RANGE)
-                .filter(|inf| obs.nearest_visible_enemy_sq(inf.cell,10).is_none())
-                .filter(|inf| obs.can_reach(ty.movement_zone, carrier.cell, inf.cell))
-                .min_by_key(|inf| (squared_distance(inf.cell, carrier.cell), inf.entity_id));
-            if let Some(inf) = rendezvous
-                && issue_tracked(&mut brain.tracked, brain.trace, out, rules, obs,
-                    carrier.entity_id, TrackedKind::Move, None, Some(inf.cell),
-                    Goal::Move { cell: inf.cell })
-            {
-                brain.combat_board_after = obs.tick().saturating_add(CARRIER_RETRY);
-                continue;
-            }
-        }
         let soldiers = brain.census.units.iter()
             .filter(|unit| unit.slot == super::census::Slot::Infantry
-                && reserves.contains(&unit.entity_id) && unit.controllable()
+                && reserves.contains(&unit.entity_id) && combo_spare(brain,obs,unit)
                 && unit.traits.combat && !unit.traits.engineer && !unit.traits.spy
-                && !unit.in_service() && !ordered_this_frame(out, unit.entity_id)
-                && !brain.tracked.held(obs.tick(), unit.entity_id)
-                && obs.can_enter_transport(rules, unit.entity_id, carrier.entity_id)
+                && !ordered_this_frame(out, unit.entity_id)
                 && squared_distance(carrier.cell, unit.cell)
                     <= CARRIER_BOARD_RANGE * CARRIER_BOARD_RANGE)
             // Empty seats are preferable to loading someone who contributes
             // no safe, real damage. Suicide and negative-damage modes require
             // a specialist task instead of being treated as generic guns.
-            .filter(|unit| obs.entity_type(rules, unit.entity_id).is_some_and(|passenger|
-                super::combinations::passenger_value(rules, obs, ty, passenger, carrier.cell) > 0));
-        let soldier = soldiers.max_by_key(|unit| {
+            .filter_map(|unit|{
+                let value=super::combinations::live_passenger_value(
+                    rules,obs,carrier.entity_id,unit.entity_id,carrier.cell);
+                (value>0).then_some((unit,value))
+            });
+        let soldier = soldiers.max_by_key(|(unit,value)| {
             let passenger = obs.entity_type(rules, unit.entity_id);
             let mode = passenger.map_or(0, |kind| kind.ifv_mode);
-            let value = passenger.map_or(0, |kind|
-                super::combinations::passenger_value(rules, obs, ty, kind, carrier.cell));
             // Repetition is useful only if it answers current threats; a
             // distinctive weapon mode should win a close tie, not override a
             // clearly superior anti-air/anti-armour configuration.
@@ -2126,7 +2130,40 @@ pub(super) fn combat_carriers(brain: &mut AssistBrain, rules: &RuleSet,
                 -i64::from(squared_distance(unit.cell, carrier.cell)),
                 std::cmp::Reverse(unit.entity_id))
         });
-        let Some(soldier) = soldier else { continue; };
+        // A Battle-Fortress style platform gets no firepower from seats that
+        // never fill. Bring the *vehicle* to nearby reserved infantry while
+        // safe, then use the native Enter order in range. Never march an
+        // unsupported rifleman across an active battle to a front-line hull.
+        if soldier.is_none() && ty.open_topped && obs.passengers(carrier.entity_id) < ty.passengers as usize
+            && !brain.director.under_attack_now()
+            && brain.census.base_cell.is_some_and(|home|
+                squared_distance(home, carrier.cell) <= 20 * 20)
+            && !brain.tracked.held(obs.tick(), carrier.entity_id)
+        {
+            let rendezvous = brain.census.units.iter()
+                .filter(|inf| inf.slot == super::census::Slot::Infantry
+                    && reserves.contains(&inf.entity_id) && combo_spare(brain,obs,inf)
+                    && inf.traits.combat && !inf.traits.engineer && !inf.traits.spy
+                    && !ordered_this_frame(out, inf.entity_id)
+                    && squared_distance(inf.cell, carrier.cell) <= 18 * 18
+                    && squared_distance(inf.cell, carrier.cell) >
+                        CARRIER_BOARD_RANGE * CARRIER_BOARD_RANGE)
+                .filter(|inf| obs.nearest_visible_enemy_sq(inf.cell,10).is_none())
+                .filter(|inf| obs.can_reach(ty.movement_zone, carrier.cell, inf.cell)
+                    && !super::advance::ordinary::committed_elsewhere(brain,carrier.entity_id,inf.cell)
+                    && super::combinations::live_passenger_value(
+                        rules,obs,carrier.entity_id,inf.entity_id,carrier.cell)>0)
+                .min_by_key(|inf| (squared_distance(inf.cell, carrier.cell), inf.entity_id));
+            if let Some(inf) = rendezvous
+                && issue_tracked(&mut brain.tracked, brain.trace, out, rules, obs,
+                    carrier.entity_id, TrackedKind::Move, None, Some(inf.cell),
+                    Goal::Move { cell: inf.cell })
+            {
+                brain.combat_board_after = obs.tick().saturating_add(CARRIER_RETRY);
+                break;
+            }
+        }
+        let Some((soldier,_)) = soldier else { continue; };
         if issue_tracked(&mut brain.tracked, brain.trace, out, rules, obs,
             soldier.entity_id, TrackedKind::Enter, Some(carrier.entity_id), Some(carrier.cell),
             Goal::Enter { target: carrier.entity_id }) {
@@ -2142,9 +2179,12 @@ pub(super) fn combat_carriers(brain: &mut AssistBrain, rules: &RuleSet,
 pub(super) fn gunner_repairs(
     rules: &RuleSet, carrier: &crate::rules::object_type::ObjectType, mode: i32,
 ) -> bool {
+    if !carrier.gunner||carrier.gunner_turrets.is_charge_turret(){return false;}
     usize::try_from(mode).ok().and_then(|slot| carrier.weapon_at(slot))
         .and_then(|name| rules.weapon(name))
-        .is_some_and(|weapon| weapon.damage < 0)
+        .is_some_and(|weapon| weapon.damage < 0
+            &&crate::rules::combat_capability::weapon_effect(rules,weapon)
+                ==crate::rules::combat_capability::WeaponEffect::Repair)
 }
 
 /// A loaded engineer IFV is a workshop, not an expendable lone assault car.
@@ -2153,11 +2193,11 @@ pub(super) fn repair_ifv_loaded(
     carrier: u64,
 ) -> bool {
     let Some(ty) = obs.entity_type(rules, carrier) else { return false; };
-    ty.gunner && census.units.iter().any(|passenger| {
-        obs.inside_transport(passenger.entity_id) == Some(carrier)
-            && obs.entity_type(rules, passenger.entity_id).is_some_and(|kind|
-                gunner_repairs(rules, ty, kind.ifv_mode))
-    })
+    let _=census; // keep the existing caller contract; native cargo is authority.
+    ty.gunner && obs.passengers(carrier)>0
+        && obs.active_gunner_weapon(rules,carrier).is_some_and(|w|
+            w.damage<0 && crate::rules::combat_capability::weapon_effect(rules,w)
+                ==crate::rules::combat_capability::WeaponEffect::Repair)
 }
 
 /// Repair IFVs need to *stop* next to a damaged tank and enter native Guard

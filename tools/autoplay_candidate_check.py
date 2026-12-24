@@ -32,6 +32,25 @@ FOCUSED = ["cargo", "test", "--locked", "-p", "vera20k-rules", "-p", "vera20k-si
 CAPITAL_FOCUSED = [sys.executable, "-m", "tools.cargo_run", "--", "test", "--locked",
                    "-p", "vera20k-sim-runtime", "--lib",
                    "--features", "test-focus,tests-sim-p-s"]
+# Snapshot-native semantic tests were not covered by the retired AP/capital
+# name filters. Keep their actual historical names, but discover and run them
+# on the owning runtime crate. All groups share one feature set/build lock.
+SEMANTIC_FOCUSED = [sys.executable, "-m", "tools.cargo_run", "--", "test", "--locked",
+                    "-p", "vera20k-sim-runtime", "--lib",
+                    "--features", "test-focus,tests-sim-c-g,tests-sim-p-s"]
+SEMANTIC_PATTERNS = {"l0_": r"l0_\d+_[a-z0-9_]+",
+                     "runtime_simplification_": r"runtime_simplification_[a-z0-9_]+",
+                     "r0": r"r0[123]_[a-z0-9_]+",
+                     "skylyn_combat_": r"skylyn_combat_[a-z0-9_]+",
+                     "skylyn_capture_": r"skylyn_capture_[a-z0-9_]+",
+                     "skylyn_economy_": r"skylyn_economy_[a-z0-9_]+",
+                     "skylyn_front_": r"skylyn_front_[a-z0-9_]+",
+                     "skylyn_special_": r"skylyn_special_[a-z0-9_]+",
+                     "skylyn_integration_": r"skylyn_integration_[a-z0-9_]+"}
+G07_CANDIDATE = "skylyn-native-integrated-observation"
+G07_PARENT = "skylyn-native-special-continuity"
+RUNTIME_STAMP = re.compile(
+    r'log::info!\("auto play: skylyn_revision tick=\{\} candidate=(\S+) parent=(\S+) contract=(\d+)"')
 # The Entry layer owns the session and presentation owns the strip. A
 # core-only pass cannot detect a missing client hook after an app split.
 CLIENT_FOCUSED = [sys.executable, "-m", "tools.cargo_run", "--", "test", "--locked",
@@ -54,7 +73,7 @@ POLICY_ENV = ("VERA20K_BRAIN", "AUTOPLAY_UCA", "AUTOPLAY_SBE", "AUTOPLAY_HONEST"
     "AUTOPLAY_P1_RESUME_INDEX", "AUTOPLAY_P1_MISSION_CONTINUITY",
               "AUTOPLAY_P2_KNOWN_ENEMY_RANGE", "AUTOPLAY_P2_TASK_TARGET_INDEX", "AUTOPLAY_P2_SQUAD_SELECTION", "AUTOPLAY_P2_FRONT_DISTANCE",
               "AUTOPLAY_INTELLIGENCE_SHADOW", "AUTOPLAY_BARRACKS_FIRST",
-              "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE", "AUTOPLAY_TRACE", "AUTOPLAY_TRACE_BUILD", "AUTOPLAY_TRACE_COMPOSITION",
+              "AUTOPLAY_ACTOR_CONTINUITY", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE", "AUTOPLAY_TRACE", "AUTOPLAY_TRACE_BUILD", "AUTOPLAY_TRACE_COMPOSITION",
               "AUTOPLAY_TRACE_ORE", "AUTOPLAY_TRACE_PUSH", "AUTOPLAY_TRACE_REFUSE",
               "AUTOPLAY_TRACE_SKIP", "AUTOPLAY_TRACE_SITE", "AUTOPLAY_V56_TRACE",
               "VERA20K_TRACE", "RAYON_NUM_THREADS", "VERA20K_IDLE_SLEEP",
@@ -120,9 +139,111 @@ def capital_tests(plan: dict) -> set[str]:
         raise ValueError("invalid capital test plan")
     if len(names) != len(set(names)):
         raise ValueError("duplicate capital test plan")
-    if str(plan.get("candidate", "")).startswith("skylyn-native-capital-") and not names:
-        raise ValueError("capital candidates require a pinned capital test plan")
+    if (str(plan.get("candidate", "")).startswith("skylyn-native-capital-")
+            or "runtime_stamp" in plan) and not names:
+        raise ValueError("capital and current native candidates require a pinned capital test plan")
     return set(names)
+
+
+def semantic_tests(plan: dict) -> dict[str, set[str]]:
+    """Validate the additional, pinned snapshot tests without weakening old plans."""
+    raw = plan.get("expected_semantic_tests")
+    candidate = plan.get("candidate")
+    if candidate == G07_CANDIDATE and (
+            raw is None or plan.get("runtime_stamp") != {"parent": G07_PARENT, "contract": 1}):
+        raise ValueError("G07 requires its exact parent, runtime contract and pinned semantic suites")
+    if raw is None and "runtime_stamp" not in plan:
+        if candidate in ("skylyn-native-knowledge-baseline", "skylyn-native-combat-continuity", "skylyn-native-capture-continuity", "skylyn-native-economic-continuity", "skylyn-native-front-continuity", "skylyn-native-special-continuity"):
+            raise ValueError("current native candidate requires the pinned semantic suites")
+        return {}
+    required = set(SEMANTIC_PATTERNS)
+    # Older source labels predate later pinned suites; newer plans may not omit them.
+    if candidate in ("skylyn-native-knowledge-baseline", "skylyn-native-combat-continuity", "skylyn-native-capture-continuity", "skylyn-native-economic-continuity", "skylyn-native-front-continuity", "skylyn-native-special-continuity"):
+        required.remove("skylyn_integration_")
+    if candidate in ("skylyn-native-knowledge-baseline", "skylyn-native-combat-continuity", "skylyn-native-capture-continuity", "skylyn-native-economic-continuity", "skylyn-native-front-continuity"):
+        required.remove("skylyn_special_")
+    if candidate in ("skylyn-native-knowledge-baseline", "skylyn-native-combat-continuity", "skylyn-native-capture-continuity", "skylyn-native-economic-continuity"):
+        required.remove("skylyn_front_")
+    if candidate in ("skylyn-native-knowledge-baseline", "skylyn-native-combat-continuity", "skylyn-native-capture-continuity"):
+        required.remove("skylyn_economy_")
+    if candidate in ("skylyn-native-knowledge-baseline", "skylyn-native-combat-continuity"):
+        required.remove("skylyn_capture_")
+    if candidate == "skylyn-native-knowledge-baseline":
+        required.remove("skylyn_combat_")
+    if not isinstance(raw, dict) or set(raw) != required:
+        raise ValueError("missing or unknown native semantic test group")
+    result = {}
+    for group, pattern in SEMANTIC_PATTERNS.items():
+        if group not in required:
+            continue
+        names = raw[group]
+        if (not isinstance(names, list) or not names
+                or not all(isinstance(n, str) and re.fullmatch(pattern, n) for n in names)
+                or len(names) != len(set(names))):
+            raise ValueError(f"invalid or duplicate semantic test plan: {group}")
+        result[group] = set(names)
+    return result
+
+
+def verify_source_stamp(root: Path, plan: dict) -> dict | None:
+    """Source-only identity check; never equate it with a built binary receipt."""
+    stamp = plan.get("runtime_stamp")
+    if stamp is None and "expected_semantic_tests" not in plan:
+        # Legacy plans predate the explicit parent/contract manifest fields.
+        # Still compare their native label: reverting only the test plan must
+        # not authenticate a newer binary's source.
+        semantic_tests(plan)
+        candidate = plan.get("candidate")
+        if isinstance(candidate, str) and candidate.startswith("skylyn-native-"):
+            source = (root / "src/sim/strategy/assist/mod.rs").read_text(encoding="utf-8")
+            found = RUNTIME_STAMP.findall(source)
+            if (source.count("auto play: skylyn_revision ") != 1 or
+                    len(found) != 1 or found[0][0] != candidate):
+                raise ValueError(f"runtime/test-plan stamp mismatch: expected {candidate!r}, found {found!r}")
+            return dict(candidate=found[0][0], parent=found[0][1], contract=int(found[0][2]))
+        return None
+    if (not isinstance(stamp, dict) or set(stamp) != {"parent", "contract"}
+            or not isinstance(stamp["parent"], str)
+            or not re.fullmatch(r"[a-z0-9-]+", stamp["parent"])
+            or type(stamp["contract"]) is not int or stamp["contract"] <= 0
+            or not isinstance(plan.get("candidate"), str)
+            or not re.fullmatch(r"skylyn-native-[a-z0-9]+(?:-[a-z0-9]+)*", plan["candidate"])):
+        raise ValueError("invalid runtime stamp contract")
+    source = (root / "src/sim/strategy/assist/mod.rs").read_text(encoding="utf-8")
+    expected = (plan["candidate"], stamp["parent"], str(stamp["contract"]))
+    found = RUNTIME_STAMP.findall(source)
+    if source.count("auto play: skylyn_revision ") != 1 or found != [expected]:
+        raise ValueError(f"runtime/test-plan stamp mismatch: expected {expected!r}, found {found!r}")
+    if not capital_tests(plan):
+        raise ValueError("current native baseline must preserve capital tests")
+    return dict(candidate=expected[0], parent=expected[1], contract=stamp["contract"])
+
+
+def check_source_only(root: Path, plan: dict) -> dict:
+    """Check source identity, plan shape and pinned semantic definitions, not compilation."""
+    stamp = verify_source_stamp(root, plan)
+    groups = semantic_tests(plan)
+    expected_tests(plan)
+    capital_tests(plan)
+    client_tests(plan)
+    architecture_tests(plan)
+    paths = []
+    if groups:
+        paths = ([root / "src/sim/control/knowledge_query.rs",
+                  root / "src/sim/control/observation.rs",
+                  root / "src/sim/control/brain.rs"]
+                 + sorted((root / "src/sim/control/knowledge_query").rglob("*.rs"))
+                 + sorted((root / "src/sim/strategy/assist").rglob("*.rs")))
+    names = []
+    for path in paths:
+        names.extend(re.findall(r"(?m)^\s*fn ([a-zA-Z0-9_]+)\s*\(", path.read_text(encoding="utf-8")))
+    for group, expected in groups.items():
+        actual = [n for n in names if re.fullmatch(SEMANTIC_PATTERNS[group], n)]
+        if len(actual) != len(set(actual)) or set(actual) != expected:
+            raise ValueError(f"semantic source/plan mismatch {group}: missing={sorted(expected-set(actual))}, "
+                             f"unpinned={sorted(set(actual)-expected)}; duplicate={len(actual)!=len(set(actual))}")
+    return {"runtime_stamp": stamp, "semantic_source_definitions": {k: len(v) for k,v in groups.items()},
+            "native_tests_verified": False}
 
 
 def client_tests(plan: dict) -> set[str]:
@@ -235,6 +356,26 @@ def run_capital_tests(root: Path, out: Path, receipt: dict, expected: set[str],
     receipt["passed_capital_tests"] = len(discovered)
 
 
+def run_semantic_tests(root: Path, out: Path, receipt: dict,
+                       groups: dict[str, set[str]], jobs: int | None = None) -> None:
+    if jobs is not None and jobs < 1:
+        raise ValueError("positive build jobs required")
+    if not groups:
+        return
+    receipt["expected_semantic_tests"] = {k: sorted(v) for k,v in groups.items()}
+    passed = {}
+    receipt["passed_semantic_tests"] = passed
+    for group, expected in groups.items():
+        command = SEMANTIC_FOCUSED + (["-j", str(jobs)] if jobs is not None else []) + [group]
+        label = "semantic-" + group.rstrip("_")
+        listed = run_step(root, out, receipt, label + "-list", command + ["--", "--list"])
+        discovered = discover(listed, expected)
+        results = run_step(root, out, receipt, label + "-tests",
+                           command + ["--", "--test-threads=1", "--show-output"])
+        check_results(results, discovered)
+        passed[group] = len(discovered)
+
+
 def validate(root: Path, out: Path, plan: dict, *, release: bool,
              require_clean: bool, fast: bool = False) -> int:
     out.mkdir(parents=True, exist_ok=False)
@@ -249,6 +390,8 @@ def validate(root: Path, out: Path, plan: dict, *, release: bool,
         receipt["build_profile"] = profile
         expected = expected_tests(plan)
         capital_expected = capital_tests(plan)
+        semantic_expected = semantic_tests(plan)
+        receipt["source_plan_check"] = check_source_only(root, plan)
         arch_expected = architecture_tests(plan)
         client_expected = client_tests(plan)
         receipt["policy_environment"] = policy_environment()
@@ -271,6 +414,8 @@ def validate(root: Path, out: Path, plan: dict, *, release: bool,
         receipt["passed_required_tests"] = len(discovered)
         if capital_expected:
             run_capital_tests(root, out, receipt, capital_expected)
+        if semantic_expected:
+            run_semantic_tests(root, out, receipt, semantic_expected)
         if client_expected:
             listed = run_step(root, out, receipt, "client-list", CLIENT_FOCUSED + ["--", "--list"])
             client_discovered = discover(listed, client_expected)
@@ -331,12 +476,22 @@ def main() -> int:
     builds = p.add_mutually_exclusive_group()
     builds.add_argument("--build-release", action="store_true", help="also build release GUI and match runner")
     builds.add_argument("--build-fast", action="store_true", help="also build fast-profile GUI and match runner")
+    p.add_argument("--source-only", action="store_true", help="check source/test-plan identity without Git, Cargo or games")
     p.add_argument("--require-clean", action="store_true", help="require a committed source snapshot")
     p.add_argument("--out", type=Path, help="new report directory (must not exist)")
     args = p.parse_args()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     out = (args.out or ROOT / "target/autoplay-validation" / stamp).resolve()
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
+    if args.source_only:
+        if args.build_release or args.build_fast or args.require_clean or args.out is not None:
+            p.error("--source-only cannot be combined with build, clean or output options")
+        try:
+            print(json.dumps(check_source_only(ROOT, plan), indent=2))
+            return 0
+        except (OSError, ValueError, KeyError) as exc:
+            print("SOURCE CHECK FAILED:", exc, file=sys.stderr)
+            return 1
     return validate(ROOT, out, plan, release=args.build_release, fast=args.build_fast,
                     require_clean=args.require_clean)
 

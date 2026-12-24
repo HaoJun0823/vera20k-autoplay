@@ -90,3 +90,31 @@ results. The critic reports actionable findings with sources and impact, marks t
 confirmed or plausible, and lists coverage gaps.
 
 The owner handles builds, fixes confirmed issues in the change, and verifies the fixes.
+
+## SkyLyn development knowledge (domain adoption)
+
+For SkyLyn/AutoPlay behavior, architecture, Host adaptation, reusable
+tools or validation, use the authorized umbrella repository before
+making a meaningful design choice. The reviewed source for this adoption is
+SkyLyn v2.0 at `0a44fc14dfa63895e2c2a3e9413716a9b8d2d416`, Skill 0.5.0,
+DR-002 revision 0.2. A later source requires an explicit version review,
+not an assumed update. Locate the actual supplied checkout (or a maintainer-
+specified `SKYLYN_ROOT`); do not assume a sibling path or fetch anything
+without authority. If unavailable, request the source/path, not the answers
+again. Read its AGENTS.md, seven baseline files on first architecture
+integration, Skill, QUICK-REFERENCE, and relevant original clauses.
+
+Before asking about a material design choice, run
+`python <actual-skylyn-root>/skills/skylyn-development/scripts/knowledge.py --repo <actual-skylyn-root> decision "<topic or ID>"`
+(or use DECISION-INDEX and verify the original and later qualifications).
+Reuse settled applicable decisions and take reversible delegated engineering
+choices; raise only the new conflict, missing authority or blocking gap.
+For ownership, policy and L0 extensions consult DR-002, RM-021–023 and
+delegation-and-l0.md. D01–D08 are confirmed directions; A/P/M candidates
+do not override frozen v2.0. No serial approval chain or separate runtime
+owner is added by this workflow. The engine's existing authority, native
+effects, build lock, Git and publishing restrictions above remain binding.
+Record source, route/decision IDs, actual owner/call path, evidence and
+limits. Cross-domain reuse follows the umbrella sharing/ under SHARING
+v1.1; don't duplicate canonical policy or publish restricted originals.
+Local active plan: [SkyLyn Native development](autoplay/docs/skylyn-development.md).

@@ -12,6 +12,93 @@ from tools import autoplay_candidate_check as gate
 
 
 class CandidateCheckTests(unittest.TestCase):
+    def test_integrated_observation_source_and_semantic_inventory(self):
+        plan = json.loads(gate.PLAN.read_text(encoding="utf-8"))
+        report = gate.check_source_only(gate.ROOT, plan)
+        self.assertEqual(report["runtime_stamp"]["candidate"], plan["candidate"])
+        self.assertEqual(report["semantic_source_definitions"],
+                         {"l0_": 43, "runtime_simplification_": 23, "r0": 11, "skylyn_combat_": 3, "skylyn_capture_": 4, "skylyn_economy_": 7, "skylyn_front_": 5, "skylyn_special_": 4, "skylyn_integration_": 2})
+        self.assertFalse(report["native_tests_verified"])
+        wrong = dict(plan, candidate=plan["candidate"] + "-mismatch")
+        with self.assertRaisesRegex(ValueError, "stamp mismatch"):
+            gate.verify_source_stamp(gate.ROOT, wrong)
+        # Reverting to the old CAP-only plan must not skip source comparison.
+        legacy = {k:v for k,v in plan.items() if k not in ("runtime_stamp", "expected_semantic_tests")}
+        legacy["candidate"] = "skylyn-native-capital-delivery-evidence"
+        with self.assertRaisesRegex(ValueError, "stamp mismatch"):
+            gate.verify_source_stamp(gate.ROOT, legacy)
+        missing = dict(plan, expected_semantic_tests=dict(plan["expected_semantic_tests"]))
+        missing["expected_semantic_tests"]["l0_"] = missing["expected_semantic_tests"]["l0_"][1:]
+        with self.assertRaisesRegex(ValueError, "source/plan mismatch"):
+            gate.check_source_only(gate.ROOT, missing)
+        with self.assertRaises(ValueError):
+            gate.semantic_tests(dict(plan, expected_semantic_tests={}))
+        with self.assertRaises(ValueError):
+            gate.semantic_tests({"candidate": plan["candidate"]})
+        missing_combat = dict(plan, expected_semantic_tests=dict(plan["expected_semantic_tests"]))
+        missing_combat["expected_semantic_tests"].pop("skylyn_combat_")
+        with self.assertRaisesRegex(ValueError, "semantic test group"):
+            gate.semantic_tests(missing_combat)
+        missing_capture = dict(plan, expected_semantic_tests=dict(plan["expected_semantic_tests"]))
+        missing_capture["expected_semantic_tests"].pop("skylyn_capture_")
+        with self.assertRaisesRegex(ValueError, "semantic test group"):
+            gate.semantic_tests(missing_capture)
+        missing_economy = dict(plan, expected_semantic_tests=dict(plan["expected_semantic_tests"]))
+        missing_economy["expected_semantic_tests"].pop("skylyn_economy_")
+        with self.assertRaisesRegex(ValueError, "semantic test group"):
+            gate.semantic_tests(missing_economy)
+        missing_front = dict(plan, expected_semantic_tests=dict(plan["expected_semantic_tests"]))
+        missing_front["expected_semantic_tests"].pop("skylyn_front_")
+        with self.assertRaisesRegex(ValueError, "semantic test group"):
+            gate.semantic_tests(missing_front)
+        missing_special = dict(plan, expected_semantic_tests=dict(plan["expected_semantic_tests"]))
+        missing_special["expected_semantic_tests"].pop("skylyn_special_")
+        with self.assertRaisesRegex(ValueError, "semantic test group"):
+            gate.semantic_tests(missing_special)
+
+    def test_g07_cannot_omit_identity_or_integration_suite(self):
+        plan = json.loads(gate.PLAN.read_text(encoding="utf-8"))
+        for bad in (
+            {k: v for k, v in plan.items() if k != "runtime_stamp"},
+            {k: v for k, v in plan.items() if k != "expected_semantic_tests"},
+            dict(plan, runtime_stamp={"parent": "skylyn-native-front-continuity", "contract": 1}),
+        ):
+            with self.assertRaisesRegex(ValueError, "G07 requires"):
+                gate.semantic_tests(bad)
+        missing = dict(plan, expected_semantic_tests=dict(plan["expected_semantic_tests"]))
+        missing["expected_semantic_tests"].pop("skylyn_integration_")
+        with self.assertRaisesRegex(ValueError, "semantic test group"):
+            gate.semantic_tests(missing)
+        # Preserve the previous G06 plan's shape and 100 definitions.
+        old = dict(missing, candidate=gate.G07_PARENT,
+                   runtime_stamp={"parent": "skylyn-native-front-continuity", "contract": 1})
+        self.assertEqual(sum(map(len, gate.semantic_tests(old).values())), 100)
+
+    def test_semantic_gate_requires_discovery_and_real_ok_per_pinned_test(self):
+        groups = {"l0_": {"l0_01_example"}}
+        name = "m::l0_01_example"
+        for listing, outcome in [("", "ok"), (name + ": test\n", "ignored"),
+                                 ((name + ": test\n") * 2, "ok"),
+                                 (name + ": test\n", "ok")]:
+            with self.subTest(listing=listing, outcome=outcome), patch.object(
+                    gate, "run_step", side_effect=[listing, f"test {name} ... {outcome}\n"]) as step:
+                receipt = {}
+                if listing == name + ": test\n" and outcome == "ok":
+                    gate.run_semantic_tests(Path("."), Path("."), receipt, groups, jobs=2)
+                    self.assertEqual(receipt["passed_semantic_tests"], {"l0_": 1})
+                    command = step.call_args_list[0].args[-1]
+                    self.assertIn("tools.cargo_run", command)
+                    self.assertIn("tests-sim-c-g", command[command.index("--features")+1])
+                    self.assertEqual(command[-3:], ["l0_", "--", "--list"])
+                else:
+                    with self.assertRaises(RuntimeError):
+                        gate.run_semantic_tests(Path("."), Path("."), receipt, groups)
+                    self.assertEqual(receipt.get("passed_semantic_tests"), {})
+
+    def test_policy_capture_records_actor_continuity(self):
+        with patch.dict(gate.os.environ, {"AUTOPLAY_ACTOR_CONTINUITY": "0"}, clear=True):
+            self.assertEqual(gate.policy_environment()["AUTOPLAY_ACTOR_CONTINUITY"], "0")
+
     def test_client_test_plan_pins_split_owners(self):
         plan = json.loads(gate.PLAN.read_text(encoding="utf-8"))
         self.assertEqual(gate.client_tests(plan), gate.REQUIRED_CLIENT)

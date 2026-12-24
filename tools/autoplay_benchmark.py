@@ -1367,14 +1367,14 @@ def run_config(manifest_config: dict, suite: str, tick_limit: int | None) -> dic
 
 
 def execute(args) -> int:
-    data, cases = load_manifest(args.manifest, args.suite)
-    config = run_config(data["config"], args.suite, getattr(args, "tick_limit", None))
     ai_profile = getattr(args, "ai_profile", None)
     if ai_profile not in (None, "original", "vera"):
         raise ValueError("invalid AI profile")
     for key in ("AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE"):
         if os.environ.get(key) not in (None, "0", "1"):
             raise ValueError(f"{key} must be 0 or 1")
+    data, cases = load_manifest(args.manifest, args.suite)
+    config = run_config(data["config"], args.suite, getattr(args, "tick_limit", None))
     custom_seeds = getattr(args, "stage_seeds", None)
     stage_cases = select_stage_cases(args.manifest, cases, args.stage, custom_seeds)
     stage = "selected seeds" if custom_seeds is not None else args.stage or args.suite
@@ -1408,7 +1408,7 @@ def execute(args) -> int:
                         **source_provenance(args.source_dir.resolve()),
                         python=sys.version, platform=sys.platform, cpu_count=os.cpu_count(),
                         performance_env={k: os.environ.get(k) for k in (
-                             "RAYON_NUM_THREADS", "VERA20K_IDLE_SLEEP", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE", "AUTOPLAY_TRACE",
+                             "RAYON_NUM_THREADS", "VERA20K_IDLE_SLEEP", "AUTOPLAY_ACTOR_CONTINUITY", "AUTOPLAY_P3_STANDOFF", "AUTOPLAY_P3_CONTINUITY", "AUTOPLAY_P3_CORE", "AUTOPLAY_P3_ASSET", "AUTOPLAY_P3_ENDGAME", "AUTOPLAY_P3_TRANSPORT", "AUTOPLAY_P3_ECONOMY", "AUTOPLAY_P3_FRONT_RETRY", "AUTOPLAY_P3_COUNTER_ROUTE", "AUTOPLAY_TRACE",
                              "AUTOPLAY_UCA", "AUTOPLAY_SBE", "AUTOPLAY_HONEST", "AUTOPLAY_BARRACKS_FIRST", "VERA20K_BRAIN",
                              "AUTOPLAY_U13_CACHE", "AUTOPLAY_U13_PROFILE",
                              "AUTOPLAY_P1_SHOT_CACHE", "AUTOPLAY_P1_PERIMETER_CACHE",

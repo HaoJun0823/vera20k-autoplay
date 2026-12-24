@@ -19,6 +19,7 @@ pub mod hazard;
 pub mod composite;
 pub mod advisor;
 pub mod economic;
+pub mod mineral;
 pub mod special;
 pub mod mechanism;
 pub mod diagnostic;
@@ -30,6 +31,7 @@ pub use mechanism::{MechanismKind,MechanismQuestion,MechanismDetail,MechanismRep
 pub use special::{CombinationQuote, GunnerModeQuote, MechanismWeapon, GarrisonEffectQuote,
     GarrisonWeaponSource, InfiltrationEffectQuote, SpyMechanism, SpyVeterancy,
     CaptureEffectQuote, PowerPassengerQuote, UpgradeEffectQuote};
+pub use mineral::{MineralCell, MineralFact, MineralTypeFacts};
 pub use economic::{CashMode, CashScenario, CashStream, EconomicAssetQuote, EconomicAssetSubject,
     EconomicMechanisms, EconomyForecast, PowerChange, PowerChangeFact, PowerChangeStatus, PowerForecast,
     PowerSnapshot, ProductionCapacity, ProductionForecast, ProductionLine, ProductionPhase, QueueMode,

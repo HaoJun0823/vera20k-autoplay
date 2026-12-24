@@ -7,7 +7,7 @@
 use crate::rules::capabilities::Tag;
 use crate::rules::combat_capability::WeaponEffect;
 
-pub const REGISTRY_VERSION: u16 = 9;
+pub const REGISTRY_VERSION: u16 = 10;
 pub const PROVIDER: &str = "vera20k.native";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +212,9 @@ define_tools! {
     DiagnosticSample, "diagnostic_sample", Interpret, Model, Public, PerSource,
         "Caller run/rules epoch/case scope plus explicit seat-local DiagnosticCase", "DiagnosticSample", Variable("two fixed plus at most three original source probes"),
         "Preserves independent coverage, actual nominal work and typed payloads. No implicit history, receipts, global scan, orders, or effect attribution.";
+    MineralCell, "mineral_cell", Observe, NativeRead, Public, VisibleCells,
+        "One currently visible cell", "MineralCell", Variable("two plus processed mineral type count"),
+        "Native overlay/type mapping, current density, nominal bale value and authored growth/spread inputs. No future growth, live hidden scheduler, cargo delivery or admission.";
     DiagnosticCompare, "diagnostic_compare", Interpret, Model, Public, PerSource,
         "Two strictly ordered scoped samples; optional caller-bound native dispatch receipt", "DiagnosticComparison", Fixed(4),
         "Requires current after stamp, same scope/seat/source hash/case; compares same-object observations. No missing-as-false, receipt-as-effect, or causal proof.";
@@ -289,9 +292,9 @@ mod tests {
 
     #[test]
     fn l0_01_registry_current_tools_round_trip_and_exact_ids() {
-        assert_eq!(REGISTRY_VERSION, 9);
+        assert_eq!(REGISTRY_VERSION, 10);
         assert_eq!(all_tools().len(), ToolId::ALL.len());
-        assert_eq!(all_tools().len(), 42);
+        assert_eq!(all_tools().len(), 43);
         let mut seen = BTreeSet::new();
         for &id in ToolId::ALL {
             let descriptor = id.descriptor();

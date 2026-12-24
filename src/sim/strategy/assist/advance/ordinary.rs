@@ -771,6 +771,22 @@ fn established_remote_front(brain:&AssistBrain,u:&Unit)->bool {
 /// still contains a compatible, observed objective. The entity ID is the
 /// native attack target, not the entire operation. Do not inherit an old
 /// attack receipt for a different object.
+fn replacement_reachable(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
+    u:&Unit,e:EnemyEntity)->bool{
+    !blocked(brain,obs.tick(),u.entity_id,e.entity_id)
+        && obs.can_hurt(rules,u.entity_id,e.entity_id)
+        && route_possible(brain,rules,obs,u,e)
+}
+
+fn regional_replacement(visible:&[EnemyEntity],occupied:&BTreeSet<u64>,
+    cell:(u16,u16),mut legal:impl FnMut(EnemyEntity)->bool,
+    mut clearance:impl FnMut(u64)->bool)->Option<EnemyEntity>{
+    visible.iter().copied().filter(|e|!occupied.contains(&e.entity_id)
+        &&cell_distance(e.cell,cell)<=squads::PUSH_MEET_CELLS
+        &&legal(*e))
+        .min_by_key(|e|(!clearance(e.entity_id),cell_distance(e.cell,cell),e.entity_id))
+}
+
 fn reanchor_fronts(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     units:&[Unit],visible:&[EnemyEntity])
 {
@@ -783,14 +799,10 @@ fn reanchor_fronts(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
         let members:Vec<_>=units.iter().filter(|u|
             brain.ordinary.fronts.get(&u.entity_id)==Some(&id)).collect();
         if members.is_empty(){continue;}
-        let next=visible.iter().copied().filter(|e|!occupied.contains(&e.entity_id)
-            && cell_distance(e.cell,front.cell)<=squads::PUSH_MEET_CELLS
-            && allowed(brain,rules,obs,*e) && ordinary_target(rules,obs,*e))
-            .filter(|e|members.iter().any(|u|!blocked(brain,obs.tick(),u.entity_id,e.entity_id)
-                && obs.can_hurt(rules,u.entity_id,e.entity_id)
-                && obs.can_engage(rules,u.entity_id,e.entity_id)))
-            .min_by_key(|e|(!brain.asset_ops.clearance_gun(e.entity_id),
-                cell_distance(e.cell,front.cell),e.entity_id));
+        let next=regional_replacement(visible,&occupied,front.cell,|e|
+            allowed(brain,rules,obs,e)&&ordinary_target(rules,obs,e)
+                &&members.iter().any(|u|replacement_reachable(brain,rules,obs,u,e)),
+            |id|brain.asset_ops.clearance_gun(id));
         let Some(next)=next else{continue;};
         let target=next.entity_id;
         occupied.insert(target);
@@ -926,7 +938,9 @@ fn plan_fronts(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     for (&id,f) in &brain.ordinary.groups {
         if live.contains(&id) || !front_in_fog(brain,obs,id,f)
             || visible.iter().any(|e|cell_distance(e.cell,f.cell)<=squads::PUSH_MEET_CELLS
-                && allowed(brain,rules,obs,*e) && ordinary_target(rules,obs,*e))
+                && allowed(brain,rules,obs,*e) && ordinary_target(rules,obs,*e)
+                && pool.iter().any(|u|brain.ordinary.fronts.get(&u.entity_id)==Some(&id)
+                    && replacement_reachable(brain,rules,obs,u,*e)))
         {continue;}
         let mut retained=false;
         for u in &pool {
@@ -2208,6 +2222,21 @@ mod tests {
 #[cfg(all(test,tests_sim_p_s))]
 mod u7_front_tests {
     use super::*;
+    #[test]
+    fn skylyn_front_replacement_requires_reachable_unclaimed_local_contact(){
+        let e=|id,cell|EnemyEntity{entity_id:id,
+            type_id:crate::sim::intern::InternedId::default(),cell};
+        let contacts=[e(1,(20,20)),e(2,(21,20)),e(3,(22,20)),e(4,(100,100))];
+        let occupied=BTreeSet::from([2]);
+        let chosen=regional_replacement(&contacts,&occupied,(20,20),
+            |row|row.entity_id!=1,|_|false).unwrap();
+        assert_eq!(chosen.entity_id,3);
+        assert!(regional_replacement(&contacts,&occupied,(20,20),
+            |_|false,|_|false).is_none());
+        assert!(regional_replacement(&contacts,&occupied,(20,20),
+            |row|row.entity_id==4,|_|false).is_none());
+    }
+
     #[test]
     fn ap020_r3_remote_depth_preserves_native_work_not_new_chases(){
         assert!(remote_depth_allowed(false,false,false));

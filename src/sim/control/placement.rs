@@ -283,7 +283,7 @@ pub struct Placement<'a, 'b> {
     /// landing on the empty rear sector selected by the generic base sweep.
     /// No such bias is applied to fragile infrastructure or normal factories.
     front: Option<((u16, u16), (u16, u16))>,
-    /// *Observed* ore patches for an Enslaves= resource building. Never read
+    /// *Observed* ore patches for a resource delivery building. Never read
     /// the hidden overlay grid here: the owning brain supplies its ore memory.
     ore_patches: Vec<((u16, u16), u32)>,
     ore_radius: i32,
@@ -431,8 +431,7 @@ impl<'a, 'b> Placement<'a, 'b> {
         self
     }
 
-    /// Favour observed mineral coverage when choosing a deployed Enslaves=
-    /// refinery's foundation. This is a preference inside native build area,
+    /// Favour observed mineral coverage when choosing a refinery foundation. This is a preference inside native build area,
     /// never a permission to build on an otherwise illegal site. The caller
     /// supplies only legitimately observed ore; a hidden new deposit remains
     /// unknown until a scout sees it.

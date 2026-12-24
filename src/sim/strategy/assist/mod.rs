@@ -637,6 +637,9 @@ pub struct AssistBrain {
     /// Last seen ore density per cell. Updates only on currently visible
     /// cells, so depleted/growing ore behind fog is not omniscient knowledge.
     ore_known: BTreeMap<(u16, u16), u8>,
+    /// Typed facts from the same visible survey, never from hidden overlays.
+    /// The authored map prior alone has no resolved mineral value here.
+    ore_facts: BTreeMap<(u16,u16),crate::sim::control::knowledge_query::MineralFact>,
     /// Surveyed ore accessible from our economy, not raw enemy-base ore.
     pub(super) expansion_ore:BTreeMap<(u16,u16),u8>,
     pub(super) expansion_bank:economy::InvestmentBank,
@@ -900,6 +903,7 @@ impl AssistBrain {
             siege_toggle_after: BTreeMap::new(),
             ore_scan: None,
             ore_known: BTreeMap::new(),
+            ore_facts: BTreeMap::new(),
             expansion_ore:BTreeMap::new(),
             expansion_bank:economy::InvestmentBank::default(),
             push_target: None,
@@ -1020,6 +1024,17 @@ impl AssistBrain {
                 self.ore_known.retain(|cell, _| {
                     !obs.is_cell_visible(cell.0, cell.1) || seen.contains_key(cell)
                 });
+                use crate::sim::control::knowledge_query::{Query,QueryBudget,MineralCell};
+                // Refresh exact current facts only on the existing survey
+                // cadence. A visible failed mapping invalidates old value.
+                self.ore_facts.retain(|cell,_|!obs.is_cell_visible(cell.0,cell.1));
+                let work=seen.len().saturating_mul(2usize.saturating_add(rules.tiberium_types.len()));
+                let mut query=Query::new(obs,rules,QueryBudget::new(work));
+                for &cell in seen.keys(){
+                    if let Some(MineralCell::Resource(fact))=query.mineral_cell(cell).value{
+                        self.ore_facts.insert(cell,fact);
+                    }
+                }
                 self.ore_known.extend(seen);
             }
             // A deployed Enslaves= resource building is an economic anchor,
@@ -1034,7 +1049,7 @@ impl AssistBrain {
             // Preserve the raw ore memory for future liberation of a field.
             // Only currently workable territory may drive economic expansion.
             let workable:BTreeMap<_,_>=self.ore_known.iter().filter(|(cell,_)|
-                !orders::hostile_mining_ground(self,**cell))
+                ore::workable_cell(self,**cell))
                 .map(|(cell,stage)|(*cell,*stage)).collect();
             let survey=ore::Survey::read(rules,obs,&self.census,anchors,zone,&workable);
             self.expansion_ore=survey.fields.iter().filter_map(|cell|
@@ -1047,6 +1062,9 @@ impl AssistBrain {
                 log::info!("ore survey: served={} patches={} stages={} haul={} target={:?} current={}/{}",
                     scan.fields.len(), scan.patches.len(), scan.stock, scan.mean_distance,
                     scan.targets, self.census.harvesters, self.census.refineries);
+                let (current,remembered,unknown)=ore::value_evidence(&scan.fields,&self.ore_facts,obs.tick());
+                log::info!("auto play: skylyn_ore_value tick={} surveyed_current_credits={} surveyed_remembered_credits={} unresolved_cells={}",
+                    obs.tick(),current,remembered,unknown);
             }
         }
     }
@@ -1084,12 +1102,12 @@ impl AssistBrain {
         self.tracked.retire_ended_job(actor,job);
         log::debug!("auto play: ap016_job_end tick={now} actor={actor} kind={:?} target={:?} reason={reason:?}",job.kind,job.target);
         advance::ordinary::observation_changed(self);
-        if !end.needs_replan(){return;}
-        if let Some(target)=job.target{
+        if let Some(target)=job.target.filter(|_|job.kind==JobKind::Engineer||end.needs_replan()){
             if self.specialist_waypoints.get(&actor).is_some_and(|(site,_,_,_,_)|*site==target){
                 self.specialist_waypoints.remove(&actor);
             }
         }
+        if !end.needs_replan(){return;}
         if job.kind==JobKind::Counter {
             if let Some(target)=job.target {
                 self.specialist_risk_after.entry((actor,target))
@@ -1121,11 +1139,21 @@ impl AssistBrain {
         }
     }
 
+    fn reconcile_repair_ifv_pending(&mut self, obs: &Observation<'_>) {
+        if !obs.forces_enabled() {
+            self.repair_ifv_pending.clear();
+            return;
+        }
+        self.repair_ifv_pending.retain(|id, until|
+            obs.tick() < *until && obs.owns_object(*id) && !obs.owned_by_hand(*id));
+    }
+
     fn release_actor_to_player(&mut self, actor: u64) {
         self.operations.release_actor(actor);
         self.engineer_delivery.release_actor(actor,self.last_tick);
         self.tracked.retire_engineer_offer(actor);
         self.expansion_deploy_attempt.remove(&actor);
+        self.repair_ifv_pending.remove(&actor);
         let now=self.last_tick;
         self.specialist_shuttles.retain(|carrier,task|{
             let keep=*carrier!=actor && !task.has_passenger(actor);
@@ -1171,6 +1199,14 @@ impl AssistBrain {
                 }
             }
             Goal::Move{cell}=>{
+                // A filtered/refused first leg cannot leave an orphan
+                // waypoint holding a prize after its task rollback.
+                if self.specialist_waypoints.get(&actor).is_some_and(|(_,post,_,_,_)|*post==cell)
+                    && self.census.unit(actor).is_some_and(|u|u.traits.engineer&&!u.traits.spy)
+                    && !self.tracked.tasks.get(actor).is_some_and(|j|
+                        j.kind==tasks::JobKind::Engineer&&j.engineer_post==Some(cell)){
+                    self.specialist_waypoints.remove(&actor);
+                }
                 if self.crate_claims.get(&actor).is_some_and(|(at,_)|*at==cell)
                     &&!self.tracked.tasks.get(actor).is_some_and(|job|
                         job.kind==tasks::JobKind::Crate&&job.cell==Some(cell)){
@@ -1232,6 +1268,10 @@ impl Brain for AssistBrain {
         // than walking the entity store again.
         self.income.sample(obs.tick(), obs.earned());
         self.rebuild_census(rules,obs);
+        // A mechanic-seat reservation belongs to the current delegation,
+        // not to the optional boarding pass. Reconcile before production,
+        // readiness or the earlier specialist transport pass reads it.
+        self.reconcile_repair_ifv_pending(obs);
         safety::observe_controllers(self,rules,obs);
         composition::observe_engineer_purchase(self,rules,obs);
         orders::observe_capture_receipts(self,rules,obs);
@@ -1965,7 +2005,7 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-runtime-simplification-04 parent=skylyn-native-runtime-simplification-03 contract=1",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-integrated-observation parent=skylyn-native-special-continuity contract=1",obs.tick());
             log::info!("auto play: ap020_revision tick={} revision=AP-020 parent=AP-019 batch=R5f uca={} sbe={} barracks_first={}",obs.tick(),tactics::uca_enabled(),sbe_enabled(),barracks_first_enabled());
         }
         if obs.tick() % 600 == 0 {
@@ -2187,6 +2227,7 @@ impl Brain for AssistBrain {
         self.engineer_delivery.scope_changed(self.last_tick,production,forces);
         if !production || !forces { self.tracked.close_engineer_offers(); }
         if !forces {
+            self.repair_ifv_pending.clear();
             self.asset_ops.revoke_opportunities(self.last_tick);
         }
     }
@@ -2384,6 +2425,52 @@ mod tests {
     use super::tracked::TrackedKind;
     use crate::sim::control::Goal;
     use crate::sim::mission::MissionType;
+
+    #[test]
+    fn skylyn_integration_mechanic_reservations_follow_live_delegation() {
+        let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[VehicleTypes]\\n0=HULL\\n[HULL]\\nStrength=400\\nSpeed=6\\nPassengers=1\\nSizeLimit=2\\nGunner=yes\\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\\n"
+        )).unwrap();
+        let mut sim=crate::sim::arena_fixture::rival_arena_known(&rules,0xA470);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let owner=sim.interner.intern("Americans");
+        let active=sim.spawn_object("HULL","Americans",10,10,0,&rules).unwrap();
+        let expired=sim.spawn_object("HULL","Americans",11,10,0,&rules).unwrap();
+        let manual=sim.spawn_object("HULL","Americans",12,10,0,&rules).unwrap();
+        let hostile=sim.spawn_object("HULL","Russians",14,10,0,&rules).unwrap();
+        let mut brain=AssistBrain::new(0xA470);
+        let mut kept=BTreeSet::new();
+        kept.insert(manual);
+        let obs=Observation::new(&sim,owner).with_control_scope(&kept,false);
+        let now=obs.tick();
+        for id in [active,manual,hostile] {
+            brain.repair_ifv_pending.insert(id,now.saturating_add(300));
+        }
+        brain.repair_ifv_pending.insert(expired,now);
+        let before=sim.state_hash();
+        brain.reconcile_repair_ifv_pending(&obs);
+        assert_eq!(brain.repair_ifv_pending.len(),1);
+        assert!(brain.repair_ifv_pending.contains_key(&active));
+        assert_eq!(sim.state_hash(),before);
+        brain.release_actor_to_player(active);
+        assert!(brain.repair_ifv_pending.is_empty());
+        brain.repair_ifv_pending.insert(active,now.saturating_add(300));
+        let paused=Observation::new(&sim,owner).with_work_scope(true,false,true);
+        brain.reconcile_repair_ifv_pending(&paused);
+        assert!(brain.repair_ifv_pending.is_empty());
+        assert_eq!(sim.state_hash(),before);
+    }
+
+    #[test]
+    fn skylyn_integration_forces_revocation_releases_only_speculative_seat() {
+        let mut brain=AssistBrain::new(0xA471);
+        brain.repair_ifv_pending.insert(7,300);
+        brain.work_scope_changed(false,true,true);
+        assert_eq!(brain.repair_ifv_pending.get(&7),Some(&300));
+        brain.work_scope_changed(true,false,true);
+        assert!(brain.repair_ifv_pending.is_empty());
+    }
 
     /// An order the gate dropped must not silence the unit for the intent's
     /// term. The frame admits eight commands; an army of a hundred asks for

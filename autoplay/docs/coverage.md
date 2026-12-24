@@ -8,6 +8,9 @@ architecture does not replace the capabilities players actually need.
 Whether a native mechanism exists, whether the bot actively uses it, and
 whether the real result is verified are three separate questions. Old IDs are
 for historical traceability only and are not mixed with the new S/C/E/H IDs.
+For the maintainer-provided specialized RA2/YR/MOD mechanism requirements,
+see the [L0 mechanism inventory](skylyn-l0-mechanisms.md). It tracks typed
+knowledge gaps separately from these gameplay requirements and real effects.
 
 | Capability family / new requirement | Migrated old IDs | Real in-game result to observe |
 |---|---|---|

@@ -1,5 +1,5 @@
 {
-  "candidate": "skylyn-native-capital-delivery-evidence",
+  "candidate": "skylyn-native-integrated-observation",
   "expected_test_names": [
     "ap003_only_screen_requests_the_engineer_handoff",
     "ap003_visible_garrison_without_authored_gun_blocks_capture",
@@ -226,5 +226,131 @@
     "engine_per_client_reads_have_pinned_callers",
     "sim_names_no_upper_layer_root_even_in_tests",
     "sim_ai_layers_depend_one_way"
-  ]
+  ],
+  "runtime_stamp": {
+    "parent": "skylyn-native-special-continuity",
+    "contract": 1
+  },
+  "expected_semantic_tests": {
+    "l0_": [
+      "l0_01_registry_current_tools_round_trip_and_exact_ids",
+      "l0_01_registry_native_tags_and_effects_are_distinct",
+      "l0_01_registry_query_result_ids_follow_entry_points",
+      "l0_02_fire_error_never_mistakes_unknown_or_rearm_for_admission",
+      "l0_02_instance_budget_and_outer_identity",
+      "l0_02_instance_owned_facts_and_fog_boundary",
+      "l0_03_hazard_budget_preserves_unfinished_source_and_empty_is_partial",
+      "l0_03_hazard_source_modes_and_pair_model_are_distinct",
+      "l0_03_radiation_and_own_effect_facts_respect_fog",
+      "l0_04_deployment_uses_visible_footprint_and_native_origin",
+      "l0_04_service_contact_is_not_service_and_route_anchor_is_current",
+      "l0_04_transport_cargo_size_and_garrison_are_independent",
+      "l0_05_aircraft_dock_and_hidden_target_are_separate_conditions",
+      "l0_05_distances_do_not_turn_missing_references_into_safety",
+      "l0_05_sites_keep_hidden_and_rejected_candidates_and_isolate_dummy",
+      "l0_05_template_roles_are_nonexclusive_and_unknown_is_retained",
+      "l0_06_asset_reads_own_periodic_timer_without_startup_or_foreign_data",
+      "l0_06_capacity_distinguishes_shared_acceleration_and_independent_lanes",
+      "l0_06_capacity_reuses_native_rate_calculator_without_mutation",
+      "l0_06_economy_counts_all_own_holders_and_waiting_demands_once",
+      "l0_06_power_forecast_does_not_credit_unbuilt_generation_and_deduplicates",
+      "l0_06_production_retained_product_charge_cadence_and_completion",
+      "l0_06_stock_and_ares_cash_timing_separate_period_and_dead_timer",
+      "l0_07_absorber_arithmetic_uses_cargo_count_not_size_or_garrison",
+      "l0_07_ares_custom_spy_combines_without_stock_power_arm",
+      "l0_07_budget_exhaustion_keeps_all_tool_identity",
+      "l0_07_gunner_selector_uses_bounds_not_summed_slots",
+      "l0_07_queries_preserve_own_native_state_and_visibility",
+      "l0_07_stock_spy_effects_are_one_priority_arm",
+      "l0_08_actual_batched_sources_preserve_native_hash_and_visibility",
+      "l0_08_catalog_and_missing_source_results_preserve_identity",
+      "l0_08_cursor_rejects_distinct_observation_or_rules_even_same_stamp",
+      "l0_08_pagination_preserves_order_duplicates_and_unavailable_rows",
+      "l0_08_partial_nested_result_is_retained_and_retried_not_skipped",
+      "l0_08_production_and_asset_keep_model_and_live_facts_separate",
+      "l0_08_zero_budget_empty_and_bad_page_limit_are_distinct",
+      "l0_09_actual_sample_keeps_hidden_contact_unknown_and_dummy_unchanged",
+      "l0_09_compare_checks_scope_tick_current_seat_and_budget_before_receipt",
+      "l0_09_cross_frame_contact_loss_is_not_destruction_or_capture",
+      "l0_09_generic_mechanism_retains_source_and_does_not_invent_delta",
+      "l0_09_observed_owned_flag_and_ammo_sentinel_are_not_inferred_effects",
+      "l0_09_receipts_match_exact_attempt_owner_generation_window_and_command",
+      "l0_09_work_budget_and_unknown_probes_are_separate"
+    ],
+    "runtime_simplification_": [
+      "runtime_simplification_02_exact_purchase_receipt_delivers_once",
+      "runtime_simplification_02_refusal_scope_and_expiry_release_resource_offer",
+      "runtime_simplification_02_unconfirmed_request_rolls_back_exact_window",
+      "runtime_simplification_03_observed_power_effects_allocate_only_surviving_winners",
+      "runtime_simplification_03_recovery_exception_is_bounded_and_not_capacity",
+      "runtime_simplification_03_shrouded_structure_is_not_power_evidence",
+      "runtime_simplification_03_transitions_share_live_and_projected_capacity",
+      "runtime_simplification_04_queue_respects_native_unit_power_switch",
+      "runtime_simplification_04_reload_tries_the_other_side_of_control",
+      "runtime_simplification_04_retirement_loss_is_counted_once_and_never_spends_future_output",
+      "runtime_simplification_04_task_power_follows_durable_owner_and_deduplicates",
+      "runtime_simplification_04_unbacked_tasks_do_not_bypass_live_capacity",
+      "runtime_simplification_05_engagement_broad_phase_preserves_circle_and_margin",
+      "runtime_simplification_05_wall_detour_tries_other_side_without_requesting_demolition",
+      "runtime_simplification_06_native_kite_continuation_has_fixed_cap",
+      "runtime_simplification_06_no_extra_dodge_lease_or_ambiguous_avoid_completion",
+      "runtime_simplification_06_plain_move_requires_committed_native_state",
+      "runtime_simplification_06_reload_can_choose_another_firing_range_step",
+      "runtime_simplification_06_short_kite_arrival_releases_only_temporary_intent",
+      "runtime_simplification_arbitration_metrics_do_not_change_winners_or_receipts",
+      "runtime_simplification_capacity_pool_counts_existing_and_same_frame_commitments_once",
+      "runtime_simplification_capacity_pool_projection_does_not_change_live_grid",
+      "runtime_simplification_native_line_and_proposals_are_separate"
+    ],
+    "r0": [
+      "r01_capture_only_exact_native_walk_retains_soft_support",
+      "r01_ferry_forward_centers_advance_without_overshoot",
+      "r01_miner_detour_requires_two_safe_legs",
+      "r01_repeated_capture_abort_defers_new_claimants_only_temporarily",
+      "r02_capital_preparation_spares_only_receipted_prize_and_yields_to_scope",
+      "r02_capture_value_preserves_power_recovery_and_special_capital",
+      "r03_direct_gun_approaches_firing_post_not_building_center",
+      "r03_overlapping_escape_prefix_may_be_lateral_but_not_enter_more_fire",
+      "r03_ready_exchange_respects_control_memory_scope_and_lethal_fire",
+      "r03_rejected_new_proposal_does_not_skip_dangerous_native_duel",
+      "r03_soft_assembly_and_fire_job_have_exact_purpose_and_expiration"
+    ],
+    "skylyn_combat_": [
+      "skylyn_combat_delegated_losing_duel_still_recovers",
+      "skylyn_combat_duel_delegation_never_claims_movement_or_revoked_scope",
+      "skylyn_combat_native_finish_stays_with_final_duel_review"
+    ],
+    "skylyn_capture_": [
+      "skylyn_capture_detour_preserves_identity_and_actual_progress",
+      "skylyn_capture_existing_assignment_and_expired_native_claim",
+      "skylyn_capture_filtered_detour_restores_prior_assignment",
+      "skylyn_capture_stock_excludes_committed_field_engineer"
+    ],
+    "skylyn_economy_": [
+      "skylyn_economy_dock_compatibility_follows_authored_types",
+      "skylyn_economy_local_ranking_uses_value_without_overriding_service_radius",
+      "skylyn_economy_mineral_query_budget_visibility_and_registry",
+      "skylyn_economy_mineral_stock_distinguishes_stage_value_and_unknown",
+      "skylyn_economy_quarantine_excludes_stock_without_erasing_memory",
+      "skylyn_economy_value_evidence_separates_current_remembered_and_unknown",
+      "skylyn_economy_zero_stage_marks_regrowth_not_purchase_capacity"
+    ],
+    "skylyn_front_": [
+      "skylyn_front_garrison_ore_demand_excludes_empty_density_markers",
+      "skylyn_front_garrison_pending_union_counts_real_actors_once_per_site",
+      "skylyn_front_raid_focus_survives_transient_gap_not_expiry_or_recovery",
+      "skylyn_front_refinery_preference_values_unserved_working_seam",
+      "skylyn_front_replacement_requires_reachable_unclaimed_local_contact"
+    ],
+    "skylyn_special_": [
+      "skylyn_special_air_service_protects_native_cycle_not_emergency_movement",
+      "skylyn_special_combo_borrowing_respects_capture_resource_commitments",
+      "skylyn_special_live_combination_uses_native_mode_and_owned_pair",
+      "skylyn_special_native_air_return_uses_actual_compatible_dock"
+    ],
+    "skylyn_integration_": [
+      "skylyn_integration_forces_revocation_releases_only_speculative_seat",
+      "skylyn_integration_mechanic_reservations_follow_live_delegation"
+    ]
+  }
 }

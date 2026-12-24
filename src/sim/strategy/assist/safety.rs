@@ -1639,16 +1639,60 @@ fn ready_ordinary_exchange_with(brain:&AssistBrain,rules:&RuleSet,
             .map(|u|u.entity_id))
 }
 
-/// A ready native Attack, unlike a distant target pointer on a Move, is
-/// evidence of useful work. An explicit movement/retreat keeps its owner.
-pub(super) fn current_ordinary_exchange(brain:&AssistBrain,rules:&RuleSet,
-    obs:&Observation<'_>,unit:&Unit)->Option<u64> {
+/// An actual local native attack, not a target pointer left on a different
+/// mission or an explicit movement to another post.
+fn current_native_attack(obs:&Observation<'_>,unit:&Unit)->Option<u64> {
     let id=unit.entity_id;
     if unit.mission.known()!=Some(MissionType::Attack)
         || obs.destination(id).is_some_and(|p|p!=unit.cell) {return None;}
     let target=obs.attack_target(id)?;
     if obs.own_destination_object(id).is_some_and(|dest|dest!=target){return None;}
+    Some(target)
+}
+
+/// A ready native Attack, unlike a distant target pointer on a Move, is
+/// evidence of useful work. An explicit movement/retreat keeps its owner.
+pub(super) fn current_ordinary_exchange(brain:&AssistBrain,rules:&RuleSet,
+    obs:&Observation<'_>,unit:&Unit)->Option<u64> {
+    let target=current_native_attack(obs,unit)?;
     ready_ordinary_exchange(brain,rules,obs,unit,target).then_some(target)
+}
+
+/// Same actor partition used by the final isolated-duel review. A previous
+/// specialist, rotation or hazard replacement still wins in that review.
+fn isolated_review_actor(brain:&AssistBrain,rules:&RuleSet,
+    obs:&Observation<'_>,u:&Unit)->bool {
+    u.controllable() && u.traits.combat && !u.traits.engineer
+        && !u.in_service() && ground_recovery_unit(rules,obs,u)
+        && !super::advance::siege_member(brain,obs.tick(),u.entity_id)
+        && !obs.own_repair_service(rules,u.entity_id)
+        && !super::orders::committed_garrison_entry(&brain.tracked,rules,obs,u.entity_id)
+}
+
+/// Do not let micro preempt an ordinary local duel with a second, less
+/// informed retreat decision. The existing final review sees both native
+/// and proposed goals, local support and earlier safety replacements, and
+/// the short finish window. This is delegation to that review, not a safe
+/// fire certificate; lethal contacts still receive its recovery decision.
+pub(super) fn ordinary_native_duel_review(brain:&AssistBrain,rules:&RuleSet,
+    obs:&Observation<'_>,unit:&Unit)->bool {
+    let id=unit.entity_id;
+    obs.forces_enabled() && super::advance::ordinary::member(brain,id)
+        && brain.census.main_available(unit) && isolated_review_actor(brain,rules,obs,unit)
+        && brain.tracked.tasks.get(id).is_none()
+        && !brain.tracked.held(obs.tick(),id) && !brain.safety.reserved(rules,obs,unit)
+        && !brain.avoid_retreat_until.get(&id).is_some_and(|end|obs.tick()<*end)
+        && !brain.director.recovering_under_fire() && !brain.mobilization.active()
+        && !brain.joint_ops.reserves(id) && !super::advance::charge_member(brain,obs.tick(),id)
+        && !brain.charge_released.contains_key(&id)
+        && !brain.census.factory_handoffs.contains_key(&id)
+        && !super::super_ops::transitioning(brain,obs,id)
+        && current_native_attack(obs,unit).is_some_and(|target|
+            obs.visible_enemy_contains(target) && obs.is_hostile(target)
+            && !obs.visible_enemy_invulnerable(target) && !obs.out_of_ammo(id)
+            && obs.engage(rules,id,target)==Engage::Ready
+            && obs.can_hurt(rules,id,target)
+            && orders::admits(rules,obs,id,&Goal::Attack{target}))
 }
 
 /// Psychic control is not a hit-point trade. Apply this check to all
@@ -2403,12 +2447,8 @@ fn review_isolated(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     // frame, mobile threat comparisons on the ordinary short cadence.
     let visible = obs.visible_enemy_snapshot();
     let units:Vec<_>=brain.census.units.iter().filter(|u|
-        u.controllable() && u.traits.combat && !u.traits.engineer
-        && !u.in_service() && ground_recovery_unit(rules,obs,u)
-        && (!replacements.contains_key(&u.entity_id)||preserved.contains(&u.entity_id))
-        && !super::advance::siege_member(brain,tick,u.entity_id)
-        && !obs.own_repair_service(rules,u.entity_id)
-        && !super::orders::committed_garrison_entry(&brain.tracked,rules,obs,u.entity_id)
+        (!replacements.contains_key(&u.entity_id)||preserved.contains(&u.entity_id))
+        && isolated_review_actor(brain,rules,obs,u)
     ).cloned().collect();
     for unit in &units {
         let id=unit.entity_id;
@@ -2526,7 +2566,8 @@ pub(super) fn observe_air_work(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observ
         u.controllable()&&u.traits.combat&&super::siege_counter::fixed_wing_actor(rules,obs,u.entity_id)){
         let id=u.entity_id;
         let Some(ammo)=obs.own_ammo(id)else{continue;};
-        let target=if u.mission.known()==Some(MissionType::Enter){None}
+        let servicing=obs.own_air_service_in_progress(rules,id);
+        let target=if servicing||u.mission.known()==Some(MissionType::Enter){None}
             else{obs.attack_target(id).filter(|t|obs.visible_enemy_contains(*t)
                 &&obs.can_hurt(rules,id,*t))};
         let at=target.and_then(|t|obs.observed_object_cell(t));
@@ -2554,7 +2595,7 @@ pub(super) fn observe_air_work(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observ
         }
         let working=ammo>0&&!sample.failed&&target.is_some()&&now.saturating_sub(sample.progress)<450
             &&at.zip(target).is_some_and(|(p,t)|brain.safety.air_target_allowed(obs,u.type_id,t,p));
-        let idle=ammo>0&&!working&&u.health_permille>=500
+        let idle=ammo>0&&!working&&u.health_permille>=500&&!servicing
             &&u.mission.known()!=Some(MissionType::Enter);
         if idle{unused+=1;}
         let (stock,idle_count)=counts.entry(u.type_id).or_default();
@@ -2653,6 +2694,28 @@ pub(super) fn sortie_envelopes(brain:&AssistBrain,rules:&RuleSet,obs:&Observatio
     guns
 }
 
+/// Native return/reload owns ordinary posture and offensive requests.
+/// Explicit movement/service/emergency commands keep their existing owners.
+fn interrupts_air_service(goal:Goal,servicing:bool)->bool{
+    matches!(goal,Goal::Attack{..}|Goal::AttackMove{..}|Goal::AttackCell{..}
+        |Goal::GuardAt{..})
+        ||servicing&&matches!(goal,Goal::Guard|Goal::Stop)
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn skylyn_special_air_service_protects_native_cycle_not_emergency_movement(){
+    for goal in [Goal::Attack{target:7},Goal::AttackMove{cell:(1,2)},
+        Goal::AttackCell{cell:(1,2)},Goal::GuardAt{cell:(1,2)},Goal::Guard,Goal::Stop]{
+        assert!(interrupts_air_service(goal,true));
+    }
+    assert!(interrupts_air_service(Goal::AttackCell{cell:(1,2)},false));
+    assert!(!interrupts_air_service(Goal::Guard,false));
+    assert!(!interrupts_air_service(Goal::Stop,false));
+    assert!(!interrupts_air_service(Goal::Enter{target:9},true));
+    assert!(!interrupts_air_service(Goal::Move{cell:(3,4)},true));
+}
+
 fn review_air_strikes(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     proposed:&BTreeMap<u64,Goal>,replacements:&mut BTreeMap<u64,Option<Goal>>) {
     refresh_air_batteries(brain,rules,obs);
@@ -2671,12 +2734,13 @@ fn review_air_strikes(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let native_target=obs.attack_target(id);
         if next.is_none() && native.is_none() && native_target.is_none(){continue;}
         let fixed=super::siege_counter::fixed_wing_actor(rules,obs,id);
-        if fixed&&u.mission.known()==Some(MissionType::Enter)
-            &&obs.own_air_sortie_dock(rules,id).is_some_and(|(dock,_)|
-                obs.own_destination_object(id)==Some(dock)){
-            if next.is_some_and(|g|matches!(g,Goal::Attack{..}|Goal::AttackMove{..}|Goal::GuardAt{..}|Goal::Guard|Goal::Stop)){
+        let servicing=fixed&&obs.own_air_service_in_progress(rules,id);
+        if fixed&&(servicing||obs.out_of_ammo(id)){
+            if next.is_some_and(|goal|interrupts_air_service(goal,servicing)){
                 replacements.insert(id,None);
             }
+            // Native Enter/Guard chooses and revalidates its own dock. Keep
+            // Guard available to initiate docking when no service is observed.
             continue;
         }
         // Native ongoing sorties are reviewed on a short staggered cadence;
@@ -2686,6 +2750,10 @@ fn review_air_strikes(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
         let bad=|g:Goal| match g {
             Goal::Attack{target}=>!obs.is_hostile(target)
                 ||!obs.visible_enemy_contains(target)||obs.visible_enemy_invulnerable(target)
+                ||obs.visible_liberation_target(target).is_some()
+                ||(fixed&&obs.current_contact(rules,target).is_some_and(|c|
+                    orders::active_capture_prize(brain,rules,obs,EnemyEntity{
+                        entity_id:target,type_id:c.type_id,cell:c.cell})))
                 ||(counter.is_none()&&!brain.safety.mobile_air_allowed(id,target,now))
                 || obs.observed_object_cell(target).is_none_or(|at|
                     (fixed&&!brain.safety.air_target_allowed(obs,u.type_id,target,at))
@@ -2698,12 +2766,6 @@ fn review_air_strikes(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>
                 .is_none_or(|at|!safe_leg(&guns,u.cell,at,true)),
             _=>false
         };
-        if fixed && obs.out_of_ammo(id) {
-            if next.is_some_and(|g|matches!(g,Goal::Attack{..}|Goal::AttackMove{..}|Goal::GuardAt{..})) {
-                replacements.insert(id,None);
-            }
-            continue;
-        }
         if fixed && native_target.is_some_and(|target|!bad(Goal::Attack{target})
             &&!brain.safety.air_attempt_stalled(id,target))
             && next.is_some_and(|g|matches!(g,Goal::AttackMove{..}|Goal::GuardAt{..}|Goal::Guard|Goal::Stop))
@@ -3565,10 +3627,12 @@ mod tests {
     // Flat synthetic fixture; these regressions do not require retail assets.
     fn scene() -> (crate::sim::world::Simulation, RuleSet) {
         let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
-            "[VehicleTypes]\n0=TANK\n1=ARTY\n[InfantryTypes]\n0=ENG\n1=RIFLE\n[BuildingTypes]\n0=TOWER\n1=PRIZE\n2=DEPOT\n\
+            "[VehicleTypes]\n0=TANK\n1=ARTY\n2=FAST\n[InfantryTypes]\n0=ENG\n1=RIFLE\n[BuildingTypes]\n0=TOWER\n1=PRIZE\n2=DEPOT\n\
              [TANK]\nStrength=100\nSpeed=5\nPrimary=Gun\nArmor=none\n\
              Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
              [ARTY]\nStrength=100\nSpeed=5\nPrimary=LongGun\nArmor=none\n\
+             Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+             [FAST]\nStrength=100\nSpeed=5\nPrimary=FastGun\nArmor=none\n\
              Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
              [ENG]\nStrength=100\nSpeed=5\nEngineer=yes\nArmor=none\n\
              Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
@@ -3576,6 +3640,7 @@ mod tests {
              Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
              [Gun]\nDamage=20\nROF=20\nRange=4\nWarhead=SA\nProjectile=Bullet\n\
              [LongGun]\nDamage=20\nROF=20\nRange=12\nWarhead=SA\nProjectile=Bullet\n\
+             [FastGun]\nDamage=20\nROF=1\nRange=4\nWarhead=SA\nProjectile=Bullet\n\
              [TowerGun]\nDamage=100\nROF=20\nRange=6\nWarhead=SA\nProjectile=Bullet\n\
              [Bullet]\nAG=yes\nAA=no\nInviso=yes\n\
              [SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
@@ -3639,6 +3704,99 @@ mod tests {
         assert!(firing_here(&rules,&obs,unit,tower));
         assert!(supported_ready_fire(&brain,&rules,&obs,unit,Goal::Attack {target:tower}));
     }
+    #[test]
+    fn skylyn_combat_native_finish_stays_with_final_duel_review() {
+        let (mut sim,rules)=scene();
+        let owner=sim.interner.intern("Americans");
+        let tank=sim.spawn_object("TANK","Americans",16,20,255,&rules).unwrap();
+        let target=sim.spawn_object("FAST","Russians",19,20,255,&rules).unwrap();
+        sim.entities_mut_for_test().health_mut_for_test(target).unwrap().set_for_test(19);
+        sim.session_mut_for_test().set_tick_for_test(30+tank%15);
+        assert!(sim.apply_command("Americans",&Goal::Attack{target}.command(tank),Some(&rules)));
+        let obs=Observation::new(&sim,owner);
+        let mut brain=AssistBrain::new(0xA436);
+        brain.rebuild_census(&rules,&obs);
+        brain.census.rally=Some((7,20));
+        brain.squads.regroup(obs.tick(),&brain.census);
+        super::super::advance::ordinary::observe(&mut brain,&rules,&obs);
+        let unit=*brain.census.unit(tank).unwrap();
+        assert!(brain.squads.members().contains(&tank));
+        assert!(super::super::advance::ordinary::member(&brain,tank));
+        assert!(tactics::unfavourable_direct_trade(&rules,&obs,tank,target));
+        assert!(!tactics::supported_direct_trade(&brain.census,&rules,&obs,tank,target,unit.cell));
+        assert!(tactics::finish_window(&rules,&obs,tank,target,unit.cell,&obs.visible_enemy_snapshot()));
+        assert!(!ready_ordinary_exchange(&brain,&rules,&obs,&unit,target),
+            "the older favourable-exchange guard must not mask this regression");
+        assert!(orders::reachable(&rules,&obs,tank,(7,20)));
+        assert!(!tactics::unsafe_post(&rules,&obs,tank,(7,20)));
+        assert!(ordinary_native_duel_review(&brain,&rules,&obs,&unit));
+        // The cheaper micro retreat is not issued before the existing final
+        // reviewer has the chance to keep this real one-volley finish.
+        let mut out=Outbox::default();
+        super::super::micro::run(&mut brain,&rules,&obs,&mut out);
+        assert!(!out.orders.iter().any(|o|o.actor==tank && matches!(o.goal,Goal::Move{..}|Goal::Stop)));
+        assert!(!brain.avoid_retreat_until.contains_key(&tank));
+        let mut replacements=BTreeMap::new();
+        review_isolated(&mut brain,&rules,&obs,&BTreeMap::new(),&mut replacements,
+            &BTreeMap::new(),&BTreeSet::new(),&mut BTreeMap::new(),&BTreeSet::new());
+        assert!(!replacements.contains_key(&tank));
+    }
+
+    #[test]
+    fn skylyn_combat_delegated_losing_duel_still_recovers() {
+        let (mut sim,rules)=scene();
+        let owner=sim.interner.intern("Americans");
+        let tank=sim.spawn_object("TANK","Americans",16,20,255,&rules).unwrap();
+        let target=sim.spawn_object("FAST","Russians",19,20,255,&rules).unwrap();
+        sim.session_mut_for_test().set_tick_for_test(30+tank%15);
+        assert!(sim.apply_command("Americans",&Goal::Attack{target}.command(tank),Some(&rules)));
+        let obs=Observation::new(&sim,owner);
+        let mut brain=AssistBrain::new(0xA436);
+        brain.rebuild_census(&rules,&obs);
+        super::super::advance::ordinary::observe(&mut brain,&rules,&obs);
+        let unit=*brain.census.unit(tank).unwrap();
+        assert!(ordinary_native_duel_review(&brain,&rules,&obs,&unit));
+        assert!(tactics::unfavourable_direct_trade(&rules,&obs,tank,target));
+        assert!(!tactics::finish_window(&rules,&obs,tank,target,unit.cell,&obs.visible_enemy_snapshot()));
+        let mut replacements=BTreeMap::new();
+        review_isolated(&mut brain,&rules,&obs,&BTreeMap::new(),&mut replacements,
+            &BTreeMap::new(),&BTreeSet::new(),&mut BTreeMap::new(),&BTreeSet::new());
+        assert!(matches!(replacements.get(&tank),Some(Some(Goal::Move{..}|Goal::Stop))));
+        assert!(brain.tracked.held(obs.tick(),tank));
+    }
+
+    #[test]
+    fn skylyn_combat_duel_delegation_never_claims_movement_or_revoked_scope() {
+        let (mut sim,rules)=scene();
+        let owner=sim.interner.intern("Americans");
+        let tank=sim.spawn_object("TANK","Americans",16,20,255,&rules).unwrap();
+        let target=sim.spawn_object("FAST","Russians",19,20,255,&rules).unwrap();
+        assert!(sim.apply_command("Americans",&Goal::Attack{target}.command(tank),Some(&rules)));
+        let obs=Observation::new(&sim,owner);
+        let mut brain=AssistBrain::new(0xA436);
+        brain.rebuild_census(&rules,&obs);
+        super::super::advance::ordinary::observe(&mut brain,&rules,&obs);
+        let unit=*brain.census.unit(tank).unwrap();
+        assert!(ordinary_native_duel_review(&brain,&rules,&obs,&unit));
+        let revoked=Observation::new(&sim,owner).with_work_scope(true,false,true);
+        assert!(!ordinary_native_duel_review(&brain,&rules,&revoked,&unit));
+        let manual_actors=BTreeSet::from([tank]);
+        let manual=Observation::new(&sim,owner).with_manual_scope(&manual_actors);
+        brain.rebuild_census(&rules,&manual);
+        assert!(brain.census.unit(tank).unwrap().hand);
+        assert!(!ordinary_native_duel_review(&brain,&rules,&manual,brain.census.unit(tank).unwrap()));
+        brain.rebuild_census(&rules,&obs);
+        brain.avoid_retreat_until.insert(tank,obs.tick()+150);
+        assert!(!ordinary_native_duel_review(&brain,&rules,&obs,&unit));
+        brain.avoid_retreat_until.clear();
+        // A real explicit Move (regardless of any retained target pointer)
+        // is outside this delegation. Its existing route owner remains.
+        assert!(sim.apply_command("Americans",&Goal::Move{cell:(10,20)}.command(tank),Some(&rules)));
+        let obs=Observation::new(&sim,owner);
+        brain.rebuild_census(&rules,&obs);
+        assert!(!ordinary_native_duel_review(&brain,&rules,&obs,brain.census.unit(tank).unwrap()));
+    }
+
     #[test]
     fn r03_direct_gun_approaches_firing_post_not_building_center(){
         let (mut sim,rules)=scene();

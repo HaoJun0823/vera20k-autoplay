@@ -1996,6 +1996,16 @@ impl<'a> Observation<'a> {
         work()
     }
 
+    /// Current visible overlay facts only. An empty cell is distinct from
+    /// unavailable evidence; no fogged or out-of-grid lookup is performed.
+    pub(crate) fn l0_visible_overlay(&self,cell:(u16,u16))->Option<(Option<u16>,u8)> {
+        let (x,y)=cell;
+        let grid=self.sim.overlay_grid()?;
+        if x>=grid.width() || y>=grid.height() || !self.is_cell_visible(x,y){return None;}
+        let row=grid.cell(x,y);
+        Some((row.overlay_id,row.overlay_data))
+    }
+
     /// A single currently visible cell, using the native overlay registry.
     /// No scan of hidden ore, and no distinction between hidden and missing.
     pub(crate) fn l0_visible_ore_at(&self, rules: &RuleSet, cell: (u16,u16)) -> bool {
@@ -3300,6 +3310,24 @@ impl<'a> Observation<'a> {
         }
     }
 
+    /// Exact live own compatible airfield, independent of the preferred dock.
+    /// No radio reservation or free-slot assertion.
+    pub(crate) fn own_air_dock_candidate(&self,rules:&RuleSet,actor:u64,dock:u64)
+        ->Option<(u64,(u16,u16))> {
+        let plane=self.sim.entities().get(actor)?;
+        if plane.owner()!=self.house || self.el(plane).in_limbo(){return None;}
+        let ty=self.sim.object_type(plane.type_ref(),rules)?;
+        if ty.category!=ObjectCategory::Aircraft{return None;}
+        let e=self.sim.entities().get(dock)?;
+        let kind=self.sim.object_type(e.type_ref(),rules)?;
+        if e.owner()!=self.house || self.el(e).in_limbo() || self.eh(e).current()<=0
+            || kind.category!=ObjectCategory::Building || e.in_construction_bstate()
+            || self.em(e).effective().known()==Some(crate::sim::mission::MissionType::Selling)
+            || !ty.dock.iter().any(|id|id.eq_ignore_ascii_case(&kind.id))
+        {return None;}
+        Some((dock,(e.position.rx(),e.position.ry())))
+    }
+
     /// Compatible OWN airfield for a fixed-wing sortie. Prefer the native
     /// aircraft's current dock, then a live own compatible pad. This is an
     /// observation, not a radio handshake or promise of a free landing slot.
@@ -3309,22 +3337,43 @@ impl<'a> Observation<'a> {
         if plane.owner()!=self.house || self.el(plane).in_limbo() {return None;}
         let ty=self.sim.object_type(plane.type_ref(),rules)?;
         if ty.category!=ObjectCategory::Aircraft || ty.dock.is_empty(){return None;}
-        let usable=|dock:u64|{
-            let e=self.sim.entities().get(dock)?;
-            let kind=self.sim.object_type(e.type_ref(),rules)?;
-            if e.owner()!=self.house || self.el(e).in_limbo() || self.eh(e).current()<=0
-                || kind.category!=ObjectCategory::Building || e.in_construction_bstate()
-                || self.em(e).effective().known()==Some(crate::sim::mission::MissionType::Selling)
-                || !ty.dock.iter().any(|id|id.eq_ignore_ascii_case(&kind.id))
-            {return None;}
-            Some((dock,(e.position.rx(),e.position.ry())))
-        };
-        if let Some(dock)=plane.ammo().and_then(|ammo|ammo.dock()).and_then(|id|usable(id)) {
+        let usable=|dock|self.own_air_dock_candidate(rules,actor,dock);
+        if let Some(dock)=plane.ammo().and_then(|ammo|ammo.dock()).and_then(usable) {
             return Some(dock);
         }
         let from=(plane.position.rx(),plane.position.ry());
         self.own_entities().filter_map(|e|usable(e.entity_id))
             .min_by_key(|(id,at)|(from.0.abs_diff(at.0).max(from.1.abs_diff(at.1)),*id))
+    }
+
+    /// Native Enter is allowed to choose a different compatible airfield
+    /// than the advice above. During final landing NavCom can clear before
+    /// the service mission changes: require the retained own contact then.
+    /// Guard's actual low-ammo wait is a separate native UnitReload relation.
+    /// No full-ammo hold or new mission is invented by this observation.
+    pub(crate) fn own_air_service_in_progress(&self,rules:&RuleSet,actor:u64)->bool {
+        use crate::sim::mission::MissionType;
+        let Some(plane)=self.sim.entities().get(actor) else{return false;};
+        if plane.owner()!=self.house || self.el(plane).in_limbo(){return false;}
+        let Some(ty)=self.sim.object_type(plane.type_ref(),rules) else{return false;};
+        if ty.category!=ObjectCategory::Aircraft||!ty.airport_bound||ty.spawned||ty.passengers>0{
+            return false;
+        }
+        let mission=self.em(plane).effective().known();
+        if mission==Some(MissionType::Enter) {
+            if let Some(dock)=self.own_destination_object(actor){
+                return self.own_air_dock_candidate(rules,actor,dock).is_some();
+            }
+            // A cell destination is not proof of an active dock approach.
+            if plane.navigation.nav_com().is_some(){return false;}
+        }
+        let Some(dock)=plane.seldom.radio_contacts.slot(0) else{return false;};
+        if self.own_air_dock_candidate(rules,actor,dock).is_none()
+            || self.own_site_radio_slot(dock,actor).is_none(){return false;}
+        if mission==Some(MissionType::Enter){return true;}
+        mission==Some(MissionType::Guard)
+            && plane.ammo().is_some_and(|ammo|ammo.current()>=0&&ammo.current()<ty.ammo/2)
+            && self.entity_type(rules,dock).is_some_and(|site|site.unit_reload)
     }
 
     /// Exact native conversion lineage for this seat and admitted attempt.
@@ -5084,6 +5133,52 @@ fn shot_projection_frames(aim: (i32, i32), position: (i32, i32), speed: u16) -> 
         None => (u128::from(xx) + u128::from(yy)).isqrt() as u64,
     };
     u32::try_from(distance.div_ceil(u64::from(speed))).unwrap_or(u32::MAX)
+}
+
+#[cfg(all(test, tests_sim_c_g))]
+#[test]
+fn skylyn_special_native_air_return_uses_actual_compatible_dock(){
+    use crate::sim::mission::{MissionId,MissionType};
+    use crate::sim::components::NavTargetRef;
+    let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(concat!(
+        "[BuildingTypes]\n0=PADMOD\n1=OTHER\n",
+        "[AircraftTypes]\n0=PLANEMOD\n",
+        "[PADMOD]\nStrength=500\nFoundation=1x1\nNumberOfDocks=2\nHelipad=yes\nUnitReload=yes\n",
+        "[OTHER]\nStrength=500\nFoundation=1x1\n",
+        "[PLANEMOD]\nStrength=100\nSpeed=10\nAmmo=4\nLandable=yes\nAirportBound=yes\nDock=PADMOD\n",
+        "Locomotor={4A582746-9839-11d1-B709-00A024DDAFD1}\n",
+        "[Clear]\nBuildable=yes\nFoot=100%\nTrack=100%\nWheel=100%\n"
+    ))).unwrap();
+    let mut sim=crate::sim::arena_fixture::rival_arena_known(&rules,0xA460);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let owner=sim.interner.intern("Americans");
+    let preferred=sim.spawn_object("PADMOD","Americans",10,10,0,&rules).unwrap();
+    let actual=sim.spawn_object("PADMOD","Americans",22,22,0,&rules).unwrap();
+    let wrong=sim.spawn_object("OTHER","Americans",20,20,0,&rules).unwrap();
+    let foreign=sim.spawn_object("PADMOD","Russians",24,24,0,&rules).unwrap();
+    let plane=sim.spawn_object("PLANEMOD","Americans",11,10,0,&rules).unwrap();
+    sim.substrate.set_aircraft_dock(plane,Some(preferred));
+    sim.substrate.entities.mission_mut(plane).unwrap()
+        .set_current_for_test(MissionId::from_known(MissionType::Enter),0);
+    sim.substrate.entities.get_mut(plane).unwrap().navigation
+        .set_nav_com_for_test(Some(NavTargetRef::object(actual)));
+    {
+        let obs=Observation::new(&sim,owner);
+        assert_eq!(obs.own_air_sortie_dock(&rules,plane).map(|x|x.0),Some(preferred));
+        assert!(obs.own_air_service_in_progress(&rules,plane));
+        assert!(obs.own_air_dock_candidate(&rules,plane,wrong).is_none());
+        assert!(obs.own_air_dock_candidate(&rules,plane,foreign).is_none());
+    }
+    sim.substrate.entities.get_mut(plane).unwrap().navigation
+        .set_nav_com_for_test(Some(NavTargetRef::object(wrong)));
+    assert!(!Observation::new(&sim,owner).own_air_service_in_progress(&rules,plane));
+    sim.substrate.entities.get_mut(plane).unwrap().navigation
+        .set_nav_com_for_test(Some(NavTargetRef::object(foreign)));
+    assert!(!Observation::new(&sim,owner).own_air_service_in_progress(&rules,plane));
+    sim.substrate.entities.mission_mut(plane).unwrap()
+        .set_current_for_test(MissionId::from_known(MissionType::Attack),0);
+    assert!(!Observation::new(&sim,owner).own_air_service_in_progress(&rules,plane));
 }
 
 #[cfg(all(test, tests_sim_c_g))]

@@ -85,6 +85,8 @@ pub(super) struct Job {
     pub kind: JobKind,
     pub target: Option<u64>,
     pub cell: Option<(u16, u16)>,
+    /// Local leg of the same engineering assignment, not a second task.
+    pub(super) engineer_post: Option<(u16,u16)>,
     pub phase: Phase,
     pub assigned_at: u64,
     pub last_progress: u64,
@@ -109,7 +111,7 @@ impl Job {
         // not progress; a detour may use the existing no-progress allowance.
         if matches!(self.kind,JobKind::Crate|JobKind::Engineer|JobKind::Bridge|JobKind::Disarm|JobKind::Spy
             |JobKind::Garrison|JobKind::Bunker|JobKind::Counter|JobKind::Yard|JobKind::Recycle)
-            && !self.cell.is_some_and(|at|
+            && !self.engineer_post.or(self.cell).is_some_and(|at|
                 squared_distance(cell,at)<squared_distance(self.last_cell,at)){return false;}
         self.last_cell=cell;
         self.last_progress=now;
@@ -411,6 +413,35 @@ impl TaskLedger {
         self.claim(now,actor,kind,target,cell,from);
     }
 
+    /// Stage an exact local leg under the existing assignment. A rejected
+    /// Move restores the previous assignment and its original clock.
+    pub(super) fn engineer_detour(&mut self,now:u64,actor:u64,target:u64,
+        cell:(u16,u16),post:(u16,u16),from:(u16,u16))->bool{
+        if self.proposed.contains_key(&actor)
+            || self.reserved(JobKind::Engineer,target,actor)
+            || self.jobs.get(&actor).is_some_and(|j|
+                j.kind!=JobKind::Engineer||j.target!=Some(target)){return false;}
+        self.begin_request(now,actor,Goal::Move{cell:post});
+        if self.jobs.get(&actor).is_none(){
+            self.claim(now,actor,JobKind::Engineer,Some(target),Some(cell),from);
+        }
+        let Some(job)=self.jobs.get_mut(&actor) else {
+            self.settle_request(now,actor,Goal::Move{cell:post},false);
+            return false;
+        };
+        if job.engineer_post!=Some(post){job.engineer_post=Some(post);job.last_cell=from;}
+        job.last_requested=now;
+        true
+    }
+
+    pub(super) fn clear_engineer_post(&mut self,actor:u64,target:u64,post:(u16,u16),from:(u16,u16)){
+        if let Some(job)=self.jobs.get_mut(&actor)
+            &&job.kind==JobKind::Engineer&&job.target==Some(target)&&job.engineer_post==Some(post){
+            job.engineer_post=None;
+            job.last_cell=from;
+        }
+    }
+
     /// Transfer only an existing same-target engineering job, provisionally.
     /// The normal exact Enter receipt settles or restores the original job.
     /// A real scope/safety release clears the journal and cannot resurrect it.
@@ -439,13 +470,16 @@ impl TaskLedger {
     pub fn claim(&mut self, now: u64, actor: u64, kind: JobKind,
         target: Option<u64>, cell: Option<(u16, u16)>, from: (u16, u16)) {
         if self.jobs.get(&actor).is_some_and(|job| job.same(kind, target, cell)) {
-            if let Some(job) = self.jobs.get_mut(&actor) { job.last_requested = now; }
+            if let Some(job) = self.jobs.get_mut(&actor) {
+                job.last_requested = now;
+                if job.engineer_post.take().is_some() { job.last_cell=from; }
+            }
             return;
         }
         // Exhaustion is not permitted to alias an earlier live identity.
         let Some(id) = self.task_ids.allocate() else { return; };
         self.insert_job(actor, Job {
-            id, kind, target, cell, phase: Phase::Traveling,
+            id, kind, target, cell, engineer_post:None, phase: Phase::Traveling,
             assigned_at: now, last_progress: now, last_cell: from,
             last_requested: now, refusals: 0, expected_building: None,
             crate_until:if kind==JobKind::Crate {
@@ -605,7 +639,9 @@ impl TaskLedger {
     fn job_goal(job: &Job, goal: Goal) -> bool {
         match job.kind {
             JobKind::Crate => matches!(goal, Goal::Move { cell } if Some(cell) == job.cell),
-            JobKind::Engineer | JobKind::Bridge | JobKind::Spy | JobKind::Garrison =>
+            JobKind::Engineer => matches!(goal, Goal::Capture { target } if Some(target) == job.target)
+                ||matches!(goal,Goal::Move{cell} if Some(cell)==job.engineer_post),
+            JobKind::Bridge | JobKind::Spy | JobKind::Garrison =>
                 matches!(goal, Goal::Capture { target } if Some(target) == job.target),
             JobKind::Bunker=>matches!(goal,Goal::Enter{target} if Some(target)==job.target),
             JobKind::Disarm=>matches!(goal,Goal::Attack{target} if Some(target)==job.target),
@@ -1092,6 +1128,53 @@ mod tests {
         ledger.yard_site(30,1,(40,40),(20,20));
         assert!(!ledger.yard_result_pending(31,1,Some(20)));
         assert_eq!(ledger.get(1).unwrap().last_cell,(20,20));
+    }
+
+    #[test]
+    fn skylyn_capture_detour_preserves_identity_and_actual_progress(){
+        let mut l=TaskLedger::new();
+        l.claim(10,7,JobKind::Engineer,Some(80),Some((30,30)),(10,10));
+        let before=l.get(7).unwrap();
+        let goal=Goal::Move{cell:(5,10)};
+        assert!(l.engineer_detour(20,7,80,(30,30),(5,10),(10,10)));
+        assert_eq!(l.get(7).unwrap().id,before.id);
+        assert_eq!(l.get(7).unwrap().last_progress,10);
+        assert!(l.permits(7,Some(TrackedKind::Move),goal));
+        assert!(!l.permits(7,Some(TrackedKind::Move),Goal::Move{cell:(6,10)}));
+        assert!(!l.permits(7,Some(TrackedKind::Capture),Goal::Capture{target:81}));
+        assert_eq!(l.pending_at(JobKind::Engineer,80),1);
+        assert!(l.settle_request(20,7,goal,true));
+        assert!(l.jobs.get_mut(&7).unwrap().observe_progress(30,(8,10)));
+        assert!(!l.jobs.get_mut(&7).unwrap().observe_progress(31,(9,10)));
+        l.claim(40,7,JobKind::Engineer,Some(80),Some((30,30)),(8,10));
+        let after=l.get(7).unwrap();
+        assert_eq!(after.id,before.id);
+        assert_eq!(after.last_progress,30);
+        assert_eq!(after.engineer_post,None);
+        assert!(!l.permits(7,Some(TrackedKind::Move),goal));
+    }
+
+    #[test]
+    fn skylyn_capture_filtered_detour_restores_prior_assignment(){
+        let mut l=TaskLedger::new();
+        l.claim(10,7,JobKind::Engineer,Some(80),Some((30,30)),(10,10));
+        let before=l.get(7).unwrap();
+        let goal=Goal::Move{cell:(5,10)};
+        assert!(!l.engineer_detour(20,7,81,(31,30),(5,10),(10,10)));
+        assert!(l.engineer_detour(20,7,80,(30,30),(5,10),(10,10)));
+        assert_eq!(l.reconcile_requests(20,&[]),vec![(7,goal)]);
+        let after=l.get(7).unwrap();
+        assert_eq!(after.id,before.id);
+        assert_eq!(after.last_progress,before.last_progress);
+        assert_eq!(after.engineer_post,None);
+        assert!(l.engineer_detour(21,8,81,(31,30),(6,10),(10,10)));
+        assert!(l.settle_request(21,8,Goal::Move{cell:(6,10)},false));
+        assert!(l.get(8).is_none());
+        assert_eq!(l.pending_at(JobKind::Engineer,81),0);
+        assert!(l.engineer_detour(22,7,80,(30,30),(5,10),(10,10)));
+        l.release(7);
+        assert!(!l.settle_request(22,7,goal,false));
+        assert!(l.get(7).is_none());
     }
 
     #[test]

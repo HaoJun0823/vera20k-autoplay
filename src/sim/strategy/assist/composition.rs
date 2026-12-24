@@ -23,6 +23,7 @@ use crate::rules::object_type::{ObjectCategory, ObjectType};
 use crate::rules::ruleset::RuleSet;
 use crate::rules::unit_role::{ROLES, ROLE_FLOOR, Role, RoleWeights};
 use crate::sim::control::brain::Outbox;
+use crate::sim::control::Goal;
 use crate::sim::control::intent::Intent;
 use crate::sim::control::observation::Observation;
 use crate::sim::intern::InternedId;
@@ -1767,7 +1768,7 @@ fn capital_opportunity_purchase<'r>(brain:&AssistBrain,rules:&'r RuleSet,
         if !brain.tracked.capture_purchase_due(now,target)
             || brain.tracked.tasks.pending_at(super::tasks::JobKind::Engineer,target)>0
             || brain.tracked.pending_captures(now,target).next().is_some()
-            || super::orders::engineer_claimed(rules,obs,&brain.census,&brain.tracked,site)
+            || super::orders::engineer_resource_claimed(rules,obs,&brain.census,&brain.tracked,site)
             || brain.specialist_shuttles.values().any(|trip|trip.capture_prize(obs)==Some(target))
             || brain.census.units.iter().any(|u|u.traits.engineer && u.controllable()
                 && !u.in_service() && brain.tracked.tasks.get(u.entity_id).is_none()
@@ -1839,7 +1840,7 @@ fn engineering_demand<'r>(brain:&mut AssistBrain,rules:&'r RuleSet,
     let committed_capital=capital_budget && field==1 && sites.iter().any(|(site,repair)| !*repair
         && super::asset_ops::capital_preparation_candidate(rules,obs,&brain.census,site)
         && (brain.tracked.capture_primary_live(now,site.entity_id)
-            || super::orders::engineer_claimed(rules,obs,&brain.census,&brain.tracked,*site)));
+            || super::orders::engineer_resource_claimed(rules,obs,&brain.census,&brain.tracked,*site)));
     let may_prepare_capital=capital_budget && capital_preparation_stock(field,committed_capital);
     let capacity=super::plan::capture_capacity(rules,obs,&brain.census,out);
     for (site,repair) in sites {
@@ -1859,7 +1860,7 @@ fn engineering_demand<'r>(brain:&mut AssistBrain,rules:&'r RuleSet,
                 // additional targeted stock still needs the local screen.
                 || !(super::asset_ops::capital_preparation_candidate(rules,obs,&brain.census,&site)
                     || (field==0 && brain.census.available_ground_fighters(rules,obs)>=4))
-                || super::orders::engineer_claimed(rules,obs,&brain.census,&brain.tracked,site)
+                || super::orders::engineer_resource_claimed(rules,obs,&brain.census,&brain.tracked,site)
                 || brain.specialist_shuttles.values().any(|trip|trip.capture_prize(obs)==Some(id))
             {return;}
             if let Some((ty,type_id))=legal.iter().copied().find(|(ty,_)|
@@ -1889,9 +1890,7 @@ fn engineering_demand<'r>(brain:&mut AssistBrain,rules:&'r RuleSet,
         // An idle specialist on another island is not stock for this prize.
         let available=brain.census.units.iter().any(|u|{
             let actor=u.entity_id;
-            u.traits.engineer && u.controllable() && !u.in_service()
-                && !brain.tracked.held(now,actor) && brain.tracked.tasks.get(actor).is_none()
-                && !brain.specialist_shuttles.values().any(|trip|trip.has_passenger(actor))
+            spare_capture_engineer(brain,obs,u)
                 && obs.can_take_building(rules,actor,id)
                 && super::safety::specialist_approach_safe(rules,obs,actor,id)
         });
@@ -2001,7 +2000,7 @@ fn asset_engineer_choice<'r>(
                 || !brain.asset_ops.purchase_ready(target)
                 || brain.tracked.tasks.pending_at(super::tasks::JobKind::Engineer,target)>0
                 || brain.tracked.pending_captures(now,target).next().is_some()
-                || super::orders::engineer_claimed(rules,obs,&brain.census,&brain.tracked,site)
+                || super::orders::engineer_resource_claimed(rules,obs,&brain.census,&brain.tracked,site)
                 || brain.specialist_shuttles.values().any(|trip|trip.capture_prize(obs)==Some(target))
                 || !super::asset_ops::capture_opportunity(brain,rules,obs,&site,&visible)
             {continue;}
@@ -2015,10 +2014,7 @@ fn asset_engineer_choice<'r>(
             if !brain.safety.specialist_route(false,from,site.cell){continue;}
             // Stock on another island, in a repair IFV, or busy with an
             // unrelated capture is not an engineer for this operation.
-            if brain.census.units.iter().any(|u|u.traits.engineer && u.controllable()
-                && !u.in_service() && !brain.tracked.held(now,u.entity_id)
-                && brain.tracked.tasks.get(u.entity_id).is_none()
-                && !brain.specialist_shuttles.values().any(|trip|trip.has_passenger(u.entity_id))
+            if brain.census.units.iter().any(|u|spare_capture_engineer(brain,obs,u)
                 && obs.can_take_building(rules,u.entity_id,target)
                 && super::safety::specialist_approach_safe(rules,obs,u.entity_id,target))
             {continue;}
@@ -2076,18 +2072,82 @@ fn neutral_asset_engineer<'r>(
 /// Field count includes a fresh product still awaiting its factory handoff;
 /// it is stock, not yet a controllable actor. Passengers cannot serve a second
 /// capture, and a tracked proposal may reserve a unit before native Capture.
+pub(super) fn spare_capture_engineer(brain:&AssistBrain,obs:&Observation<'_>,u:&super::census::Unit)->bool{
+    let id=u.entity_id;
+    u.traits.engineer&&!u.traits.spy&&u.controllable()&&!u.in_service()
+        && !brain.tracked.held(obs.tick(),id)
+        && brain.tracked.tasks.get(id).is_none()
+        && !matches!(brain.tracked.primary_goal(id),Some(Goal::Capture{..}|Goal::Enter{..}|Goal::Grind{..}))
+        && obs.inside_transport(id).is_none()
+        && super::safety::native_capture_target(obs,u).is_none()
+        && !brain.safety.specialist_returning(id)
+        && !brain.specialist_waypoints.contains_key(&id)
+        && !brain.specialist_shuttles.values().any(|trip|trip.has_passenger(id))
+        && !brain.campaign_repairs.values().any(|(actor,_,_)|*actor==id)
+        && brain.tracked.engineer_delivery_target(obs.house(),obs.tick(),id,u.type_id).is_none()
+}
+
 fn capture_engineer_stock(brain:&AssistBrain,obs:&Observation<'_>)->(usize,usize) {
     let mut field=0;
     let mut free=0;
     for u in brain.census.units.iter().filter(|u|u.traits.engineer && !u.hand) {
-        let id=u.entity_id;
         field+=1;
-        if obs.inside_transport(id).is_some() {continue;}
-        if !u.in_service() && brain.tracked.tasks.get(id).is_none()
-            && !brain.specialist_shuttles.values().any(|trip|trip.has_passenger(id))
-        {free+=1;}
+        if spare_capture_engineer(brain,obs,u) {free+=1;}
     }
     (field,free)
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn skylyn_capture_stock_excludes_committed_field_engineer(){
+    let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[InfantryTypes]\n0=ENG\n[ENG]\nStrength=100\nSpeed=5\nEngineer=yes\nArmor=none\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n"
+    )).expect("engineer fixture");
+    let mut sim=crate::sim::arena_fixture::rival_arena_known(&rules,0xA439);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let owner=sim.interner.intern("Americans");
+    let eng=sim.spawn_object("ENG","Americans",9,20,255,&rules).unwrap();
+    let obs=Observation::new(&sim,owner);
+    let mut brain=AssistBrain::new(0xA439);
+    brain.rebuild_census(&rules,&obs);
+    let u=brain.census.unit(eng).unwrap();
+    assert!(spare_capture_engineer(&brain,&obs,u));
+    let from=u.cell;
+    let (field,free)=capture_engineer_stock(&brain,&obs);
+    brain.tracked.tasks.claim(obs.tick(),eng,super::tasks::JobKind::Engineer,
+        Some(800),Some((30,30)),from);
+    assert_eq!(capture_engineer_stock(&brain,&obs),(field,free-1));
+    brain.tracked.tasks.release(eng);
+    brain.specialist_waypoints.insert(eng,(800,(10,20),from,obs.tick(),obs.tick()+900));
+    assert_eq!(capture_engineer_stock(&brain,&obs),(field,free-1));
+    brain.specialist_waypoints.remove(&eng);
+    assert_eq!(capture_engineer_stock(&brain,&obs),(field,free));
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn skylyn_special_combo_borrowing_respects_capture_resource_commitments(){
+    let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[InfantryTypes]\n0=ENG\n[ENG]\nStrength=100\nSpeed=5\nEngineer=yes\nArmor=none\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n"
+    )).unwrap();
+    let mut sim=crate::sim::arena_fixture::rival_arena_known(&rules,0xA462);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let owner=sim.interner.intern("Americans");
+    let committed=sim.spawn_object("ENG","Americans",9,20,255,&rules).unwrap();
+    let spare=sim.spawn_object("ENG","Americans",10,20,255,&rules).unwrap();
+    let obs=Observation::new(&sim,owner);
+    let mut brain=AssistBrain::new(0xA462);
+    brain.rebuild_census(&rules,&obs);
+    let from=brain.census.unit(committed).unwrap().cell;
+    brain.tracked.tasks.claim(obs.tick(),committed,super::tasks::JobKind::Engineer,
+        Some(800),Some((30,30)),from);
+    let available=|id|brain.census.unit(id).is_some_and(|u|
+        spare_capture_engineer(&brain,&obs,u)&&super::advanced::combo_spare(&brain,&obs,u));
+    assert!(!available(committed));
+    assert!(available(spare));
+    assert_eq!(capture_engineer_stock(&brain,&obs),(2,1));
 }
 
 /// A siege without any engineer can surround a capturable yard for minutes
@@ -2592,28 +2652,34 @@ fn combo_passenger_purchase<'r>(
     { return None; }
     let available_defenders = brain.squads.squad(super::squads::Role::Defend)
         .map(|squad| &squad.members);
+    let aa_stock=boarding_air_stock(brain,rules,obs);
     let carrier = brain.census.units.iter()
-        .filter(|u| u.controllable() && !u.in_service())
+        .filter(|u|super::advanced::combo_spare(brain,obs,u)
+            && !brain.repair_ifv_pending.get(&u.entity_id)
+                .is_some_and(|until|obs.tick()<*until)
+            && !brain.tracked.pending_enterers(obs.tick(),u.entity_id)
+                .any(|rider|obs.inside_transport(rider)!=Some(u.entity_id)))
         .filter_map(|u| {
             let ty = obs.entity_type(rules, u.entity_id)?;
             ((ty.gunner || ty.open_topped) && ty.passengers > 0
                 && obs.passengers(u.entity_id) < ty.passengers as usize
                 && !ty.naval
+                && !(ty.gunner&&preserve_air_carrier(rules,obs,u,aa_stock))
                 && brain.census.base_cell.is_some_and(|home|
                     super::squared_distance(home, u.cell) <= 24 * 24))
                 .then_some((u, ty))
         })
-        .find(|(carrier,ty)| !brain.census.units.iter().any(|soldier| {
-            if !soldier.controllable() || soldier.in_service()
+        .find(|(carrier,_)| !brain.census.units.iter().any(|soldier| {
+            if !super::advanced::combo_spare(brain,obs,soldier)
+                || soldier.traits.engineer || soldier.traits.spy
                 || !available_defenders.is_some_and(|members|
                     members.contains(&soldier.entity_id))
                 || soldier.slot != Slot::Infantry || !soldier.traits.combat
                 || obs.inside_transport(soldier.entity_id).is_some()
                 || super::squared_distance(soldier.cell, carrier.cell) > 24 * 24
-                || !obs.can_enter_transport(rules, soldier.entity_id, carrier.entity_id)
             { return false; }
-            obs.entity_type(rules, soldier.entity_id).is_some_and(|kind|
-                super::combinations::passenger_value(rules,obs,ty,kind,carrier.cell) > 0)
+            super::combinations::live_passenger_value(rules,obs,
+                carrier.entity_id,soldier.entity_id,carrier.cell)>0
         }))?;
     build::class_types(rules, obs, ObjectCategory::Infantry)
         .filter(|(ty,_)| super::orders::is_combat_unit(rules,ty)

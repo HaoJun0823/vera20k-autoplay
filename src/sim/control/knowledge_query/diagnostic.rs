@@ -766,7 +766,7 @@ mod tests {
         assert_eq!(c.status,CompareStatus::Comparable);
         assert!(!c.typed_delta_supported);
         assert!(c.changes.is_empty());
-        assert_eq!(registry::REGISTRY_VERSION,9);
+        assert_eq!(registry::REGISTRY_VERSION,10);
         assert_eq!(registry::all_tools().len(),42);
         assert_eq!(registry::resolve_tool("l0.host.diagnostic_sample").map(|d|d.id),Some(ToolId::DiagnosticSample));
         assert_eq!(registry::resolve_tool("l0.host.diagnostic_compare").map(|d|d.id),Some(ToolId::DiagnosticCompare));

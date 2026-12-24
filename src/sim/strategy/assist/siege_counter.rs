@@ -849,15 +849,19 @@ pub(super) fn air_strike(brain: &mut AssistBrain, rules: &RuleSet,
                 || brain.specialist_shuttles.values().any(|t|t.has_passenger(id))
                 || obs.own_factory_handoff(rules,id).is_some()
                 || unit.health_permille<500
-                || (unit.mission.known()==Some(crate::sim::mission::MissionType::Enter)
-                    &&obs.own_air_sortie_dock(rules,id).is_some_and(|(dock,_)|
-                        obs.own_destination_object(id)==Some(dock)))
+                || obs.own_air_service_in_progress(rules,id)
             {continue;}
             // A live valid native target owns the sortie, including turn,
             // approach, attack animation and release. Do not restart it.
             let guns=super::safety::sortie_envelopes(brain,rules,obs,id);
             if obs.attack_target(id).is_some_and(|target|
                 obs.is_hostile(target)&&obs.can_hurt(rules,id,target)
+                &&obs.visible_enemy_contains(target)&&!obs.visible_enemy_invulnerable(target)
+                &&obs.visible_liberation_target(target).is_none()
+                &&!obs.current_contact(rules,target).is_some_and(|c|
+                    orders::active_capture_prize(brain,rules,obs,
+                        crate::sim::control::observation::EnemyEntity{
+                            entity_id:target,type_id:c.type_id,cell:c.cell}))
                 &&!brain.safety.air_attempt_stalled(id,target)
                 &&obs.observed_object_cell(target).is_some_and(|cell|
                     brain.safety.air_target_allowed(obs,unit.type_id,target,cell)

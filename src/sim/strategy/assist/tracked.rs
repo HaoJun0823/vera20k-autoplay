@@ -1040,6 +1040,7 @@ impl Tracker {
         use super::tasks::JobKind;
         if self.pending_orders.contains_key(&actor){return;}
         let matches=|goal:Goal|match (job.kind,goal){
+            (JobKind::Engineer,Goal::Move{cell})=>job.engineer_post==Some(cell),
             (JobKind::Crate|JobKind::Yard|JobKind::Counter,Goal::Move{cell})=>
                 job.cell==Some(cell),
             (JobKind::Engineer|JobKind::Bridge|JobKind::Spy|JobKind::Garrison,

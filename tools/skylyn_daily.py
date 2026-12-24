@@ -151,6 +151,8 @@ def run_new(root: Path, out: Path, receipt: dict, plan: dict, stage: str,
             ra2: Path | None, jobs: int, build_jobs: int) -> int:
     name = candidate_name(plan)
     expected = native.capital_tests(plan)
+    semantic = native.semantic_tests(plan)
+    receipt["source_plan_check"] = native.check_source_only(root, plan)
     if not expected:
         raise ValueError("no pinned capital tests; this is the capital-development daily loop")
     receipt.update(candidate=name, source=clean_snapshot(root),
@@ -179,6 +181,8 @@ def run_new(root: Path, out: Path, receipt: dict, plan: dict, stage: str,
     step(root, out, receipt, "rustc-version", ["rustc", "--version", "--verbose"])
     step(root, out, receipt, "space-preview", CARGO + ["--trim-cache", "--dry-run", "--if-low-space"])
     native.run_capital_tests(root, out, receipt, expected, jobs=build_jobs)
+    if semantic:
+        native.run_semantic_tests(root, out, receipt, semantic, jobs=build_jobs)
     verify_source(root, receipt)
     receipt.update(native_tests_passed=True, status="native_tests_passed")
     save(out, receipt)
@@ -231,6 +235,13 @@ def execute(root: Path, out: Path, plan: dict, stage: str, ra2: Path | None,
                     or not previous.get("ready_for_smoke") or not previous.get("native_tests_passed")
                     or not previous.get("native_build_passed")):
                 raise ValueError("resume requires a validated build for the current candidate")
+            # A new source-plan contract cannot resume an old capital-only
+            # receipt, even if its candidate string was copied.
+            semantic = native.semantic_tests(plan)
+            if semantic:
+                native.check_source_only(root, plan)
+                if previous.get("passed_semantic_tests") != {k: len(v) for k,v in semantic.items()}:
+                    raise ValueError("resume requires complete native semantic test evidence")
             if observe_only and not previous.get("observe_only"):
                 raise ValueError("resume cannot change the recorded strength policy")
             # A rejected resume must not overwrite the original evidence.

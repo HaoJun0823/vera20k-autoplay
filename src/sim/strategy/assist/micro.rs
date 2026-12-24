@@ -87,10 +87,17 @@ pub(super) fn run(
     let units = &brain.census.units;
     let available = |unit: &super::census::Unit| brain.census.available(unit);
     let tasked = |id: u64| brain.tracked.tasks.get(id).is_none();
+    let shared:&AssistBrain=&*brain;
+    let pending:&Outbox=&*out;
     let raiders: Vec<super::census::Unit> = brain.squads.squad(Role::Harass)
         .into_iter().flat_map(|team| units.iter().filter(move |unit|
             team.members.contains(&unit.entity_id) && available(unit)
                 && unit.health_permille>=700
+                && !shared.avoid_retreat_until.get(&unit.entity_id).is_some_and(|end|tick<*end)
+                && !shared.tracked.held(tick,unit.entity_id)
+                && !pending.ordered_this_frame(unit.entity_id)
+                && !shared.specialist_shuttles.values().any(|trip|trip.has_passenger(unit.entity_id))
+                && !shared.specialist_shuttles.contains_key(&unit.entity_id)
                 && tasked(unit.entity_id)).copied()).collect();
     let rebuilding = brain.director.recovering_under_fire() || brain.mobilization.active();
     let raid_target = if rebuilding { None } else {
@@ -102,8 +109,12 @@ pub(super) fn run(
         brain.harass_focus = Some(since.unwrap_or((id, tick.saturating_add(900))));
         brain.harass_site = Some((cell, tick.saturating_add(900)));
     } else {
-        brain.harass_focus = None;
-        if rebuilding || brain.harass_site.is_some_and(|(_, until)| tick >= until) {
+        // A one-frame shortage of available raiders or lost contact is not
+        // a new economic objective. Retain the bounded selection preference,
+        // but only a fresh validated raid_target below can authorize Attack.
+        brain.harass_focus=retained_raid_focus(brain.harass_focus,tick,rebuilding);
+        if rebuilding || brain.harass_site.is_some_and(|(site,until)|
+            tick>=until || obs.is_cell_visible(site.0,site.1)) {
             brain.harass_site = None;
         }
     }
@@ -221,15 +232,19 @@ pub(super) fn run(
             || brain.avoid_retreat_until.get(&item.entity_id)
                 .is_some_and(|until| tick < *until)
         { continue; }
-        // An exposed light vehicle must break an already losing native Attack
-        // mission before it can be sent into another duel. A nearby armored
-        // escort may change the trade; a lone IFV should save itself instead.
+        // Ordinary stationary duels are decided once by the final safety
+        // owner. This earlier approximation omits the finish window and
+        // the final review context; its Avoid would install a 225-tick
+        // retreat lease before ordinary::run can keep or finish the shot.
+        // Keep the legacy early extraction for nondelegated actors and
+        // approaching attacks. The controller response below remains live.
         if let Some(enemy) = obs.attack_target(item.entity_id)
             && visible_enemies.contains(&enemy)
             && super::tactics::unfavourable_direct_trade(rules, obs, item.entity_id, enemy)
             && !super::tactics::supported_direct_trade(&brain.census, rules, obs,
                 item.entity_id, enemy, item.cell)
             && !super::safety::ready_ordinary_exchange(brain,rules,obs,&item.unit,enemy)
+            && !super::safety::ordinary_native_duel_review(brain,rules,obs,&item.unit)
         {
             let home = brain.census.rally.or(brain.census.base_cell)
                 .filter(|cell| super::orders::reachable(rules, obs, item.entity_id, *cell)
@@ -1115,6 +1130,11 @@ pub(super) fn idle_miner_pressure(brain:&mut AssistBrain,rules:&RuleSet,
     }
 }
 
+fn retained_raid_focus(focus:Option<(u64,u64)>,now:u64,rebuilding:bool)
+    ->Option<(u64,u64)>{
+    if rebuilding{None}else{focus.filter(|(_,end)|now<*end)}
+}
+
 fn mining_raid_objective(
     rules: &RuleSet, obs: &Observation<'_>, brain: &AssistBrain,
     actors: &[super::census::Unit],
@@ -1239,7 +1259,8 @@ fn emergency_raid_retreat(
             && out.want(id, 2, order)
         {
             brain.tracked.forget_primary(id);
-            brain.harass_focus = None;
+            // This is one actor's withdrawal, not cancellation of the
+            // group's objective. Withdrawn actors are excluded from strength.
             brain.avoid_retreat_until.insert(id, obs.tick().saturating_add(330));
             log::debug!("auto play: raid member {id} withdraws from visible battery");
         }
@@ -1672,6 +1693,15 @@ mod priority_regression_tests {
 #[cfg(all(test, tests_sim_p_s))]
 mod v41_slaveminer_raid_tests {
     use super::*;
+
+    #[test]
+    fn skylyn_front_raid_focus_survives_transient_gap_not_expiry_or_recovery(){
+        let focus=Some((77,1000));
+        assert_eq!(retained_raid_focus(focus,999,false),focus);
+        assert_eq!(retained_raid_focus(focus,1000,false),None);
+        assert_eq!(retained_raid_focus(focus,500,true),None);
+        assert_eq!(retained_raid_focus(None,500,false),None);
+    }
 
     #[test]
     fn peripheral_raids_prefer_unarmed_power_and_production_not_towers() {

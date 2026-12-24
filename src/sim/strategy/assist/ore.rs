@@ -52,7 +52,7 @@ const SCAN_STEP: i32 = 2;
 /// buy multiple harvesters against ore that is no longer there.
 pub(super) const SCAN_TERM: u64 = 300;
 
-/// Approximate growth stages one miner can work through before a replacement
+/// Approximate removable bales one miner can work through before a replacement
 /// is useful. This is a *purchase heuristic*, not a second harvesting rule:
 /// the engine remains the authority on cargo capacity and credits delivered.
 const DENSITY_PER_HARVESTER: u32 = 55;
@@ -70,7 +70,7 @@ pub(super) struct Targets {
 
 /// Produce an ore-bound target, allowing for longer collection trips without
 /// assuming that a rich-looking map can support an infinite number of trucks.
-/// `stock` is the sum of the native growth stages + 1 on reachable ore tiles.
+/// `stock` is the sum of currently/last-observed removable stages on reachable ore tiles.
 /// It is not a currency value: mods can change the value of ore/gems.
 pub(super) fn targets(stock: u32, mean_distance: u32, refineries: usize) -> Targets {
     if stock == 0 {
@@ -151,7 +151,7 @@ impl Survey {
                 continue;
             };
             // OverlayData=0 is a valid ore tile, not absence of ore.
-            let amount = u32::from(stage) + 1;
+            let amount = u32::from(stage);
             fields.push(cell);
             // A mapped mineral seam is not an operational refinery's
             // throughput. Do not buy nine trucks for distant territory
@@ -186,7 +186,7 @@ pub(super) fn ore_patches(known: &BTreeMap<(u16, u16), u8>) -> Vec<Patch> {
     for (&cell, &stage) in known {
         let bucket = (cell.0 / 8, cell.1 / 8);
         let entry = buckets.entry(bucket).or_insert(Patch { cell, stock: 0 });
-        entry.stock = entry.stock.saturating_add(u32::from(stage) + 1);
+        entry.stock = entry.stock.saturating_add(u32::from(stage));
         // Keep a stable, real ore cell close to the centre of the bucket.
         let centre = (u32::from(bucket.0) * 8 + 4, u32::from(bucket.1) * 8 + 4);
         let distance = |at: (u16, u16)| {
@@ -217,6 +217,28 @@ pub(super) fn best_patch(
                 std::cmp::Reverse(distance), std::cmp::Reverse(patch.cell))
         })
         .map(|patch| patch.cell)
+}
+
+/// Planning and dispatch share the same remembered district quarantine.
+pub(super) fn workable_cell(brain:&super::AssistBrain,cell:(u16,u16))->bool{
+    !super::orders::hostile_mining_ground(brain,cell) && !brain.mining.raid_at(cell)
+}
+
+/// Evidence-only totals for the explicitly surveyed fields. Remembered
+/// values are not current stock, and the original density heuristic is not
+/// denominated in credits. Never silently turn an unknown value into zero.
+pub(super) fn value_evidence(fields:&[(u16,u16)],
+    facts:&BTreeMap<(u16,u16),crate::sim::control::knowledge_query::MineralFact>,now:u64)
+    ->(i64,i64,usize){
+    let (mut current,mut remembered,mut unknown)=(0i64,0i64,0usize);
+    for cell in fields{
+        match facts.get(cell).and_then(|f|f.gross_credits().map(|v|(f.observed_at,v))){
+            Some((at,v)) if at==now=>current=current.saturating_add(v),
+            Some((at,v)) if at<now=>remembered=remembered.saturating_add(v),
+            _=>unknown+=1,
+        }
+    }
+    (current,remembered,unknown)
 }
 
 /// Whether this cell carries ore.
@@ -299,6 +321,46 @@ mod resource_target_tests {
     use super::*;
 
     #[test]
+    fn skylyn_economy_quarantine_excludes_stock_without_erasing_memory(){
+        let mut brain=super::super::AssistBrain::new(0xA441);
+        brain.ore_known.insert((20,20),8);
+        brain.ore_known.insert((60,60),5);
+        brain.mining.note_raid(100,(20,20));
+        assert!(!workable_cell(&brain,(20,20)));
+        assert!(workable_cell(&brain,(60,60)));
+        let workable:BTreeMap<_,_>=brain.ore_known.iter().filter(|(cell,_)|
+            workable_cell(&brain,**cell)).map(|(cell,stage)|(*cell,*stage)).collect();
+        assert_eq!(workable.len(),1);
+        assert_eq!(ore_patches(&workable)[0].stock,5);
+        assert_eq!(brain.ore_known.get(&(20,20)),Some(&8));
+    }
+
+    #[test]
+    fn skylyn_economy_zero_stage_marks_regrowth_not_purchase_capacity(){
+        let known=BTreeMap::from([((11,11),0),((12,12),0)]);
+        let patches=ore_patches(&known);
+        assert_eq!(patches.len(),1);
+        assert_eq!(patches[0].stock,0);
+        assert!(known.contains_key(&patches[0].cell));
+        assert_eq!(targets(patches[0].stock,4,2),Targets{harvesters:0,refineries:1});
+    }
+
+    #[test]
+    fn skylyn_economy_value_evidence_separates_current_remembered_and_unknown(){
+        use crate::sim::control::knowledge_query::{MineralFact,MineralTypeFacts};
+        let mineral=MineralTypeFacts{type_index:0,credits_per_bale:25,
+            growth_timer_input:2200,growth_percentage_bits:0,spread_timer_input:2200,
+            spread_percentage_bits:0};
+        let fact=MineralFact{overlay:102,stage:4,observed_at:100,mineral:Some(mineral)};
+        let facts=BTreeMap::from([((10,10),fact),
+            ((11,10),MineralFact{observed_at:90,..fact}),
+            ((12,10),MineralFact{mineral:None,..fact})]);
+        assert_eq!(value_evidence(&[(10,10),(11,10),(12,10),(13,10)],&facts,100),
+            (100,100,2));
+        assert_eq!(value_evidence(&[(10,10)],&facts,101),(0,100,0));
+    }
+
+    #[test]
     fn exhausted_ore_does_not_buy_another_miner_or_bay() {
         assert_eq!(targets(0, 5, 2), Targets { harvesters: 0, refineries: 1 });
     }
@@ -338,7 +400,7 @@ mod resource_target_tests {
         let patches = ore_patches(&known);
         assert_eq!(patches.len(), 2);
         assert!(patches.iter().all(|patch| known.contains_key(&patch.cell)));
-        assert_eq!(patches.iter().map(|patch| patch.stock).sum::<u32>(), 7);
+        assert_eq!(patches.iter().map(|patch| patch.stock).sum::<u32>(), 5);
     }
 
     #[test]

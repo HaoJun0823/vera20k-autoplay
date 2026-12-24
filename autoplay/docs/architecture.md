@@ -201,10 +201,14 @@ and manual priority of actors affected by the release.
 evidence, completeness and caller-supplied deterministic work budgets. It
 reuses native processed rules and observation instead of granting authority.
 Missing, partial or budget-exhausted results are not negative rule decisions.
-The current port covers type description, contact/memory, basic economy
-and production quotes, resolved weapon records, direct fire, bounded regional
-fire, candidate-site checks and a partial spy-entry quote. These are not
-complete models of native special effects, navigation or destruction.
+The current registry (v10) has 43 static typed tools, including these earlier
+queries and the instance, hazard, services/transport, base and air advisors,
+production/power forecasts, explicit pair effects, 12 mechanism adapters
+and opt-in diagnostics. Registration does not prove effect support or use
+by a policy consumer; bounded models are not native authority. See
+[the detailed L0 mechanism inventory](skylyn-l0-mechanisms.md).
+The current authority/soft-review path inventory and planned integration
+are in the active native work plan.
 
 Task identities survive a refresh or proposal rollback, not reacquisition.
 MCV conversion witnesses require matching queue admission and observation;

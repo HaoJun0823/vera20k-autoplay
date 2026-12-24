@@ -1,8 +1,455 @@
 # SkyLyn Native development plan
 
+## Current development milestone: integrated native autonomy and knowledge
+
+**Active plan (2026-12-24).** G01–G07 are work checkpoints, not new numbered
+runtime revision IDs. The actual starting snapshot is the maintainer-supplied
+`vera20k-current.zip` (archive comment `64a0b56a3c1a4b0ee9577762df33ca3fa85bcdcf`;
+SHA-256 `078d9877de2296f36bf553ee6e8bd79cddd716c8cc13af91b9cb5cdf36e810e7`).
+The archive contains no Git metadata. It includes Actor06, L0-01–09 and
+R01–03 source/tests; neither old runtime stamp nor CAP-003 documentation
+identified that entire snapshot. AP022 remains the historical behavior
+reference; AP120 is a read-only failure/donor reference, never the base.
+
+Authority: SkyLyn v2.0, umbrella commit
+`0a44fc14dfa63895e2c2a3e9413716a9b8d2d416`, Skill 0.5.0, DR-002 0.2
+(D01–D08; proposed A/P/M contracts remain candidates). Use the local
+AGENTS adoption instructions and the [mechanism inventory](skylyn-l0-mechanisms.md).
+The real command boundary is still ControlBoard/Host. No rules, combat,
+production or scheduling defaults change in the knowledge-baseline patch.
+
+| Checkpoint | Scope and expected evidence (not completed by the plan) |
+|---|---|
+| G01: knowledge baseline | Reconcile source stamp, test manifest and coverage; keep both legacy and snapshot tests. Record actual control owners and L0 gaps. |
+| G02: combat continuity | Trace competing soft writers; preserve useful native fire, local risk recovery and existing hard admission. Test ready fire, invalid/unsafe fire, local recovery and scope withdrawal. |
+| G03: capture and service continuity | Use existing tasks, stock/commitment and exact delivery; prepare engineers/carriers and support concurrently when authorized, retain task identity and avoid indefinite low-value prize protection. |
+| G04: economy and resources | Legally observed ore stock/type/growth and effective bay/miner capacity, production/money/power evidence; preserve native mining cycle, repair only observed stalls. |
+| G05: front and base organization | Persistent regional pressure/raid, deployable reserves, site risk and real garrison capacity; define purposeful defense and endgame cleanup. |
+| G06: special mechanisms | Highest-impact evidenced effects (air sortie/dock, carrier combos, special weapons and building interactions); extend typed L0 tools with actual consumers and verified native effects. Keep residual specialist gaps explicit. |
+| G07: integration | One candidate for maintainer visual gameplay testing. Fix rigid behavior issues first; check valid controls and actual outcomes. Only after maintainer approval run the standard full Dev120 manually. |
+
+No mandatory Smoke24 or Dev120 between these checkpoints; run focused
+native checks as available. Historical Smoke24/Dev120 parameters and early
+evidence below are retained for reproduction, not a requirement to run
+matches now. Full benchmarks retain frozen seed/map/config/runner identity;
+do not tune the gate or change the 200,000-tick Dev120 limit. A visual
+test does not establish formal statistical non-inferiority. Record actual
+capture/ownership, miner work, combat effects, production delivery, wasted
+orders, task churn and tick cost separately from wins.
+
+### G07 implementation: integrated observation candidate
+
+Candidate `skylyn-native-integrated-observation`, parent
+`skylyn-native-special-continuity` (G06). Cumulative delivery starts at
+archive `64a0b56a3c1a4b0ee9577762df33ca3fa85bcdcf`; do not apply the
+cumulative patch on top of G01–G06. All six original patches replayed
+in sequence without conflicts.
+
+**Cross-pass resource lifecycle.** `repair_ifv_pending` was pruned only
+inside `advanced::combat_carriers`, after its recovery, attack and retry
+early returns. `orders::specialist_transports` runs earlier and read map
+membership as a reservation even after expiry. Reconcile the existing
+speculative seat map at the beginning of `AssistBrain::think`, before
+production/readiness/transport consumers. Expiry, lost ownership,
+hand/team scope and revoked forces delegation release the reservation.
+Player handoff and forces-scope callbacks also release it; read-side
+checks require an unexpired deadline. Live cargo, native missions and
+other task owners are not rewritten. No new owner, scheduler, approval,
+timeout or resource target was added. Direction: DR2-D01/D03/D04 and
+candidate DR2-A05/P03/P05; frozen v2.0 unchanged.
+
+**Acceptance tooling.** Require the G07 parent/contract and pinned
+integration suite; preserve all 100 G06 semantic definitions and add
+two native tests for expiry, ownership, scope and handoff. Validate
+invalid benchmark P3 environment switches before reading manifest
+configuration, matching the pre-existing pre-launch regression test.
+Valid benchmark configuration, protocol, cases and parameters remain
+unchanged.
+
+**Evidence boundary.** Source integration is not AP022 parity or
+gameplay acceptance. Run native build and focused tests on the
+supported Rust toolchain. Confirm the loaded `skylyn_revision` before
+visual play; retain logs/replays and record map, faction, seed if
+available, tick, actor and actual effect. Observe attack continuity and
+retreat; engineer capture/ferry/escort; harvest/unload and recovery;
+raid/front succession; garrison capacity; refinery placement; aircraft
+rearm; IFV/fortress combinations; manual takeover and tick cost.
+Unencountered mechanisms are unobserved, not passed. Stop before Dev120
+on rigid behavior, crashes, authorization errors or material performance
+regression. Only the maintainer runs the existing full Dev120 protocol
+after observation approval. No benchmark is run in G07 integration.
+
+### G06 implementation: aircraft service and actual carrier combinations
+
+Candidate `skylyn-native-special-continuity`, parent
+`skylyn-native-front-continuity` (G05).
+
+**Aircraft service.** The old protection compared native Enter's actual
+destination with the single preferred dock of a sortie planner. Native
+docking can choose another compatible own airfield, so this comparison
+could permit a new attack or idle reset during landing. Expose exact
+live own compatible dock evidence in Observation and reuse it for
+the preferred-dock query. Protect actual Enter to that dock (also final
+landing when NavCom has cleared and mutual own radio contact remains)
+and the native Guard low-ammo wait at a compatible UnitReload site.
+The latter uses the existing stock `type Ammo / 2` threshold from
+`aircraft/guard_mission.rs`; do not invent a full-reload requirement.
+Use the same evidence in sortie selection, final air review and
+unused-loaded telemetry. Empty aircraft cannot receive a new offensive
+or AttackCell proposal. Active service also preserves its native posture
+against new Guard/Stop. An empty aircraft without observed service can
+still Guard to initiate native dock search. Explicit emergency movement
+and service commands retain their owners. Existing AA/outbound/return
+safety and native docking search/radio/capacity remain unchanged.
+Revalidate current fixed-wing attack targets against actual G03 capture
+prize commitments and liberation protection, as with new targets.
+No hidden target, fabricated pad capacity, extra ammo or direct native
+state edits.
+
+**Combinations.** Existing G03 free-engineer predicate is the shared
+source for optional mechanic borrowing. The two-free-engineer policy
+is unchanged; a capture-assigned actor cannot become a mechanic or
+justify unloading another vehicle. Preserve the existing engineer
+procurement cap and anti-air floor. Discretionary combat boarding and
+passenger-purchase demand use the same read of task, entry, shuttle,
+joint operation, asset/cover, hand and active-fire commitments. A
+pending entrant or repair seat is not new passenger demand. For actual
+pairs, use the existing `Query::combination_quote`, paying its nine
+fixed work units plus observed cargo count; require native pair
+predicate and own order scope. Use current and conditional gunner
+records at actual chassis rank, including native bounds/fallback and
+the charge-turret unknown distinction, rather than type-only IFVMode
+scoring. A conditional repair weapon stays a separate mechanic
+service, not ordinary DPS; loaded repair classification reads actual
+native weapon and cargo. Open-topped additive scoring remains a
+type-level estimate with native live pair fit. Choose already-near
+useful infantry before optional far rendezvous; only one accepted
+boarding/rendezvous proposal per pass. Prospective type purchases
+remain conditional, and unusual charge-turret/unknown effect modes
+are not projected as ordinary weapon replacements. Native Board/Enter,
+cargo, weapon switching and actual damage own the results.
+
+**Design direction:** DR-002 D01/D03/D04/D07/D08; keep one actual
+owner for each service or operation. Reuse L0 native facts without
+a new tool registration, mandatory query chain or approval step.
+No new strategic quotas, weapon constants, growth/native mechanic
+changes, benchmark settings or frozen design changes. Existing
+two-free-engineer/AA policy, repair and boarding timers and type-level
+open-top damage estimates are not recalibrated here.
+
+**Evidence and limits.** Four new `skylyn_special_` Rust definitions:
+exact air dock/ownership, air service command classification, actual
+live mod-name gunner pair, and engineer commitment. Also discovered
+two existing runtime-simplification tests in observation.rs and brain.rs
+outside earlier scan roots; pin both, giving 100 source definitions
+(94 previous + 4 new + 2 previously unpinned). Source-only inventory
+PASS; 184 focused Python engineering tests PASS (including transport
+and mission continuity). Native Rust compile/test and host behavior
+BLOCKED/UNTESTED without the toolchain. Native reloading, payload release,
+dock contention, actual new weapon selection and passenger-entry
+completion need G07 verification. Open-topped per-passenger modifiers,
+special suicide/control/temporal/radiation, charge/chain, spy effects,
+building upgrades and superweapon combinations remain partly covered
+by existing knowledge but are not fully operationally validated by
+this slice. No Smoke24/Dev120 executed.
+
+### G05 implementation: regional front, raid, garrison and base continuity
+
+Candidate `skylyn-native-front-continuity`, parent
+`skylyn-native-economic-continuity` (G04).
+
+**Confirmed source gaps and changes.** A regional front could reanchor to a
+visible, nominally attackable contact that no current member could safely
+approach; the ordinary planning pass could also discard a bounded fogged
+front merely because a nearby contact was visible. Reuse the existing
+ordinary `route_possible` and per-actor retry gates for the replacement
+candidate. Preserve the same region, member assignments and progress
+rules through a legal replacement; native Attack still names the new
+current contact and requires the existing admission. No hidden Attack
+authorization or independent front owner.
+
+The Harass selector cleared its current target preference on any empty
+review and a single withdrawn member cleared the whole squad's focus.
+Keep the existing bounded focus lease through transient gaps (no renewal
+for a gap); discard it at expiry or economic/military recovery. Only a
+currently observed, revalidated raid target can generate an Attack.
+Remove the obsolete remembered navigation hint when it is visible but
+no eligible raid target is found. Count neither withdrawn/held actors nor
+actors already commanded this frame or committed to ferry service toward
+a new raid's local strength. A single actor's necessary withdrawal no
+longer cancels the group's target preference. Preserve actual fire,
+local safety and final admission.
+
+Garrison production previously counted TaskLedger entries only, while
+actual allocation reserved both native and ledger entry commitments.
+Use the same per-site actor-set union in both; do not add a separate
+seat ledger. Count each actor/site once; real native room and installed
+occupants still bound capacity. For mineral cover, use positive
+collectible stages and the existing lawful ore memory (G04); density-zero
+markers do not independently justify new occupants. Contacts, strategic
+assets, quiet preparation and restored cover retain their previous
+criteria. Existing mobile reserve and local trade policy are unchanged.
+
+Ordinary resource delivery buildings (after the first bay and outside
+income recovery) now use the existing `Placement::serving_known_ore`
+ranking, just as slave refineries did. Share the selector between
+pre-purchase feasibility and placement of a paid product. Rank positive
+known patches near the home/secured-yard anchors, discount already-served
+patch stock by half and retain at most 24 candidates. The radius uses the
+native long scan converted to cells, bounded to 8..24. Exclude current
+quarantine at patch representative; the underlying G04 survey is already
+workable territory. These weights and radius are engineering heuristics,
+not exact service reach, sustainable income or a native route guarantee.
+Keep existing opening/recovery placement, specialist slave scan radius,
+native foundation legality, service-yard and strike checks, spacing
+and exit preservation. No new placement veto.
+
+**Design route:** existing v2.0 TASK/RES/ACTOR contracts and DR-002's
+local autonomy, durable organization and L0 evidence directions.
+Existing ordinary front, Harass, TaskLedger/garrison and building/site
+owners remain unchanged; L0 evidence informs the decisions without
+owning them. No new global policy switches, command owner, benchmark
+parameters or frozen design changes. The placement score change is a
+reversible delegated choice. Real sustained economic pressure, defense
+density, front advances, safe building sites and endgame cleanup remain
+gameplay validation gaps; this is not proof that all G05 goals are met.
+
+**Evidence:** 5 new `skylyn_front_` Rust test definitions (replacement
+selection with an unavailable/occupied contact, raid focus lease,
+garrison seat union, zero-density cover, refinery patch preference);
+94 pinned semantic definitions in total. Source-only inventory PASS;
+169 focused Python engineering tests PASS. Rust compilation and native
+execution BLOCKED (toolchain absent). Native play, performance, Smoke24
+and Dev120 NOT RUN. G07 is still the maintainer's concentrated visual
+test checkpoint, before the manually initiated standard Dev120.
+
+### G04 implementation: mineral evidence and economic continuity
+
+Candidate `skylyn-native-economic-continuity`, parent
+`skylyn-native-capture-continuity` (G03).
+
+**Confirmed native distinctions.** `CellClass::Get_Tiberium_Value` uses
+`Value * (OverlayData + 1)` (signed native arithmetic), but the ordinary
+`Harvest_Ore_Tick` / `Reduce_Tiberium` cut removes a positive density
+level and clears a density-zero overlay without adding a bale. The former
+survey counted the nominal cell value's extra level as harvestable stock.
+The dispatcher's remembered raid districts also did not reach the survey's
+economic purchasing calculation. Its haul estimate used every refinery
+anchor even if the actual miner had a different `Dock=` list.
+
+**L0.** Add one typed `Query::mineral_cell` descriptor (`l0.host.mineral_cell`,
+registry v10, 43 tools). Charge two plus the native mineral class count,
+resolve the observed overlay via the processed rules' own native mapping,
+and keep stage, type, removable bales, nominal cell value, value per bale,
+authored growth/spread timer inputs and percentage bits distinct. Hidden,
+out-of-grid and unavailable observations are Unknown; a visible empty
+cell is explicitly Empty; unresolved type on a known resource is Partial.
+Authored growth inputs are not evidence that a runtime scenario gate is
+enabled, nor a forecast of queue timing or future yield. No hidden
+scheduler reads, no native writes. The existing 300-tick survey consumes
+this tool and retains only last-seen mineral facts behind fog. Initial
+map density alone has unresolved type/value. Trace separately current
+and remembered extractable credits and unknown cells.
+
+**Consumers.** Use removable density, not density+1, for the existing
+local stock and patch heuristics. Stage-zero locations remain in memory
+and available for reconnaissance/regrowth observation, but do not create
+instantaneous purchase capacity or new empty-truck expeditions.
+Keep the existing per-bay and distance thresholds as heuristics, not
+a certified sustainable throughput. Filter active raid districts and
+hostile sites at the same survey cadence; reopening still belongs to
+the existing observed-clearance/expiry owner. For new dispatches only,
+use a bounded raw-value preference (0..12 score units; unknown neutral)
+without overriding the local-vs-remote tier or existing risk/route
+gates. Explicit Dock= lists use matching owned live building types for
+haul estimates; empty Dock= lists keep the legacy fallback rather than
+inventing compatibility. The estimate is not a native radio handshake,
+route or dock-slot guarantee. Ordinary ore dispatch no longer includes
+Weeder= vehicles, whose native resource mechanism is separate. Preserve
+active safe loaded Harvest even beyond the new-expedition haul threshold;
+native return/unload ownership and emergency escape remain unchanged.
+No revised growth simulation, miner reassignment owner, new power rule,
+new procurement cap or benchmark parameter.
+
+**Design route:** SkyLyn v2.0 RES-01/06/07, KNOW, EFFECT; DR-002 D04/D05/D07.
+ORG-04/11, CAP-04/05, ENG-15. The existing L0 observation/processed-rule
+owner provides evidence; AssistBrain's survey/production/dispatch
+consumes it; native harvest/docking still owns extraction and payment.
+The fixed score cap and reuse of current scan interval are delegated,
+reversible engineering decisions. Real capacity by miner type, compatible
+bay congestion and travel time (including chrono return), scenario
+growth gates, replenishment rates, purifier's realized delivery bonus,
+weed/slave specialization and true idle/throughput calibration remain
+explicit follow-up gaps. No claim of full economic capability restoration.
+
+**Evidence:** seven new `skylyn_economy_` native test definitions pinned
+with all 82 previous definitions (89 total). Source-only inventory PASS;
+121 Python tests in candidate, daily, regression, ferry, task, asset,
+acceptance, economy report, resource monitor and P3 economy suites PASS.
+Rust compile/native execution/runtime cost BLOCKED (no toolchain);
+in-game economy and actual regrowth UNTESTED. No Smoke24 or Dev120.
+Inspect native load/unload and cash receipts, standby/recovery, ore
+quarantine and cross-faction dock use in the G07 visual candidate.
+
+### G03 implementation: capture and resource continuity
+
+Candidate `skylyn-native-capture-continuity`, parent
+`skylyn-native-combat-continuity` (G02). This is a reconstruction from
+the supplied archive plus G01/G02; the interrupted G03 working tree
+was not supplied. Do not infer equivalence to that lost patch.
+
+**Confirmed source gaps.** The direct selector preferred an existing
+engineering assignment but could fall through to a different prize when
+the committed site was not presently approachable. The detour selector
+could then issue a Move and release the original ledger row. Procurement
+also counted some committed specialists as free stock. An obsolete native
+Capture pointer alone could continue to protect an ordinary hostile prize
+after the organization's task/primary had ended.
+
+**Change.** Restrict the direct and detour candidates to the current
+engineering assignment if one exists. Stage the exact detour post inside
+the existing TaskLedger proposal journal, preserving target, TaskId and
+progress age; new detours acquire a provisional assignment through that
+same journal. Only observed movement towards the active leg refreshes
+progress. The normal final Outbox/native admission settlement restores
+the prior row on rejection; a genuine terminal or scope release cannot
+restore an old job. The waypoint is an execution projection, not another
+task owner. The existing 300/450-tick no-progress checks, local route
+safety, native admission, power capacity and current player authority
+remain in place. Filtered initial detours cannot retain an orphan prize
+hold. Direct Capture remains a native command, not a claimed effect.
+
+Separate field inventory from currently spare engineers, excluding tasks,
+live native entry, held/returning actors, passengers, waypoints, repairs
+and exact outstanding purchase offers from spare stock. Preserve the
+existing total stock ceilings, budget and production priority. Separate
+resource occupancy from bounded fire protection: an old native entry
+can still consume a resource while no longer creating a permanent
+ceasefire for an ordinary hostile building. Public-map technology,
+receipt-backed finite preparation, valid spy and ferry protection and
+joint operation policy are not removed. The actual ferry handoff owner
+and its authorization are unchanged. No new resource pool, transport
+quota, mandatory approval path or L0 authority.
+
+**Design route:** SkyLyn v2.0 TASK/ACTOR/RES, DR-002 0.2 D01/D03/D04/D08;
+ORG-01, LIFE-02, ENG-09. The relevant engineering candidates are
+DR2-A01/A05 and P03/P05, not new frozen requirements. Existing owner
+chain: composition/asset_ops -> TaskLedger -> orders::captures and
+specialist waypoints -> final safety/power review -> Tracker/ControlBoard
+native receipt -> observed task/effect reconciliation.
+
+**Evidence:** four new `skylyn_capture_` definitions (identity and actual
+progress, rejected detour rollback including scope release, assignment
+selection/expired claim predicate, spare-stock accounting) are pinned
+with all 78 previous semantic definitions (82 total). Source inventory
+PASS; 76 Python tests in the candidate, daily, regression, ferry, task
+report, asset and acceptance suites PASS. Rust compilation, native tests
+and runtime cost BLOCKED (toolchain absent); real captures, taxi/ferry
+delivery and combat behavior UNTESTED. No Smoke24 or Dev120. This slice
+does not establish full G03 capture/escort/transport capability recovery;
+observe actual deliveries, ownership and time spent waiting in G07.
+
+### G02 implementation: combat continuity
+
+Candidate `skylyn-native-combat-continuity`, parent
+`skylyn-native-knowledge-baseline` (G01 source). The local repair covers one
+conventional-ground engagement chain, not the entire combat system.
+
+**Confirmed source conflict.** `micro::collect` deliberately includes an
+actor with a losing nominal direct trade even if it already has a native
+Attack. The early `micro::run` extraction checks direct trade, support and
+the favourable-ready estimate, but not the existing one-volley finish
+window or the final review context. Its Avoid proposal can install a
+225-tick retreat reservation before `ordinary::run` evaluates the same
+contact. `safety::review_isolated` already owns the final local losing-duel
+decision and distinguishes a bad new proposal from a bad native duel;
+it includes `finish_window` and local support. This is a source-level conflict,
+not evidence that a particular historical match followed that branch.
+
+**Change.** Share the final review's actor partition and the existing exact
+native-attack observation. For ordinary, available, unreserved ground
+combatants actually attacking a visible, hostile, natively admissible
+reachable target, defer only the duplicate micro direct-duel retreat
+to the existing final review. Keep old early extraction for other
+actors and approaching attacks, and leave the controller response in the
+same micro pass. No new command, task, approval, timer, owner or global
+veto. Final isolated review retains its 15-tick per-actor cadence (or
+a relevant proposal); a delegated check may therefore occur later
+than the former micro branch. Explicit retreat, service, rotation,
+casualty, front, psychic-control, blast, concentrated-fire and actual
+native authority/admission paths are not relaxed. An eligible delegation
+does not certify a safe attack, actual damage or a finished exchange.
+No change to frozen SkyLyn, game rules, native movement/combat,
+other specialists, economy or benchmarks.
+
+**Design route:** SkyLyn v2.0, Skill 0.5.0, DR-002 0.2 D01–D03; AUTH-06,
+ENG-15, ACTOR-04, EXEC-01/02. Reduce redundant cross-owner intervention
+without changing delegated authority or native command effects. Actual
+chain: census/ordinary roster -> micro -> ordinary -> finish_orders ->
+existing safety review (front/isolated/control) -> ControlBoard/Host.
+
+**Verification:** Three synthetic focused Rust definitions pinned under
+`skylyn_combat_`: current one-volley finish vs nominal losing trade
+(exercise micro and final isolated review), genuine losing duel still
+recovers, and delegation excludes explicit native Move, player-held
+actor, forces scope withdrawal and active withdrawal. G01's 75 semantic
+definitions and all older AP, capital, client and architecture names
+remain pinned, for 78 semantic definitions. Source-only inventory PASS;
+77 Python tests PASS. The environment has no Rust toolchain: compilation,
+native test execution and runtime cost BLOCKED; retail gameplay and
+host receipt verification UNTESTED. No Smoke24/Dev120 run. Observe actor
+target/mission continuity, actual firing cycles and safe real retreats in
+the integrated G07 visual play test before the manually run standard
+Dev120. This narrow source change does not establish that the reported
+combat weakness is resolved; remaining interactions require real evidence.
+
+### Source and validation identity (G01 baseline)
+
+`skylyn-native-knowledge-baseline` is a **new source label**, not an assertion
+that the supplied archive was a named parent build. The runtime `parent`
+field is the archive commit identity, not the stale simplification label.
+The candidate plan pins the same stamp, 187 legacy AP names, 16 capital,
+43 L0, 21 runtime-simplification, 11 R01–03, 10 client and 6 architecture
+guard names. Source-only validation detects drift/missing definitions but
+cannot establish native discovery or PASS. Actual semantic groups use the
+owner's `tools.cargo_run` with sim-c-g and sim-p-s, requiring discovery
+and a real ok for every pinned name. Legacy groups remain mandatory.
+The Actor continuity setting is recorded alongside other policy inputs.
+
+```sh
+python -m tools.autoplay_candidate_check --source-only
+python -m tools.autoplay_candidate_check --require-clean
+```
+
+First command is a source/plan integrity check (no Git, Rust or games
+required); second is the full native test gate on a real committed feature
+checkout. For later per-slice testing select the focused owning Rust crate
+and feature group through `python -m tools.cargo_run -- test ...`.
+The daily capital loop now also requires pinned native semantic evidence
+when the current plan is used; `--stage tests` does not run matches.
+Do not use its default smoke mode during G01–G06. A missing Rust toolchain or
+retail inputs is BLOCKED; static definitions are not discovered tests.
+
+### Ownership audit for subsequent slices (static source reading)
+
+| Actual code path | Existing writer / boundary | Next review constraint |
+|---|---|---|
+| `strategy::Director::observe`, `operations::observe` | Strategic goal and operation observation; distinguish them from `census` facts and production/actor ownership. | Do not give L0 or L2 new strategic authority. |
+| `asset_ops::Director`, `tracked::Tracker` / `tasks::TaskLedger`, `squads`, `composition::fill_lines`, `plan::observe_task_power` | Existing capture/actor/production/power commitments in separate paths; not a unified verified L2 pool. | Reuse actual owners; resolve one allocation writer per resource; local failure must not release unrelated work. |
+| `advance::ordinary`, `micro`, `avoidance`, `local_motion`, `mission::resume` | Multiple local proposals in AssistBrain, not independent new actor authorization. | Inspect identity and the proposed vs admitted vs actual command before modifying a controller. |
+| `AssistBrain::finish_orders` then `mission::review_soft_fire`, `advance::finish_charge`, `safety::review`, `site_risk::review_makers`, `orders::review_capture_prizes`, later native/transit/factory filters | Real arbitration and subsequent different veto/restore layers; some implement hard mechanism/scope, some strategy. | G02 distinguish actual hard predicate checks from soft preference; preserve real native safety and explicit constraints. No global bypass. |
+| `ControlBoard::step_with_current_authority` route, manual/group/domain filters and native command admission; `command_feedback` and observed effects | Player/Host authoritative; track generation, native applied/refused and effects separately. | Never bypass or equate a submitted command with an observed result. |
+| `control::knowledge_query::{registry,instance,hazard,composite,advisor,economic,special,mechanism,diagnostic}` | 42 static typed tools at G01 (43 at G04), 12 mechanism adapters; read-only candidate support. | No second state owner, duplicate authority or mandatory bus. Provide semantic dimensions and limitations, then attach real consumers at each slice. |
+
+This is a static path inventory, not an assertion that logical L1–L4 are
+already cleanly separated. References in earlier historical entries
+(e.g. CAP-003) are evidence of their own candidate only.
+
+## Historical migration plan and evidence
+
 ## Authority and baseline
 
-This is the active, behavior-preserving AutoPlay migration plan. The earlier
+This was the behavior-preserving AutoPlay migration plan before the current milestone. The earlier
 numbered development line is retired; its commits, reports and benchmark
 identifiers remain historical evidence. Do not continue that numbering for
 new code, commits, diagnostics or candidates.
