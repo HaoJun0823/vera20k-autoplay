@@ -52,3 +52,12 @@ test('native parser preserves unsafe numeric IDs without rounding other fields',
   assert.throws(() => parseNativeJson('{"id":18446744073709551616}'), /unsafe/);
   assert.throws(() => parseNativeJson('{"tick":9007199254740993}'), /unsafe/);
 });
+
+test('manifest rejection identifies the failing predicate without consuming a revision', async () => {
+  const missingMap = fixture(3); missingMap.view.map_source_sha256 = null;
+  const smallMap = fixture(3); smallMap.view.map_width = 1;
+  const stream = make(missingMap, smallMap, fixture(3));
+  await assert.rejects(stream.poll({ rect }), /map_source_sha256/);
+  await assert.rejects(stream.poll({ rect }), /rectangle outside native map/);
+  assert.equal((await stream.poll({ rect })).revision, 1);
+});

@@ -63,3 +63,15 @@ The backend tests spawn a protocol fixture, not the native binary; view tests al
 The first app-loop hookup is opt-in on a fresh native offline skirmish. After starting the loopback host above, a developer can set `VERA20K_SPATIAL_PREVIEW_ADDR` to `127.0.0.1:PORT` (no HTTP scheme) and `VERA20K_SPATIAL_PREVIEW_TOKEN` to the private 64-hex token before launching the modified desktop GUI. Load the same authored map, rules, and matching local house roster in a fresh offline skirmish; generated maps and an already-advanced runtime are refused. The map/rules handshake is independent of the server's claimed values. Do not set these variables for normal play. Clear both after closing the client.
 
 This developer mode replaces bootstrap actors with bounded draw-only rows, preserves their exact native stable IDs and uses the existing native art capture path. It never admits a local simulation tick, gameplay write, or save. If attachment fails it logs the error and remains frozen until the scenario is removed; no local fallback. Initial scope is actor bodies, pose and bounded fog. No actual player selection, orders, sidebar authority, dynamic terrain/overlay updates, effects or complete client scene. The existing local scene is not an authoritative world. Rust compilation and real graphical behavior have **not been validated**. This is not a F1/F2 gameplay acceptance candidate and is not a request for the user to test now.
+
+### Diagnose a blank preview
+
+Close the GUI to avoid interfering with its single acknowledged view baseline. Keep the host running. In a terminal with the same two preview environment variables set, run:
+
+```powershell
+node tools/spatial_federation/diagnose.mjs
+# Optional: use the exact x y width height from the client first-view log
+node tools/spatial_federation/diagnose.mjs 0 0 64 64
+```
+
+The probe reports host phase/tick/native dimensions and a bounded view result or the actual HTTP rejection. It sends no gameplay orders and does not print the bearer token. Share its output and the host's `spatial_gateway_rejected` line, if present. The client now preserves the bounded server error and reports a developer dialog in interactive launches. A rejected attachment still freezes local gameplay; this diagnostic change does not fix an unidentified native failure or establish playability.

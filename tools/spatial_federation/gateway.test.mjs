@@ -3,6 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { NativeBackend, MatchClock } from './backend.mjs';
 import { createGateway } from './gateway.mjs';
@@ -47,4 +49,45 @@ test('loopback HTTP admission and subsequent committed deployment view are disti
   await post('/view', { rect, baseline });
   const reset = await post('/view', { rect, baseline });
   assert.equal(reset.baseline, null); assert.equal(reset.actors.upsert[0].type_name, 'GACNST');
+});
+
+test('gateway returns the concrete view rejection without exposing its token', async t => {
+  const secret = 'c'.repeat(64);
+  const clock = {
+    status: () => ({ phase: 'running', observation: { tick: 3, map_width: 512, map_height: 512 } }),
+    submit: async () => ({ event: 'error', fatal: false, message: `invalid view rectangle\nBearer ${secret}` }),
+  };
+  const { server, token } = createGateway(clock, secret);
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/view`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rect: { x: 0, y: 0, width: 64, height: 64 }, baseline: null }),
+  });
+  assert.equal(res.status, 400);
+  assert.deepEqual(await res.json(), { error: 'invalid view rectangle Bearer [redacted]' });
+});
+
+test('diagnostic probe reports the server rejection without a GUI or game command', async t => {
+  const clock = {
+    status: () => ({ phase: 'running', observation: { tick: 3, map_width: 512, map_height: 512,
+      house: { name: 'test' }, units: [{ type_name: 'AMCV', x: 100, y: 100 }] } }),
+    submit: async request => {
+      assert.equal(request.cmd, 'view');
+      assert.deepEqual(request.rect, { x: 68, y: 68, width: 64, height: 64 });
+      return { event: 'error', fatal: false, message: 'view requires resolved terrain' };
+    },
+  };
+  const { server, token } = createGateway(clock);
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const env = { ...process.env, VERA20K_SPATIAL_PREVIEW_ADDR: `127.0.0.1:${server.address().port}`,
+    VERA20K_SPATIAL_PREVIEW_TOKEN: token };
+  const script = fileURLToPath(new URL('./diagnose.mjs', import.meta.url));
+  await assert.rejects(promisify(execFile)(process.execPath, [script], { env }), error => {
+    assert.equal(error.code, 1);
+    assert.match(error.stdout, /view requires resolved terrain/);
+    assert.ok(!error.stdout.includes(token));
+    return true;
+  });
 });

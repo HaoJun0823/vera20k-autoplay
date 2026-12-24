@@ -1029,6 +1029,7 @@ fn service_spatial_preview(state: &mut AppState) -> bool {
         state.match_state.control.set_sandbox_full_visibility(false);
         if let Err(error) = state.match_state.sim_runtime.begin_spatial_preview(connection) {
             log::error!("spatial preview start failed: {error}");
+            crate::app::system_dialog::report_spatial_preview_failure(&error);
         }
     }
     let dims = state.match_state.sim_runtime.runtime().and_then(|rt| rt.simulation.resolved_terrain())
@@ -1041,7 +1042,10 @@ fn service_spatial_preview(state: &mut AppState) -> bool {
         match state.match_state.sim_runtime.service_spatial_preview(Rect::centered(x,y,w,h)) {
             Ok(true) => state.platform.window.request_redraw(),
             Ok(false) => {},
-            Err(error) => log::error!("spatial preview stopped: {error}"),
+            Err(error) => {
+                log::error!("spatial preview stopped: {error}");
+                crate::app::system_dialog::report_spatial_preview_failure(&error);
+            },
         }
     }
     true

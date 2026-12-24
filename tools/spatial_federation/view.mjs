@@ -13,13 +13,13 @@ export function validRect(r) {
     uint(r.width, 65535) && uint(r.height, 65535) && r.width > 0 && r.height > 0 &&
     r.width * r.height <= MAX_CELLS && r.x + r.width <= 65535 && r.y + r.height <= 65535;
 }
-function index(rows, max, key, validate) {
-  if (!Array.isArray(rows) || rows.length > max) throw new Error('view row budget exceeded');
+function index(rows, max, key, validate, label) {
+  if (!Array.isArray(rows) || rows.length > max) throw new Error(`${label} view row budget exceeded`);
   const out = new Map();
   for (const row of rows) {
-    if (!validate(row)) throw new Error('invalid view row');
+    if (!validate(row)) throw new Error(`invalid ${label} view row`);
     const id = key(row);
-    if (out.has(id)) throw new Error('duplicate view identity');
+    if (out.has(id)) throw new Error(`duplicate ${label} view identity`);
     out.set(id, row);
   }
   return out;
@@ -29,16 +29,21 @@ function diff(previous, next) {
     remove: [...previous.keys()].filter(id => !next.has(id)) };
 }
 function validate(view, rect) {
-  if (view?.schema !== 'vera20k.spatial.view.v1' || !uint(view.tick) || !uint(view.binary_frame, 0xffffffff) ||
-    !uint(view.map_width, 65535) || !uint(view.map_height, 65535) || !validRect(view.rect) ||
-    !['x', 'y', 'width', 'height'].every(k => view.rect[k] === rect[k]) ||
-    rect.x + rect.width > view.map_width || rect.y + rect.height > view.map_height ||
-    !/^[0-9a-f]{64}$/i.test(view.map_source_sha256 ?? '') || !/^[0-9a-f]{16}$/i.test(view.rules_hash ?? '') ||
-    !view.house || !Array.isArray(view.factories) || !Array.isArray(view.build_options)) {
-    throw new Error('invalid native view manifest');
-  }
-  const actors = index(view.actors, MAX_ACTORS, a => a.id, a => inRect(a, rect) && exactId(a.id));
-  const cells = index(view.cells, MAX_CELLS, cellKey, c => inRect(c, rect) && typeof c.visible === 'boolean' && typeof c.revealed === 'boolean');
+  const invalid = reason => { throw new Error(`invalid native view manifest: ${reason}`); };
+  if (view?.schema !== 'vera20k.spatial.view.v1') invalid('schema');
+  if (!uint(view.tick) || !uint(view.binary_frame, 0xffffffff)) invalid('tick or binary_frame');
+  if (!uint(view.map_width, 65535) || !uint(view.map_height, 65535) ||
+      view.map_width === 0 || view.map_height === 0) invalid('map dimensions');
+  if (!validRect(view.rect) || !['x', 'y', 'width', 'height'].every(k => view.rect[k] === rect[k]))
+    invalid('native rectangle differs from requested rectangle');
+  if (rect.x + rect.width > view.map_width || rect.y + rect.height > view.map_height)
+    invalid(`rectangle outside native map (${view.map_width}x${view.map_height})`);
+  if (!/^[0-9a-f]{64}$/i.test(view.map_source_sha256 ?? '')) invalid('missing or invalid map_source_sha256');
+  if (!/^[0-9a-f]{16}$/i.test(view.rules_hash ?? '')) invalid('missing or invalid rules_hash');
+  if (!view.house || !Array.isArray(view.factories) || !Array.isArray(view.build_options))
+    invalid('missing house, factories or build_options');
+  const actors = index(view.actors, MAX_ACTORS, a => a.id, a => inRect(a, rect) && exactId(a.id), 'actor');
+  const cells = index(view.cells, MAX_CELLS, cellKey, c => inRect(c, rect) && typeof c.visible === 'boolean' && typeof c.revealed === 'boolean', 'cell');
   const { actors: _a, cells: _c, ...header } = view;
   return { header, actors, cells };
 }

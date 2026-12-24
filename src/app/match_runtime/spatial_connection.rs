@@ -54,8 +54,22 @@ impl Connection {
             .send_json(body)
             // Do not include transport diagnostics that may contain credentials.
             .map_err(|_| "spatial gateway transport failed".to_owned())?;
-        if response.status().as_u16() != 200 {
-            return Err(format!("spatial gateway returned HTTP {}", response.status().as_u16()));
+        let status = response.status().as_u16();
+        if status != 200 {
+            // Gateway errors are small JSON objects. Keep diagnostics bounded
+            // and never echo credentials or control characters into the log.
+            let mut bytes = Vec::new();
+            let detail = if response.body_mut().as_reader().take(4097)
+                .read_to_end(&mut bytes).is_ok() && bytes.len() <= 4096
+            {
+                gateway_error_detail(&bytes, &self.authorization)
+            } else {
+                None
+            };
+            return Err(match detail {
+                Some(detail) => format!("spatial gateway {path} returned HTTP {status}: {detail}"),
+                None => format!("spatial gateway {path} returned HTTP {status}"),
+            });
         }
         let mut bytes = Vec::new();
         response.body_mut().as_reader().take((MAX_REPLY_BYTES + 1) as u64)
@@ -74,6 +88,10 @@ impl Connection {
         self.view_current = false;
         if !rect.valid(self.expected.width, self.expected.height) {
             return Err("invalid spatial interest".into());
+        }
+        if self.replica.header().is_none() {
+            log::info!("spatial first view request: ({}, {}) {}x{}; local map {}x{}",
+                rect.x, rect.y, rect.width, rect.height, self.expected.width, self.expected.height);
         }
         let patch = self.post("/view", json!({"rect": rect, "baseline": self.replica.baseline()}))?;
         self.replica.apply(&self.expected, rect, patch).map_err(str::to_owned)?;
@@ -101,5 +119,33 @@ impl Connection {
         }
         self.uncertain_order = false;
         Ok(reply)
+    }
+}
+
+fn gateway_error_detail(bytes: &[u8], authorization: &str) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let raw = json.get("error")?.as_str()?;
+    let token = authorization.strip_prefix("Bearer ").filter(|value| !value.is_empty())?;
+    let redacted = raw.replace(token, "[redacted]");
+    let detail: String = redacted.chars().take(512)
+        .map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+    (!detail.trim().is_empty()).then_some(detail)
+}
+
+#[cfg(all(test, tests_app_match))]
+mod error_detail_tests {
+    use super::gateway_error_detail;
+
+    #[test]
+    fn gateway_error_detail_preserves_reason_not_token_or_control_characters() {
+        let token = "a".repeat(64);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "error": format!("invalid view\nBearer {token}")
+        })).unwrap();
+        assert_eq!(
+            gateway_error_detail(&body, &format!("Bearer {token}")).as_deref(),
+            Some("invalid view Bearer [redacted]")
+        );
+        assert!(gateway_error_detail(b"not JSON", "Bearer token").is_none());
     }
 }
