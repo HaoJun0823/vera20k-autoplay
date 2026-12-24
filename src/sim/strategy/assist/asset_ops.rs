@@ -510,9 +510,40 @@ fn attempt_failed(site: &mut Site, now: u64) {
     site.retry_after = now.saturating_add(backoff(site.failures));
 }
 
+/// Actor replacement must not erase repeated observed safety cancellation
+/// of the same prize. This is short-lived scheduling backoff, not evidence
+/// that the building or every route to it is permanently unsafe.
+#[derive(Clone,Copy,Debug)]
+struct SafetyRetry { last:u64, attempts:u8, until:u64 }
+impl SafetyRetry {
+    fn record(old:Option<Self>,now:u64)->Self {
+        if let Some(old)=old.filter(|r|r.last==now){return old;}
+        let attempts=old.filter(|r|now.saturating_sub(r.last)<=2400)
+            .map_or(1,|r|r.attempts.saturating_add(1));
+        let delay=if attempts<2{0}else{u64::from(attempts).saturating_mul(300).min(1200)};
+        Self{last:now,attempts,until:if delay==0{0}else{now.saturating_add(delay)}}
+    }
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn r01_repeated_capture_abort_defers_new_claimants_only_temporarily(){
+    let a=SafetyRetry::record(None,100);
+    assert_eq!(a.until,0);
+    let b=SafetyRetry::record(Some(a),700);
+    assert_eq!((b.attempts,b.until),(2,1300));
+    assert_eq!(SafetyRetry::record(Some(b),700).attempts,2);
+    let c=SafetyRetry::record(Some(b),1400);
+    assert_eq!((c.attempts,c.until),(3,2300));
+    let d=SafetyRetry::record(Some(c),4000);
+    assert_eq!((d.attempts,d.until),(1,0));
+    assert_eq!(SafetyRetry::record(Some(SafetyRetry{last:100,attempts:255,until:200}),101).until,1301);
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Director {
     sites: BTreeMap<u64, Site>,
+    capture_safety_retry:BTreeMap<u64,SafetyRetry>,
     proposed_claims:BTreeMap<u64,(u64,u64,Phase,Option<u64>,u64)>,
     clearance_guns: BTreeSet<u64>,
     // One bounded window per observed target identity; expiry is not renewed
@@ -731,7 +762,8 @@ impl Director {
     /// belongs to reconnaissance until it is again visible.
     /// A live site cooldown or another claimant must not trigger new purchases.
     pub(super) fn purchase_ready(&self,target:u64)->bool {
-        self.sites.get(&target).is_none_or(|site|site.phase==Phase::Ready)
+        !self.capture_safety_retry.get(&target).is_some_and(|r|r.until!=0)
+            &&self.sites.get(&target).is_none_or(|site|site.phase==Phase::Ready)
     }
 
     pub(super) fn recon_request(&self, _obs: &Observation<'_>) -> Option<(u16, u16)> {
@@ -746,6 +778,10 @@ impl Director {
     ) {
         let now = obs.tick();
         self.proposed_claims.retain(|_,(at,_,_,_,_)|*at>=now);
+        self.capture_safety_retry.retain(|id,retry|{
+            if now>=retry.until {retry.until=0;}
+            !obs.owns_object(*id)&&now.saturating_sub(retry.last)<=2400
+        });
         if !obs.forces_enabled() {
             self.revoke_opportunities(now);
             return;
@@ -956,6 +992,9 @@ impl Director {
     /// Without this gate the legacy nearest-building fallback can instantly
     /// re-send a dead engineer's successor during the retry window.
     pub(super) fn permits_capture(&self, engineer: u64, target: u64) -> bool {
+        if self.capture_safety_retry.get(&target).is_some_and(|r|r.until!=0) {
+            return false;
+        }
         match self.sites.get(&target) {
             None => true, // other capturable assets retain the existing behavior
             Some(site) => match site.phase {
@@ -963,6 +1002,16 @@ impl Director {
                 Phase::Capturing => site.claimant == Some(engineer),
                 Phase::Recon | Phase::Secure | Phase::Cooldown | Phase::Owned => false,
             },
+        }
+    }
+
+    /// Called once when the safety reviewer terminates an observed native
+    /// engineer job, not for a refused proposal or predicted danger.
+    pub(super) fn note_capture_safety_abort(&mut self,now:u64,target:u64) {
+        let retry=SafetyRetry::record(self.capture_safety_retry.get(&target).copied(),now);
+        self.capture_safety_retry.insert(target,retry);
+        if retry.until!=0 {
+            log::info!("auto play: r01_capture_retry tick={now} target={target} attempts={} until={}",retry.attempts,retry.until);
         }
     }
 

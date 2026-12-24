@@ -316,6 +316,31 @@ fn ore_rank(from:(u16,u16),field:(u16,u16),haul:i32,workers:usize)
         .saturating_add((workers.min(8) as i32)*6),field)
 }
 
+/// One bounded waypoint around a blocked direct leg. Both legs must pass
+/// the existing mining safety/connectivity gate; no danger waiver and no
+/// invented ore. Never use this for a loaded miner or native dock mission.
+fn recovery_waypoint(from:Cell,target:Cell,posts:impl IntoIterator<Item=Cell>,
+    mut safe:impl FnMut(Cell,Cell)->bool)->Option<Cell> {
+    let direct=cell_distance(from,target);
+    posts.into_iter().filter(|p|cell_distance(from,*p)>2
+            &&cell_distance(*p,target)>2
+            &&cell_distance(from,*p)+cell_distance(*p,target)<=direct.saturating_add(20))
+        .filter(|p|safe(from,*p)&&safe(*p,target))
+        .min_by_key(|p|(cell_distance(from,*p)+cell_distance(*p,target),*p))
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn r01_miner_detour_requires_two_safe_legs() {
+    let from=(10,10);let target=(30,10);
+    let p=(20,20);let q=(20,5);
+    assert_eq!(recovery_waypoint(from,target,[p,q],|a,b|
+        (a,b)==(from,p)||(a,b)==(p,target)),Some(p));
+    assert_eq!(recovery_waypoint(from,target,[p,q],|a,b|
+        (a,b)==(from,p)||(a,b)==(q,target)),None);
+    assert_eq!(recovery_waypoint(from,target,[(10,50)],|_,_|true),None);
+}
+
 fn approach_progress(now:u64,from:(u16,u16),best:(u16,u16),target:(u16,u16),
     previous:u64)->((u16,u16),u64) {
     if cell_distance(from,target)<cell_distance(best,target) {(from,now)}
@@ -636,6 +661,45 @@ pub(in crate::sim::strategy::assist) fn harvesters(brain:&mut AssistBrain,rules:
                 .min_by_key(|at|(ore_rank(from,*at,haul(*at),0),*at));
             if let Some(field)=candidate {
                 log::info!("auto play: u28_miner_ore_memory_recovery tick={now} actor={id} field={field:?}");
+            }
+        }
+        // A parked, empty miner may have a reachable field behind a bend
+        // even though the straight-line survey and normal candidate scan
+        // found nothing. Reuse the one-detour journey state rather than
+        // relaxing the raid boxes or sending a speculative Harvest.
+        if candidate.is_none()&&cargo==0&&!harvesting
+            &&(now/15)%12==id%12
+            &&(dest.is_none()||brain.mining.standby.get(&id)
+                .is_some_and(|post|cell_distance(from,*post)<=2)) {
+            let mut fields:Vec<_>=brain.ore_known.keys().copied().filter(|at|
+                haul(*at)<=64&&cell_distance(from,*at)<=super::super::ore::REMOTE_WORK_CELLS
+                &&obs.is_ground_walkable(at.0,at.1)
+                &&(!obs.is_cell_visible(at.0,at.1)||super::super::ore::at(rules,obs,*at))
+                &&!hostile_mining_ground(brain,*at)&&!brain.mining.raid_at(*at)
+                &&!brain.mining.rejected.get(&id).is_some_and(|(bad,end)|
+                    now<*end&&cell_distance(*bad,*at)<=8))
+                .collect();
+            fields.sort_by_key(|at|ore_rank(from,*at,haul(*at),0));
+            let recovery=fields.into_iter().take(4).find_map(|field|{
+                let middle=((u32::from(from.0)+u32::from(field.0))/2,
+                    (u32::from(from.1)+u32::from(field.1))/2);
+                let posts=ferry_posts(obs,(middle.0 as u16,middle.1 as u16),&[0,4,8,12]);
+                recovery_waypoint(from,field,posts,|a,b|
+                    mining_leg_safe(brain,obs,zone,a,b,&guns))
+                    .map(|post|(field,post))
+            });
+            if let Some((field,post))=recovery {
+                if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+                    TrackedKind::Move,None,Some(post),Goal::Move{cell:post}) {
+                    brain.mining.standby.remove(&id);
+                    brain.mining.idle_since.remove(&id);
+                    brain.mining.fields.insert(id,field);
+                    brain.mining.journeys.insert(id,(field,from,now));
+                    brain.mining.detours.insert(id,(post,now.saturating_add(360)));
+                    brain.mining.recovered.insert(id);
+                    log::info!("auto play: r01_miner_detour_resume tick={now} actor={id} field={field:?} post={post:?}");
+                    continue;
+                }
             }
         }
         if let Some(field)=candidate {

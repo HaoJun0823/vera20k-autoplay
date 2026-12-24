@@ -80,6 +80,7 @@ enum Purpose {
     Frontier,
     Revisit(u64),
     MapAsset((u16,u16)),
+    MiningRecovery((u16,u16)),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -177,7 +178,7 @@ fn keep_site(owned:bool,visible:bool,present:bool)->bool {
 fn observation_complete(obs:&Observation<'_>,sites:&BTreeMap<u64,Site>,a:Assignment)->bool {
     match a.purpose {
         Purpose::Frontier=>obs.is_cell_visible(a.destination.0,a.destination.1),
-        Purpose::MapAsset(cell)=>obs.is_cell_visible(cell.0,cell.1),
+        Purpose::MapAsset(cell)|Purpose::MiningRecovery(cell)=>obs.is_cell_visible(cell.0,cell.1),
         Purpose::Revisit(id)=>sites.get(&id).is_none_or(|site|
             obs.is_cell_visible(site.cell.0,site.cell.1)),
     }
@@ -384,7 +385,7 @@ impl Director {
     fn purpose_cell(&self,a:Assignment)->(u16,u16) {
         match a.purpose {
             Purpose::Revisit(id)=>self.sites.get(&id).map_or(a.destination,|s|s.cell),
-            Purpose::MapAsset(cell)=>cell,
+            Purpose::MapAsset(cell)|Purpose::MiningRecovery(cell)=>cell,
             Purpose::Frontier=>a.destination,
         }
     }
@@ -451,6 +452,36 @@ impl Director {
                     if cell_distance(u.cell,post)>1&&safe(post){
                         best=better(Candidate{destination:post,purpose:Purpose::MapAsset(cell),
                             utility:2800-r*20-cell_distance(u.cell,post)*2},best);
+                    }
+                }
+            }
+        }
+        // No workable stock is an economy-recovery observation request,
+        // not evidence that remote ore has ceased to exist. Let an existing
+        // spare scout sample a dark, legally remembered patch within haul
+        // radius; the miner/clearance owner still makes its own decision.
+        if brain.census.harvesters>0 && brain.ore_scan.as_ref().is_some_and(|s|s.stock==0)
+            &&!self.missions.values().any(|m|matches!(m.purpose,Purpose::MiningRecovery(_))) {
+            let mut patches:BTreeMap<(u16,u16),(i32,(u16,u16))>=BTreeMap::new();
+            for field in brain.ore_known.keys().copied().filter(|at|
+                !obs.is_cell_visible(at.0,at.1)&&separated(*at,occupied)
+                &&brain.census.refinery_cells.iter().any(|bay|cell_distance(*bay,*at)<=64)){
+                let rank=(cell_distance(u.cell,field),field);
+                let best=patches.entry((field.0/8,field.1/8)).or_insert(rank);
+                if rank<*best{*best=rank;}
+            }
+            let mut fields:Vec<_>=patches.into_values().collect();
+            fields.sort_unstable();
+            for (_,field) in fields.into_iter().take(3) {
+                for r in [3i32,5,8] {
+                    for (dx,dy) in [(r,0),(-r,0),(0,r),(0,-r),(r,r),(-r,r),(r,-r),(-r,-r)] {
+                        let (Ok(x),Ok(y))=(u16::try_from(i32::from(field.0)+dx),
+                            u16::try_from(i32::from(field.1)+dy))else{continue;};
+                        let post=(x,y);
+                        if cell_distance(u.cell,post)>1&&safe(post) {
+                            best=better(Candidate{destination:post,purpose:Purpose::MiningRecovery(field),
+                                utility:3300-r*20-cell_distance(u.cell,post)*2},best);
+                        }
                     }
                 }
             }

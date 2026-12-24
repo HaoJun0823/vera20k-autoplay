@@ -5598,6 +5598,49 @@ fn ferry_posts(obs:&Observation<'_>,near:(u16,u16),rings:&[i32])->Vec<(u16,u16)>
     cells
 }
 
+/// Fixed forward meeting points: both agents advance concurrently toward
+/// an appointment instead of asking the engineer to return to spawn.
+/// Candidate coordinates are not orders and still pass all native/safety gates.
+fn forward_ferry_centers(start:(u16,u16),target:(u16,u16))->Vec<(u16,u16)> {
+    let d=cell_distance(start,target);
+    if d<=6{return Vec::new();}
+    [4,8,16,24].into_iter().filter(|step|*step+3<d).map(|step|{
+        let x=i32::from(start.0)+(i32::from(target.0)-i32::from(start.0))*step/d;
+        let y=i32::from(start.1)+(i32::from(target.1)-i32::from(start.1))*step/d;
+        (x as u16,y as u16)
+    }).collect()
+}
+
+fn ferry_boarding_in_range(capture:bool,parallel:bool,passenger:Option<(u16,u16)>,
+    carrier:(u16,u16))->bool {
+    !capture||!parallel||passenger.is_some_and(|at|cell_distance(at,carrier)<=3)
+}
+
+fn forward_ferry_posts(obs:&Observation<'_>,start:(u16,u16),target:(u16,u16))
+    ->Vec<(u16,u16)> {
+    let mut posts:Vec<_>=forward_ferry_centers(start,target).into_iter()
+        .flat_map(|at|ferry_posts(obs,at,&[0,2]))
+        .filter(|at|cell_distance(*at,target)<cell_distance(start,target)).collect();
+    posts.sort_unstable();posts.dedup();posts
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn r01_ferry_forward_centers_advance_without_overshoot(){
+    for (a,b) in [((10,10),(40,10)),((40,40),(10,10)),((10,40),(30,10))] {
+        let centers=forward_ferry_centers(a,b);
+        assert!(!centers.is_empty());
+        assert!(centers.iter().all(|p|cell_distance(*p,b)<cell_distance(a,b)
+            &&cell_distance(*p,b)>3));
+    }
+    assert!(forward_ferry_centers((1,1),(4,2)).is_empty());
+    assert!(!ferry_boarding_in_range(true,true,Some((5,5)),(20,20)));
+    assert!(!ferry_boarding_in_range(true,true,None,(20,20)));
+    assert!(ferry_boarding_in_range(true,true,Some((17,20)),(20,20)));
+    assert!(ferry_boarding_in_range(false,true,None,(20,20)));
+    assert!(ferry_boarding_in_range(true,false,None,(20,20)));
+}
+
 fn ferry_leg(rules:&RuleSet,obs:&Observation<'_>,id:u64,
     visible:&[EnemyEntity],from:(u16,u16),to:(u16,u16))->bool {
     super::safety::safe_leg(&super::safety::envelopes(rules,obs,id,visible,true),from,to,false)
@@ -5690,11 +5733,30 @@ pub(super) fn ferry_destination(brain:&AssistBrain,rules:&RuleSet,obs:&Observati
         &&person_safe(start,*p)
         &&boat_safe(from,*p));
     pickups.sort_by_key(|p|(cell_distance(start,*p)+cell_distance(from,*p),*p));
+    pickups.truncate(4);
+    let parallel_capture=capture&&super::p3_transport_enabled()&&obs.has_zone_grid()
+        &&brain.census.unit(passenger).is_none_or(|u|
+            super::safety::native_capture_target(obs,u).is_none());
+    if parallel_capture {
+        let mut forward=forward_ferry_posts(obs,start,site.cell);
+        forward.retain(|p|!pickups.contains(p)&&ferry_reachable(obs,boat,mode,from,*p)
+            &&obs.can_reach(person.movement_zone,start,*p)
+            &&person_safe(start,*p)&&boat_safe(from,*p)
+            &&brain.safety.known_control_leg(rules,obs,passenger,start,*p,false)
+            &&brain.safety.known_control_leg(rules,obs,carrier,from,*p,false));
+        // Concurrent arrival, not the sum of two journeys. Keep the bounded
+        // old shortlist as a fallback for islands/obstacles.
+        forward.sort_by_key(|p|(
+            ferry_eta(person.speed,boat.speed,cell_distance(start,*p),
+                cell_distance(from,*p),cell_distance(*p,site.cell),0),
+            cell_distance(*p,site.cell),*p));
+        pickups.extend(forward.into_iter().take(4));
+    }
     let drops=ferry_posts(obs,site.cell,if boat.gunner&&capture{
         &[2,3,4,6,8,10,12,16]
     }else{&[6,8,10,12,16]});
     let mut best=None;
-    for pickup in pickups.into_iter().take(4){
+    for pickup in pickups {
         for drop in drops.iter().copied().filter(|p|obs.is_cell_visible(p.0,p.1)
             &&ferry_reachable(obs,boat,mode,pickup,*p)
             &&boat_safe(pickup,*p)
@@ -5702,11 +5764,12 @@ pub(super) fn ferry_destination(brain:&AssistBrain,rules:&RuleSet,obs:&Observati
                 site,capture,walking,&person_safe)){
             let score=(ferry_eta(person.speed,boat.speed,cell_distance(start,pickup),
                 cell_distance(from,pickup),cell_distance(pickup,drop),
-                cell_distance(drop,site.cell)),pickup,drop);
+                cell_distance(drop,site.cell)),
+                if parallel_capture{cell_distance(pickup,site.cell)}else{0},pickup,drop);
             if best.is_none_or(|old|score<old){best=Some(score);}
         }
     }
-    best.map(|(_,pickup,drop)|(pickup,drop))
+    best.map(|(_,_,pickup,drop)|(pickup,drop))
 }
 
 /// Both procurement and boarding use real operation objectives. A visible
@@ -6138,10 +6201,16 @@ pub(super) fn specialist_transports(
             &&obs.observed_object_cell(plan.target).is_some();
         let capture_safe=!plan.capture||!target_seen
             ||super::site_risk::capture_direct_safe(rules,obs,plan.target,plan.target_cell,&visible);
-        let safe_drop=capture_safe&&brain.safety.known_control_leg(rules,obs,carrier,cell,plan.drop,false)
+        // Before pickup the promised second leg starts at the appointment,
+        // not the carrier's current remote location. The first leg is
+        // reviewed independently below; after departure use actual position.
+        let drop_from=if plan.departed||plan.returning||cell_distance(cell,plan.origin)<=1{
+            cell
+        }else{plan.origin};
+        let safe_drop=capture_safe&&brain.safety.known_control_leg(rules,obs,carrier,drop_from,plan.drop,false)
             &&obs.is_cell_revealed(plan.drop.0,plan.drop.1)
-            && ferry_reachable(obs,boat,mode,cell,plan.drop)
-            && ferry_leg(rules,obs,carrier,&visible,cell,plan.drop)
+            && ferry_reachable(obs,boat,mode,drop_from,plan.drop)
+            && ferry_leg(rules,obs,carrier,&visible,drop_from,plan.drop)
             && plan.passengers.iter().all(|p|
                 ferry_leg(rules,obs,p.actor,&visible,plan.drop,
                     if plan.capture {plan.target_cell}else{plan.drop}));
@@ -6248,8 +6317,10 @@ pub(super) fn specialist_transports(
                 || (super::p3_transport_enabled()
                     &&!brain.safety.known_control_leg(rules,obs,carrier,cell,plan.origin,false))
             {plan.until=now;}
-            else if cell_distance(cell,plan.origin)>1 {
-                if super::p3_transport_enabled()&&obs.has_zone_grid() {
+            else {
+                let carrier_near=cell_distance(cell,plan.origin)<=1;
+                if super::p3_transport_enabled()&&obs.has_zone_grid()
+                    &&(!carrier_near||plan.capture) {
                     // ETA already models parallel pickup. Only walk a
                     // reserved, unboarded passenger along a live safe leg.
                     // Stop short of the carrier's exact tile, and leave an
@@ -6265,7 +6336,8 @@ pub(super) fn specialist_transports(
                         let Some(u)=brain.census.unit(actor)else{continue;};
                         if !u.controllable()||u.in_service()||brain.safety.reserved(rules,obs,u)
                             ||brain.safety.specialist_returning(actor)
-                            ||cell_distance(u.cell,plan.origin)<=2{continue;}
+                            ||cell_distance(u.cell,plan.origin)<=2
+                            ||(carrier_near&&cell_distance(u.cell,cell)<=3){continue;}
                         let Some(person)=obs.object_type(rules,u.type_id)else{continue;};
                         let post=ferry_posts(obs,plan.origin,&[1,2]).into_iter()
                             .filter(|at|obs.can_reach(person.movement_zone,u.cell,*at)
@@ -6282,23 +6354,27 @@ pub(super) fn specialist_transports(
                         }
                     }
                 }
-                if issued<FERRY_ORDERS && !ordered_this_frame(out,carrier)
+                if !carrier_near && issued<FERRY_ORDERS && !ordered_this_frame(out,carrier)
                     && obs.destination(carrier)!=Some(plan.origin)
                     && issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,carrier,
                         TrackedKind::Move,None,Some(plan.origin),Goal::Move{cell:plan.origin})
                 {issued+=1;}
-            }else{
-                // Native admission checks actual free cargo before each Enter.
-                // One new boarding request per carrier per review, no
-                // simultaneous overbooking of the same native radio contact.
-                if let Some(p)=plan.passengers.iter().find(|p|!p.boarded
-                    && obs.own_destination_object(p.actor)!=Some(carrier)
-                    && !ordered_this_frame(out,p.actor)
-                    && obs.can_enter_transport(rules,p.actor,carrier))
-                {
-                    if issued<FERRY_ORDERS && issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,
-                        p.actor,TrackedKind::Enter,Some(carrier),Some(cell),Goal::Enter{target:carrier})
-                    {issued+=1;}
+                if carrier_near {
+                    // Native admission checks actual free cargo before each Enter.
+                    // One new boarding request per carrier per review, no
+                    // simultaneous overbooking of the same native radio contact.
+                    if let Some(p)=plan.passengers.iter().find(|p|!p.boarded
+                        && obs.own_destination_object(p.actor)!=Some(carrier)
+                        && !ordered_this_frame(out,p.actor)
+                        && ferry_boarding_in_range(plan.capture,
+                            super::p3_transport_enabled()&&obs.has_zone_grid(),
+                            obs.observed_object_cell(p.actor),cell)
+                        && obs.can_enter_transport(rules,p.actor,carrier))
+                    {
+                        if issued<FERRY_ORDERS && issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,
+                            p.actor,TrackedKind::Enter,Some(carrier),Some(cell),Goal::Enter{target:carrier})
+                        {issued+=1;}
+                    }
                 }
             }
         }

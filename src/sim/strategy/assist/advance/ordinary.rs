@@ -1674,13 +1674,27 @@ pub(in crate::sim::strategy::assist) fn run(
         // enemies beyond the local boundary just because they once existed.
         // Both local alternatives are bounded by HOME_CONTACT. The
         // index is a broad phase; retain the exact policy and sorted rank.
+        // A genuinely idle attack-roster actor may join a *local supported*
+        // approach even before a global front is assigned. The preexisting
+        // strength, route, target and native admission gates below still own
+        // the click. No home defender, active move, or protected prize is
+        // recruited by this fallback.
+        let local_reinforce=assigned.is_none()&&search_ready(brain,id)&&offensive_allowed(brain)
+            &&!brain.board.core_at_risk()&&attacking(brain,id)
+            &&obs.attack_target(id).is_none()&&obs.destination(id).is_none()
+            &&!obs.is_deployed(id)&&u.health_permille>=700;
         let mut options:Vec<_>=obs.visible_enemies_in_box(u.cell, HOME_CONTACT.max(CONTACT) as u16)
             .into_iter().filter(|e|local(*e)
             && !blocked(brain,now,id,e.entity_id)
             && *admission.entry(e.entity_id).or_insert_with(||allowed(brain,rules,obs,*e))
             && (ready(rules,obs,u,*e)
                 || home_threat(brain,rules,obs,*e)
-                || obs.attack_target(e.entity_id)==Some(id)))
+                || obs.attack_target(e.entity_id)==Some(id)
+                || (local_reinforce&&cell_distance(u.cell,e.cell)<=CONTACT
+                    &&units.iter().any(|ally|ally.entity_id!=id
+                        &&cell_distance(ally.cell,u.cell)<=8
+                        &&!in_role(brain,squads::Role::Defend,ally.entity_id)
+                        &&obs.can_contribute_attack(rules,ally.entity_id,e.entity_id)))))
             .collect();
         options.sort_by_cached_key(|e|(
             !ready(rules,obs,u,*e),
@@ -1768,6 +1782,9 @@ pub(in crate::sim::strategy::assist) fn run(
                 // This is only an L3 proposal. The board can defer it for
                 // command capacity, a duplicate window or native admission.
                 // Do not create a Job or reset the no-start clock here.
+                if local_reinforce&&!ready(rules,obs,u,e) {
+                    log::info!("auto play: r01_local_reinforce tick={now} actor={id} target={}",e.entity_id);
+                }
                 issued+=1;
             }
         } else {

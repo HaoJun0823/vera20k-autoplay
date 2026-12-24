@@ -503,26 +503,59 @@ pub(super) fn native_capture_target(obs:&Observation<'_>,unit:&Unit)->Option<u64
 
 fn capture_approach(rules:&RuleSet,obs:&Observation<'_>,actor:u64,target:u64,
     engineer:bool,visible:&[EnemyEntity],remembered:Option<Cell>,risk:Option<&CaptureRisk>)->bool {
-    let Some(from)=obs.observed_object_cell(actor) else{return false;};
-    let Some(ty)=obs.entity_type(rules,actor) else{return false;};
+    capture_approach_blocker(rules,obs,actor,target,engineer,visible,remembered,risk).is_none()
+}
+
+fn capture_approach_blocker(rules:&RuleSet,obs:&Observation<'_>,actor:u64,target:u64,
+    engineer:bool,visible:&[EnemyEntity],remembered:Option<Cell>,risk:Option<&CaptureRisk>)->Option<&'static str> {
+    let Some(from)=obs.observed_object_cell(actor) else{return Some("actor_position_unknown");};
+    let Some(ty)=obs.entity_type(rules,actor) else{return Some("actor_type_unknown");};
     let route_ok=|to|risk.map_or_else(||capture_leg_safe(rules,obs,actor,from,to,visible),
         |known|known.route(from,to));
     let Some(to)=obs.observed_object_cell(target) else {
         // A continuing native click may pass out of current sight. The
         // remembered coordinate is not a new click or a hidden entity query.
         // A visible empty/invalid site cannot use this exception.
-        return remembered.is_some_and(|to|!obs.is_cell_visible(to.0,to.1)&&route_ok(to));
+        return if remembered.is_some_and(|to|!obs.is_cell_visible(to.0,to.1)&&route_ok(to)) {
+            None
+        } else {Some("target_unobserved_or_remembered_leg_unsafe")};
     };
     if engineer {
-        let reachable=orders::building_perimeter_reachable(
-            rules,obs,ty.movement_zone,from,target);
-        if !reachable || !super::site_risk::capture_direct_safe(rules,obs,target,to,visible) {
-            return false;
+        if !orders::building_perimeter_reachable(rules,obs,ty.movement_zone,from,target) {
+            return Some("perimeter_unreachable");
+        }
+        if !super::site_risk::capture_direct_safe(rules,obs,target,to,visible) {
+            return Some("direct_site_danger");
         }
     } else if !obs.can_garrison(rules,actor,target) {
-        return false;
+        return Some("garrison_ineligible");
     }
-    route_ok(to)
+    (!route_ok(to)).then_some("capture_leg_unsafe")
+}
+
+/// A change in a soft escort tally is not a new physical danger.
+/// This exception applies ONLY to the exact observed native Capture.
+fn capture_requires_support(continuing:bool,actual:Option<u64>,target:u64)->bool {
+    !continuing || actual!=Some(target)
+}
+
+fn capture_cancel_requires_recall(engineer_capture:bool,route_bad:bool,exposed:bool,
+    current_safe:bool)->bool {
+    !engineer_capture || route_bad || exposed || !current_safe
+}
+
+#[cfg(all(test,tests_sim_p_s))]
+#[test]
+fn r01_capture_only_exact_native_walk_retains_soft_support(){
+    assert!(capture_requires_support(false,Some(7),7));
+    assert!(capture_requires_support(true,Some(8),7));
+    assert!(capture_requires_support(true,None,7));
+    assert!(!capture_requires_support(true,Some(7),7));
+    assert!(!capture_cancel_requires_recall(true,false,false,true));
+    assert!(capture_cancel_requires_recall(true,true,false,true));
+    assert!(capture_cancel_requires_recall(true,false,true,true));
+    assert!(capture_cancel_requires_recall(true,false,false,false));
+    assert!(capture_cancel_requires_recall(false,false,false,true));
 }
 
 pub(super) fn specialist_approach_safe(rules:&RuleSet,obs:&Observation<'_>,
@@ -1353,13 +1386,15 @@ pub(super) fn recall_orphans(brain:&mut AssistBrain,rules:&RuleSet,
         }
         let guns=envelopes(rules,obs,id,&visible,true);
         // Mere absence of a current task is not a safety failure. A
-        // combatant on a safe field should remain available for the next
-        // local/front assignment, not acquire a compulsory trip home.
+        // combatant or engineer on a safe field should remain available for
+        // the next local/front assignment, not acquire a compulsory trip home.
         // Explicitly failed jobs and already started returns keep recovery.
-        if returning.is_none()&&!abandoned&&unit.traits.combat
-            &&!unit.traits.engineer&&!unit.traits.spy
+        if returning.is_none()&&!abandoned
+            &&((unit.traits.combat&&!unit.traits.engineer&&!unit.traits.spy)
+                ||(unit.traits.engineer&&!unit.traits.spy))
             &&dest.is_none()&&intent.is_none()&&actual.is_none()
-            &&!covered(&guns,unit.cell){
+            &&!covered(&guns,unit.cell)
+            &&(!unit.traits.engineer||brain.safety.known_control_leg(rules,obs,id,unit.cell,unit.cell,false)){
             brain.safety.orphan_progress.remove(&id);
             continue;
         }
@@ -2892,27 +2927,36 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                 }
                 risk
             });
-            let capture_valid=|g:Goal,continuing:bool| {
-                let Goal::Capture{target}=g else{return false;};
-                if !unit.traits.engineer && !garrison_entry && !agent {return false;}
+            let capture_blocker=|g:Goal,continuing:bool| -> Option<&'static str> {
+                let Goal::Capture{target}=g else{return Some("not_capture");};
+                if !unit.traits.engineer && !garrison_entry && !agent {return Some("wrong_role");}
                 let remembered=if continuing && actual_capture==Some(target) {
                     job.filter(|j|j.target==Some(target)).and_then(|j|j.cell)
                 } else {None};
                 if (agent||unit.traits.engineer)&&obs.observed_object_cell(target).or(remembered)
                     .is_some_and(|p|!brain.safety.specialist_route(agent,unit.cell,p)){
-                    return false;
+                    return Some("remembered_route_blocked");
                 }
                 if agent {
-                    return orders::spy_capture_route_safe(rules,obs,id,unit.cell,target,remembered,guns);
+                    return (!orders::spy_capture_route_safe(rules,obs,id,unit.cell,target,remembered,guns))
+                        .then_some("spy_route_unsafe");
                 }
-                if obs.observed_object_cell(target).is_some() && unit.traits.engineer
-                    && (!obs.can_take_building(rules,id,target)
-                        || !super::site_risk::capture_site_safe(&brain.census,rules,obs,target,&visible))
-                {return false;}
-                capture_approach(rules,obs,id,target,unit.traits.engineer,&visible,remembered,capture_risk.as_ref())
+                if obs.observed_object_cell(target).is_some() && unit.traits.engineer {
+                    if !obs.can_take_building(rules,id,target) {
+                        return Some("native_capture_ineligible");
+                    }
+                    if capture_requires_support(continuing,actual_capture,target)
+                        && !super::site_risk::capture_site_safe(&brain.census,rules,obs,target,&visible) {
+                        return Some("site_support_or_danger");
+                    }
+                }
+                capture_approach_blocker(rules,obs,id,target,unit.traits.engineer,&visible,
+                    remembered,capture_risk.as_ref())
             };
-            let safe_next_capture=next.is_some_and(|g|capture_valid(g,false));
-            let safe_native_capture=native.is_some_and(|g|capture_valid(g,true));
+            let native_capture_blocker=native.and_then(|g|capture_blocker(g,true));
+            let next_capture_blocker=next.and_then(|g|capture_blocker(g,false));
+            let safe_next_capture=next.is_some()&&next_capture_blocker.is_none();
+            let safe_native_capture=native.is_some()&&native_capture_blocker.is_none();
             let unsafe_order=|g:Goal,continuing:bool| {
                 if matches!(g,Goal::Capture{..}) && (unit.traits.engineer || garrison_entry || agent) {
                     !(if continuing {safe_native_capture} else {safe_next_capture})
@@ -3055,14 +3099,28 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                         brain.safety.remember_veto(agent,unit.cell,to,guns,tick);
                     }
                 }
-                brain.safety.abandon(id);
+                let engineer_capture=unit.traits.engineer&&!agent
+                    && matches!(bad_target,Some(Goal::Capture{..}));
+                let current_safe=capture_risk.as_ref().is_some_and(|risk|risk.route(unit.cell,unit.cell))
+                    &&brain.safety.known_control_leg(rules,obs,id,unit.cell,unit.cell,false);
+                if capture_cancel_requires_recall(engineer_capture,route_bad,exposed,current_safe) {
+                    brain.safety.abandon(id);
+                } else {
+                    // Cancel the invalid click and cool its target, but keep
+                    // this sheltered engineer forward for a fresh assignment.
+                    log::info!("auto play: r01_capture_hold_forward tick={tick} actor={id} native={native:?} blocker={native_capture_blocker:?}");
+                }
             }
             let ended=brain.tracked.tasks.get(id).filter(|job|
                 job.kind==super::tasks::JobKind::Engineer&&job.target.is_some_and(|target|
                     bad_target==Some(Goal::Capture{target}))).map(|job|super::tasks::JobEnd{
                 actor:id,job,reason:super::tasks::EndReason::SafetyBlocked});
             if let Some(end)=ended{
-                log::info!("auto play: ap020_capture_end tick={tick} actor={id} target={:?} reason=safety native_bad={native_bad} route_bad={route_bad} exposed={exposed}",end.job.target);
+                if let Some(target)=end.job.target.filter(|t|
+                    native_bad&&actual_capture==Some(*t)) {
+                    brain.asset_ops.note_capture_safety_abort(tick,target);
+                }
+                log::info!("auto play: ap020_capture_end tick={tick} actor={id} target={:?} reason=safety native_bad={native_bad} route_bad={route_bad} exposed={exposed} native_blocker={native_capture_blocker:?} next_blocker={next_capture_blocker:?}",end.job.target);
             }
             clear_task(brain,id);
             if let Some(end)=ended{brain.finish_specialist_job(tick,end);}
