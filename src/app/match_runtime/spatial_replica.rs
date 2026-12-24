@@ -47,6 +47,14 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// A 64x64 bounded native-coordinate preview, clamped at map edges.
+    pub fn centered(x: u16, y: u16, width: u16, height: u16) -> Self {
+        let w = width.min(64);
+        let h = height.min(64);
+        Self { x: x.saturating_sub(w / 2).min(width - w),
+            y: y.saturating_sub(h / 2).min(height - h), width: w, height: h }
+    }
+
     pub fn valid(self, width: u16, height: u16) -> bool {
         self.width > 0
             && self.height > 0

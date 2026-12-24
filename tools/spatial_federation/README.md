@@ -1,4 +1,4 @@
-# Spatial Federation: native backend development harness (F1a / F1b-receiver)
+# Spatial Federation: native backend development harness (F1a / F1b-native-preview)
 
 See [roadmap](../../docs/en/spatial-federation/README.md) and [checkpoint](../../docs/en/spatial-federation/CHECKPOINT.md). This is an optional **local diagnostic adapter**, not yet a graphical game client, a regional simulation, or a production server. It uses the actual upstream `vera20k-play` native skirmish CLI; it does not implement any game rules in JS. No existing relay or normal game startup is modified.
 
@@ -57,3 +57,9 @@ node --test tools/spatial_federation/*.test.mjs tools/dedicated_lockstep/match.t
 ```
 
 The backend tests spawn a protocol fixture, not the native binary; view tests also exercise delta and identity validation directly. They establish process lifecycle, independent ticking, ordering, queue bounds, failure and exact JSON numeric safety only. The Rust receiver and transport tests require a Rust toolchain; the next increment must compile the native code and connect the real presentation/input owners. No GUI claim yet.
+
+## F1b-native-preview (uncompiled developer experiment; not playable)
+
+The first app-loop hookup is opt-in on a fresh native offline skirmish. After starting the loopback host above, a developer can set `VERA20K_SPATIAL_PREVIEW_ADDR` to `127.0.0.1:PORT` (no HTTP scheme) and `VERA20K_SPATIAL_PREVIEW_TOKEN` to the private 64-hex token before launching the modified desktop GUI. Load the same authored map, rules, and matching local house roster in a fresh offline skirmish; generated maps and an already-advanced runtime are refused. The map/rules handshake is independent of the server's claimed values. Do not set these variables for normal play. Clear both after closing the client.
+
+This developer mode replaces bootstrap actors with bounded draw-only rows, preserves their exact native stable IDs and uses the existing native art capture path. It never admits a local simulation tick, gameplay write, or save. If attachment fails it logs the error and remains frozen until the scenario is removed; no local fallback. Initial scope is actor bodies, pose and bounded fog. No actual player selection, orders, sidebar authority, dynamic terrain/overlay updates, effects or complete client scene. The existing local scene is not an authoritative world. Rust compilation and real graphical behavior have **not been validated**. This is not a F1/F2 gameplay acceptance candidate and is not a request for the user to test now.

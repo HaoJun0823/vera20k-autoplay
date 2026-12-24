@@ -76,6 +76,11 @@ pub enum SimWrite {
 pub struct SimHost {
     /// `None` while uninstalled or lent.
     runtime: Option<SimRuntime>,
+    // Explicit read-only spatial preview. A failed attachment remains frozen
+    // until scenario removal; never fall back to a local ticking game.
+    spatial_preview: bool,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    spatial_view: Option<SpatialPreview>,
     /// A one-shot picture can retire the live world after capturing its
     /// frame. Only shared reads can reach the remaining scene.
     picture: Option<Box<SimRuntime>>,
@@ -162,12 +167,23 @@ pub struct LendPreparation {
     pub factory_slots: Option<Vec<crate::sim::production::PlayerFactorySlotView>>,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct SpatialPreview {
+    io: super::spatial_io::SpatialIo,
+    last: Option<Arc<super::spatial_replica::Replica>>,
+    fog: Vec<(u16, u16, bool)>,
+    next_poll: Instant,
+}
+
 impl SimHost {
     /// The process's host, with nothing installed, plugging `drivers` into
     /// every world it installs.
     pub fn new(drivers: SimDrivers) -> Self {
         Self {
             runtime: None,
+            spatial_preview: false,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            spatial_view: None,
             picture: None,
             dominator_ripples: Default::default(),
             lent: false,
@@ -189,6 +205,77 @@ impl SimHost {
             frame_checksums: FrameChecksumState::default(),
             drivers,
         }
+    }
+
+    pub fn spatial_preview_active(&self) -> bool { self.spatial_preview }
+
+    /// Start a deliberately read-only native-art preview. No order input or
+    /// local gameplay writes are admitted, even on content/transport failure.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn begin_spatial_preview(
+        &mut self,
+        connection: Result<super::spatial_connection::Connection, String>,
+    ) -> Result<(), String> {
+        if self.spatial_preview { return Err("spatial preview already started".into()); }
+        self.reclaim(true);
+        self.spatial_preview = true;
+        self.forget_frame();
+        self.spare = None;
+        let runtime = self.runtime.as_mut().ok_or("missing preview runtime")?;
+        let bootstrap_tick = runtime.simulation.session().tick();
+        runtime.simulation.replace_spatial_draw_actors(&[], &runtime.resources.rules)?;
+        runtime.simulation.reset_spatial_draw_fog();
+        if bootstrap_tick != 0 { return Err("spatial preview requires a fresh tick-zero skirmish".into()); }
+        let io = super::spatial_io::SpatialIo::start(connection?, self.wake.clone().unwrap_or_else(|| Arc::new(|| {})))
+            .map_err(|e| e.to_string())?;
+        self.spatial_view = Some(SpatialPreview { io, last: None, fog: Vec::new(), next_poll: Instant::now() });
+        Ok(())
+    }
+
+    /// Called on the app thread. Publish into the ordinary native frame
+    /// capture path, without a SimWrite or a local Logic pass. Poll failures
+    /// retain the last picture and stop the attachment until teardown.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn service_spatial_preview(&mut self, rect: super::spatial_replica::Rect) -> Result<bool, String> {
+        use super::spatial_io::{Completion, Operation};
+        let Some(mut view) = self.spatial_view.take() else { return Ok(false); };
+        let mut changed = false;
+        if let Some(completion) = view.io.take_completion() {
+            match completion {
+                Completion::View(picture) => {
+                    let actors_changed = view.last.as_ref().is_none_or(|old| old.actors() != picture.actors());
+                    let fog: Vec<_> = picture.cells().values().filter(|cell| cell.revealed)
+                        .map(|cell| (cell.x, cell.y, cell.visible)).collect();
+                    if actors_changed || fog != view.fog {
+                        self.forget_frame();
+                        let runtime = self.runtime.as_mut().ok_or("preview runtime removed")?;
+                        if actors_changed {
+                            let rows: Vec<_> = picture.actors().values().map(|a| crate::sim::world::SpatialDrawActor {
+                                id: a.id.0, owner_key: &a.owner_key, owned: a.owned,
+                                type_name: &a.type_name, category: a.category, cell: (a.x, a.y),
+                                world: a.world, level: a.level, facing: a.facing, health: a.health,
+                            }).collect();
+                            runtime.simulation.replace_spatial_draw_actors(&rows, &runtime.resources.rules)?;
+                        }
+                        runtime.simulation.update_spatial_draw_fog(&view.fog, &fog);
+                        view.fog = fog;
+                        changed = true;
+                    }
+                    if view.last.is_none() && let Some(header) = picture.header() {
+                        log::info!("spatial native preview received first verified view: server tick {}, actors {}, local tick remains 0", header.tick, picture.actors().len());
+                    }
+                    view.last = Some(picture);
+                }
+                Completion::Failed { message, .. } => return Err(message),
+                Completion::Order(_) => return Err("unexpected order in read-only preview".into()),
+            }
+        }
+        if !view.io.is_busy() && Instant::now() >= view.next_poll {
+            view.io.submit(Operation::View(rect)).map_err(|e| format!("spatial preview poll: {e:?}"))?;
+            view.next_poll = Instant::now() + Duration::from_millis(100);
+        }
+        self.spatial_view = Some(view);
+        Ok(changed)
     }
 
     /// A test-only host without VERA AI, simulation module or team script
@@ -444,7 +531,7 @@ impl SimHost {
     /// cached per-factory slots measured before hand-off.
     pub fn lend_prepared(&mut self, job: SimJob, prep: LendPreparation) -> bool {
         self.reclaim(true);
-        if self.runtime.is_none() {
+        if self.spatial_preview || self.runtime.is_none() {
             return false;
         }
         self.snapshot_costs.frame += prep.frame_capture_time;
@@ -608,6 +695,7 @@ impl SimHost {
     /// Mutable access to the installed runtime for one write route; a lent
     /// runtime comes back first.
     pub fn write_sim(&mut self, _route: SimWrite) -> Option<&mut SimRuntime> {
+        if self.spatial_preview { return None; }
         self.reclaim(true);
         self.forget_frame();
         self.runtime.as_mut()
@@ -658,6 +746,7 @@ impl SimHost {
     /// The [`SimWrite::Tick`] route: the installed runtime and the checksum
     /// owner its tick borrows at the native queue boundary, together.
     pub fn tick_parts(&mut self) -> Option<(&mut SimRuntime, &mut FrameChecksumState)> {
+        if self.spatial_preview { return None; }
         self.reclaim(true);
         self.forget_frame();
         let runtime = self.runtime.as_mut()?;
@@ -671,6 +760,7 @@ impl SimHost {
     /// interest, the hash interval and the profiling switch
     /// (`sim_tick`'s threaded dispatch).
     pub fn lend_parts(&mut self) -> Option<(&mut SimRuntime, &mut FrameChecksumState)> {
+        if self.spatial_preview { return None; }
         self.reclaim(true);
         let runtime = self.runtime.as_mut()?;
         Some((runtime, &mut self.frame_checksums))
@@ -727,7 +817,11 @@ impl SimHost {
         self.lent_factory_slots = None;
         self.spare = None;
         self.picture = None;
+        let preview = std::mem::take(&mut self.spatial_preview);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        { self.spatial_view = None; }
         let mut runtime = self.runtime.take()?;
+        if preview { return Some(runtime); }
         self.dominator_ripples.take_from(&mut runtime.simulation);
         Some(runtime)
     }
@@ -994,6 +1088,27 @@ mod tests {
     use super::*;
     use crate::sim::command_queue::{ChecksumMismatch, FrameInfo, FrameInfoCompareGate};
     use crate::sim::world::Simulation;
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn failed_spatial_preview_blocks_all_local_gameplay_until_new_install() {
+        let mut host = SimHost::without_drivers_for_test();
+        host.install(Some(SimRuntime::from_simulation(Simulation::new())));
+        assert!(host.begin_spatial_preview(Err("fixture refused".into())).is_err());
+        assert!(host.spatial_preview_active());
+        assert_eq!(host.committed_tick(), 0);
+        for route in [SimWrite::Command, SimWrite::Debug, SimWrite::Lifecycle,
+            SimWrite::Tick, SimWrite::Network, SimWrite::Presentation, SimWrite::Rules] {
+            assert!(host.write_sim(route).is_none());
+        }
+        assert!(host.tick_parts().is_none());
+        assert!(host.lend_parts().is_none());
+        assert!(!host.lend(Box::new(|_| panic!("preview must never run a simulation job"))));
+        assert_eq!(host.committed_tick(), 0);
+        host.install(Some(SimRuntime::from_simulation(Simulation::new())));
+        assert!(!host.spatial_preview_active());
+        assert!(host.write_sim(SimWrite::Command).is_some());
+    }
 
     fn strike_dominator(runtime: &mut SimRuntime, cell: (i16, i16)) {
         *runtime.simulation.psychic_dominator_mut_for_test() =

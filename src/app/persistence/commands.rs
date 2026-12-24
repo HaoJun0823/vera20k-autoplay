@@ -18,6 +18,8 @@ pub(crate) enum SaveCommandError {
     EmptyDescription,
     #[error("There is no active game to save.")]
     MissingSimulation,
+    #[error("A spatial server preview is not an authoritative saved game.")]
+    SpatialPreview,
     #[error("The active game has no authoritative source-map digest.")]
     MissingMapHash,
     #[error("The active game has no saved resource context: {0}")]
@@ -265,6 +267,9 @@ fn prepare_save<'a>(
     name: Option<&str>,
     rules_owner: Option<&'a crate::rules::process_owner::NativeRulesProcessOwner>,
 ) -> Result<PreparedSave<'a>, SaveCommandError> {
+    if match_state.sim_runtime.spatial_preview_active() {
+        return Err(SaveCommandError::SpatialPreview);
+    }
     let sanitized = name
         .map(|raw| {
             super::SaveRepository::filename_part(raw).ok_or(SaveCommandError::EmptyDescription)
@@ -502,6 +507,10 @@ pub(crate) fn poll_autosave(
     diag: &crate::app::diagnostics::state::DiagnosticsState,
     process_assets: &crate::app::process_assets::ProcessAssets,
 ) {
+    if match_state.sim_runtime.spatial_preview_active() {
+        persistence.autosave.reset();
+        return;
+    }
     let minutes = settings.autosave_minutes();
     let frame = match_state
         .sim_runtime

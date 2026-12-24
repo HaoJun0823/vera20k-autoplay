@@ -144,3 +144,14 @@ fn native_orders_preserve_server_ids_and_reject_local_only_commands() {
     assert!(order_from_command(&Command::Select { entity_ids: vec![1], additive: false }, |_| None).is_err());
     assert!(order_from_command(&Command::SetGameSpeed { speed: 3 }, |_| None).is_err());
 }
+
+#[test]
+fn centered_interest_clamps_to_native_map_edges_and_budget() {
+    let rect = Rect::centered(511, 0, 512, 512);
+    assert_eq!(rect, Rect { x: 448, y: 0, width: 64, height: 64 });
+    assert!(rect.valid(512, 512));
+    let small = Rect::centered(u16::MAX, u16::MAX, 9, 23);
+    assert_eq!(small, Rect { x: 0, y: 0, width: 9, height: 23 });
+    assert!(small.valid(9, 23));
+    assert!(!Rect::centered(0, 0, 0, 0).valid(0, 0));
+}
