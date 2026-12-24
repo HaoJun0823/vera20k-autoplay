@@ -32,7 +32,7 @@
 //! and the meter is a ring of samples keyed by the frame they were taken at,
 //! so the same replay gives the same rate.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::rules::object_type::{FactoryType, ObjectCategory, ObjectType};
 use crate::rules::ruleset::RuleSet;
@@ -173,18 +173,6 @@ pub(super) fn proposed_cost(rules: &RuleSet, obs: &Observation<'_>, out: &crate:
         Intent::QueueProduction { type_id } => Some(obs.object_type(rules,*type_id)
             .map_or(i32::MAX, |ty| obs.cost_of(rules,ty).max(0))),
         _ => None,
-    }).fold(0i32,i32::saturating_add)
-}
-
-/// The native snapshot cannot see a QueueProduction proposed earlier in this
-/// same think. Route by the native factory category (including naval/Defense),
-/// not by ObjectCategory, so independent lines may still work in parallel.
-pub(super) fn proposed_power_draw(rules:&RuleSet,obs:&Observation<'_>,
-    out:&crate::sim::control::brain::Outbox)->i32 {
-    out.intents.iter().filter_map(|intent|match intent {
-        crate::sim::control::intent::Intent::QueueProduction{type_id}=>
-            obs.object_type(rules,*type_id).map(|ty|ty.power.saturating_neg().max(0)),
-        _=>None,
     }).fold(0i32,i32::saturating_add)
 }
 
@@ -641,31 +629,397 @@ fn want(step: &Step, census: &Census) -> usize {
     }
 }
 
-/// Whether the base needs another plant, counting the plants that are still
-/// building at the output they will have when they finish.
-/// How much power the base is short of, in `Power=` units; negative or zero
-/// means it has enough.
-///
-/// One number instead of the two tests the yard used to ask. What it adds is
-/// the draw the house is about to take on: a lab at `-100` is a plant the base
-/// needs *before* it starts the lab, not after it is dark. And what it takes
-/// away is the second plant — a plant already on a line, finished and waiting
-/// for a cell, or standing unfinished is output the base is already paying for,
-/// so the deficit it covers is covered, and the yard does not buy the same
-/// output twice.
-///
-/// The dead band is the number itself: buying one plant drops the deficit by
-/// that plant's `Power=` the same frame it is queued, so a house cannot queue a
-/// second one for the same shortage.
+/// A capacity commitment refers to an actual effect, not the number of
+/// actors requesting it. Two engineers or controllers targeting one building
+/// cannot both add its demand. A conversion belongs to the source actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PowerTransition {
+    Acquire(u64),
+    Deploy(u64),
+}
+
+pub(super) type PowerTransitions = BTreeMap<PowerTransition, i32>;
+
+/// Read a requested acquisition or transformation. No credit for hypothetical
+/// generators; only positive incremental demand is reserved. Unknown contact
+/// is not an invitation to inspect a hidden entity.
+pub(super) fn transition_demand(rules: &RuleSet, obs: &Observation<'_>,
+    actor: u64, goal: crate::sim::control::Goal) -> Option<(PowerTransition, i32)> {
+    use crate::sim::control::Goal;
+    match goal {
+        Goal::Capture { target } | Goal::Attack { target } => {
+            if obs.owns_object(target) { return None; }
+            let draw = obs.observed_structure_demand(rules, target)?;
+            if draw <= 0 { return None; }
+            let acquires = match goal {
+                Goal::Capture { .. } => obs.capture_acquires_structure(rules, actor, target),
+                Goal::Attack { .. } => obs.attack_controls_structure(rules, actor, target),
+                _ => false,
+            };
+            acquires.then_some((PowerTransition::Acquire(target), draw))
+        }
+        Goal::Deploy => {
+            if !obs.owns_object(actor) { return None; }
+            let source = obs.entity_type(rules, actor)?;
+            // SimpleDeployer/infantry toggles and bunker release are not
+            // building creations. This also covers Mod DeploysInto towers.
+            if source.category == ObjectCategory::Building { return None; }
+            let result = rules.object(source.deploys_into.as_deref()?)?;
+            let draw = result.power.saturating_neg().max(0);
+            (result.category == ObjectCategory::Building && draw > 0)
+                .then_some((PowerTransition::Deploy(actor), draw))
+        }
+        _ => None,
+    }
+}
+
+/// Actual native ownership-transfer targets read once during Census refresh.
+/// No future capacity is created by a task journal or a proposed command.
+pub(super) fn observe_native_transition(rules: &RuleSet, obs: &Observation<'_>,
+    actor: u64, mission: crate::sim::mission::MissionId, can_channel: bool, deploy_pending: bool)
+    -> Option<(PowerTransition, i32)> {
+    use crate::sim::{control::Goal, mission::MissionType};
+    if deploy_pending { return transition_demand(rules, obs, actor, Goal::Deploy); }
+    if mission.known() == Some(MissionType::Capture) {
+        let target = obs.own_destination_object(actor).or_else(|| obs.attack_target(actor))?;
+        return transition_demand(rules, obs, actor, Goal::Capture { target });
+    }
+    if can_channel {
+        let target = obs.attack_target(actor)?;
+        return transition_demand(rules, obs, actor, Goal::Attack { target });
+    }
+    None
+}
+
+/// Read existing task owners, after their ordinary lifecycle reconciliation.
+/// Repairs, spies, invalid/unobserved targets and native commitments are not
+/// a second power bill. The resulting view is rebuilt, never a durable lease.
+pub(super) fn observe_task_power(brain: &mut super::AssistBrain, rules: &RuleSet,
+    obs: &Observation<'_>) {
+    use super::tasks::JobKind;
+    let mut tasks = PowerTransitions::new();
+    if obs.forces_enabled() {
+        let native = &brain.census.power_transitions;
+        let mut consider = |target: u64| {
+            let key = PowerTransition::Acquire(target);
+            if obs.owns_object(target) || native.contains_key(&key) { return; }
+            if let Some(draw) = obs.observed_structure_demand(rules, target).filter(|draw| *draw > 0) {
+                tasks.entry(key).and_modify(|old| *old = (*old).max(draw)).or_insert(draw);
+            }
+        };
+        for (actor, job) in brain.tracked.tasks.settled_entries() {
+            if !matches!(job.kind, JobKind::Engineer | JobKind::Garrison) || obs.owned_by_hand(actor)
+                || !obs.owns_object(actor) || !obs.health(actor).is_some_and(|hp| hp > 0) { continue; }
+            if let Some(target) = job.target.filter(|target|
+                obs.capture_acquires_structure(rules, actor, *target)) { consider(target); }
+        }
+        for (&actor, &(target, _, _, progress, end)) in &brain.specialist_waypoints {
+            if obs.tick() >= end || obs.tick().saturating_sub(progress) >= 450
+                || obs.owned_by_hand(actor) || !obs.health(actor).is_some_and(|hp| hp > 0)
+                || !obs.entity_type(rules, actor).is_some_and(|ty| ty.engineer && !ty.agent)
+                || !obs.capture_acquires_structure(rules, actor, target) { continue; }
+            consider(target);
+        }
+        for (&carrier, trip) in &brain.specialist_shuttles {
+            if !obs.owns_object(carrier) || obs.owned_by_hand(carrier)
+                || !obs.health(carrier).is_some_and(|hp| hp > 0) { continue; }
+            if let Some(target) = trip.power_capture_prize(rules, obs) { consider(target); }
+        }
+    }
+    brain.census.task_power_transitions = tasks;
+}
+
+fn transition_total(transitions: &PowerTransitions) -> i32 {
+    transitions.values().copied().fold(0i32, i32::saturating_add)
+}
+
+/// Transient allocator for this frame's actual transition requests.
+/// Both the live and projected grids must have room. Native commitments are
+/// already counted in the projected grid and only deducted once from live.
+/// A speculative power plant cannot pay for an immediate acquisition.
+#[derive(Debug, Clone)]
+pub(super) struct TransitionCapacity {
+    remaining: i32,
+    reserved: PowerTransitions,
+    recovery_available: bool,
+}
+
+impl TransitionCapacity {
+    fn new(pool: PowerPool, committed: &PowerTransitions) -> Self {
+        let live = pool.available_live().saturating_sub(transition_total(committed));
+        let projected = pool.deficit(0).saturating_neg();
+        Self { remaining: live.min(projected), reserved: committed.clone(), recovery_available: false }
+    }
+
+    fn new_demand(&self, key: PowerTransition, draw: i32) -> i32 {
+        draw.saturating_sub(self.reserved.get(&key).copied().unwrap_or(0)).max(0)
+    }
+
+    fn allows(&self, key: PowerTransition, draw: i32, recovery: bool) -> bool {
+        let additional = self.new_demand(key, draw);
+        additional == 0 || additional <= self.remaining
+            || (recovery && self.recovery_available)
+    }
+
+    /// Tasks are a demand forecast until the meter can actually afford them.
+    /// Only successfully backed tasks join reserved; an unbacked task may
+    /// not bypass the native transition admission just because it exists.
+    fn reserve_tasks(&mut self, tasks: &PowerTransitions,
+        mut recovery: impl FnMut(PowerTransition) -> bool) {
+        // Recovery yards get the same bounded exception before ordinary
+        // acquisitions. Other ties are stable by target identity.
+        if self.recovery_available {
+            for (&key, &draw) in tasks.iter().filter(|(key, _)| recovery(**key)) {
+                self.reserve(key, draw, self.recovery_available);
+            }
+        }
+        for (&key, &draw) in tasks {
+            if !self.reserved.contains_key(&key) { self.reserve(key, draw, false); }
+        }
+    }
+
+    fn reserve(&mut self, key: PowerTransition, draw: i32, recovery: bool) -> bool {
+        if !self.allows(key, draw, recovery) { return false; }
+        let additional = self.new_demand(key, draw);
+        if additional > 0 && recovery { self.recovery_available = false; }
+        self.remaining = self.remaining.saturating_sub(additional);
+        self.reserved.entry(key).and_modify(|prior| *prior = (*prior).max(draw))
+            .or_insert(draw.max(0));
+        true
+    }
+}
+
+/// Without a construction line the grid may be impossible to restore by
+/// production. One real yard acquisition is a bounded recovery exception,
+/// not free power and not permission to spend a second recovery allowance.
+fn recovery_yard(rules: &RuleSet, obs: &Observation<'_>, key: PowerTransition) -> bool {
+    let PowerTransition::Acquire(target) = key else { return false; };
+    obs.current_contact(rules, target).is_some_and(|contact| !contact.own
+        && obs.object_type(rules, contact.type_id).is_some_and(|ty|
+            ty.construction_yard || ty.build_const_eligible()))
+}
+
+/// A read-only selection hint for engineer procurement and allocation.
+/// The final surviving requests reserve capacity exactly once below.
+pub(super) fn capture_capacity(rules: &RuleSet, obs: &Observation<'_>,
+    census: &Census, out: Option<&crate::sim::control::brain::Outbox>) -> TransitionCapacity {
+    let mut base = PowerPool::read(rules, obs, census);
+    // The building plan sees all desired task demand. The actual allocator
+    // first removes the *soft* forecast, then grants the tasks only the
+    // currently affordable portion; native commitments stay deducted.
+    base.committed_drain = base.committed_drain
+        .saturating_sub(transition_total(&census.task_power_transitions));
+    let pool = out.map_or(base, |out| base.with_proposals(rules, obs, out));
+    let mut capacity = TransitionCapacity::new(pool, &census.power_transitions);
+    capacity.recovery_available = obs.production_enabled() && !expand::yard_stands(census)
+        && !census.power_transitions.keys().any(|&key| recovery_yard(rules, obs, key));
+    capacity.reserve_tasks(&census.task_power_transitions, |key| recovery_yard(rules, obs, key));
+    capacity
+}
+
+pub(super) fn transition_fits(capacity: &TransitionCapacity, rules: &RuleSet,
+    obs: &Observation<'_>, key: PowerTransition, draw: i32) -> bool {
+    capacity.allows(key, draw, capacity.recovery_available && recovery_yard(rules, obs, key))
+}
+
+pub(super) fn can_acquire_target(capacity: &TransitionCapacity, rules: &RuleSet,
+    obs: &Observation<'_>, target: u64) -> bool {
+    // Unknown target remains the existing reconnaissance problem, not a
+    // fabricated electric bill. The final click still needs current contact.
+    let key = PowerTransition::Acquire(target);
+    obs.observed_structure_demand(rules, target).is_none_or(|draw|
+        transition_fits(capacity, rules, obs, key, draw))
+}
+
+pub(super) fn reserve_acquire_target(capacity: &mut TransitionCapacity, rules: &RuleSet,
+    obs: &Observation<'_>, target: u64) -> bool {
+    let key = PowerTransition::Acquire(target);
+    obs.observed_structure_demand(rules, target).is_none_or(|draw|
+        capacity.reserve(key, draw, capacity.recovery_available && recovery_yard(rules, obs, key)))
+}
+
+/// One allocation from the existing L2 pool over final actor winners after
+/// safety/fallback, before Tracker settles proposals. Never issue a command
+/// or cancel a native running mission here. A removed proposal rolls back
+/// through normal reconciliation; player and native orders are unaffected.
+pub(super) fn allocate_power_transitions(rules: &RuleSet, obs: &Observation<'_>,
+    census: &Census, out: &mut crate::sim::control::brain::Outbox) {
+    use crate::sim::{command::Command, control::Goal};
+    // Classify only effect-producing winners. On ordinary combat frames
+    // there is no additional production/own-entity scan for this allocator.
+    let may_acquire = |actor, goal| !matches!(goal, Goal::Attack { .. })
+        || census.unit(actor).is_none_or(|unit| unit.traits.power_controller
+            || unit.slot == super::census::Slot::Building);
+    let requests: Vec<_> = out.orders.iter().filter(|order| may_acquire(order.actor, order.goal))
+        .filter_map(|order| transition_demand(rules, obs, order.actor, order.goal)
+            .map(|(key, draw)| (order.actor, key, draw))).collect();
+    let commands: Vec<_> = out.commands.iter().enumerate().filter_map(|(index, command)| {
+        let (actor, goal) = match *command {
+            Command::CaptureBuilding { engineer_id, target_building_id } =>
+                (engineer_id, Goal::Capture { target: target_building_id }),
+            Command::Attack { attacker_id, target_id } =>
+                (attacker_id, Goal::Attack { target: target_id }),
+            Command::DeployMcv { entity_id } => (entity_id, Goal::Deploy),
+            _ => return None,
+        };
+        if !may_acquire(actor, goal) { return None; }
+        transition_demand(rules, obs, actor, goal).map(|(key, draw)| (index, key, draw))
+    }).collect();
+    if requests.is_empty() && commands.is_empty() { return; }
+    let mut capacity = capture_capacity(rules, obs, census, Some(out));
+    let mut denied = std::collections::BTreeSet::new();
+    for (actor, key, draw) in requests {
+        let recovery = capacity.recovery_available && recovery_yard(rules, obs, key);
+        if !capacity.reserve(key, draw, recovery) {
+            denied.insert(actor);
+            log::debug!("auto play: resource_power_transition_wait tick={} actor={actor} effect={key:?} demand={draw} remaining={}",
+                obs.tick(), capacity.remaining);
+        }
+    }
+    out.review_retain_orders(|order| !denied.contains(&order.actor));
+    let mut rejected = std::collections::BTreeSet::new();
+    for (index, key, draw) in commands {
+        let recovery = capacity.recovery_available && recovery_yard(rules, obs, key);
+        if !capacity.reserve(key, draw, recovery) { rejected.insert(index); }
+    }
+    let mut index = 0;
+    out.commands.retain(|_| {
+        let keep = !rejected.contains(&index);
+        index += 1;
+        keep
+    });
+}
+
+/// Building Power is always accounted. A mobile type's authored Power
+/// participates only when the rules enable native Phobos UnitPowerDrain.
+/// Keep the existing queue-head forecast; no speculative extra unit count.
+fn production_power(rules: &RuleSet, ty: &ObjectType) -> i32 {
+    if ty.category == ObjectCategory::Building
+        || crate::sim::power_system::unit_power_enabled(rules) { ty.power } else { 0 }
+}
+
+/// L2's house-wide electricity capacity, reconstructed from the authoritative
+/// live observation and already committed native production. A frame-local
+/// proposal consumes capacity, but is not a live building or an admission.
+/// No separate persistent ledger: native receipts and the next observation
+/// replace this projection instead of carrying provisional demand twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PowerPool {
+    pub(super) live_output: i32,
+    pub(super) live_drain: i32,
+    pub(super) committed_output: i32,
+    pub(super) committed_drain: i32,
+    pub(super) proposed_drain: i32,
+    pub(super) pending_output_loss: i32,
+    pub(super) proposed_output_loss: i32,
+}
+
+impl PowerPool {
+    pub(super) fn read(rules: &RuleSet, obs: &Observation<'_>, census: &Census) -> Self {
+        Self {
+            live_output: obs.power_output(),
+            live_drain: obs.power_drain(),
+            committed_output: planned_output(rules, obs, census),
+            committed_drain: planned_drain(rules, obs, census),
+            proposed_drain: 0,
+            pending_output_loss: census.pending_output_losses.values().copied()
+                .fold(0i32, i32::saturating_add),
+            proposed_output_loss: 0,
+        }
+    }
+
+    /// Read proposals from the same Outbox that owns the queue requests.
+    /// New generators do not count as capacity yet: only native committed
+    /// production provides a projected output, and only the live meter
+    /// provides operational power. Do not turn a proposed queue into output.
+    pub(super) fn with_proposals(mut self, rules: &RuleSet, obs: &Observation<'_>,
+        out: &crate::sim::control::brain::Outbox) -> Self {
+        self.proposed_drain = out.intents.iter().filter_map(|intent| match intent {
+            crate::sim::control::intent::Intent::QueueProduction { type_id } =>
+                obs.object_type(rules, *type_id).map(|ty| production_power(rules, ty).saturating_neg().max(0)),
+            _ => None,
+        }).fold(0i32, i32::saturating_add);
+        use crate::sim::{command::Command, control::intent::Intent};
+        // Both input forms reach the same native recipient. A sale or pack
+        // repeated in both forms, or already Selling, is one loss at most.
+        let retiring: std::collections::BTreeSet<_> = out.intents.iter().filter_map(|intent| match intent {
+            Intent::SellBuilding { entity_id } | Intent::UndeployBuilding { entity_id } => Some(*entity_id),
+            _ => None,
+        }).chain(out.commands.iter().filter_map(|command| match command {
+            Command::SellBuilding { entity_id } | Command::UndeployBuilding { entity_id } => Some(*entity_id),
+            _ => None,
+        })).collect();
+        self.proposed_output_loss = retiring.into_iter()
+            .filter(|&id| !obs.own_structure_retiring(rules, id))
+            .map(|id| obs.own_structure_output_at_risk(rules, id))
+            .fold(0i32, i32::saturating_add);
+        self
+    }
+
+    fn output_loss(self) -> i32 {
+        // Rated loss may exceed current health-scaled generation; don't
+        // subtract it from an unrelated queued plant's future supply.
+        self.pending_output_loss.saturating_add(self.proposed_output_loss)
+            .min(self.live_output.max(0))
+    }
+
+    fn effective_output(self) -> i32 {
+        self.committed_output.saturating_sub(self.output_loss())
+    }
+
+    /// The real live meter stays intact for diagnostics. This is capacity
+    /// still spendable once already planned retirements are accounted for.
+    fn available_live(self) -> i32 {
+        self.live_balance().saturating_sub(self.output_loss())
+    }
+
+    fn projected_drain(self, power: i32) -> i32 {
+        self.committed_drain.saturating_add(self.proposed_drain)
+            .saturating_add(power.saturating_neg().max(0))
+    }
+
+    pub(super) fn deficit(self, power: i32) -> i32 {
+        self.projected_drain(power).saturating_sub(self.effective_output())
+    }
+
+    pub(super) fn reserve_short(self) -> bool {
+        projected_power_shortfall(self.effective_output(), self.projected_drain(0))
+    }
+
+    pub(super) fn consumer_breaks_reserve(self, power: i32) -> bool {
+        // A zero-draw purchase need not charge an unrelated proposal; existing
+        // commitments still constrain every new positive demand.
+        power < 0 && projected_power_shortfall(
+            self.effective_output(), self.projected_drain(power))
+    }
+
+    pub(super) fn live_balance(self) -> i32 {
+        self.live_output.saturating_sub(self.live_drain)
+    }
+}
+
+/// How much generation the plan is short of, including native commitments.
+/// Preserve the existing policy: a generator already in production can cover
+/// future demand, but its estimated output is never the live power meter.
 pub(super) fn power_deficit(
     rules: &RuleSet,
     obs: &Observation<'_>,
     census: &Census,
     about_to_draw: i32,
 ) -> i32 {
-    planned_drain(rules, obs, census)
-        .saturating_add(about_to_draw.saturating_neg().max(0))
-        .saturating_sub(planned_output(rules, obs, census))
+    PowerPool::read(rules, obs, census).deficit(about_to_draw)
+}
+
+/// Discretionary retirement may not create a predicted outage. Emergency
+/// evacuation/sale stays with its existing owner and is not vetoed here.
+/// No positive credit is taken for the undeployed result or removed drain.
+pub(super) fn can_release_structure(rules: &RuleSet, obs: &Observation<'_>,
+    census: &Census, out: &crate::sim::control::brain::Outbox, actor: u64) -> bool {
+    let loss = obs.own_structure_output_at_risk(rules, actor);
+    if loss == 0 || obs.own_structure_retiring(rules, actor) { return true; }
+    let pool = PowerPool::read(rules, obs, census).with_proposals(rules, obs, out);
+    let live = pool.available_live().saturating_sub(transition_total(&census.power_transitions));
+    loss <= live.min(pool.deficit(0).saturating_neg())
 }
 
 pub(super) fn power_short(rules: &RuleSet, obs: &Observation<'_>, census: &Census) -> bool {
@@ -674,7 +1028,7 @@ pub(super) fn power_short(rules: &RuleSet, obs: &Observation<'_>, census: &Censu
 
 /// Keep enough spare generation for newly completed defenses and damaged
 /// plants, rather than building a tower until the entire base browns out.
-/// Projected generation already includes any plant in production/placement.
+/// This is the existing policy, not a new global gate.
 fn desired_power_reserve(drain: i32) -> i32 {
     120.max(drain.max(0) / 4)
 }
@@ -689,10 +1043,11 @@ pub(super) fn planned_drain(
     let mut draw = obs.power_drain();
     for line in &census.lines {
         if let Some(ty) = line.product.or(line.ready).and_then(|id| obs.object_type(rules, id)) {
-            draw = draw.saturating_add(ty.power.saturating_neg().max(0));
+            draw = draw.saturating_add(production_power(rules, ty).saturating_neg().max(0));
         }
     }
-    draw
+    draw.saturating_add(transition_total(&census.power_transitions))
+        .saturating_add(transition_total(&census.task_power_transitions))
 }
 
 /// A new power consumer may not eat the emergency reserve. This check is
@@ -702,9 +1057,7 @@ pub(super) fn consumer_breaks_reserve(
     rules: &RuleSet, obs: &Observation<'_>, census: &Census, power: i32,
 ) -> bool {
     if power >= 0 { return false; }
-    let future_drain = planned_drain(rules, obs, census)
-        .saturating_add(power.saturating_neg());
-    projected_power_shortfall(planned_output(rules, obs, census), future_drain)
+    PowerPool::read(rules, obs, census).consumer_breaks_reserve(power)
 }
 
 fn projected_power_shortfall(output: i32, drain: i32) -> bool {
@@ -716,9 +1069,16 @@ pub(super) fn needs_power_reserve(
 ) -> bool {
     !obs.power_blackout_active() && census.refineries > 0 && census.harvesters >= 2
         && free >= 2_500 && obs.power_drain() > 0
-        && projected_power_shortfall(
-            planned_output(rules, obs, census), planned_drain(rules, obs, census),
-        )
+        && PowerPool::read(rules, obs, census).reserve_short()
+}
+
+/// Remaining rated output of a building under construction; its current
+/// health-scaled output is already in the native house meter.
+pub(super) fn future_plant_output(ty: &ObjectType, health: i32) -> i32 {
+    let expected_now = i64::from(ty.power)
+        .saturating_mul(i64::from(health.max(0))) / i64::from(ty.strength.max(1));
+    let future = i64::from(ty.power).saturating_sub(expected_now).max(0);
+    i32::try_from(future).unwrap_or(i32::MAX)
 }
 
 /// Predict generation once currently commissioned plants finish construction
@@ -730,27 +1090,22 @@ pub(super) fn planned_output(rules: &RuleSet, obs: &Observation<'_>, census: &Ce
     // Start with the *real* meter: a damaged, EMP-disabled or drained plant
     // must not be counted at full nameplate output merely because it exists.
     // Upgrades and rules modifiers already included in the meter are retained.
-    let mut output = obs.power_output();
-    for entity in obs.own_entities() {
-        let Some(ty) = obs.object_type(rules, entity.type_id) else { continue; };
-        if ty.category != crate::rules::object_type::ObjectCategory::Building
-            || ty.power <= 0 || !obs.building_under_construction(entity.entity_id)
-        { continue; }
-        // An unfinished plant is supposed to reach its rated power once
-        // built. Count only its remaining future contribution; its current
-        // health-scaled output is already in the native house power meter.
-        // Never grant this optimism to an already completed damaged plant.
-        let expected_now = i64::from(ty.power)
-            .saturating_mul(i64::from(entity.health.max(0)))
-            / i64::from(ty.strength.max(1));
-        let future = i64::from(ty.power).saturating_sub(expected_now).max(0);
-        output = output.saturating_add(i32::try_from(future).unwrap_or(i32::MAX));
-    }
+    // The current Census already read every own structure once. Only an
+    // unrefreshed/manual fixture needs the exact original observation scan.
+    let construction_output = census.future_construction_output.unwrap_or_else(||
+        obs.own_entities().filter_map(|entity| {
+            let ty = obs.object_type(rules, entity.type_id)?;
+            (ty.category == ObjectCategory::Building && ty.power > 0
+                && entity.mission.known() != Some(crate::sim::mission::MissionType::Selling)
+                && obs.building_under_construction(entity.entity_id))
+                .then(|| future_plant_output(ty, entity.health))
+        }).fold(0i32, i32::saturating_add));
+    let mut output = obs.power_output().saturating_add(construction_output);
     // Finished but unplaced, and factory lines that have not finished: they
     // supply nothing now but are commitments already bought and paid for.
     for line in &census.lines {
         if let Some(ty) = line.product.or(line.ready).and_then(|id| obs.object_type(rules, id)) {
-            output = output.saturating_add(ty.power.max(0));
+            output = output.saturating_add(production_power(rules, ty).max(0));
         }
     }
     output
@@ -946,6 +1301,348 @@ mod naval_plan_tests {
 #[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_simplification_04_queue_respects_native_unit_power_switch() {
+        let make = |switch: &str| RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            &format!("[General]\nUnitPowerDrain={switch}\n[InfantryTypes]\n0=WORKER\n\
+                [BuildingTypes]\n0=SITE\n[WORKER]\nStrength=100\nPower=-25\n\
+                [SITE]\nStrength=200\nFoundation=1x1\nPower=-30\n")))
+            .expect("synthetic unit power rules");
+        let off = make("no");
+        let on = make("yes");
+        assert_eq!(production_power(&off, off.object("WORKER").unwrap()), 0);
+        assert_eq!(production_power(&on, on.object("WORKER").unwrap()), -25);
+        assert_eq!(production_power(&off, off.object("SITE").unwrap()), -30);
+        assert_eq!(production_power(&on, on.object("SITE").unwrap()), -30);
+    }
+
+    #[test]
+    fn runtime_simplification_04_unbacked_tasks_do_not_bypass_live_capacity() {
+        let native = PowerTransitions::from([(PowerTransition::Acquire(1), 10)]);
+        let pool = PowerPool {
+            live_output: 100, live_drain: 20, committed_output: 500,
+            committed_drain: 30, proposed_drain: 0,
+            pending_output_loss: 0, proposed_output_loss: 0,
+        };
+        let tasks = PowerTransitions::from([
+            (PowerTransition::Acquire(2), 40),
+            (PowerTransition::Acquire(3), 40),
+        ]);
+        let mut capacity = TransitionCapacity::new(pool, &native);
+        capacity.reserve_tasks(&tasks, |_| false);
+        assert_eq!(capacity.remaining, 30);
+        assert!(capacity.reserve(PowerTransition::Acquire(2), 40, false));
+        assert_eq!(capacity.remaining, 30, "backed task is not charged twice");
+        assert!(!capacity.reserve(PowerTransition::Acquire(3), 40, false),
+            "a desired task is not a grant when live capacity is insufficient");
+        // A new proposal can use the remaining unpromised capacity, not the
+        // generation of a future plant.
+        assert!(capacity.reserve(PowerTransition::Deploy(4), 30, false));
+        let loss = PowerPool { pending_output_loss: 40, ..pool };
+        let mut capacity = TransitionCapacity::new(loss, &native);
+        capacity.reserve_tasks(&tasks, |_| false);
+        assert_eq!(capacity.remaining, 30);
+        assert!(!capacity.reserve(PowerTransition::Acquire(2), 40, false));
+    }
+
+    #[test]
+    fn runtime_simplification_04_task_power_follows_durable_owner_and_deduplicates() {
+        use crate::sim::control::Goal;
+        use super::super::{AssistBrain, tasks::JobKind};
+        let rules = transition_fixture_rules();
+        let mut sim = crate::sim::arena_fixture::rival_arena_known(&rules, 0xA174);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let owner = sim.interner.intern("Americans");
+        let eng = sim.spawn_object("ENG", "Americans", 4, 4, 255, &rules).unwrap();
+        let eng2 = sim.spawn_object("ENG", "Americans", 5, 4, 255, &rules).unwrap();
+        let site = sim.spawn_object("SITE", "Russians", 12, 12, 255, &rules).unwrap();
+        let heavy = sim.spawn_object("HEAVY", "Russians", 16, 12, 255, &rules).unwrap();
+        let obs = Observation::new(&sim, owner);
+        let now = obs.tick();
+        let mut brain = AssistBrain::new(0xA174);
+        let key = PowerTransition::Acquire(site);
+        brain.tracked.tasks.claim(now, eng, JobKind::Engineer, Some(site),
+            Some((12, 12)), (4, 4));
+        brain.specialist_waypoints.insert(eng2, (site, (9, 8), (5, 4), now, now + 900));
+        observe_task_power(&mut brain, &rules, &obs);
+        assert_eq!(brain.census.task_power_transitions, PowerTransitions::from([(key, 30)]));
+        assert_eq!(planned_drain(&rules, &obs, &brain.census), obs.power_drain() + 30);
+
+        let replacement = Goal::Capture { target: heavy };
+        brain.tracked.tasks.claim_requested(now, eng, JobKind::Engineer, Some(heavy),
+            Some((16, 12)), (4, 4), replacement);
+        brain.specialist_waypoints.clear();
+        observe_task_power(&mut brain, &rules, &obs);
+        assert_eq!(brain.census.task_power_transitions, PowerTransitions::from([(key, 30)]),
+            "an unadmitted replacement cannot acquire an additional resource");
+        brain.tracked.tasks.settle_request(now, eng, replacement, false);
+        brain.census.power_transitions.insert(key, 30);
+        observe_task_power(&mut brain, &rules, &obs);
+        assert!(brain.census.task_power_transitions.is_empty(), "native supersedes task forecast");
+        brain.census.power_transitions.clear();
+        brain.tracked.tasks.release(eng);
+        observe_task_power(&mut brain, &rules, &obs);
+        assert!(brain.census.task_power_transitions.is_empty());
+    }
+
+    #[test]
+    fn runtime_simplification_04_retirement_loss_is_counted_once_and_never_spends_future_output() {
+        use crate::sim::{command::Command, control::{Goal, brain::Outbox, intent::{Intent, Order}},
+            mission::{MissionId, MissionType}};
+        let rules = transition_fixture_rules();
+        let mut sim = crate::sim::arena_fixture::rival_arena_known(&rules, 0xA175);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let owner = sim.interner.intern("Americans");
+        let plant = sim.spawn_object("PLANT", "Americans", 9, 9, 255, &rules).unwrap();
+        let eng = sim.spawn_object("ENG", "Americans", 4, 4, 255, &rules).unwrap();
+        let site = sim.spawn_object("SITE", "Russians", 14, 12, 255, &rules).unwrap();
+        let upgrade = sim.interner().get("UPGGEN").unwrap();
+        sim.entity_mut_for_test(plant).unwrap().set_building_upgrades_for_test(1,
+            [Some(upgrade), None, None]);
+        let grid = sim.power_states_mut_for_test().entry(owner).or_default();
+        grid.set_total_output_for_test(140);
+        grid.set_total_drain_for_test(70);
+        let mut out = Outbox::default();
+        out.intent(Intent::SellBuilding { entity_id: plant });
+        out.command(Command::UndeployBuilding { entity_id: plant });
+        let roles = crate::rules::unit_role::RoleTable::build(&rules);
+        let mut census = Census::default();
+        {
+            let obs = Observation::new(&sim, owner);
+            census.refresh(&roles, &rules, &obs);
+            assert_eq!(obs.own_structure_output_at_risk(&rules, plant), 100);
+            assert!(!can_release_structure(&rules, &obs, &census, &Outbox::default(), plant));
+            let pool = PowerPool::read(&rules, &obs, &census).with_proposals(&rules, &obs, &out);
+            assert_eq!(pool.live_balance(), 70);
+            assert_eq!(pool.proposed_output_loss, 100);
+            assert_eq!(pool.available_live(), -30);
+            let capture = Order { actor: eng, goal: Goal::Capture { target: site } };
+            out.orders.push(capture);
+            allocate_power_transitions(&rules, &obs, &census, &mut out);
+            assert!(out.orders.is_empty(), "retirement consumes capacity before acquisition");
+            assert_eq!(out.intents.len(), 1, "resource allocation never cancels emergency sale");
+            assert_eq!(out.commands.len(), 1);
+            let mut without_sale = Outbox::default();
+            without_sale.orders.push(capture);
+            allocate_power_transitions(&rules, &obs, &census, &mut without_sale);
+            assert_eq!(without_sale.orders, vec![capture]);
+        }
+        sim.entities_mut_for_test().mission_mut_for_test(plant).unwrap()
+            .set_current_for_test(MissionId::from_known(MissionType::Selling), 0);
+        let obs = Observation::new(&sim, owner);
+        census.refresh(&roles, &rules, &obs);
+        assert_eq!(census.pending_output_losses.get(&plant), Some(&100));
+        let pool = PowerPool::read(&rules, &obs, &census).with_proposals(&rules, &obs, &out);
+        assert_eq!(pool.pending_output_loss, 100);
+        assert_eq!(pool.proposed_output_loss, 0);
+        assert_eq!(pool.available_live(), -30);
+        let forecast = PowerPool { pending_output_loss: 200, committed_output: 300, ..pool };
+        assert_eq!(forecast.effective_output(), 160, "unrelated queued generation remains projected");
+    }
+
+    #[test]
+    fn runtime_simplification_03_transitions_share_live_and_projected_capacity() {
+        let committed = PowerTransitions::from([(PowerTransition::Acquire(17), 60)]);
+        let pool = PowerPool {
+            live_output: 160, live_drain: 40, committed_output: 500,
+            committed_drain: 100, proposed_drain: 0,
+            pending_output_loss: 0, proposed_output_loss: 0,
+        };
+        let mut capacity = TransitionCapacity::new(pool, &committed);
+        assert_eq!(capacity.remaining, 60, "future plants are not live electricity");
+        assert!(capacity.reserve(PowerTransition::Acquire(17), 60, false));
+        assert_eq!(capacity.remaining, 60, "same target costs only once");
+        assert!(capacity.reserve(PowerTransition::Acquire(18), 50, false));
+        assert!(!capacity.reserve(PowerTransition::Deploy(14), 11, false));
+        assert_eq!(capacity.remaining, 10);
+        assert!(capacity.reserve(PowerTransition::Deploy(14), 10, false));
+        assert_eq!(capacity.remaining, 0);
+        assert!(!capacity.reserve(PowerTransition::Acquire(19), 1, false));
+        let constrained = PowerPool { proposed_drain: 390, ..pool };
+        assert_eq!(TransitionCapacity::new(constrained, &committed).remaining, 10,
+            "queued production has first claim on projected capacity");
+    }
+
+    #[test]
+    fn runtime_simplification_03_recovery_exception_is_bounded_and_not_capacity() {
+        let pool = PowerPool {
+            live_output: 0, live_drain: 20, committed_output: 0,
+            committed_drain: 20, proposed_drain: 0,
+            pending_output_loss: 0, proposed_output_loss: 0,
+        };
+        let mut capacity = TransitionCapacity::new(pool, &PowerTransitions::new());
+        assert!(!capacity.reserve(PowerTransition::Acquire(1), 40, false));
+        capacity.recovery_available = true;
+        assert!(capacity.reserve(PowerTransition::Acquire(1), 40, true));
+        assert_eq!(capacity.remaining, -60);
+        assert!(!capacity.reserve(PowerTransition::Acquire(2), 40, true));
+        assert!(capacity.reserve(PowerTransition::Acquire(1), 40, false));
+        assert!(capacity.reserve(PowerTransition::Acquire(3), 0, false));
+    }
+
+    fn transition_fixture_rules() -> RuleSet {
+        RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nEngineerCaptureLevel=1.0\n[InfantryTypes]\n0=ENG\n1=CTRL\n\
+             [VehicleTypes]\n0=MAKER\n[BuildingTypes]\n0=SITE\n1=HEAVY\n2=TOWER\n3=UPG\n4=PLANT\n5=UPGGEN\n\
+             [ENG]\nStrength=100\nSpeed=4\nSight=5\nEngineer=yes\nArmor=none\n\
+             Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
+             [CTRL]\nStrength=100\nSpeed=4\nSight=5\nPrimary=Control\nArmor=none\n\
+             Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
+             [Control]\nDamage=1\nROF=20\nRange=6\nWarhead=ControlWH\nProjectile=Bullet\n\
+             [ControlWH]\nMindControl=yes\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [Bullet]\nAG=yes\nAA=no\nInviso=yes\n\
+             [MAKER]\nStrength=200\nSpeed=4\nSight=5\nDeploysInto=TOWER\n\
+             Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+             [SITE]\nStrength=500\nFoundation=2x2\nCapturable=yes\nRepairable=yes\nPower=-30\nUpgrades=3\n\
+             [HEAVY]\nStrength=500\nFoundation=2x2\nCapturable=yes\nRepairable=yes\nPower=-70\n\
+             [TOWER]\nStrength=200\nFoundation=1x1\nPower=-40\n\
+             [UPG]\nStrength=100\nPower=-15\nPowersUpBuilding=SITE\n\
+             [PLANT]\nStrength=500\nFoundation=2x2\nPower=80\nUpgrades=3\n\
+             [UPGGEN]\nStrength=100\nPower=20\nPowersUpBuilding=PLANT\n"
+        )).expect("synthetic transition rules")
+    }
+
+    #[test]
+    fn runtime_simplification_03_observed_power_effects_allocate_only_surviving_winners() {
+        use crate::sim::{control::{Goal, brain::Outbox, intent::Order}, command::Command};
+        let rules = transition_fixture_rules();
+        let mut sim = crate::sim::arena_fixture::rival_arena_known(&rules, 0xA173);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let owner = sim.interner.intern("Americans");
+        let eng = sim.spawn_object("ENG", "Americans", 4, 4, 255, &rules).unwrap();
+        let eng2 = sim.spawn_object("ENG", "Americans", 5, 4, 255, &rules).unwrap();
+        let control = sim.spawn_object("CTRL", "Americans", 6, 4, 255, &rules).unwrap();
+        let maker = sim.spawn_object("MAKER", "Americans", 5, 7, 255, &rules).unwrap();
+        let site = sim.spawn_object("SITE", "Russians", 12, 12, 255, &rules).unwrap();
+        let heavy = sim.spawn_object("HEAVY", "Russians", 16, 12, 255, &rules).unwrap();
+        let upgrade = sim.interner().get("UPG").unwrap();
+        sim.entity_mut_for_test(site).unwrap().set_building_upgrades_for_test(1,
+            [Some(upgrade), None, None]);
+        let grid = sim.power_states_mut_for_test().entry(owner).or_default();
+        grid.set_total_output_for_test(100);
+        grid.set_total_drain_for_test(10);
+        {
+            let obs = Observation::new(&sim, owner);
+            assert_eq!(obs.observed_structure_demand(&rules, site), Some(45));
+            assert_eq!(transition_demand(&rules, &obs, eng, Goal::Capture { target: site }),
+                Some((PowerTransition::Acquire(site), 45)));
+            assert_eq!(transition_demand(&rules, &obs, control, Goal::Attack { target: site }),
+                Some((PowerTransition::Acquire(site), 45)));
+            assert_eq!(transition_demand(&rules, &obs, maker, Goal::Deploy),
+                Some((PowerTransition::Deploy(maker), 40)));
+            assert_eq!(transition_demand(&rules, &obs, eng, Goal::Attack { target: site }), None);
+            let mut census = Census::default();
+            census.yards = 1; // disable the launch/recovery exception
+            let mut out = Outbox::default();
+            let first = Order { actor: eng, goal: Goal::Capture { target: site } };
+            let second = Order { actor: eng2, goal: Goal::Capture { target: heavy } };
+            let same = Order { actor: control, goal: Goal::Attack { target: site } };
+            out.orders.extend([first, second, same]);
+            out.command(Command::DeployMcv { entity_id: maker });
+            allocate_power_transitions(&rules, &obs, &census, &mut out);
+            assert_eq!(out.orders, vec![first, same]);
+            assert_eq!(out.commands.len(), 1, "45 + 40 fits, the 70-draw request does not");
+            assert!(census.power_transitions.is_empty(), "no provisional write into native facts");
+            let mut next = Outbox::default();
+            next.orders.push(second);
+            allocate_power_transitions(&rules, &obs, &census, &mut next);
+            assert_eq!(next.orders, vec![second], "removed proposals never retain capacity");
+        }
+        sim.entity_mut_for_test(maker).unwrap().seldom.mcv_deploy_pending.set_for_test(true);
+        let obs = Observation::new(&sim, owner);
+        let roles = crate::rules::unit_role::RoleTable::build(&rules);
+        let mut census = Census::default();
+        census.refresh(&roles, &rules, &obs);
+        assert_eq!(census.power_transitions.get(&PowerTransition::Deploy(maker)), Some(&40));
+        assert_eq!(planned_drain(&rules, &obs, &census), obs.power_drain().saturating_add(40));
+    }
+
+    #[test]
+    fn runtime_simplification_03_shrouded_structure_is_not_power_evidence() {
+        let rules = transition_fixture_rules();
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0xA174);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let owner = sim.interner.intern("Americans");
+        let site = sim.spawn_object("HEAVY", "Russians", 22, 22, 255, &rules).unwrap();
+        let obs = Observation::new(&sim, owner);
+        assert!(obs.current_contact(&rules, site).is_none());
+        assert_eq!(obs.observed_structure_demand(&rules, site), None);
+    }
+
+    #[test]
+    fn runtime_simplification_capacity_pool_counts_existing_and_same_frame_commitments_once() {
+        let pool = PowerPool {
+            live_output: 250, live_drain: 80,
+            committed_output: 350, committed_drain: 100,
+            proposed_drain: 80,
+            pending_output_loss: 0, proposed_output_loss: 0,
+        };
+        assert_eq!(pool.live_balance(), 170);
+        assert_eq!(pool.deficit(-40), -130);
+        assert!(!pool.consumer_breaks_reserve(-40));
+        let next = PowerPool { proposed_drain: 120, ..pool };
+        assert!(next.consumer_breaks_reserve(-40));
+        assert!(!next.consumer_breaks_reserve(0));
+        assert_eq!(next.live_balance(), pool.live_balance());
+        assert_eq!(next.deficit(-40), -90);
+    }
+
+    #[test]
+    fn runtime_simplification_capacity_pool_projection_does_not_change_live_grid() {
+        let pool = PowerPool {
+            live_output: 80, live_drain: 100,
+            committed_output: 280, committed_drain: 100,
+            proposed_drain: 20,
+            pending_output_loss: 0, proposed_output_loss: 0,
+        };
+        assert_eq!(pool.live_balance(), -20);
+        assert_eq!(pool.deficit(-20), -140);
+        assert!(!pool.reserve_short());
+        let no_generator = PowerPool { committed_output: 80, ..pool };
+        assert_eq!(no_generator.deficit(-20), 60);
+        assert!(no_generator.reserve_short());
+    }
+
+    #[test]
+    fn runtime_simplification_native_line_and_proposals_are_separate() {
+        let Some(rules) = crate::rules::retail_ini_fixture::retail_rulesmd_rules()
+        else { return; };
+        let mut sim = crate::sim::world::Simulation::new();
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let owner = sim.interner.intern("Americans");
+        let pending = sim.interner().get("GAPILE").expect("consumer type");
+        let plant = sim.interner().get("GAPOWR").expect("generator type");
+        let defense = sim.interner().get("NASAM").expect("independent consumer type");
+        let draw = rules.object("GAPILE").expect("consumer").power.saturating_neg();
+        let defense_draw = rules.object("NASAM").expect("defense consumer").power.saturating_neg();
+        assert!(draw > 0 && defense_draw > 0);
+        let obs = Observation::new(&sim, owner);
+        let mut census = Census::default();
+        let line = &mut census.lines[crate::sim::strategy::assist::census::LINE_BUILDING];
+        line.product = Some(pending);
+        line.ready = Some(pending);
+        let base = PowerPool::read(&rules, &obs, &census);
+        assert_eq!(base.committed_drain, base.live_drain.saturating_add(draw));
+        let mut out = crate::sim::control::brain::Outbox::default();
+        use crate::sim::control::intent::Intent;
+        out.intent(Intent::QueueProduction { type_id: plant });
+        let with_plant = base.with_proposals(&rules, &obs, &out);
+        assert_eq!(with_plant, base, "a proposal is not generator capacity");
+        out.intent(Intent::QueueProduction { type_id: defense });
+        let projected = base.with_proposals(&rules, &obs, &out);
+        assert_eq!(projected.proposed_drain, defense_draw);
+        assert_eq!(projected.committed_drain, base.committed_drain);
+        assert_eq!(projected.deficit(0), base.deficit(0).saturating_add(defense_draw));
+        out.intents.clear();
+        assert_eq!(projected.with_proposals(&rules, &obs, &out), base,
+            "withdrawn requests leave no stale reservation");
+    }
 
     #[test]
     fn tech_unlocks_before_a_second_factory_with_three_rich_or_six_normal_fighters() {

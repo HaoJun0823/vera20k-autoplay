@@ -58,7 +58,7 @@ pub(super) struct Observer {
     seen_products: BTreeSet<u64>,
 }
 
-fn delivery_ready(census: &Census, actor: u64, ty: InternedId,
+pub(super) fn delivery_ready(census: &Census, actor: u64, ty: InternedId,
     line_holder: Option<u64>, aboard: bool) -> bool
 {
     line_holder != Some(actor) && !aboard

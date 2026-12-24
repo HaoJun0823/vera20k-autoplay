@@ -39,6 +39,7 @@
 
 use crate::map::entities::EntityCategory;
 use crate::sim::game_entity::GameEntityRuntime;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -635,6 +636,33 @@ pub struct EnemyEntity {
     pub entity_id: u64,
     pub type_id: InternedId,
     pub cell: (u16, u16),
+}
+
+/// Native state of a plain own cell-move. Queued/suspended missions,
+/// object navigation and fire targets are deliberately not plain moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnPlainMove {
+    MovingTo((u16, u16)),
+    Settled,
+    Other,
+}
+
+fn plain_move_state(mission: MissionCom, nav: Option<crate::sim::components::NavTargetRef>,
+    has_fire_target: bool) -> OwnPlainMove {
+    use crate::sim::mission::MissionType;
+    if mission.queued() != MissionId::NONE || mission.suspended() != MissionId::NONE
+        || has_fire_target {
+        return OwnPlainMove::Other;
+    }
+    match nav {
+        Some(crate::sim::components::NavTargetRef::Cell { rx, ry })
+            if mission.current().known() == Some(MissionType::Move) =>
+                OwnPlainMove::MovingTo((rx,ry)),
+        None if mission.current() == MissionId::NONE || matches!(mission.current().known(),
+            Some(MissionType::Move | MissionType::Guard | MissionType::AreaGuard | MissionType::Sleep)) =>
+                OwnPlainMove::Settled,
+        _ => OwnPlainMove::Other,
+    }
 }
 
 /// Seat-legal current object facts. Absence of a contact is not death proof.
@@ -1263,6 +1291,111 @@ impl<'a> Observation<'a> {
     /// Power produced by the house's live, powered buildings.
     pub fn power_output(&self) -> i32 {
         self.power().map_or(0, |(output, _)| output)
+    }
+
+    /// Conservative nameplate demand of an observable structure after an
+    /// ownership transfer. An offline enemy consumer can become online again;
+    /// do not count its current zero drain as free capacity. Installed upgrades
+    /// are part of this same building, never separate contributors. This is
+    /// an observation, not a grant to acquire or an estimate of new output.
+    pub(crate) fn observed_structure_demand(&self, rules: &RuleSet, id: u64) -> Option<i32> {
+        let contact = self.current_contact(rules, id)?;
+        let ty = self.object_type(rules, contact.type_id)?;
+        if ty.category != ObjectCategory::Building { return None; }
+        let entity = self.sim.entities().get(id)?;
+        let mut demand = ty.power.saturating_neg().max(0);
+        if entity.building.gap_generator.supercharged() {
+            demand = demand.saturating_add(ty.extra_power.drain().max(0));
+        }
+        let upgrades = entity.building_upgrades();
+        if upgrades.count() != 0 {
+            for upgrade in upgrades.types().iter().flatten() {
+                if let Some(ty) = self.object_type(rules, *upgrade) {
+                    demand = demand.saturating_add(ty.power.saturating_neg().max(0));
+                }
+            }
+        }
+        Some(demand)
+    }
+
+    /// Rated supply at risk if this own building leaves the house. This is
+    /// deliberately not a claim about exact marginal native output: health,
+    /// local drains and mod enhancers can change the meter. Do not credit
+    /// removed drain or the power of a hypothetical replacement.
+    pub(crate) fn own_structure_output_at_risk(&self, rules: &RuleSet, id: u64) -> i32 {
+        let Some((entity, core)) = self.sim.entities().get_with_core(id) else { return 0; };
+        let status = core.status();
+        if entity.owner() != self.house || core.health().current() <= 0
+            || status.in_limbo() || !status.cell_marked() || status.is_warped_out()
+            || !entity.building_online() { return 0; }
+        let Some(ty) = self.object_type(rules, entity.type_ref()) else { return 0; };
+        if ty.category != ObjectCategory::Building { return 0; }
+        let mut output = ty.power.max(0);
+        if ty.absorbs_passengers() {
+            let count = entity.passenger_role().cargo().map_or(0, |c| c.count()) as i32;
+            output = output.saturating_add(ty.extra_power.output().max(0).saturating_mul(count));
+        }
+        let upgrades = entity.building_upgrades();
+        if upgrades.count() != 0 {
+            for upgrade in upgrades.types().iter().flatten() {
+                if let Some(ty) = self.object_type(rules, *upgrade) {
+                    output = output.saturating_add(ty.power.max(0));
+                }
+            }
+        }
+        output
+    }
+
+    /// Native sale and UndeploysInto share the Selling continuation.
+    pub(crate) fn own_structure_retiring(&self, rules: &RuleSet, id: u64) -> bool {
+        self.sim.entities().get(id).is_some_and(|entity|
+            entity.owner() == self.house
+            && self.object_type(rules, entity.type_ref()).is_some_and(|ty|
+                ty.category == ObjectCategory::Building)
+            && self.em(entity).effective().known() == Some(crate::sim::mission::MissionType::Selling))
+    }
+
+    /// Is this particular Capture click an actual ownership acquisition?
+    /// Repair, preliminary engineer damage and espionage have no drain.
+    /// A passive occupiable structure may become ours on entry.
+    pub(crate) fn capture_acquires_structure(&self, rules: &RuleSet, actor: u64,
+        id: u64) -> bool {
+        if !self.owns_object(actor) || self.owns_object(id)
+            || self.current_contact(rules, id).is_none() { return false; }
+        use crate::sim::world::EngineerBuildingAction;
+        matches!(self.sim.engineer_building_action(actor, id, rules),
+            Some(EngineerBuildingAction::Capture))
+            || (self.visible_passive_structure(id) && self.can_garrison(rules, actor, id))
+    }
+
+    /// Native target-dependent SelectWeapon, not the actor's current aim or
+    /// an arbitrary authored secondary. Never classify a demolition shot
+    /// from a mixed weapon kit as a mind-control acquisition.
+    pub(crate) fn attack_controls_structure(&self, rules: &RuleSet, actor: u64,
+        id: u64) -> bool {
+        if !self.owns_object(actor) || self.owns_object(id)
+            || !self.intelligence_contact(rules, id) { return false; }
+        let Some(entity) = self.sim.entities().get(actor) else { return false; };
+        let Some(ty) = self.object_type(rules, entity.type_ref()) else { return false; };
+        use crate::sim::combat::{TargetKind, combat_weapon};
+        let facts = combat_weapon::attacker_facts(entity, self.em(entity), ty);
+        combat_weapon::select_weapon_against(
+            rules, entity, ty, &facts, Some(&TargetKind::Entity(id)),
+            self.sim.entities(), self.sim.terrain_objects(), self.sim.overlay_grid(),
+            self.sim.session().binary_frame(), self.sim.interner(), self.sim.resolved_terrain(),
+            Some(&self.sim.house_alliances),
+        ).and_then(|(_, selected)| selected).is_some_and(|selected|
+            !selected.weapon.never_use && (selected.warhead.mind_control
+                || rules.ares() && selected.warhead.ares_combat()
+                    .is_some_and(|combat| combat.mind_control_permanent())))
+    }
+
+    /// Actual own pending conversion, not a simple deploy toggle. The
+    /// native continuation clears on conversion or refusal.
+    pub(crate) fn own_structure_deploy_pending(&self, actor: u64) -> bool {
+        self.sim.entities().get(actor).is_some_and(|entity|
+            entity.owner() == self.house && self.eh(entity).current() > 0
+            && entity.seldom.mcv_deploy_pending.is_pending())
     }
 
     /// Whether a *currently visible* hostile building can operate its powered
@@ -2172,6 +2305,17 @@ impl<'a> Observation<'a> {
             || self.scan_visible_enemy_entities())
     }
 
+    /// Borrow the existing storage-ordered decision projection when a caller
+    /// needs the complete slice more than once. A non-decision observation
+    /// owns a temporary snapshot; no data is retained across observations.
+    pub(crate) fn visible_enemy_snapshot(&self) -> Cow<'_, [EnemyEntity]> {
+        match &self.decision_entities {
+            Some(cache) => Cow::Borrowed(cache.visible.get_or_init(||
+                self.scan_visible_enemy_entities().collect()).as_slice()),
+            None => Cow::Owned(self.scan_visible_enemy_entities().collect()),
+        }
+    }
+
     fn scan_visible_enemy_entities(&self) -> impl Iterator<Item = EnemyEntity> + '_ {
         let existing=self.decision_entities.as_ref().and_then(|c|c.enemies.get());
         let direct=existing.is_none().then(||self.scan_enemy_rows(true));
@@ -2202,6 +2346,17 @@ impl<'a> Observation<'a> {
                 .map(|enemy| enemy.entity_id).collect()).contains(&id)
         } else {
             self.visible_enemy_entities().any(|enemy| enemy.entity_id == id)
+        }
+    }
+
+    /// Bulk membership view. Reuse the decision's existing id index rather
+    /// than rebuilding another set in each policy. Outside a decision the
+    /// caller still builds the set only once for its batch.
+    pub(crate) fn visible_enemy_ids(&self) -> Cow<'_, BTreeSet<u64>> {
+        match &self.decision_entities {
+            Some(cache) => Cow::Borrowed(cache.visible_ids.get_or_init(||
+                self.visible_enemy_entities().map(|e| e.entity_id).collect())),
+            None => Cow::Owned(self.visible_enemy_entities().map(|e| e.entity_id).collect()),
         }
     }
 
@@ -2561,6 +2716,19 @@ impl<'a> Observation<'a> {
             crate::sim::components::NavTargetRef::Cell { rx, ry } => Some((rx, ry)),
             crate::sim::components::NavTargetRef::Object { .. } => None,
         }
+    }
+
+    /// Read only the controlled unit's actual mission, navigation and fire
+    /// target. A queued assignment or cell-fire is not a completed dodge.
+    pub(crate) fn own_plain_move(&self, actor: u64) -> OwnPlainMove {
+        let Some(entity) = self.sim.entities().get(actor) else { return OwnPlainMove::Other; };
+        if entity.owner() != self.house || !self.sim.order_actor_admits(actor)
+            || self.owned_by_hand(actor) {
+            return OwnPlainMove::Other;
+        }
+        let Some(core) = self.sim.entities().core_of(actor) else { return OwnPlainMove::Other; };
+        plain_move_state(self.em(entity), entity.navigation.nav_com(),
+            core.attack_target().target().is_some())
     }
 
     /// Remaining adjacent native Foot steps, anchored at the actual own
@@ -4958,6 +5126,25 @@ mod vision_tests {
     use crate::sim::intern::InternedId;
 
     #[test]
+    fn runtime_simplification_06_plain_move_requires_committed_native_state() {
+        use crate::sim::components::NavTargetRef;
+        use crate::sim::mission::MissionType;
+        let mut mission = MissionCom::at_frame(0);
+        mission.assign_transition(MissionId::from_known(MissionType::Move), 1);
+        let nav = Some(NavTargetRef::Cell { rx: 10, ry: 11 });
+        assert_eq!(plain_move_state(mission, nav, false), OwnPlainMove::MovingTo((10,11)));
+        assert_eq!(plain_move_state(mission, None, false), OwnPlainMove::Settled);
+        assert_eq!(plain_move_state(mission, nav, true), OwnPlainMove::Other);
+        assert_eq!(plain_move_state(mission, Some(NavTargetRef::Object { id: 7 }), false),
+            OwnPlainMove::Other);
+        mission.write_queue_and_clear_b8(MissionId::from_known(MissionType::Attack));
+        assert_eq!(plain_move_state(mission, None, false), OwnPlainMove::Other);
+        assert_eq!(plain_move_state(mission, nav, false), OwnPlainMove::Other);
+        mission.assign_transition(MissionId::from_known(MissionType::Attack), 2);
+        assert_eq!(plain_move_state(mission, None, false), OwnPlainMove::Other);
+    }
+
+    #[test]
     fn v89_initial_receipt_does_not_learn_later_construction() {
         let Some((mut sim,rules))=arena() else{return;};
         let map=crate::map::map_file::MapFile::from_bytes(
@@ -5058,6 +5245,22 @@ mod vision_tests {
         let mut cached=Observation::new(&sim,americans).with_decision_context(&[]);
         if let Some(c)=cached.decision_entities.as_mut(){c.profile=true;c.disable_new=false;}
         assert_eq!(cached.visible_enemy_entities().map(|e|e.entity_id).collect::<Vec<_>>(),seen);
+        let first = cached.visible_enemy_snapshot();
+        let second = cached.visible_enemy_snapshot();
+        assert!(matches!(&first, Cow::Borrowed(_)));
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert_eq!(first.as_ref(), obs.visible_enemy_snapshot().as_ref());
+        assert!(matches!(obs.visible_enemy_snapshot(), Cow::Owned(_)));
+        assert!(!first.iter().any(|e| e.entity_id == far));
+        let ids = cached.visible_enemy_ids();
+        assert!(matches!(&ids, Cow::Borrowed(_)));
+        assert_eq!(ids.as_ref(), obs.visible_enemy_ids().as_ref());
+        assert!(ids.contains(&near) && !ids.contains(&far));
+        let mut indexed = cached.visible_enemies_in_box((28,28), 24);
+        let mut scanned = obs.visible_enemies_in_box((28,28), 24);
+        indexed.sort_by_key(|e| e.entity_id);
+        scanned.sort_by_key(|e| e.entity_id);
+        assert_eq!(indexed, scanned);
         assert!(cached.decision_entities.as_ref().unwrap().enemies.get().is_none());
         assert_eq!(cached.enemy_entities().map(|e|e.entity_id).collect::<Vec<_>>(),all);
         for _ in 0..2 {

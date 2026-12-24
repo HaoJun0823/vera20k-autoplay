@@ -2,6 +2,7 @@
 //! a cadence, or enter replay/simulation state. Disabled: no clock reads.
 use crate::sim::control::observation::{MemoStats,MEMO_COUNT,MEMO_NAMES,Observation,ShotProjectionStats,PerimeterStats,SpatialRangeStats,RouteMemoStats};
 use crate::util::time::Instant;
+use crate::sim::control::brain::ActorOrderStats;
 
 const PHASES:[&str;7]=["observation","strategy","production","specialists","tactical","fronts","final_review"];
 const PERIOD:u64=600;
@@ -57,11 +58,12 @@ pub(super) struct Meter {
     route:RouteMemoStats,
     orders:u64,
     intents:u64,
+    arbitration:ActorOrderStats,
 }
 
 impl Meter {
     pub(super) fn record(&mut self,obs:&Observation<'_>,nanos:[u128;PHASES.len()],
-        own:usize,known:usize,orders:usize,intents:usize) {
+        own:usize,known:usize,orders:usize,intents:usize,arbitration:ActorOrderStats) {
         self.samples=self.samples.saturating_add(1);
         let frame=nanos.iter().copied().fold(0u128,u128::saturating_add);
         self.peak=self.peak.max(frame);
@@ -81,6 +83,7 @@ impl Meter {
         self.route.merge(obs.decision_route_memo_stats());
         self.orders=self.orders.saturating_add(orders as u64);
         self.intents=self.intents.saturating_add(intents as u64);
+        self.arbitration.merge(arbitration);
         if self.samples<PERIOD{return;}
         let n=u128::from(self.samples);
         let phase:Vec<_>=PHASES.iter().zip(self.total).map(|(name,t)|format!("{name}={}",t/n/1000)).collect();
@@ -90,6 +93,10 @@ impl Meter {
         log::info!("auto play: stable_u19_latency tick={} samples={} p95_upper_us={} buckets={:?}",
             obs.tick(),self.samples,p95_upper(&self.latency,self.samples)
                 .map_or_else(||"over64000".to_string(),|x|x.to_string()),self.latency);
+        let a = self.arbitration;
+        log::info!("auto play: actor_order_arbitration tick={} samples={} requested={} rank_denied={} rank_replaced={} review_removed={} review_replaced={} review_inserted={} urgent_duplicates={}",
+            obs.tick(),self.samples,a.requested,a.rank_denied,a.rank_replaced,
+            a.review_removed,a.review_replaced,a.review_inserted,a.urgent_duplicates);
         let memo:Vec<_>=MEMO_NAMES.iter().zip(self.queries).map(|(name,s)|
             format!("{name}={}/{}/{}",s.hits,s.misses,s.bypass)).collect();
         log::info!("auto play: stable_u13_cache tick={} hit/miss/capacity_bypass {}",

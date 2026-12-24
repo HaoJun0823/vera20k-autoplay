@@ -313,6 +313,27 @@ pub(super) fn way_around(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WallDetour {
+    Safe((u16,u16)),
+    Unsafe,
+    Closed,
+}
+
+/// Try the existing first open cell on both sides. A geometrically open
+/// route rejected by the shared risk assessment is not a demolition request.
+fn wall_detour(blocked: (u16,u16), lateral_is_x: bool, side: i32,
+    free: impl Fn(u16,u16)->bool, safe: impl Fn((u16,u16))->bool) -> WallDetour {
+    let mut open = false;
+    for direction in [side,-side] {
+        if let Some(cell) = way_around(blocked,lateral_is_x,direction,&free) {
+            open = true;
+            if safe(cell) { return WallDetour::Safe(cell); }
+        }
+    }
+    if open { WallDetour::Unsafe } else { WallDetour::Closed }
+}
+
 /// The side the walk goes around on: the side of the threat the unit already
 /// stands on, so two frames cannot pick opposite sides. A unit exactly on the
 /// threat's line takes the fixed `-1`, which is the only tie-break that does
@@ -560,26 +581,14 @@ pub(super) fn run(
             let side = detour_side(unit.cell, objective, &across);
             let lateral_is_x = (i32::from(objective.0) - i32::from(unit.cell.0)).abs()
                 < (i32::from(objective.1) - i32::from(unit.cell.1)).abs();
-            let mut around = None;
-            for side in [side, -side] {
-                if let Some(cell) = way_around(heading, lateral_is_x, side, &walkable) {
-                    around = Some(cell);
-                    break;
-                }
-            }
-            if let Some(cell) = around {
-                if super::orders::issue_tracked(
-                    &mut brain.tracked,
-                    brain.trace,
-                    out,
-                    rules,
-                    obs,
-                    unit.entity_id,
-                    TrackedKind::Avoid,
-                    None,
-                    Some(cell),
-                    Goal::Move { cell },
-                ) {
+            let around = wall_detour(heading, lateral_is_x, side, &walkable, |cell|
+                obs.is_cell_in_playfield(cell.0,cell.1)
+                    && obs.can_reach(ty.movement_zone,unit.cell,cell)
+                    && brain.safety.known_control_leg(rules,obs,unit.entity_id,
+                        unit.cell,cell,true));
+            if let WallDetour::Safe(cell) = around {
+                if super::local_motion::submit_move(&mut brain.tracked, brain.trace,
+                    rules, obs, out, unit.entity_id, TrackedKind::Avoid, cell) {
                     log::debug!(
                         "auto play: avoid {} around the wall at {:?} by {:?}",
                         unit.entity_id,
@@ -588,6 +597,11 @@ pub(super) fn run(
                     );
                     issued += 1;
                 }
+                continue;
+            }
+            if around == WallDetour::Unsafe {
+                // Leave retry/recovery to the existing task owner. Do not
+                // shell a route just because its open side is unsafe.
                 continue;
             }
             // Six cells either side and still closed: it is a ring or a wall,
@@ -739,6 +753,7 @@ pub(super) fn run(
             };
             if obs.is_ground_walkable(cell.0, cell.1)
                 && obs.can_reach(ty.movement_zone, unit.cell, cell)
+                && brain.safety.known_control_leg(rules,obs,unit.entity_id,unit.cell,cell,true)
                 && safe_leg_from_other_guns(&index, unit.cell, cell, blocker.entity_id)
                 && safe_exit_from_other_guns(&index, cell, objective, blocker.entity_id)
                 && index.covering(cell, LOOK_CELLS).is_empty()
@@ -757,6 +772,7 @@ pub(super) fn run(
                 let home = brain.census.rally.or(brain.census.base_cell);
                 let safe = home.filter(|post| {
                     obs.can_reach(ty.movement_zone, unit.cell, *post)
+                        && brain.safety.known_control_leg(rules,obs,unit.entity_id,unit.cell,*post,true)
                         && !super::tactics::unsafe_post(rules, obs, unit.entity_id, *post)
                         && index.covering(*post, LOOK_CELLS).is_empty()
                 });
@@ -773,18 +789,8 @@ pub(super) fn run(
             continue;
         };
         brain.avoid_deadends.remove(&unit.entity_id);
-        if super::orders::issue_tracked(
-            &mut brain.tracked,
-            brain.trace,
-            out,
-            rules,
-            obs,
-            unit.entity_id,
-            TrackedKind::Avoid,
-            None,
-            Some(cell),
-            Goal::Move { cell },
-        ) {
+        if super::local_motion::submit_move(&mut brain.tracked, brain.trace,
+            rules, obs, out, unit.entity_id, TrackedKind::Avoid, cell) {
             brain.safety.mark_detour(unit.entity_id,tick);
             log::debug!(
                 "auto play: avoid {} around {} by {:?} ({} vs {} hp)",
@@ -1287,6 +1293,17 @@ mod tests {
     /// A short wall across the walk is walked around it: the corner is the
     /// first free cell to one side of the blocked one, at the same point along
     /// the walk, on whichever side the unit looks.
+    #[test]
+    fn runtime_simplification_05_wall_detour_tries_other_side_without_requesting_demolition() {
+        let open = |_:u16,_:u16| true;
+        assert_eq!(wall_detour((10,10),true,1,open,|cell|cell.0<10),
+            WallDetour::Safe((9,10)));
+        assert_eq!(wall_detour((10,10),true,1,open,|_|false),
+            WallDetour::Unsafe);
+        assert_eq!(wall_detour((10,10),true,1,|_,_|false,|_|true),
+            WallDetour::Closed);
+    }
+
     #[test]
     fn a_short_wall_is_walked_around() {
         // A three-cell north-south wall at x=16: a walk east crosses it at

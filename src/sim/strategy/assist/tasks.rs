@@ -324,6 +324,16 @@ impl TaskLedger {
         self.jobs.iter().map(|(actor, job)| (*actor, *job))
     }
 
+    /// Resource forecasts can run after proposals have been staged. Read
+    /// the durable assignment, not the provisional replacement which may
+    /// still lose actor arbitration or native admission.
+    pub(super) fn settled_entries(&self) -> impl Iterator<Item = (u64, Job)> + '_ {
+        self.jobs.iter().filter_map(|(&actor, job)| {
+            self.proposed.get(&actor).map_or(Some(*job), |proposal| proposal.before)
+                .map(|job| (actor, job))
+        })
+    }
+
     pub fn reserved(&self, kind: JobKind, target: u64, except: u64) -> bool {
         if let Some(count)=self.indexed_count(kind,target) {
             // More than one matching reservation cannot all belong to the

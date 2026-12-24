@@ -3,13 +3,9 @@
 //!
 //! The cycle is one frame's arithmetic, not a state machine:
 //!
-//! - the gun is **ready** and the target is inside the unit's reach: nothing to
-//!   say. The micro pass issues the `Attack` and the unit fires where it stands;
-//!   the native mission closes the last cells by itself.
-//! - the gun is ready and the target is **outside** the reach: the `Attack` is
-//!   issued from here, because a kite that walked itself out of its own range
-//!   has to be the one that walks back in — the micro pass only looks at what
-//!   is already in reach.
+//! - the gun is **ready**: leave target renewal to the local combat
+//!   commander. This skill never proposes an Attack.
+//!
 //! - the gun is **reloading**: the unit takes one step away from the enemies
 //!   that can reach it *where it stands*, and only from those. That is the
 //!   difference between a kite and a rout: a tank that is out of its own range
@@ -32,7 +28,6 @@ use std::collections::BTreeMap;
 use crate::rules::object_type::ObjectCategory;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::control::Goal;
-use crate::sim::control::brain::Outbox;
 use crate::sim::control::observation::Observation;
 
 use super::AssistBrain;
@@ -143,6 +138,13 @@ fn step_out_where(cell:(u16,u16),threats:&[Threat],target:Option<(u16,u16)>,
         .map(|(cell, _, _)| cell)
 }
 
+/// Keep a healthy gun inside its current effective firing band.
+fn preserves_ready_range(from:(u16,u16), to:(u16,u16), target:(u16,u16),
+    reach:i32, health_permille:u16)->bool {
+    health_permille < 600 || reach <= 0 || chebyshev(from,target) > reach
+        || chebyshev(to,target) <= reach
+}
+
 /// A small increase in distance *inside the same gun arc* is not protection.
 /// A threatened, damaged unit may break off from one gun; a healthy unit
 /// already firing needs multiple guns to justify forfeiting its next shot.
@@ -204,13 +206,14 @@ fn flee_step(
     best.map(|(_, cell)| cell)
 }
 
-/// Shoot, step out, come back.
-pub(super) fn run(
-    brain: &mut AssistBrain,
-    rules: &RuleSet,
-    obs: &Observation<'_>,
-    out: &mut Outbox,
-) {
+/// One shared read of the world for the local movement controller.
+pub(super) struct Survey {
+    pub(super) index: ThreatIndex,
+    pub(super) enemy_cell: BTreeMap<u64, ((u16, u16), i32)>,
+    pub(super) parasites: Vec<(u64, (u16, u16), i32)>,
+}
+
+pub(super) fn survey(rules: &RuleSet, obs: &Observation<'_>) -> Survey {
     let mut index = ThreatIndex::default();
     let mut enemy_cell: BTreeMap<u64, ((u16, u16), i32)> = BTreeMap::new();
     // The enemies whose weapons do not shoot but board: a terror drone's jaw
@@ -236,191 +239,191 @@ pub(super) fn run(
         if parasite_reach>0{parasites.push((enemy.entity_id,enemy.cell,parasite_reach));}
     }
 
-    for unit in &brain.census.units {
-        if super::advance::charge_member(brain, obs.tick(), unit.entity_id) {
-            continue;
-        }
-        if !unit.traits.combat || !unit.controllable()
-            || super::advanced::field_healer(rules,obs,unit.entity_id) {
-            continue;
-        }
-        // A walk-in or a depot visit owns the destination; a kite `Move` over
-        // it ends the visit.
-        if unit.in_service() {
-            continue;
-        }
-        if obs.is_deployed(unit.entity_id) {
-            continue;
-        }
-        if super::orders::ordered_this_frame(out, unit.entity_id) {
-            continue;
-        }
-        let Some(ty) = obs.object_type(rules, unit.type_id) else {
-            continue;
-        };
-        if ty.category == ObjectCategory::Aircraft {
-            continue;
-        }
-        // A boarding is not a fight. A `Parasiteable=` unit — every soldier and
-        // the dog — that walks within a parasite weapon's reach is taken over
-        // outright: there is no exchange of fire to win, so the step out comes
-        // before every other decision in this pass, loaded gun included.
-        if ty.parasiteable {
-            let danger:Vec<((u16,u16),i32)>=parasites.iter()
-                .filter(|(_,cell,reach)|chebyshev(unit.cell,*cell)<=reach.saturating_add(1))
-                .filter_map(|(actor,cell,_)|{
-                    let r=obs.parasite_reach_against(rules,*actor,unit.entity_id);
-                    (r>0&&chebyshev(unit.cell,*cell)<=r.saturating_add(1))
-                        .then_some((*cell,r))
-                }).collect();
-            if !danger.is_empty() {
-                if let Some(step)=flee_step(unit.cell,&danger,obs).filter(|cell|
-                    super::orders::reachable(rules,obs,unit.entity_id,*cell)) {
-                    super::orders::issue_tracked(
-                        &mut brain.tracked,
-                        brain.trace,
-                        out,
-                        rules,
-                        obs,
-                        unit.entity_id,
-                        TrackedKind::Kite,
-                        None,
-                        Some(step),
-                        Goal::Move { cell: step },
-                    );
-                }
-                continue;
-            }
-        }
-        // A burst weapon mid-cycle is not stepped out of. The step is a Move,
-        // and a Move is the assignment that empties the burst — the gun comes
-        // back three frames later as if none of it had been fired. The kite
-        // pass is a re-position, so it is the one that waits; a single-shot
-        // weapon has no cycle to break and is kited as before.
-        if super::micro::firing(obs, unit.mission, unit.entity_id)
-            && super::advance::weapon_burst(rules, ty, false) > 1
-        {
-            continue;
-        }
-        let mine=super::tactics::actor_reach(rules,obs,unit.entity_id);
-        // What the unit is shooting at: the native mission's own choice. A unit
-        // that was never given one does not get an attack from here — the micro
-        // pass is where targets are chosen, and a pass that both moves and
-        // picks would drag guards off their post.
-        let native_target = obs
-            .attack_target(unit.entity_id)
-            .and_then(|id| enemy_cell.get(&id).map(|(cell, _)| (id, *cell)));
-        // A target the index does not hold is nobody's building: a neutral
-        // blocker the unit was sent to clear. Stepping out of it is a Move, and
-        // a Move ends the attack — and nothing downstream would send the unit
-        // back, because only the ledger knows where that building stands. It
-        // holds its ground and finishes the demolition.
-        if native_target.is_none() && obs.attack_target(unit.entity_id).is_some() {
-            continue;
-        }
-        if native_target.is_some_and(|(target,_)|
-            super::safety::supported_ready_fire(brain,rules,obs,unit,Goal::Attack {target}))
-        {continue;}
-        // The direction half may use whatever is closest when the unit has no
-        // target: stepping away from a tank is right even for a unit that was
-        // shooting a building.
-        let direction_target = native_target.map(|(_, cell)| cell).or_else(|| {
-            brain
-                .census
-                .enemies
-                .iter()
-                .filter(|enemy| chebyshev(unit.cell, enemy.cell) <= mine.max(1))
-                .min_by_key(|enemy| chebyshev(unit.cell, enemy.cell))
-                .map(|enemy| enemy.cell)
-        });
+    Survey { index, enemy_cell, parasites }
+}
 
-        let nearby=index.near(unit.cell, THREAT_REACH_CELLS);
-        let threats: Vec<Threat> = nearby.iter().cloned()
-            .filter_map(|mut threat| {
-                let reach=super::tactics::danger_reach_against(rules,obs,threat.entity_id,unit.entity_id);
-                if reach<=0 {return None;}
-                threat.reach = reach;
-                Some(threat)
-            }).collect();
-
-        // A loaded gun must not restore its old target by itself: the old
-        // order may now lead into a tower or simply be out of range. The
-        // main combat commander and safety review own target renewal.
-        if obs.weapon_ready(unit.entity_id) { continue; }
-        if let Some((target,_))=native_target {
-            if !threats.is_empty()
-                && (super::tactics::psychic_immune(rules,obs,unit.entity_id)
-                    || super::tactics::controller_covering(rules,obs,unit.cell).is_none())
-                && super::tactics::favourable_ready_trade(rules,obs,unit.entity_id,target,
-                    unit.cell,brain.census.units.iter().filter(|u|u.controllable()
-                        && u.traits.combat && !u.in_service()
-                        && chebyshev(u.cell,unit.cell)<=12).map(|u|u.entity_id))
-            {
-                continue;
-            }
-        }
-
-        // Reloading: step out of what can hit this cell, towards the target's
-        // side so the next shot is one step back.
-        //
-        // A retreat from something faster was tried and is not here. The unit
-        // moves at `Speed=7` against enemies at `Speed=15`, so the step of one
-        // cell cannot open the distance before the gun is loaded. Standing and
-        // shooting seemed the better trade. Measured, enemy deaths over own
-        // deaths at 24000 ticks: 1.38/2.57/1.86/13.5 without it and
-        // 1.17/1.46/8.0/2.35 with it — three of four seeds worse, and seed 42
-        // went from 4 own deaths to 20. Reverted; the numbers are the reason.
-        let Some(step)=step_out_where(unit.cell,&threats,direction_target,|cell|{
-            obs.is_cell_in_playfield(cell.0,cell.1) && obs.is_ground_walkable(cell.0,cell.1)
-                && super::orders::reachable(rules,obs,unit.entity_id,cell)
-                && !threats.iter().any(|t|!t.covers(unit.cell) && t.covers(cell))
-        }) else {continue;};
-        let before = exposure(unit.cell,&threats);
-        let after = exposure(step,&threats);
-        // A healthy firing unit should not step out of its own effective
-        // range just to shave one enemy arc. Critical withdrawal remains in
-        // the casualty/avoidance passes; parasite evasion ran above.
-        if let Some((target,at)) = native_target {
-            let reach = super::tactics::effective_reach_against(rules,obs,unit.entity_id,target);
-            if unit.health_permille >= 600 && reach > 0
-                && chebyshev(unit.cell,at) <= reach && chebyshev(step,at) > reach {
-                continue;
-            }
-        }
-        if matches!(brain.tracked.live_kind(obs.tick(),unit.entity_id),Some(TrackedKind::Dodge | TrackedKind::Kite))
-            && obs.destination(unit.entity_id).is_some_and(|cell| exposure(cell,&threats).covered <= after.covered) {
-            continue;
-        }
-        // A one-cell shuffle still inside the *same* gun coverage costs an
-        // attack opportunity and often leaves the tank dead before its next
-        // volley. Retreat during reload only for a real reduction in exposed
-        // guns, and protect a healthy gun that is already exchanging fire
-        // against a lone opponent. Parasites and lethal controller threats
-        // have their independent emergency paths above this decision.
-        if !worth_interrupting_fire(
-            before, after,
-            native_target.is_some_and(|(id, _)| obs.engage(rules,unit.entity_id,id)
-                == crate::sim::control::observation::Engage::Ready),
-            unit.health_permille,
-        ) {
-            continue;
-        }
-        // The step and the return trip keep separate tracked records — the
-        // target of one is a unit id and of the other a cell — so they cannot
-        // block each other in the same term.
-        super::orders::issue_tracked(
-            &mut brain.tracked,
-            brain.trace,
-            out,
-            rules,
-            obs,
-            unit.entity_id,
-            TrackedKind::Kite,
-            None,
-            Some(step),
-            Goal::Move { cell: step },
-        );
+/// Evaluate one actor's local movement skill against the shared observation.
+/// None means retain the current mission; an offered cell is not admission.
+/// The caller arbitrates with other skills and submits the chosen action.
+pub(super) fn choose_step(
+    brain: &AssistBrain,
+    rules: &RuleSet,
+    obs: &Observation<'_>,
+    unit: &super::census::Unit,
+    index: &ThreatIndex,
+    enemy_cell: &BTreeMap<u64, ((u16, u16), i32)>,
+    parasites: &[(u64, (u16, u16), i32)],
+) -> Option<(u16, u16)> {
+    if super::advance::charge_member(brain, obs.tick(), unit.entity_id) {
+        return None;
     }
+    if !unit.traits.combat || !unit.controllable()
+        || super::advanced::field_healer(rules,obs,unit.entity_id) {
+        return None;
+    }
+    // A walk-in or a depot visit owns the destination; a kite `Move` over
+    // it ends the visit.
+    if unit.in_service() {
+        return None;
+    }
+    if obs.is_deployed(unit.entity_id) {
+        return None;
+    }
+    let Some(ty) = obs.object_type(rules, unit.type_id) else {
+        return None;
+    };
+    if ty.category == ObjectCategory::Aircraft {
+        return None;
+    }
+    // A boarding is not a fight. A `Parasiteable=` unit — every soldier and
+    // the dog — that walks within a parasite weapon's reach is taken over
+    // outright: there is no exchange of fire to win, so the step out comes
+    // before every other decision in this pass, loaded gun included.
+    if ty.parasiteable {
+        let danger:Vec<((u16,u16),i32)>=parasites.iter()
+            .filter(|(_,cell,reach)|chebyshev(unit.cell,*cell)<=reach.saturating_add(1))
+            .filter_map(|(actor,cell,_)|{
+                let r=obs.parasite_reach_against(rules,*actor,unit.entity_id);
+                (r>0&&chebyshev(unit.cell,*cell)<=r.saturating_add(1))
+                    .then_some((*cell,r))
+            }).collect();
+        if !danger.is_empty() {
+            return flee_step(unit.cell,&danger,obs).filter(|cell|
+                super::orders::reachable(rules,obs,unit.entity_id,*cell));
+        }
+    }
+    // A burst weapon mid-cycle is not stepped out of. The step is a Move,
+    // and a Move is the assignment that empties the burst — the gun comes
+    // back three frames later as if none of it had been fired. The kite
+    // pass is a re-position, so it is the one that waits; a single-shot
+    // weapon has no cycle to break and is kited as before.
+    if super::micro::firing(obs, unit.mission, unit.entity_id)
+        && super::advance::weapon_burst(rules, ty, false) > 1
+    {
+        return None;
+    }
+    // A ready gun stays with its target owner. The parasite emergency above
+    // remains independent; no threat/route ranking is needed for ready fire.
+    if obs.weapon_ready(unit.entity_id) { return None; }
+    let mine=super::tactics::actor_reach(rules,obs,unit.entity_id);
+    // What the unit is shooting at: the native mission's own choice. A unit
+    // that was never given one does not get an attack from here — the micro
+    // pass is where targets are chosen, and a pass that both moves and
+    // picks would drag guards off their post.
+    let native_target = obs
+        .attack_target(unit.entity_id)
+        .and_then(|id| enemy_cell.get(&id).map(|(cell, _)| (id, *cell)));
+    // A target the index does not hold is nobody's building: a neutral
+    // blocker the unit was sent to clear. Stepping out of it is a Move, and
+    // a Move ends the attack — and nothing downstream would send the unit
+    // back, because only the ledger knows where that building stands. It
+    // holds its ground and finishes the demolition.
+    if native_target.is_none() && obs.attack_target(unit.entity_id).is_some() {
+        return None;
+    }
+    if native_target.is_some_and(|(target,_)|
+        super::safety::supported_ready_fire(brain,rules,obs,unit,Goal::Attack {target}))
+    {return None;}
+    // The direction half may use whatever is closest when the unit has no
+    // target: stepping away from a tank is right even for a unit that was
+    // shooting a building.
+    let direction_target = native_target.map(|(_, cell)| cell).or_else(|| {
+        brain
+            .census
+            .enemies
+            .iter()
+            .filter(|enemy| chebyshev(unit.cell, enemy.cell) <= mine.max(1))
+            .min_by_key(|enemy| chebyshev(unit.cell, enemy.cell))
+            .map(|enemy| enemy.cell)
+    });
+
+    let nearby=index.near(unit.cell, THREAT_REACH_CELLS);
+    let threats: Vec<Threat> = nearby.iter().cloned()
+        .filter_map(|mut threat| {
+            let reach=super::tactics::danger_reach_against(rules,obs,threat.entity_id,unit.entity_id);
+            if reach<=0 {return None;}
+            threat.reach = reach;
+            Some(threat)
+        }).collect();
+
+    // A loaded gun must not restore its old target by itself: the old
+    // order may now lead into a tower or simply be out of range. The
+    // main combat commander and safety review own target renewal.
+    if let Some((target,_))=native_target {
+        if !threats.is_empty()
+            && brain.safety.known_control_leg(rules, obs, unit.entity_id,
+                unit.cell, unit.cell, false)
+            && super::tactics::favourable_ready_trade(rules,obs,unit.entity_id,target,
+                unit.cell,brain.census.units.iter().filter(|u|u.controllable()
+                    && u.traits.combat && !u.in_service()
+                    && chebyshev(u.cell,unit.cell)<=12).map(|u|u.entity_id))
+        {
+            return None;
+        }
+    }
+
+    // Reloading: step out of what can hit this cell, towards the target's
+    // side so the next shot is one step back.
+    //
+    // A retreat from something faster was tried and is not here. The unit
+    // moves at `Speed=7` against enemies at `Speed=15`, so the step of one
+    // cell cannot open the distance before the gun is loaded. Standing and
+    // shooting seemed the better trade. Measured, enemy deaths over own
+    // deaths at 24000 ticks: 1.38/2.57/1.86/13.5 without it and
+    // 1.17/1.46/8.0/2.35 with it — three of four seeds worse, and seed 42
+    // went from 4 own deaths to 20. Reverted; the numbers are the reason.
+    let continuity = super::actor_continuity_enabled();
+    let fire_range = native_target.map(|(target,at)|
+        (at,super::tactics::effective_reach_against(rules,obs,unit.entity_id,target)));
+    let keeps_range = |cell| fire_range.is_none_or(|(at,reach)|
+        preserves_ready_range(unit.cell,cell,at,reach,unit.health_permille));
+    let admissible = |cell:(u16,u16)| {
+        obs.is_cell_in_playfield(cell.0,cell.1) && obs.is_ground_walkable(cell.0,cell.1)
+            && super::orders::reachable(rules,obs,unit.entity_id,cell)
+            && !threats.iter().any(|t|!t.covers(unit.cell) && t.covers(cell))
+            // Choose the best *legal* reload step, not a step the later
+            // control review must discard. Same cached current/remembered
+            // envelopes as other local skills, with no new enemy scan.
+            && brain.safety.known_control_leg(rules, obs, unit.entity_id,
+                unit.cell, cell, true)
+            && (!continuity || keeps_range(cell))
+    };
+    let Some(step)=step_out_where(unit.cell,&threats,direction_target,&admissible)
+        else {return None;};
+    let before = exposure(unit.cell,&threats);
+    let after = exposure(step,&threats);
+    // A healthy firing unit should not step out of its own effective
+    // range just to shave one enemy arc. Critical withdrawal remains in
+    // the casualty/avoidance passes; parasite evasion ran above.
+    if !keeps_range(step) { return None; }
+    if continuity {
+        // Keep an actual matching and still safe native leg, even if its
+        // short timer has just expired. Do not keep an unrelated or newly
+        // dangerous destination merely because its endpoint looked good.
+        if super::local_motion::continuing_step(&brain.tracked,obs,unit.entity_id)
+            .is_some_and(|cell| cell != unit.cell && admissible(cell)
+                && exposure(cell,&threats).covered <= after.covered) {
+            return None;
+        }
+    } else if matches!(brain.tracked.live_kind(obs.tick(),unit.entity_id),Some(TrackedKind::Dodge | TrackedKind::Kite))
+        && obs.destination(unit.entity_id).is_some_and(|cell| exposure(cell,&threats).covered <= after.covered) {
+        return None;
+    }
+    // A one-cell shuffle still inside the *same* gun coverage costs an
+    // attack opportunity and often leaves the tank dead before its next
+    // volley. Retreat during reload only for a real reduction in exposed
+    // guns, and protect a healthy gun that is already exchanging fire
+    // against a lone opponent. Parasites and lethal controller threats
+    // have their independent emergency paths above this decision.
+    if !worth_interrupting_fire(
+        before, after,
+        native_target.is_some_and(|(id, _)| obs.engage(rules,unit.entity_id,id)
+            == crate::sim::control::observation::Engage::Ready),
+        unit.health_permille,
+    ) {
+        return None;
+    }
+    Some(step)
 }
 
 #[cfg(all(test, tests_sim_p_s))]
@@ -431,9 +434,43 @@ mod tests {
         Threat::gun(0, cell, reach)
     }
 
+    #[test]
+    fn runtime_simplification_06_reload_can_choose_another_firing_range_step() {
+        let threats = [threat((10,6),4)];
+        let from = (10,10);
+        let target = (10,6);
+        // Every possible exit to y=11 would leave a 4-cell firing band.
+        // A second geometry gives a lateral alternative at the edge.
+        assert!(!preserves_ready_range(from,(10,11),target,4,800));
+        assert!(preserves_ready_range(from,(10,11),target,4,500));
+        let threats2 = [threat((6,10),4)];
+        let objective = (11,6);
+        let chosen = step_out_where(from,&threats2,Some(objective),|cell|
+            preserves_ready_range(from,cell,objective,4,800) && cell != (11,9))
+            .expect("alternate position still in range");
+        assert_eq!(exposure(chosen,&threats2).covered,0);
+        assert!(preserves_ready_range(from,chosen,objective,4,800));
+        assert!(step_out_where(from,&threats,Some(target),|cell|
+            preserves_ready_range(from,cell,target,4,800)).is_none());
+    }
+
     /// A tank on the left of the unit, the building it is shooting in front:
     /// the step goes right, away from the tank and no further from the target
     /// than it has to be.
+    #[test]
+    fn runtime_simplification_04_reload_tries_the_other_side_of_control() {
+        let threats = [threat((10, 6), 4)];
+        let from = (10, 10);
+        let target = Some((14, 12));
+        let guns = [super::super::safety::Envelope { at: (12, 12), reach: 2 }];
+        let unsafe_step = step_out(from, &threats, target).expect("unfiltered reload");
+        assert!(!super::super::safety::safe_leg(&guns, from, unsafe_step, true));
+        let safe = step_out_where(from, &threats, target, |cell|
+            super::super::safety::safe_leg(&guns, from, cell, true)).expect("legal alternative");
+        assert_eq!(safe, (9, 11));
+        assert_eq!(exposure(safe, &threats).covered, 0);
+    }
+
     #[test]
     fn v63_reload_step_tries_a_legal_alternative() {
         let threats=[threat((6,10),4)];

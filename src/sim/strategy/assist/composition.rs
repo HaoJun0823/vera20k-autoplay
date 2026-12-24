@@ -501,18 +501,18 @@ pub(super) fn fill_lines(
             || (brain.director.recovering_income() && independent_recovery))
         && brain.operations.capture_due(obs.tick());
     let capture_purchase=if recovery_capture {
-        asset_engineer_choice(brain,rules,obs,budget.free,true,true)
+        asset_engineer_choice(brain,rules,obs,budget.free,true,true,Some(out))
             .map(|(ty,id,site)|{capture_target=Some(site);(ty,id)})
     } else if capture_line_open && engineering_allowed
         && !brain.director.recovering_income() {
-        capital_opportunity_purchase(brain,rules,obs,budget.free)
+        capital_opportunity_purchase(brain,rules,obs,budget.free,Some(out))
             .map(|(ty,id,site)|{capture_target=Some(site);capture_preparation=true;(ty,id)})
-            .or_else(||asset_engineer_choice(brain,rules,obs,capture_free,true,false)
+            .or_else(||asset_engineer_choice(brain,rules,obs,capture_free,true,false,Some(out))
                 .map(|(ty,id,site)|{capture_target=Some(site);(ty,id)}))
     }else{None};
     let capture_purchase=capture_purchase.or_else(||{
         if capture_line_open && engineering_allowed {
-            engineering_demand(brain,rules,obs,capture_free)
+            engineering_demand(brain,rules,obs,capture_free,Some(out))
                 .map(|(ty,id,purpose)|{
                     match purpose {
                         EngineeringPurpose::Capture(site)=>capture_target=Some(site),
@@ -563,6 +563,9 @@ pub(super) fn fill_lines(
                     obs.tick(),site.entity_id,capture_purchase.map_or("?",|(ty,_)|ty.id.as_str()));
             } else {
                 brain.tracked.reserve_capture_purchase(obs.tick(),site.entity_id,window);
+            }
+            if let Some((_, type_id)) = capture_purchase {
+                brain.tracked.mark_engineer_purchase(obs.house(), obs.tick(), type_id, site.entity_id);
             }
             // The old V41 policy could spare an abandoned base before an
             // engineer arrived; the V55+ policy protected only the assigned
@@ -1619,7 +1622,8 @@ impl EngineerLedger {
 pub(super) fn observe_engineer_purchase(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>){
     let Some((id,at))=brain.engineers.proposed else{return;};
     if obs.tick()<=at{return;}
-    let confirmed=obs.in_production(rules,id);
+    let confirmed=brain.tracked.engineer_purchase_applied(obs.house(), at, id)
+        || obs.in_production(rules,id);
     if !confirmed&&obs.tick().saturating_sub(at)<90{return;}
     if !confirmed&&obs.has_pending_production_commands()
         &&obs.tick().saturating_sub(at)<450{return;}
@@ -1737,15 +1741,17 @@ fn tool<'r>(
 /// even before the infantry approach is safe or connected. Do not duplicate
 /// an existing specialist, and do not promise movement or native ownership.
 fn capital_opportunity_purchase<'r>(brain:&AssistBrain,rules:&'r RuleSet,
-    obs:&Observation<'_>,free:i32)->Option<(&'r ObjectType,InternedId,crate::sim::control::observation::EnemyEntity)> {
+    obs:&Observation<'_>,free:i32,out:Option<&Outbox>)->Option<(&'r ObjectType,InternedId,crate::sim::control::observation::EnemyEntity)> {
     let now=obs.tick();
     if !brain.asset_ops.any_opportunity(now) || !obs.production_enabled()
         || !brain.engineers.may_buy(now) || !brain.engineers.siege_retry_ready(now)
         || capture_engineer_stock(brain,obs).0>=6
         || brain.census.units.iter().any(|u|u.traits.engineer && !u.hand && !u.orderable
             && obs.inside_transport(u.entity_id).is_none()) {return None;}
+    let capacity=super::plan::capture_capacity(rules,obs,&brain.census,out);
     let mut sites:Vec<_>=obs.engineering_sites(rules).filter_map(|(site,repair)|
-        (!repair && brain.asset_ops.opportunity_live(rules,obs,&brain.census,&site))
+        (!repair && brain.asset_ops.opportunity_live(rules,obs,&brain.census,&site)
+            && super::plan::can_acquire_target(&capacity,rules,obs,site.entity_id))
             .then_some(site)).collect();
     let base=brain.census.base_cell.or(brain.census.rally).unwrap_or((0,0));
     sites.sort_by_key(|site|(std::cmp::Reverse(super::asset_ops::capture_priority(
@@ -1787,7 +1793,7 @@ enum EngineeringPurpose {
 /// Immediate capture and bounded capital preparation share the same selector,
 /// native infantry producer, and wallet in both game modes.
 fn engineering_demand<'r>(brain:&mut AssistBrain,rules:&'r RuleSet,
-    obs:&Observation<'_>,free:i32)->Option<(&'r ObjectType,InternedId,EngineeringPurpose)> {
+    obs:&Observation<'_>,free:i32,out:Option<&Outbox>)->Option<(&'r ObjectType,InternedId,EngineeringPurpose)> {
     let now=obs.tick();
     if now<brain.engineering_scan_after {return None;}
     brain.engineering_scan_after=now.saturating_add(30);
@@ -1828,8 +1834,10 @@ fn engineering_demand<'r>(brain:&mut AssistBrain,rules:&'r RuleSet,
         && (brain.tracked.capture_primary_live(now,site.entity_id)
             || super::orders::engineer_claimed(rules,obs,&brain.census,&brain.tracked,*site)));
     let may_prepare_capital=capital_budget && capital_preparation_stock(field,committed_capital);
+    let capacity=super::plan::capture_capacity(rules,obs,&brain.census,out);
     for (site,repair) in sites {
         let id=site.entity_id;
+        if !repair && !super::plan::can_acquire_target(&capacity,rules,obs,id) {continue;}
         if brain.tracked.tasks.pending_at(super::tasks::JobKind::Engineer,id)>0
             || brain.tracked.pending_captures(now,id).next().is_some()
             || (!repair && !brain.tracked.capture_purchase_due(now,id)) {continue;}
@@ -1924,7 +1932,7 @@ fn capital_preparation_stock_needs_a_distinct_commitment_for_second_engineer() {
 /// not consult shrouded neutral structures to plan spending or navigation.
 fn asset_engineer_choice<'r>(
     brain: &AssistBrain, rules: &'r RuleSet, obs: &Observation<'_>, free: i32,
-    regional:bool, recovery_only:bool,
+    regional:bool, recovery_only:bool, out:Option<&Outbox>,
 ) -> Option<(&'r ObjectType, InternedId, crate::sim::control::observation::EnemyEntity)> {
     if brain.director.under_attack_now() || (!recovery_only && brain.director.recovering_income())
         || !brain.engineers.may_buy(obs.tick()) { return None; }
@@ -1940,6 +1948,7 @@ fn asset_engineer_choice<'r>(
         && core_armour_floor(brain,rules,obs).is_none();
     let next_vehicle_cost=super::economy::line_vehicle_floor(rules,obs).unwrap_or(900);
     let mut best=None;
+    let mut capacity=None;
     for (engineer,id) in build::all_class_types(rules,obs,ObjectCategory::Infantry)
         .filter(|(ty,_)|ty.engineer && obs.can_build(rules,ty,true)==CanBuild::Yes
             && obs.has_producer(rules,ty) && obs.cost_of(rules,ty)>0 && obs.cost_of(rules,ty)<=free)
@@ -1951,6 +1960,9 @@ fn asset_engineer_choice<'r>(
             .filter_map(|(site,repair)|(!repair).then_some(site)) {
             let Some(ty)=obs.object_type(rules,site.type_id) else {continue;};
             let target=site.entity_id;
+            let capacity=capacity.get_or_insert_with(||
+                super::plan::capture_capacity(rules,obs,&brain.census,out));
+            if !super::plan::can_acquire_target(capacity,rules,obs,target) {continue;}
             if recovery_only {
                 let restores_yard=!super::expand::yard_stands(&brain.census)
                     && (ty.construction_yard || ty.build_const_eligible());
@@ -2044,7 +2056,7 @@ fn initial_map_engineer<'r>(
 fn neutral_asset_engineer<'r>(
     brain: &AssistBrain, rules: &'r RuleSet, obs: &Observation<'_>, free: i32,
 ) -> Option<(&'r ObjectType, InternedId)> {
-    asset_engineer_choice(brain,rules,obs,free,false,false).map(|(ty,id,_)|(ty,id))
+    asset_engineer_choice(brain,rules,obs,free,false,false,None).map(|(ty,id,_)|(ty,id))
 }
 
 /// Field count includes a fresh product still awaiting its factory handoff;
@@ -2080,7 +2092,7 @@ fn urgent_engineer<'r>(
     let target_count = if free >= 3_500 { 2 } else { 1 };
     if !brain.engineers.siege_retry_ready(obs.tick()){return None;}
     if live<target_count {
-        if let Some((ty,id,_))=asset_engineer_choice(brain,rules,obs,free,false,false){
+        if let Some((ty,id,_))=asset_engineer_choice(brain,rules,obs,free,false,false,None){
             return Some((ty,id));
         }
     }

@@ -35,6 +35,10 @@
 use std::collections::BTreeMap;
 
 use crate::sim::control::Goal;
+use crate::sim::control::observation::OwnPlainMove;
+use crate::sim::command::Command;
+use crate::sim::command_feedback::{Admission, Attempt, Execution};
+use crate::sim::intern::InternedId;
 use crate::sim::control::brain::{Outbox,ProposalOwner};
 
 /// What a unit has been told to do.
@@ -252,15 +256,61 @@ struct RestoreRequest {
     at: u64,
 }
 
-/// Changes made by one not-yet-observed engineer purchase. Roll back
-/// only the exact values this proposal installed; later real task changes
-/// must not be undone by an unrelated production refusal.
+/// The existing acquisition window owns the production-to-resource offer.
+/// A proposed or merely admitted purchase has no field actor. Only the
+/// matching applied native execution can bind one exact product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EngineerPurchase {
+    house: InternedId,
+    at: u64,
+    type_id: InternedId,
+    state: EngineerPurchaseState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineerPurchaseState {
+    Requested,
+    Admitted(Attempt),
+    Bound(u64),
+    Retired(u64),
+    Closed,
+}
+
+impl EngineerPurchase {
+    fn same_request(self, other: Self) -> bool {
+        self.house == other.house && self.at == other.at && self.type_id == other.type_id
+    }
+
+    fn product(self) -> Option<u64> {
+        match self.state {
+            EngineerPurchaseState::Bound(actor) | EngineerPurchaseState::Retired(actor) => Some(actor),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CaptureWindow {
     until: u64,
     retry: u64,
     // Production for a future cleared capital, not an admitted Capture.
     preparation: bool,
+    purchase: Option<EngineerPurchase>,
+}
+
+impl CaptureWindow {
+    /// Native feedback may advance the purchase state between proposal and
+    /// census confirmation. Roll back only the same reservation, not a newer
+    /// one, and never undo a real product merely because polling missed it.
+    fn same_reservation(self, other: Self) -> bool {
+        self.until == other.until && self.retry == other.retry
+            && self.preparation == other.preparation
+            && match (self.purchase, other.purchase) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_request(b),
+                _ => false,
+            }
+    }
 }
 
 #[derive(Debug)]
@@ -372,7 +422,9 @@ impl Tracker {
         if confirmed{return;}
         for change in changes.into_iter().rev(){
             let map=if change.related{&mut self.capture_related}else{&mut self.capture_purchases};
-            if map.get(&change.target).copied()!=Some(change.proposed){continue;}
+            let Some(current) = map.get(&change.target).copied() else { continue; };
+            if !current.same_reservation(change.proposed)
+                || current.purchase.and_then(EngineerPurchase::product).is_some() {continue;}
             if let Some(old)=change.previous{map.insert(change.target,old);}
             else{map.remove(&change.target);}
         }
@@ -391,7 +443,7 @@ impl Tracker {
         if self.capture_related.get(&target).is_none_or(|w|now>=w.retry)
             && self.capture_purchase_due(now,target) {
             let until=now.saturating_add(travel.clamp(900,2250));
-            self.write_capture_reservation(target,true,CaptureWindow{until,retry:until.saturating_add(900),preparation:false});
+            self.write_capture_reservation(target,true,CaptureWindow{until,retry:until.saturating_add(900),preparation:false,purchase:None});
         }
     }
 
@@ -410,15 +462,131 @@ impl Tracker {
             // journey window, and cannot renew on repeated target sightings.
             let until=now.saturating_add(travel.clamp(900,2250));
             self.write_capture_reservation(target,false,CaptureWindow{
-                until,retry:until.saturating_add(900),preparation});
+                until,retry:until.saturating_add(900),preparation,purchase:None});
         }
     }
 
     pub(super) fn cancel_capture_purchase(&mut self,now:u64,target:u64) {
         if self.capture_purchase_live(now,target) {
-            let ended=CaptureWindow{until:now,retry:now.saturating_add(900),preparation:false};
+            let ended=CaptureWindow{until:now,retry:now.saturating_add(900),preparation:false,purchase:None};
             self.capture_purchases.insert(target,ended);
             self.capture_related.insert(target,ended);
+        }
+    }
+
+    /// Attach purpose only to the actual primary window installed by the
+    /// current production proposal. Related prizes never own this resource.
+    pub(super) fn mark_engineer_purchase(&mut self, house: InternedId, now: u64,
+        type_id: InternedId, target: u64) -> bool {
+        if self.capture_purchases.values().any(|window| window.purchase.is_some_and(|p|
+            p.house == house && p.at == now && p.type_id == type_id)) { return false; }
+        let Some(changes) = self.capture_provisional.as_mut() else { return false; };
+        let Some(change) = changes.iter_mut().rev().find(|c| !c.related && c.target == target)
+        else { return false; };
+        let Some(window) = self.capture_purchases.get_mut(&target) else { return false; };
+        if *window != change.proposed || now >= window.until || window.purchase.is_some() {
+            return false;
+        }
+        window.purchase = Some(EngineerPurchase { house, at: now, type_id,
+            state: EngineerPurchaseState::Requested });
+        change.proposed = *window;
+        true
+    }
+
+    pub(super) fn engineer_purchase_admitted(&mut self, receipt: &Admission) {
+        let Command::QueueProduction { type_id } = receipt.command else { return; };
+        let attempt = receipt.attempt;
+        for window in self.capture_purchases.values_mut() {
+            let Some(purchase) = window.purchase.as_mut() else { continue; };
+            if purchase.house == attempt.owner && purchase.at == attempt.issued_at
+                && purchase.type_id == type_id && attempt.issued_at < window.until
+                && purchase.state == EngineerPurchaseState::Requested {
+                purchase.state = EngineerPurchaseState::Admitted(attempt);
+                break;
+            }
+        }
+    }
+
+    pub(super) fn engineer_purchase_executed(&mut self, receipt: &Execution) {
+        let Command::QueueProduction { type_id } = receipt.command else { return; };
+        let attempt = receipt.attempt;
+        let product = receipt.dispatch_observation().applied_product();
+        // A duplicate product is not another asset in the professional pool.
+        let duplicate = product.is_some_and(|id| self.capture_purchases.values().any(|w|
+            w.purchase.and_then(EngineerPurchase::product) == Some(id)));
+        for window in self.capture_purchases.values_mut() {
+            let Some(purchase) = window.purchase.as_mut() else { continue; };
+            if purchase.house != attempt.owner || purchase.at != attempt.issued_at
+                || purchase.type_id != type_id
+                || purchase.state != EngineerPurchaseState::Admitted(attempt) { continue; }
+            purchase.state = if !duplicate && receipt.tick < window.until {
+                product.map_or(EngineerPurchaseState::Closed, EngineerPurchaseState::Bound)
+            } else { EngineerPurchaseState::Closed };
+            break;
+        }
+    }
+
+    pub(super) fn engineer_purchase_applied(&self, house: InternedId,
+        at: u64, type_id: InternedId) -> bool {
+        self.capture_purchases.values().any(|window| window.purchase.is_some_and(|p|
+            p.house == house && p.at == at && p.type_id == type_id && p.product().is_some()))
+    }
+
+    /// Only an exact product in a finite, still-live primary purchase is an
+    /// allocation offer. The TaskLedger remains the actual assignment owner.
+    pub(super) fn engineer_delivery_offers(&self, house: InternedId, now: u64)
+        -> impl Iterator<Item = (u64, u64, InternedId)> + '_ {
+        self.capture_purchases.iter().filter_map(move |(&target, window)| {
+            if now >= window.until { return None; }
+            let purchase = window.purchase?;
+            if purchase.house != house { return None; }
+            let EngineerPurchaseState::Bound(actor) = purchase.state else { return None; };
+            Some((target, actor, purchase.type_id))
+        })
+    }
+
+    pub(super) fn engineer_delivery_target(&self, house: InternedId, now: u64,
+        actor: u64, type_id: InternedId) -> Option<u64> {
+        self.engineer_delivery_offers(house, now)
+            .find_map(|(target, product, ty)| (product == actor && ty == type_id).then_some(target))
+    }
+
+    /// Consume a resource offer into the existing TaskLedger. The caller
+    /// has already checked the current native scope, site and route. This
+    /// has no command/admission effect, and cannot replace an existing job.
+    pub(super) fn deliver_engineer_offer(&mut self, house: InternedId, now: u64,
+        actor: u64, type_id: InternedId, target: u64,
+        cell: (u16, u16), from: (u16, u16)) -> Option<super::tasks::Job> {
+        use super::tasks::JobKind;
+        if self.engineer_delivery_target(house, now, actor, type_id) != Some(target)
+            || self.tasks.get(actor).is_some()
+            || self.tasks.reserved(JobKind::Engineer, target, actor) {
+            return None;
+        }
+        self.tasks.claim(now, actor, JobKind::Engineer, Some(target), Some(cell), from);
+        let job = self.tasks.get(actor).filter(|job|
+            job.kind == JobKind::Engineer && job.target == Some(target))?;
+        self.retire_engineer_offer(actor);
+        Some(job)
+    }
+
+    /// Retire only the resource offer, not an already assigned mission.
+    /// Preserve lineage until the window expires to reject duplicate receipts.
+    pub(super) fn retire_engineer_offer(&mut self, actor: u64) {
+        for window in self.capture_purchases.values_mut() {
+            if let Some(purchase) = window.purchase.as_mut()
+                && purchase.state == EngineerPurchaseState::Bound(actor) {
+                purchase.state = EngineerPurchaseState::Retired(actor);
+            }
+        }
+    }
+
+    pub(super) fn close_engineer_offers(&mut self) {
+        for window in self.capture_purchases.values_mut() {
+            if let Some(purchase) = window.purchase.as_mut() {
+                purchase.state = purchase.product().map_or(
+                    EngineerPurchaseState::Closed, EngineerPurchaseState::Retired);
+            }
         }
     }
 
@@ -711,6 +879,53 @@ impl Tracker {
         self.paused.get(&unit).copied()
     }
 
+    /// Only an exact, older, settled short-move record can participate.
+    /// Avoid/Engage/Breach also encode non-Move goals, so do not infer
+    /// their native execution from a cell. No new per-actor ledger.
+    pub(super) fn short_move(&self, now:u64, actor:u64) -> Option<PausedMission> {
+        if self.pending_orders.contains_key(&actor) {return None;}
+        let step = *self.paused.get(&actor)?;
+        let runtime = self.intents.get(&actor)?;
+        if !matches!(step.kind, TrackedKind::Dodge | TrackedKind::Kite)
+            || step.cell.is_none() || runtime.kind != step.kind
+            || runtime.cell != step.cell || runtime.target.is_some()
+            || runtime.issued_at != step.at || now <= step.at
+            || now >= step.at.saturating_add(2 * step.kind.term()) {
+            return None;
+        }
+        Some(step)
+    }
+
+    /// Reconcile a short move with native evidence. Exact arrival releases
+    /// only the temporary priority, not the suspended primary or task.
+    /// A still-moving Kite gets at most the original term once more; a
+    /// Dodge must keep its old emergency retarget window. Never renew an
+    /// old step's timestamp or give an absent/changed destination a lease.
+    pub(super) fn reconcile_short_move(&mut self,now:u64,actor:u64,at:(u16,u16),
+        native:OwnPlainMove) -> bool {
+        let Some(step) = self.short_move(now,actor) else {return false;};
+        let Some(cell) = step.cell else {return false;};
+        match native {
+            OwnPlainMove::Settled if at == cell => {
+                self.intents.remove(&actor);
+                true
+            }
+            OwnPlainMove::MovingTo(dest) if dest == cell && at != cell
+                && step.kind == TrackedKind::Kite => {
+                let cap = step.at.saturating_add(2 * step.kind.term());
+                if let Some(runtime) = self.intents.get_mut(&actor) {
+                    let next = runtime.until.max(now.saturating_add(1)).min(cap);
+                    if next != runtime.until {
+                        runtime.until = next;
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// A native order already doing the primary job does not need replay.
     pub(super) fn complete_resume(&mut self, unit: u64) {
         self.paused.remove(&unit);
@@ -865,6 +1080,7 @@ impl Tracker {
     pub(super) fn release_scope(&mut self,actors:&std::collections::BTreeSet<u64>){
         if actors.is_empty(){return;}
         for &id in actors{
+            self.retire_engineer_offer(id);
             self.cancel_for_safety(id);
             self.held.remove(&id);
         }
@@ -874,6 +1090,7 @@ impl Tracker {
     /// A new ownership/relocation lifecycle cannot inherit an old hold
     /// or a rejected command from the actor's previous assignment.
     pub(super) fn reset_actor(&mut self,actor:u64) {
+        self.retire_engineer_offer(actor);
         self.cancel_for_safety(actor);
         self.held.remove(&actor);
         self.refused.retain(|(id,_),_|*id!=actor);
@@ -1158,6 +1375,158 @@ fn moved(was: Option<(u16, u16)>, now: Option<(u16, u16)>) -> bool {
 #[cfg(all(test, tests_sim_p_s))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_simplification_06_short_kite_arrival_releases_only_temporary_intent() {
+        let mut t = Tracker::new();
+        let primary = Goal::Attack { target: 99 };
+        let cell = (12,10);
+        t.record_goal(1, 7, TrackedKind::Attack, Some(99), None, primary);
+        t.propose_goal(2, 7, TrackedKind::Kite, None, Some(cell), Goal::Move { cell });
+        assert!(!t.reconcile_short_move(3,7,cell,OwnPlainMove::Settled),
+            "provisional L3 request is not native completion");
+        t.admit_proposal(2,7,Goal::Move { cell });
+        assert!(!t.reconcile_short_move(3,7,(11,10),OwnPlainMove::Settled));
+        assert!(!t.reconcile_short_move(3,7,cell,OwnPlainMove::Other));
+        assert!(!t.reconcile_short_move(3,7,cell,OwnPlainMove::MovingTo(cell)));
+        assert!(t.reconcile_short_move(5,7,cell,OwnPlainMove::Settled));
+        assert_eq!(t.primary_goal(7),Some(primary));
+        assert_eq!(t.pending_resume(5,7).map(|(g,_)|g),Some(primary));
+        assert!(t.admits(5,7,TrackedKind::Attack,Some(99),None));
+        assert!(!t.reconcile_short_move(6,7,cell,OwnPlainMove::Settled));
+    }
+
+    #[test]
+    fn runtime_simplification_06_native_kite_continuation_has_fixed_cap() {
+        let mut t = Tracker::new();
+        let cell = (12,10);
+        t.record_goal(10,7,TrackedKind::Kite,None,Some(cell),Goal::Move { cell });
+        assert!(!t.reconcile_short_move(25,7,(10,10),OwnPlainMove::MovingTo((13,10))));
+        assert!(!t.stands(25,7,&[TrackedKind::Kite]));
+        for now in 25..40 {
+            assert!(t.reconcile_short_move(now,7,(10,10),OwnPlainMove::MovingTo(cell)));
+            assert!(t.stands(now,7,&[TrackedKind::Kite]));
+            assert!(t.admits(now,7,TrackedKind::Dodge,None,Some((10,11))));
+            assert_eq!(t.paused_override(7).unwrap().at,10);
+        }
+        assert!(!t.reconcile_short_move(40,7,(10,10),OwnPlainMove::MovingTo(cell)));
+        assert!(!t.stands(40,7,&[TrackedKind::Kite]));
+        assert!(t.admits(40,7,TrackedKind::Attack,Some(99),None));
+    }
+
+    #[test]
+    fn runtime_simplification_06_no_extra_dodge_lease_or_ambiguous_avoid_completion() {
+        let mut t = Tracker::new();
+        let cell = (12,10);
+        t.record_goal(10,7,TrackedKind::Dodge,None,Some(cell),Goal::Move { cell });
+        assert!(!t.reconcile_short_move(22,7,(10,10),OwnPlainMove::MovingTo(cell)));
+        assert!(!t.stands(22,7,&[TrackedKind::Dodge]));
+        t.record_goal(30,7,TrackedKind::Avoid,None,Some(cell),Goal::Stop);
+        assert!(!t.reconcile_short_move(31,7,cell,OwnPlainMove::Settled));
+        assert!(t.stands(31,7,&[TrackedKind::Avoid]));
+    }
+
+    #[test]
+    fn runtime_simplification_02_exact_purchase_receipt_delivers_once() {
+        use crate::sim::command_feedback::{AttemptId, ExecutionStatus};
+        use crate::sim::intern::StringInterner;
+        let mut ids = StringInterner::default();
+        let house = ids.intern("own");
+        let other = ids.intern("other");
+        let engineer = ids.intern("engineer");
+        let wrong_ty = ids.intern("other_type");
+        let mut tracker = Tracker::new();
+        tracker.begin_capture_proposal();
+        tracker.reserve_capture_preparation(10, 70, 900);
+        assert!(tracker.mark_engineer_purchase(house, 10, engineer, 70));
+        tracker.reserve_capture_purchase(10, 71, 900);
+        assert!(!tracker.mark_engineer_purchase(house, 10, engineer, 71));
+        let attempt = Attempt { id: AttemptId(3), owner: house, issued_at: 10, authority: 1 };
+        let command = Command::QueueProduction { type_id: engineer };
+        let receipt = Execution { attempt, tick: 11, command: command.clone(),
+            status: ExecutionStatus::Applied, product: Some(42) };
+        tracker.engineer_purchase_executed(&receipt);
+        assert_eq!(tracker.engineer_delivery_offers(house, 11).count(), 0);
+        tracker.engineer_purchase_admitted(&Admission {
+            attempt: Attempt { owner: other, ..attempt }, command: command.clone() });
+        tracker.engineer_purchase_admitted(&Admission {
+            attempt, command: Command::QueueProduction { type_id: wrong_ty } });
+        tracker.engineer_purchase_executed(&receipt);
+        assert_eq!(tracker.engineer_delivery_offers(house, 11).count(), 0);
+        tracker.engineer_purchase_admitted(&Admission { attempt, command: command.clone() });
+        tracker.engineer_purchase_executed(&Execution {
+            attempt: Attempt { authority: 2, ..attempt }, ..receipt.clone() });
+        assert_eq!(tracker.engineer_delivery_offers(house, 11).count(), 0);
+        tracker.engineer_purchase_executed(&receipt);
+        tracker.settle_capture_proposal(false); // polling missed an exact applied product
+        assert_eq!(tracker.engineer_delivery_target(house, 11, 42, engineer), Some(70));
+        assert_eq!(tracker.engineer_delivery_target(house, 11, 42, wrong_ty), None);
+        assert_eq!(tracker.engineer_delivery_target(other, 11, 42, engineer), None);
+        assert!(!tracker.capture_primary_live(11, 71));
+        assert!(tracker.engineer_purchase_applied(house, 10, engineer));
+        assert!(tracker.deliver_engineer_offer(house, 11, 42, engineer, 71,
+            (20, 20), (10, 10)).is_none());
+        tracker.tasks.claim(11, 99, super::super::tasks::JobKind::Engineer,
+            Some(70), Some((20, 20)), (10, 10));
+        assert!(tracker.deliver_engineer_offer(house, 11, 42, engineer, 70,
+            (20, 20), (10, 10)).is_none());
+        tracker.tasks.release(99);
+        let job = tracker.deliver_engineer_offer(house, 11, 42, engineer, 70,
+            (20, 20), (10, 10)).expect("resource is assigned to its original purpose");
+        assert_eq!(job.target, Some(70));
+        assert_eq!(tracker.tasks.get(42).map(|j| j.id), Some(job.id));
+        tracker.tasks.release(42);
+        tracker.engineer_purchase_executed(&receipt);
+        assert!(tracker.deliver_engineer_offer(house, 12, 42, engineer, 70,
+            (20, 20), (10, 10)).is_none());
+        assert_eq!(tracker.engineer_delivery_offers(house, 12).count(), 0);
+        assert!(tracker.capture_primary_live(12, 70));
+    }
+
+    #[test]
+    fn runtime_simplification_02_refusal_scope_and_expiry_release_resource_offer() {
+        use crate::sim::command_feedback::{AttemptId, ExecutionStatus};
+        use crate::sim::intern::StringInterner;
+        let mut ids = StringInterner::default();
+        let house = ids.intern("own");
+        let engineer = ids.intern("engineer");
+        let command = Command::QueueProduction { type_id: engineer };
+        let mut tracker = Tracker::new();
+        for (at, target, product, status) in [
+            (10, 70, Some(41), ExecutionStatus::Refused),
+            (11, 71, None, ExecutionStatus::Applied),
+            (12, 72, Some(42), ExecutionStatus::Applied),
+            (13, 73, Some(42), ExecutionStatus::Applied),
+        ] {
+            tracker.begin_capture_proposal();
+            tracker.reserve_capture_purchase(at, target, 900);
+            assert!(tracker.mark_engineer_purchase(house, at, engineer, target));
+            tracker.settle_capture_proposal(true);
+            let attempt = Attempt { id: AttemptId(at), owner: house, issued_at: at, authority: 1 };
+            tracker.engineer_purchase_admitted(&Admission { attempt, command: command.clone() });
+            tracker.engineer_purchase_executed(&Execution { attempt, tick: at+1,
+                command: command.clone(), status, product });
+        }
+        assert_eq!(tracker.engineer_delivery_offers(house, 15).collect::<Vec<_>>(),
+            vec![(72, 42, engineer)]);
+        assert_eq!(tracker.engineer_delivery_offers(house, 912).count(), 0);
+        tracker.close_engineer_offers();
+        assert_eq!(tracker.engineer_delivery_offers(house, 15).count(), 0);
+    }
+
+    #[test]
+    fn runtime_simplification_02_unconfirmed_request_rolls_back_exact_window() {
+        let mut ids = crate::sim::intern::StringInterner::default();
+        let house = ids.intern("own");
+        let engineer = ids.intern("engineer");
+        let mut tracker = Tracker::new();
+        tracker.begin_capture_proposal();
+        tracker.reserve_capture_purchase(10, 70, 900);
+        assert!(tracker.mark_engineer_purchase(house, 10, engineer, 70));
+        tracker.settle_capture_proposal(false);
+        assert!(tracker.capture_purchase_due(11, 70));
+        assert_eq!(tracker.engineer_delivery_offers(house, 11).count(), 0);
+    }
 
     #[test]
     fn ap006_ended_job_only_retires_its_matching_primary(){

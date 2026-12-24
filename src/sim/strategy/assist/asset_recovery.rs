@@ -244,6 +244,8 @@ pub(super) fn pack(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,ou
         let emergency=remote&&orders::should_pack_captured_yard(u.health_permille,attackers)
             && !brain.census.home_cells.iter().any(|at|*at!=u.cell&&cell_distance(*at,u.cell)<=8);
         if !remote||!(captured||emergency){continue;}
+        if !emergency && !super::plan::can_release_structure(rules, obs,
+            &brain.census, out, id) { continue; }
         // Field feedback: a genuinely captured remote yard is a retrieval
         // prize even if a captured factory/refinery stands nearby. Do not
         // pack self-built productive outposts merely for being productive.

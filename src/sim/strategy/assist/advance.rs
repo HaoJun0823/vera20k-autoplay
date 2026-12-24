@@ -218,7 +218,7 @@ pub(super) fn sidestep_safe(rules:&RuleSet,obs:&Observation<'_>,unit:&Unit,targe
     let reach=super::tactics::actual_threat_reach(rules,obs,unit.entity_id,target);
     if reach<=1 || squared_distance(cell,at)>(reach-1).saturating_mul(reach-1)
         || cell_distance(unit.cell,cell)>4 || !super::orders::reachable(rules,obs,unit.entity_id,cell) {return false;}
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let guns=super::safety::envelopes(rules,obs,unit.entity_id,&visible,false);
     lateral_leg(&guns,unit.cell,cell)
 }
@@ -1589,7 +1589,7 @@ fn stage_siege(
     fighters: &[&Unit], rules: &RuleSet, obs: &Observation<'_>,
     out: &mut Outbox, target: (u16,u16), allow_contact: bool,
 ) -> usize {
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let gunline: Vec<_> = visible.iter().copied().filter_map(|enemy| {
         let ty = obs.entity_type(rules,enemy.entity_id)?;
         if !super::siege_counter::dangerous_battery(rules,ty)
@@ -1747,7 +1747,7 @@ fn stage_siege(
 /// safe approach lanes; no entire army retreats to the rear of the base.
 fn prepare_local_cohort(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     out:&mut Outbox,fighters:&[&Unit],p:super::campaign::Preparation) {
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let mut reserved:Vec<_>=fighters.iter().filter_map(|u|
         obs.destination(u.entity_id).map(|cell|(u.entity_id,cell))).collect();
     let mut issued=0;
@@ -1833,7 +1833,7 @@ pub(super) fn campaign_cleanup(brain:&mut AssistBrain,rules:&RuleSet,
     if tick%15!=0 || !obs.forces_enabled()
     {return;}
     let raided=brain.director.under_attack_now();
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let buildings:Vec<_>=visible.iter().copied().filter(|e|
         obs.object_type(rules,e.type_id).is_some()
         && !obs.visible_enemy_invulnerable(e.entity_id)
@@ -1948,7 +1948,7 @@ fn limited_front_skirmish(
     fighters: &[&Unit], rules: &RuleSet, obs: &Observation<'_>,
     out: &mut Outbox, front: (u16,u16),
 ) -> bool {
-    let visible: Vec<_> = obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let mut active = false;
     let mut issued = 0;
     for unit in fighters.iter().cycle().skip((obs.tick() as usize)%fighters.len().max(1))
@@ -2166,7 +2166,7 @@ pub(super) fn local_contacts(brain:&mut AssistBrain,rules:&RuleSet,
     obs:&Observation<'_>,out:&mut Outbox) {
     let now=obs.tick();
     if now%5!=0 {return;}
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     if visible.is_empty(){return;}
     let units:Vec<_>=brain.census.units.iter().filter(|u|
         brain.census.available(u) && u.health_permille>=550 && !u.traits.aircraft
@@ -2302,7 +2302,7 @@ pub(super) fn trailing_siege(brain:&mut AssistBrain,rules:&RuleSet,
     let now=obs.tick();
     if now%10!=0{return;}
     let Some(home)=brain.census.rally.or(brain.census.base_cell) else{return;};
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let units:Vec<_>=brain.census.units.iter().filter(|u|brain.census.available(u)
         && u.slot==super::census::Slot::Vehicle && u.health_permille>=450
         && !u.traits.aircraft && !u.traits.harvester && !u.traits.carries

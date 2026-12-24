@@ -5,7 +5,7 @@
 //! a shell crosses a cell in a handful of frames and a unit needs ten to twenty
 //! to cross one itself. Everything below is arithmetic on the frame the
 //! question is asked, and the only memory is the intent that stops the same
-//! step being re-issued every frame ([`TrackedKind::Dodge`]).
+//! step being re-issued every frame ([`super::tracked::TrackedKind::Dodge`]).
 //!
 //! What can be dodged is what the bullet type says, not what the AI wishes:
 //!
@@ -35,7 +35,6 @@ use crate::sim::control::brain::Outbox;
 use crate::sim::control::observation::Observation;
 
 use super::AssistBrain;
-use super::tracked::TrackedKind;
 
 /// Stock superweapon warnings are observational evidence, not access to
 /// the enemy's private targeting state. Clear only units inside the actual
@@ -309,17 +308,14 @@ pub(super) fn can_clear(
     frames_needed.saturating_add(reaction_frames) <= frames
 }
 
-/// Order every unit that a shell is about to land on to take one step.
-///
-/// One walk over the projectiles builds the per-target index; the units are then
-/// read from the frame's ledger, so two hundred bullets in the air cost one pass
-/// and not one pass per unit.
-pub(super) fn run(
-    brain: &mut AssistBrain,
-    rules: &RuleSet,
-    obs: &Observation<'_>,
-    out: &mut Outbox,
-) {
+/// Shared projectile facts, built once per movement phase.
+pub(super) struct Survey {
+    by_target: BTreeMap<u64, Vec<Shell>>,
+    homing: BTreeMap<u64, Vec<Shell>>,
+    collateral: Vec<(u64, Shell)>,
+}
+
+pub(super) fn survey(rules: &RuleSet, obs: &Observation<'_>) -> Option<Survey> {
     let mut by_target: BTreeMap<u64, Vec<Shell>> = BTreeMap::new();
     // Guided shots, kept apart: a step does not make one miss, so a walker
     // takes the hit, but an airframe that leaves the launcher's range or the
@@ -352,178 +348,167 @@ pub(super) fn run(
             }
         }
     }
-    if by_target.is_empty() && homing.is_empty() {
-        return;
-    }
+    if by_target.is_empty() && homing.is_empty() { return None; }
+    Some(Survey { by_target, homing, collateral })
+}
 
-    let mut pending_steps=Vec::new();
-    for unit in &brain.census.units {
-        let wave=super::advance::siege_member(brain,obs.tick(),unit.entity_id);
-        let sidestep=if wave {super::advance::sidestep_slot(brain,obs.tick(),unit.entity_id,pending_steps.len())} else {None};
-        if super::advance::charge_member(brain, obs.tick(), unit.entity_id) && sidestep.is_none() {
-            continue;
-        }
-        // Focused assault casualties use the individual extraction owner.
-        // Only an unfocused neighbour between volleys may take a short
-        // collateral sidestep and keep the same assault membership.
-        if wave && (pending_steps.len()>=2 || unit.slot!=super::census::Slot::Vehicle || obs.weapon_ready(unit.entity_id)
-            || by_target.contains_key(&unit.entity_id) || homing.contains_key(&unit.entity_id)
-            || !sidestep.is_some_and(|target|obs.attack_target(unit.entity_id)==Some(target)
-                && obs.engage(rules,unit.entity_id,target)==crate::sim::control::observation::Engage::Ready)) {continue;}
-        if !(unit.traits.combat || super::orders::ore_truck(rules,obs,unit))
-            || !unit.controllable() {
-            continue;
-        }
-        if super::orders::ore_truck(rules,obs,unit)
-            && unit.mission.known()==Some(crate::sim::mission::MissionType::Unload) {
-            continue;
-        }
-        // A unit walking into a building or a depot keeps its destination: a
-        // dodge `Move` over it drops the visit, and the mission does not
-        // re-aim.
-        if unit.in_service() {
-            continue;
-        }
-        // An earlier pass already gave this unit the frame's order — a
-        // garrison's Capture, a specialist's walk. A second one is a second
-        // command, and the later of the two is the one the world takes.
-        if super::orders::ordered_this_frame(out, unit.entity_id) {
-            continue;
-        }
-        // A dug-in soldier cannot walk, and a position it was told to hold is
-        // worth more than one shell.
-        if obs.is_deployed(unit.entity_id) {
-            continue;
-        }
-        let Some(ty) = obs.object_type(rules, unit.type_id) else {
-            continue;
-        };
-        // Heavy hovering bombers pay for each Move by resetting their slow
-        // attack approach; unlike fighters they cannot weave around missiles.
-        // Keep their native Attack mission firing rather than dancing beneath
-        // repeated AA salvos. Avoidance/retreat still owns truly bad fronts.
-        if ty.category == ObjectCategory::Aircraft && ty.balloon_hover
-            && !ty.airport_bound && ty.strength >= 500
-        {
-            continue;
-        }
-        // An airframe dodges in the third dimension: it is not held to the
-        // ground, a step costs it nothing, and a guided missile that has to
-        // turn is a missile it can outfly. Everything else takes the guided
-        // shot it cannot step out of.
-        let airborne = ty.category == ObjectCategory::Aircraft
-            || ty.movement_zone == crate::rules::locomotor_type::MovementZone::Fly;
-        let mut threats: Vec<Shell> = match (by_target.get(&unit.entity_id), airborne) {
-            (Some(list), _) => list.clone(),
-            (None, true) => homing.get(&unit.entity_id).cloned().unwrap_or_default(),
-            (None, false) => Vec::new(),
-        };
-        let before=threats.len();
-        if !airborne {
-            let here=(i32::from(unit.cell.0),i32::from(unit.cell.1));
-            threats.extend(collateral.iter().filter(|(target,shell)|*target!=unit.entity_id
-                && exposure(here,shell)>0).map(|(_,shell)|*shell));
-        }
-        let neighbour=threats.len()>before;
-        if threats.is_empty() || (wave && !neighbour) {
-            continue;
-        }
-        // A burst weapon mid-cycle takes the shell. The step is a Move and a
-        // Move empties the burst, which is the rate-of-fire bug: the gun
-        // comes back in three frames instead of a reload. Dodging is the pass
-        // that would otherwise feed the loop every time anything shoots at
-        // this unit, so for a burst weapon the cycle is finished first and
-        // the shell is taken — the same trade a player makes who wants the
-        // burst and not the exploit.
-        if super::micro::firing(obs, unit.mission, unit.entity_id)
-            && super::advance::weapon_burst(rules, ty, false) > 1
-        {
-            continue;
-        }
-        // A single small shell need not cancel a loaded, healthy gun's
-        // current exchange. The lost shot and turn can be worse than taking
-        // that shell. Wide splashes, massed fire and wounded units retain
-        // their normal emergency escape behaviour.
-        if super::micro::firing(obs, unit.mission, unit.entity_id)
-            && obs.attack_target(unit.entity_id).is_some_and(|target|
-                obs.observed_object_cell(target).is_some() && obs.is_hostile(target)
-                    && obs.engage(rules,unit.entity_id,target)==crate::sim::control::observation::Engage::Ready)
-            && (!airborne || obs.weapon_ready(unit.entity_id))
-            && unit.health_permille >= 750 && !neighbour
-            && threats.len() == 1 && threats[0].spread <= 1
-            && obs.health(unit.entity_id).is_some_and(|hp| threats[0].damage.max(0) <= hp/4)
-        {
-            continue;
-        }
-        let target=if neighbour && !airborne {
-            let visible:Vec<_>=obs.visible_enemy_entities().collect();
-            let guns=super::safety::envelopes(rules,obs,unit.entity_id,&visible,false);
-            escape_cell_where(unit.cell,&threats,obs.map_extent(),|cell| {
-                exposure_to_all((i32::from(cell.0),i32::from(cell.1)),&threats)==0
-                    && obs.is_ground_walkable(cell.0,cell.1)
-                    && super::orders::reachable(rules,obs,unit.entity_id,cell)
-                    && sidestep.map_or_else(||super::safety::safe_leg(&guns,unit.cell,cell,true),
-                        |target|super::advance::sidestep_safe(rules,obs,unit,target,cell))
-            })
-        } else {escape_cell(unit.cell,&threats,obs.map_extent())};
-        let Some(target)=target else {continue;};
-        if !airborne {
-            let exposure_at = |cell: (u16,u16)| exposure_to_all(
-                (i32::from(cell.0),i32::from(cell.1)),&threats);
-            if exposure_at(target) > 0 || !obs.is_ground_walkable(target.0,target.1)
-                || !super::orders::reachable(rules,obs,unit.entity_id,target) { continue; }
+/// A candidate, not a command or a wave reservation.
+pub(super) struct Step {
+    pub(super) cell: (u16, u16),
+    pub(super) neighbour: bool,
+    pub(super) wave: bool,
+    pub(super) sidestep_travel: Option<u64>,
+}
 
-        }
-        let here = (i32::from(unit.cell.0), i32::from(unit.cell.1));
-        let Some(deadline) = threats
-            .iter()
-            .filter(|threat| exposure(here, threat) > 0)
-            .map(|threat| threat.frames)
-            .min()
-        else {
-            continue;
-        };
-        let cells = (i32::from(target.0) - here.0)
-            .unsigned_abs()
-            .max((i32::from(target.1) - here.1).unsigned_abs());
-        let speed = crate::util::fixed_math::ra2_speed_to_leptons_per_frame(ty.speed);
-        if !airborne && obs.destination(unit.entity_id).is_some_and(|cell| {
-            let travel = super::advance::cell_distance(unit.cell,cell);
-            travel > 0 && travel <= MAX_STEP_CELLS
-                && exposure_to_all((i32::from(cell.0),i32::from(cell.1)),&threats)==0
-                && can_clear(travel as u32,speed,deadline,REACTION_FRAMES)
-        }) { continue; }
-        if !can_clear(cells, speed, deadline, REACTION_FRAMES) {
-            continue;
-        }
-        if wave && !super::advance::sidestep_keeps_fire(brain,rules,obs,unit.entity_id,&pending_steps) {
-            continue;
-        }
-        if super::orders::issue_tracked(
-            &mut brain.tracked,
-            brain.trace,
-            out,
-            rules,
-            obs,
-            unit.entity_id,
-            TrackedKind::Dodge,
-            None,
-            Some(target),
-            Goal::Move { cell: target },
-        ) && neighbour {
-            if wave {
-                let travel=(i64::from(cells)*i64::from(crate::util::lepton::LEPTONS_PER_CELL_I32)
-                    + i64::from(speed.max(1))-1)/i64::from(speed.max(1));
-                pending_steps.push((unit.entity_id,target,travel.max(0) as u64+4));
-            }
-            if super::trace_enabled("AUTOPLAY_V56_TRACE") {
-                log::info!("auto play: v56_collateral_dodge tick={} actor={} wave={} cell={target:?}",obs.tick(),unit.entity_id,wave);
-            }
-        }
+pub(super) fn choose_step(
+    brain: &AssistBrain, rules: &RuleSet, obs: &Observation<'_>,
+    unit: &super::census::Unit, survey: &Survey,
+    pending_steps: &[(u64, (u16, u16), u64)],
+) -> Option<Step> {
+    let by_target = &survey.by_target;
+    let homing = &survey.homing;
+    let collateral = &survey.collateral;
+    let wave=super::advance::siege_member(brain,obs.tick(),unit.entity_id);
+    let sidestep=if wave {super::advance::sidestep_slot(brain,obs.tick(),unit.entity_id,pending_steps.len())} else {None};
+    if super::advance::charge_member(brain, obs.tick(), unit.entity_id) && sidestep.is_none() {
+        return None;
     }
-    for (actor,cell,travel) in pending_steps {
-        super::advance::record_sidestep(brain,obs.tick(),actor,cell,travel);
+    // Focused assault casualties use the individual extraction owner.
+    // Only an unfocused neighbour between volleys may take a short
+    // collateral sidestep and keep the same assault membership.
+    if wave && (pending_steps.len()>=2 || unit.slot!=super::census::Slot::Vehicle || obs.weapon_ready(unit.entity_id)
+        || by_target.contains_key(&unit.entity_id) || homing.contains_key(&unit.entity_id)
+        || !sidestep.is_some_and(|target|obs.attack_target(unit.entity_id)==Some(target)
+            && obs.engage(rules,unit.entity_id,target)==crate::sim::control::observation::Engage::Ready)) {return None;}
+    if !(unit.traits.combat || super::orders::ore_truck(rules,obs,unit))
+        || !unit.controllable() {
+        return None;
     }
+    if super::orders::ore_truck(rules,obs,unit)
+        && unit.mission.known()==Some(crate::sim::mission::MissionType::Unload) {
+        return None;
+    }
+    // A unit walking into a building or a depot keeps its destination: a
+    // dodge `Move` over it drops the visit, and the mission does not
+    // re-aim.
+    if unit.in_service() {
+        return None;
+    }
+    // A dug-in soldier cannot walk, and a position it was told to hold is
+    // worth more than one shell.
+    if obs.is_deployed(unit.entity_id) {
+        return None;
+    }
+    let Some(ty) = obs.object_type(rules, unit.type_id) else {
+        return None;
+    };
+    // Heavy hovering bombers pay for each Move by resetting their slow
+    // attack approach; unlike fighters they cannot weave around missiles.
+    // Keep their native Attack mission firing rather than dancing beneath
+    // repeated AA salvos. Avoidance/retreat still owns truly bad fronts.
+    if ty.category == ObjectCategory::Aircraft && ty.balloon_hover
+        && !ty.airport_bound && ty.strength >= 500
+    {
+        return None;
+    }
+    // An airframe dodges in the third dimension: it is not held to the
+    // ground, a step costs it nothing, and a guided missile that has to
+    // turn is a missile it can outfly. Everything else takes the guided
+    // shot it cannot step out of.
+    let airborne = ty.category == ObjectCategory::Aircraft
+        || ty.movement_zone == crate::rules::locomotor_type::MovementZone::Fly;
+    let mut threats: Vec<Shell> = match (by_target.get(&unit.entity_id), airborne) {
+        (Some(list), _) => list.clone(),
+        (None, true) => homing.get(&unit.entity_id).cloned().unwrap_or_default(),
+        (None, false) => Vec::new(),
+    };
+    let before=threats.len();
+    if !airborne {
+        let here=(i32::from(unit.cell.0),i32::from(unit.cell.1));
+        threats.extend(collateral.iter().filter(|(target,shell)|*target!=unit.entity_id
+            && exposure(here,shell)>0).map(|(_,shell)|*shell));
+    }
+    let neighbour=threats.len()>before;
+    if threats.is_empty() || (wave && !neighbour) {
+        return None;
+    }
+    // A burst weapon mid-cycle takes the shell. The step is a Move and a
+    // Move empties the burst, which is the rate-of-fire bug: the gun
+    // comes back in three frames instead of a reload. Dodging is the pass
+    // that would otherwise feed the loop every time anything shoots at
+    // this unit, so for a burst weapon the cycle is finished first and
+    // the shell is taken — the same trade a player makes who wants the
+    // burst and not the exploit.
+    if super::micro::firing(obs, unit.mission, unit.entity_id)
+        && super::advance::weapon_burst(rules, ty, false) > 1
+    {
+        return None;
+    }
+    // A single small shell need not cancel a loaded, healthy gun's
+    // current exchange. The lost shot and turn can be worse than taking
+    // that shell. Wide splashes, massed fire and wounded units retain
+    // their normal emergency escape behaviour.
+    if super::micro::firing(obs, unit.mission, unit.entity_id)
+        && obs.attack_target(unit.entity_id).is_some_and(|target|
+            obs.observed_object_cell(target).is_some() && obs.is_hostile(target)
+                && obs.engage(rules,unit.entity_id,target)==crate::sim::control::observation::Engage::Ready)
+        && (!airborne || obs.weapon_ready(unit.entity_id))
+        && unit.health_permille >= 750 && !neighbour
+        && threats.len() == 1 && threats[0].spread <= 1
+        && obs.health(unit.entity_id).is_some_and(|hp| threats[0].damage.max(0) <= hp/4)
+    {
+        return None;
+    }
+    let target=if neighbour && !airborne {
+        let visible:Vec<_>=obs.visible_enemy_entities().collect();
+        let guns=super::safety::envelopes(rules,obs,unit.entity_id,&visible,false);
+        escape_cell_where(unit.cell,&threats,obs.map_extent(),|cell| {
+            exposure_to_all((i32::from(cell.0),i32::from(cell.1)),&threats)==0
+                && obs.is_ground_walkable(cell.0,cell.1)
+                && super::orders::reachable(rules,obs,unit.entity_id,cell)
+                && sidestep.map_or_else(||super::safety::safe_leg(&guns,unit.cell,cell,true),
+                    |target|super::advance::sidestep_safe(rules,obs,unit,target,cell))
+        })
+    } else {escape_cell(unit.cell,&threats,obs.map_extent())};
+    let Some(target)=target else {return None;};
+    if !airborne {
+        let exposure_at = |cell: (u16,u16)| exposure_to_all(
+            (i32::from(cell.0),i32::from(cell.1)),&threats);
+        if exposure_at(target) > 0 || !obs.is_ground_walkable(target.0,target.1)
+            || !super::orders::reachable(rules,obs,unit.entity_id,target) { return None; }
+
+    }
+    let here = (i32::from(unit.cell.0), i32::from(unit.cell.1));
+    let Some(deadline) = threats
+        .iter()
+        .filter(|threat| exposure(here, threat) > 0)
+        .map(|threat| threat.frames)
+        .min()
+    else {
+        return None;
+    };
+    let cells = (i32::from(target.0) - here.0)
+        .unsigned_abs()
+        .max((i32::from(target.1) - here.1).unsigned_abs());
+    let speed = crate::util::fixed_math::ra2_speed_to_leptons_per_frame(ty.speed);
+    if !airborne && obs.destination(unit.entity_id).is_some_and(|cell| {
+        let travel = super::advance::cell_distance(unit.cell,cell);
+        travel > 0 && travel <= MAX_STEP_CELLS
+            && exposure_to_all((i32::from(cell.0),i32::from(cell.1)),&threats)==0
+            && can_clear(travel as u32,speed,deadline,REACTION_FRAMES)
+    }) { return None; }
+    if !can_clear(cells, speed, deadline, REACTION_FRAMES) {
+        return None;
+    }
+    if wave && !super::advance::sidestep_keeps_fire(brain,rules,obs,unit.entity_id,pending_steps) {
+        return None;
+    }
+    let sidestep_travel = if wave && neighbour {
+        let travel = (i64::from(cells)*i64::from(crate::util::lepton::LEPTONS_PER_CELL_I32)
+            + i64::from(speed.max(1))-1)/i64::from(speed.max(1));
+        Some(travel.max(0) as u64+4)
+    } else { None };
+    Some(Step { cell: target, neighbour, wave, sidestep_travel })
 }
 
 #[cfg(all(test, tests_sim_p_s))]
@@ -759,7 +744,7 @@ mod tests {
             census.refresh(&RoleTable::build(&rules), &rules, &obs);
             brain.census = census;
             let mut out = Outbox::default();
-            run(&mut brain, &rules, &obs, &mut out);
+            super::super::local_motion::projectiles(&mut brain, &rules, &obs, &mut out);
             assert_eq!(
                 out.orders.iter().any(|order| order.actor == tank),
                 expected,

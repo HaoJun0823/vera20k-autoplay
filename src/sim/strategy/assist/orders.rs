@@ -221,6 +221,81 @@ fn engineer_target_available(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<
         && !brain.specialist_risk_after.get(&(id,prize)).is_some_and(|until|*until>tick)
 }
 
+/// Deliver purpose-specific purchases to the existing organization ledger,
+/// before generic ferry/repair/capture allocation. Emergencies (bomb and
+/// bridge work) have already run. This is a task allocation, never an order
+/// or a claim that the target has been captured.
+pub(super) fn allocate_engineer_deliveries(
+    brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation<'_>, out: &Outbox,
+) {
+    let now = obs.tick();
+    if !obs.production_enabled() || !obs.forces_enabled() { return; }
+    let offers: Vec<_> = brain.tracked.engineer_delivery_offers(obs.house(), now).collect();
+    if offers.is_empty() { return; }
+    let holder = obs.factory_line(crate::sim::production::ProductionCategory::Infantry)
+        .and_then(|line| line.product_entity);
+    // Awaiting factory holders do not trigger another world scan. Gather
+    // candidate sites once, only if an actual field resource can be allocated.
+    let mut sites: Option<BTreeMap<u64, EnemyEntity>> = None;
+    let mut visible: Option<Vec<EnemyEntity>> = None;
+    let mut capacity = None;
+    for (target, actor, type_id) in offers {
+        // An existing assignment is authoritative, even if an emergency
+        // spent this resource on another target. Never resurrect a retired
+        // purchase after that assignment ends.
+        if obs.owns_object(target) || (obs.owns_object(actor) && obs.owned_by_hand(actor)) {
+            brain.tracked.retire_engineer_offer(actor);
+            continue;
+        }
+        // A same-frame emergency proposal is not yet a committed task.
+        // Revisit its real result next frame rather than consuming our offer.
+        if out.ordered_this_frame(actor) { continue; }
+        if brain.tracked.tasks.get(actor).is_some()
+            || brain.specialist_waypoints.contains_key(&actor)
+            || brain.specialist_shuttles.values().any(|trip| trip.has_passenger(actor)) {
+            brain.tracked.retire_engineer_offer(actor);
+            continue;
+        }
+        if !super::engineer_delivery::delivery_ready(&brain.census, actor, type_id,
+            holder, obs.inside_transport(actor).is_some()) { continue; }
+        let Some(unit) = brain.census.unit(actor).copied() else { continue; };
+        if unit.traits.spy || unit.in_service() || brain.tracked.held(now, actor)
+            || brain.tracked.primary_goal(actor).is_some()
+            || brain.safety.specialist_returning(actor)
+            || brain.safety.reserved(rules, obs, &unit)
+            || out.attachments.iter().any(|a| a.actor == actor)
+            || obs.destination(actor).is_some()
+            || brain.campaign_repairs.values().any(|(id, _, _)| *id == actor) {
+            continue;
+        }
+        let sites = sites.get_or_insert_with(|| obs.engineering_sites(rules)
+            .filter_map(|(site, repair)| (!repair).then_some((site.entity_id, site)))
+            .collect());
+        let Some(site) = sites.get(&target) else { continue; };
+        let capacity = capacity.get_or_insert_with(||
+            super::plan::capture_capacity(rules, obs, &brain.census, Some(out)));
+        if !super::plan::can_acquire_target(capacity, rules, obs, target) { continue; }
+        let Some(ty) = obs.object_type(rules, unit.type_id) else { continue; };
+        let visible = visible.get_or_insert_with(|| obs.visible_enemy_entities().collect());
+        // No early Capture or speculative task on a shrouded, occupied,
+        // currently unsafe or ferry-only target. Such offers may be evaluated
+        // by the existing detour/ferry selectors if their own route is valid.
+        if !super::asset_ops::capture_opportunity(brain, rules, obs, site, visible)
+            || !engineer_target_available(brain, rules, obs, &unit, ty, site)
+            || brain.specialist_shuttles.values().any(|trip| trip.capture_prize(obs) == Some(target))
+            || brain.census.units.iter().any(|other| other.entity_id != actor
+                && other.traits.engineer
+                && super::safety::native_capture_target(obs, other) == Some(target)) {
+            continue;
+        }
+        if let Some(job) = brain.tracked.deliver_engineer_offer(obs.house(), now,
+            actor, type_id, target, site.cell, unit.cell) {
+            let _ = super::plan::reserve_acquire_target(capacity, rules, obs, target);
+            log::info!("auto play: engineer_resource_delivered tick={now} actor={actor} target={target} task={}", job.id.0);
+        }
+    }
+}
+
 fn capital_dispatch_hints(brain:&AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     out:&Outbox,ready:&[EnemyEntity])->BTreeMap<u64,u64> {
     let tick=obs.tick();
@@ -405,12 +480,17 @@ pub(super) fn captures(
     // actually lost its target, another engineer must not replace it.
     let live_prizes:BTreeSet<_>=brain.census.units.iter().filter(|u|u.traits.engineer)
         .filter_map(|u|super::safety::native_capture_target(obs,u)).collect();
+    let mut capacity = None;
     let eligible_engineer_targets: Vec<_> = engineer_targets.iter().copied()
         .filter(|target|!live_prizes.contains(&target.entity_id))
         .filter(|target|!brain.specialist_shuttles.values().any(|trip|
             trip.capture_prize(obs)==Some(target.entity_id)))
         .filter(|target| super::asset_ops::capture_opportunity(brain,rules,obs,target,&site_threats))
-        .collect();
+        .filter(|target| {
+            let capacity = capacity.get_or_insert_with(||
+                super::plan::capture_capacity(rules, obs, &brain.census, Some(out)));
+            super::plan::can_acquire_target(capacity, rules, obs, target.entity_id)
+        }).collect();
     let structures: Vec<(u16, u16)> = obs.visible_enemy_entities()
         .filter(|entity| obs.object_type(rules, entity.type_id).is_some_and(|ty| {
             ty.category == ObjectCategory::Building && ty.is_base_defense
@@ -702,6 +782,8 @@ pub(super) fn captures(
                     .filter(|job| job.kind == JobKind::Engineer)
                     .and_then(|job| free.iter().find(|target| Some(target.entity_id) == job.target)
                         .copied()))
+                .or_else(|| brain.tracked.engineer_delivery_target(obs.house(), tick, unit.entity_id, unit.type_id)
+                    .and_then(|id| free.iter().find(|site| site.entity_id == id).copied()))
                 // V37: an operation retains its high-value objective across
                 // frames and engineers. It still passes this exact same native
                 // Capture, path/guard and TaskLedger admission pipeline.
@@ -765,7 +847,9 @@ pub(super) fn captures(
                     &&brain.specialist_risk_after.get(&(id,site.entity_id)).is_none_or(|at|tick>=*at))
                     .collect();
                 let screened=brain.joint_ops.screened_prize();
-                sites.sort_by_key(|site|(screened!=Some(site.entity_id),
+                let purchased=brain.tracked.engineer_delivery_target(obs.house(), tick, id, unit.type_id);
+                sites.sort_by_key(|site|(purchased!=Some(site.entity_id),
+                    screened!=Some(site.entity_id),
                     std::cmp::Reverse(super::asset_ops::capture_priority(
                         rules,obs,site,unit.cell,brain.census.refineries<2)),
                     squared_distance(unit.cell,site.cell),site.entity_id));
@@ -773,8 +857,12 @@ pub(super) fn captures(
                     specialist_detour(rules,obs,unit.cell,site.entity_id,ty.movement_zone,
                         |from,to|risk.route(from,to)&&brain.safety.specialist_route(false,from,to))
                         .map(|post|(site.entity_id,post))){
-                    if issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
-                        TrackedKind::Move,None,Some(post),Goal::Move{cell:post}){
+                    let capacity = capacity.get_or_insert_with(||
+                        super::plan::capture_capacity(rules, obs, &brain.census, Some(out)));
+                    if super::plan::can_acquire_target(capacity, rules, obs, target)
+                        && issue_tracked(&mut brain.tracked,brain.trace,out,rules,obs,id,
+                            TrackedKind::Move,None,Some(post),Goal::Move{cell:post}){
+                        let _ = super::plan::reserve_acquire_target(capacity, rules, obs, target);
                         brain.tracked.tasks.release(id);
                         brain.specialist_waypoints.insert(id,(target,post,unit.cell,tick,tick.saturating_add(900)));
                         issued+=1;
@@ -3907,7 +3995,8 @@ pub(super) fn slave_miners(
                 && !brain.census.enemies.iter().any(|enemy|
                     obs.is_cell_visible(enemy.cell.0,enemy.cell.1)
                     && super::squared_distance(enemy.cell,p.cell) <= 12*12)));
-        if !useful_remote { continue; }
+        if !useful_remote || !super::plan::can_release_structure(rules, obs,
+            &brain.census, out, unit.entity_id) { continue; }
         out.intent(Intent::UndeployBuilding { entity_id: unit.entity_id });
         brain.slave_pack_after = now.saturating_add(1200);
         log::info!("auto play: depleted slave refinery {} at {:?} relocates toward known ore",
@@ -4007,7 +4096,8 @@ pub(super) fn sell_hard_to_hold(
             || ty.super_weapon.is_some()
             || ty.super_weapon2.is_some()
             || super::build::earns_its_keep(rules, ty);
-        if !may_sell_captured(far, hurt, threatened, strategic) {
+        if !may_sell_captured(far, hurt, threatened, strategic)
+            || !super::plan::can_release_structure(rules, obs, &brain.census, out, unit.entity_id) {
             continue;
         }
         let abandoned = !space.ground_at(unit.cell).buildable();
@@ -5326,6 +5416,17 @@ impl SpecialistShuttle {
             && obs.health(carrier).is_some_and(|hp|hp>0)).then_some(self.progress)
     }
 
+    /// A boarding or route ticket is not a native capture. For power
+    /// planning only, require a still-live engineer and a real acquisition
+    /// cursor from the same observation before asking for capacity.
+    pub(super) fn power_capture_prize(&self, rules:&RuleSet, obs:&Observation<'_>)->Option<u64> {
+        if self.initial_boarding.is_some() { return None; }
+        let target = self.capture_prize(obs)?;
+        self.passengers.iter().any(|p| !obs.owned_by_hand(p.actor)
+            && obs.health(p.actor).is_some_and(|hp| hp > 0)
+            && obs.capture_acquires_structure(rules, p.actor, target)).then_some(target)
+    }
+
     pub(super) fn capture_prize(&self,obs:&Observation<'_>)->Option<u64> {
         (self.capture&&!self.returning&&obs.tick()<self.until
             && self.passengers.iter().any(|p|obs.owns_object(p.actor)
@@ -5621,7 +5722,13 @@ pub(super) fn ferry_objectives(brain:&AssistBrain,rules:&RuleSet,obs:&Observatio
         && !brain.specialist_shuttles.values().any(|trip|trip.capture_prize(obs)==Some(e.entity_id))
         && super::asset_ops::capture_opportunity(brain,rules,obs,e,visible)).collect();
     let screened=brain.joint_ops.screened_prize();
-    sites.sort_by_key(|e|(screened!=Some(e.entity_id),
+    let holder = obs.factory_line(crate::sim::production::ProductionCategory::Infantry)
+        .and_then(|line| line.product_entity);
+    let purchases: BTreeSet<_> = brain.tracked.engineer_delivery_offers(obs.house(), obs.tick())
+        .filter(|&(_, actor, ty)| super::engineer_delivery::delivery_ready(
+            &brain.census, actor, ty, holder, obs.inside_transport(actor).is_some()))
+        .map(|(target, _, _)| target).collect();
+    sites.sort_by_key(|e|(!purchases.contains(&e.entity_id), screened!=Some(e.entity_id),
         std::cmp::Reverse(super::asset_ops::capture_priority(
         rules,obs,e,home,brain.census.refineries<2)),e.entity_id));
     let mut objectives:Vec<_>=sites.into_iter().map(|e|(e,true)).collect();
@@ -6238,7 +6345,14 @@ pub(super) fn specialist_transports(
     }
     if carrier_count==0{return;}
     carriers.rotate_left((now/60) as usize%carrier_count);
-    let objectives=ferry_probe_objectives(ferry_objectives(brain,rules,obs,&visible),now/60);
+    let mut capacity = None;
+    let objectives = ferry_objectives(brain,rules,obs,&visible).into_iter()
+        .filter(|(site,capture)| !*capture || {
+            let capacity = capacity.get_or_insert_with(||
+                super::plan::capture_capacity(rules, obs, &brain.census, Some(out)));
+            super::plan::can_acquire_target(capacity, rules, obs, site.entity_id)
+        }).collect();
+    let objectives=ferry_probe_objectives(objectives,now/60);
     if !taxi_only {
         // A sampled objective set is not a request. When no carrier was
         // eligible the original code skips this query, so do not report zero.
@@ -6275,7 +6389,8 @@ pub(super) fn specialist_transports(
             && obs.inside_transport(u.entity_id).is_none()
             && obs.attack_target(u.entity_id).is_none()
             && obs.can_enter_transport(rules,u.entity_id,id)).copied().collect();
-        passengers.sort_by_key(|u|(!u.traits.engineer,cell_distance(u.cell,carrier.cell),u.entity_id));
+        passengers.sort_by_key(|u|(brain.tracked.engineer_delivery_target(obs.house(), now, u.entity_id, u.type_id).is_none(),
+            !u.traits.engineer,cell_distance(u.cell,carrier.cell),u.entity_id));
         // Rotate the tail instead of permanently ignoring more distant
         // passengers after the cheap nearest-candidate fast path.
         let head=passengers.len().min(6);
@@ -6283,7 +6398,10 @@ pub(super) fn specialist_transports(
         if tail>0{passengers[head..].rotate_left((now/60) as usize%tail);}
         for u in passengers.iter().take(12) {
             if taxi_only&&!u.traits.engineer{continue;}
-            for &(site,capture) in &objectives {
+            let purchased = brain.tracked.engineer_delivery_target(obs.house(), now, u.entity_id, u.type_id);
+            let preferred = |site: &(EnemyEntity, bool)| site.1 && purchased == Some(site.0.entity_id);
+            for &(site,capture) in objectives.iter().filter(|site|preferred(site))
+                .chain(objectives.iter().filter(|site|!preferred(site))) {
                 if boat.gunner&&(!capture||!u.traits.engineer){continue;}
                 if !ferry_passenger_for(brain,rules,obs,u,site,capture)
                     || (capture && brain.specialist_shuttles.values().any(|p|p.target==site.entity_id&&p.capture))
@@ -6316,6 +6434,13 @@ pub(super) fn specialist_transports(
                             && !cohort.iter().any(|p|p.actor==ally.entity_id)
                             && obs.can_contribute_attack(rules,ally.entity_id,site.entity_id));
                     if contested && cohort.len()<2 && !local{continue;}
+                }
+                if capture {
+                    let capacity = capacity.get_or_insert_with(||
+                        super::plan::capture_capacity(rules, obs, &brain.census, Some(out)));
+                    if !super::plan::reserve_acquire_target(capacity, rules, obs, site.entity_id) {
+                        continue;
+                    }
                 }
                 let ids:Vec<_>=cohort.iter().map(|p|p.actor).collect();
                 let observation=next_ferry_observation(brain,obs,id,site.entity_id);

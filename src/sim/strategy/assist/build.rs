@@ -1857,10 +1857,13 @@ fn build_next<'r>(
     // The proactive research answer bypasses next_building_for's power splice.
     // Include the generator in the same bounded funding sequence.
     let mut research_power = false;
+    // One projection for all alternatives considered within this request,
+    // including any previous queue in the same frame.
+    let power = plan::PowerPool::read(rules, obs, &brain.census).with_proposals(rules, obs, out);
     if matches!(chosen.item, Item::Radar | Item::Aircraft | Item::Tech
         | Item::Superweapon | Item::SupportSuperweapon)
-        && plan::power_deficit(rules,obs,&brain.census,chosen.ty.power.min(0))>0 {
-        let Some((ty,type_id))=research_generator(brain,rules,obs,chosen.ty.power)
+        && power.deficit(chosen.ty.power.min(0))>0 {
+        let Some((ty,type_id))=research_generator_for_gap(brain,rules,obs,power.deficit(chosen.ty.power))
             .filter(|(ty,id)|available(ty,*id)) else { return; };
         chosen=plan::Chosen {step:None,item:Item::Power,ty,type_id};
         research_power=true;
@@ -1869,16 +1872,16 @@ fn build_next<'r>(
     // position still draws from the *same house-wide power grid*. Gate that
     // path too, and put its replacement generator at the frontier anchor.
     if chosen.item == Item::Defense
-        && plan::consumer_breaks_reserve(rules, obs, &brain.census, chosen.ty.power)
+        && power.consumer_breaks_reserve(chosen.ty.power)
     {
         let Some((ty, type_id)) = available_core(rules,obs,&rules.build_power_types,Group::Power,&available)
         else { return; };
         chosen = plan::Chosen { step: None, item: Item::Power, ty, type_id };
     }
-    if chosen.ty.power<0&&plan::power_deficit(rules,obs,&brain.census,chosen.ty.power)>0
-        &&!grid_can_wait_for_core(brain,rules,obs,chosen.item,chosen.ty) {
+    if chosen.ty.power<0&&power.deficit(chosen.ty.power)>0
+        &&(power.proposed_drain > 0 || !grid_can_wait_for_core(brain,rules,obs,chosen.item,chosen.ty)) {
         let provider=if research_type(rules,chosen.ty){
-            research_generator(brain,rules,obs,chosen.ty.power).filter(|(ty,id)|available(ty,*id))
+            research_generator_for_gap(brain,rules,obs,power.deficit(chosen.ty.power)).filter(|(ty,id)|available(ty,*id))
         }else{available_core(rules,obs,&rules.build_power_types,Group::Power,&available)};
         let Some((ty,type_id))=provider else{return;};
         chosen=plan::Chosen{step:None,item:Item::Power,ty,type_id};
@@ -2116,14 +2119,17 @@ fn build_next<'r>(
         obs.credits(),
         obs.power_balance(),
         brain.census.fighters,
-        plan::power_deficit(rules, obs, &brain.census, 0),
-        obs.power_output(),
-        obs.power_drain(),
-        plan::planned_output(rules, obs, &brain.census)
+        power.committed_drain.saturating_sub(power.committed_output),
+        power.live_output,
+        power.live_drain,
+        power.committed_output
     );
     if let Some(anchor) = focused {
         brain.outpost_builds.insert(type_id, anchor);
     }
+    log::debug!("auto play: resource_power_pool tick={} live_balance={} committed_output={} committed_drain={} proposed_drain={} request_power={} projected_deficit={}",
+        obs.tick(),power.live_balance(),power.committed_output,power.committed_drain,
+        power.proposed_drain,ty.power,power.deficit(ty.power));
     out.intent(request);
     if research_type(rules,ty)||ty.ore_purifier||ty.factory_plant||ty.cloning{
         log::info!("auto play: ap020r5b_research_purchase tick={} type={} level={:?} required={} proposed=true",
@@ -2317,9 +2323,8 @@ fn queue_defense_in_parallel(
             |item| item == Item::Defense)
     ) else { return; };
     let request=Intent::QueueProduction{type_id:chosen.type_id};
-    let extra_draw=plan::proposed_power_draw(rules,obs,out);
-    if plan::consumer_breaks_reserve(rules,obs,&brain.census,
-        chosen.ty.power.min(0).saturating_sub(extra_draw))
+    let power = plan::PowerPool::read(rules, obs, &brain.census).with_proposals(rules, obs, out);
+    if power.consumer_breaks_reserve(chosen.ty.power)
         ||obs.in_production(rules,chosen.type_id)||obs.intent_on_cooldown(&request)
         ||obs.can_build(rules,chosen.ty,true)!=CanBuild::Yes||!obs.has_producer(rules,chosen.ty)
     {return;}
@@ -2427,6 +2432,11 @@ fn queue_safe_walls(
     }
     let request=Intent::QueueProduction{type_id:segment.type_id};
     if obs.intent_on_cooldown(&request){return;}
+    let Some(ty) = obs.object_type(rules, segment.type_id) else { return; };
+    if ty.power < 0 && plan::PowerPool::read(rules, obs, &brain.census)
+        .with_proposals(rules, obs, out).consumer_breaks_reserve(ty.power) {
+        return;
+    }
     out.intent(request);
     brain.wall_build = Some(WallBuild {
         type_id: segment.type_id, entity_id: None, ready_since: None, release_requested_at: None,
@@ -2792,7 +2802,12 @@ fn research_type(rules:&RuleSet,ty:&ObjectType)->bool{
 
 fn research_generator<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>,
     draw:i32)->Option<(&'r ObjectType,InternedId)>{
-    let gap=plan::power_deficit(rules,obs,&brain.census,draw.min(0));
+    research_generator_for_gap(brain,rules,obs,
+        plan::power_deficit(rules,obs,&brain.census,draw.min(0)))
+}
+
+fn research_generator_for_gap<'r>(brain:&AssistBrain,rules:&'r RuleSet,obs:&Observation<'_>,
+    gap:i32)->Option<(&'r ObjectType,InternedId)>{
     if gap<=0{return None;}
     // A generator is a prerequisite investment only when one legal plant
     // actually covers this projected shortfall. A real current brownout

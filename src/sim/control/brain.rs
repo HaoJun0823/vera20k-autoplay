@@ -39,6 +39,31 @@ pub struct Attachment {
     pub post: Option<(u16, u16)>,
 }
 
+/// Counts actual arbitration operations, not unique actors or native refusals.
+/// Observational only: no policy may read these counters to issue an order.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActorOrderStats {
+    pub(crate) requested: u64,
+    pub(crate) rank_denied: u64,
+    pub(crate) rank_replaced: u64,
+    pub(crate) review_removed: u64,
+    pub(crate) review_replaced: u64,
+    pub(crate) review_inserted: u64,
+    pub(crate) urgent_duplicates: u64,
+}
+
+impl ActorOrderStats {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.requested = self.requested.saturating_add(other.requested);
+        self.rank_denied = self.rank_denied.saturating_add(other.rank_denied);
+        self.rank_replaced = self.rank_replaced.saturating_add(other.rank_replaced);
+        self.review_removed = self.review_removed.saturating_add(other.review_removed);
+        self.review_replaced = self.review_replaced.saturating_add(other.review_replaced);
+        self.review_inserted = self.review_inserted.saturating_add(other.review_inserted);
+        self.urgent_duplicates = self.urgent_duplicates.saturating_add(other.urgent_duplicates);
+    }
+}
+
 /// Everything a brain asks for in one frame.
 #[derive(Debug, Default)]
 pub struct Outbox {
@@ -75,6 +100,7 @@ pub struct Outbox {
     /// about the order, not about who asked first, so the strongest ask wins
     /// wherever it appears in the frame.
     wants: BTreeMap<u64, (u8, usize)>,
+    actor_order_stats: ActorOrderStats,
     /// Explicit, bounded tactical alternatives. These are not orders, do
     /// not touch L1/L2, and cannot claim Tracker ownership before admission.
     /// Only the strategy that evaluated an alternate can register it.
@@ -133,11 +159,13 @@ impl Outbox {
     /// before the frame's orders leave, so the engine still sees one order per
     /// object and the winner is the same whichever pass asked first.
     pub fn want(&mut self, actor: u64, rank: u8, goal: Goal) -> bool {
+        self.actor_order_stats.requested += 1;
         if self
             .wants
             .get(&actor)
             .is_some_and(|(held, _)| *held <= rank)
         {
+            self.actor_order_stats.rank_denied += 1;
             // The object already has an ask at least this strong: this one is
             // not sent, and `false` is what tells the caller not to remember
             // an order the object never received.
@@ -151,7 +179,9 @@ impl Outbox {
         self.disengagements.remove(&actor);
         self.orders.push(Order { actor, goal });
         let index = self.orders.len() - 1;
-        self.wants.insert(actor, (rank, index));
+        if self.wants.insert(actor, (rank, index)).is_some() {
+            self.actor_order_stats.rank_replaced += 1;
+        }
         true
     }
 
@@ -189,6 +219,7 @@ impl Outbox {
             if !retain{erased.push(order.actor);}
             retain
         });
+        self.actor_order_stats.review_removed += erased.len() as u64;
         for actor in erased {
             self.proposal_owners.remove(&actor);
             self.disengagements.remove(&actor);
@@ -204,7 +235,13 @@ impl Outbox {
         // A final reviewer owns one native command for an actor. A late
         // replacement must not leave an earlier Attack/Move in L2's queue,
         // where both might be admitted in the same frame.
+        let before = self.orders.len();
         self.orders.retain(|old|old.actor!=order.actor);
+        if self.orders.len() == before {
+            self.actor_order_stats.review_inserted += 1;
+        } else {
+            self.actor_order_stats.review_replaced += 1;
+        }
         self.orders.push(order);
     }
 
@@ -215,15 +252,33 @@ impl Outbox {
         // First emergency request wins for each actor, preserving the native
         // execution order. Remove any old lower-priority native request for
         // those actors before placing the emergency block at the front.
-        let mut actors=BTreeSet::new();
-        urgent.retain(|order|actors.insert(order.actor));
-        for actor in &actors {
+        let mut actors=BTreeMap::new();
+        let proposed = urgent.len();
+        urgent.retain(|order|actors.insert(order.actor,false).is_none());
+        self.actor_order_stats.urgent_duplicates += (proposed - urgent.len()) as u64;
+        for actor in actors.keys() {
             self.proposal_owners.remove(actor);
             self.disengagements.remove(actor);
         }
-        self.orders.retain(|order|!actors.contains(&order.actor));
+        // Count replaced actors, not old vector rows: the counter has the
+        // same meaning even if a caller supplied duplicate raw orders.
+        self.orders.retain(|order| {
+            if let Some(replaced) = actors.get_mut(&order.actor) {
+                *replaced = true;
+                false
+            } else {
+                true
+            }
+        });
+        let replaced = actors.values().filter(|&&value| value).count();
+        self.actor_order_stats.review_replaced += replaced as u64;
+        self.actor_order_stats.review_inserted += (actors.len() - replaced) as u64;
         urgent.append(&mut self.orders);
         self.orders=urgent;
+    }
+
+    pub(crate) fn actor_order_stats(&self) -> ActorOrderStats {
+        self.actor_order_stats
     }
 
     /// Keep at most two *evaluated* alternative targets for a possible
@@ -332,6 +387,33 @@ impl Outbox {
 #[cfg(all(test, tests_sim_c_g))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_simplification_arbitration_metrics_do_not_change_winners_or_receipts() {
+        let mut out = Outbox::default();
+        let shot = Goal::Attack { target: 42 };
+        assert!(out.want(1, 6, Goal::Guard));
+        assert!(!out.want(1, 7, Goal::Stop));
+        assert!(out.want(1, 3, shot));
+        assert!(out.claim_winner(1, shot, ProposalOwner::Joint));
+        assert!(out.want(2, 6, Goal::Guard));
+        out.resolve();
+        assert!(out.winner_is(1, shot, ProposalOwner::Joint));
+        out.review_retain_orders(|o| o.actor != 2);
+        out.review_push_order(Order { actor: 1, goal: shot });
+        assert!(!out.winner_is(1, shot, ProposalOwner::Joint));
+        out.review_prepend_orders(vec![
+            Order { actor: 3, goal: Goal::Guard },
+            Order { actor: 3, goal: Goal::Stop },
+            Order { actor: 1, goal: Goal::Stop },
+        ]);
+        assert_eq!(out.orders.len(), 2);
+        assert_eq!(out.actor_order_stats(), ActorOrderStats {
+            requested: 4, rank_denied: 1, rank_replaced: 1,
+            review_removed: 1, review_replaced: 2, review_inserted: 1,
+            urgent_duplicates: 1,
+        });
+    }
 
     /// The frame's arbiter: the strongest ask owns the object, whoever made it
     /// and in whatever order. Two passes that disagree are a fact about their

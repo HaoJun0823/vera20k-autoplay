@@ -527,13 +527,13 @@ fn capture_approach(rules:&RuleSet,obs:&Observation<'_>,actor:u64,target:u64,
 
 pub(super) fn specialist_approach_safe(rules:&RuleSet,obs:&Observation<'_>,
     actor:u64,target:u64)->bool {
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     capture_approach(rules,obs,actor,target,true,&visible,None,None)
 }
 
 pub(super) fn garrison_approach_safe(rules:&RuleSet,obs:&Observation<'_>,
     actor:u64,target:u64)->bool {
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     capture_approach(rules,obs,actor,target,false,&visible,None,None)
 }
 
@@ -547,7 +547,7 @@ pub(super) fn observe_specialist_routes(brain:&mut AssistBrain,rules:&RuleSet,ob
         brain.safety.specialist_samples.clear();return;
     }
     let mut current=BTreeMap::new();
-    let visible=std::cell::OnceCell::<Vec<EnemyEntity>>::new();
+    let visible=std::cell::OnceCell::new();
     for u in brain.census.units.iter().filter(|u|
         u.controllable()&&(u.traits.engineer||u.traits.spy)
             &&(!u.in_service()||u.mission.known()==Some(MissionType::Capture))){
@@ -557,7 +557,7 @@ pub(super) fn observe_specialist_routes(brain:&mut AssistBrain,rules:&RuleSet,ob
         let destination=target.and_then(|t|obs.observed_object_cell(t))
             .or_else(||obs.destination(id));
         let Some(destination)=destination else{continue;};
-        let known=visible.get_or_init(||obs.visible_enemy_entities().collect());
+        let known=visible.get_or_init(||obs.visible_enemy_snapshot());
         let exposed=if u.traits.spy{
             !orders::spy_leg_safe(&envelopes(rules,obs,id,known,true),u.cell,u.cell,false)
         }else{
@@ -742,7 +742,7 @@ pub(super) fn firing_post(rules: &RuleSet, obs: &Observation<'_>, unit: &Unit,
     let outer = (weapon.range_leptons.div_euclid(per_cell)-1).clamp(0,32);
     let inner = weapon.minimum_range_leptons.max(0).div_euclid(per_cell)+1;
     if outer < inner { return None; }
-    let visible: Vec<_> = obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let guns = envelopes(rules,obs,unit.entity_id,&visible,false);
     let valid = |cell: Cell| {
         within_firing_annulus(cell,at,inner,outer)
@@ -776,7 +776,7 @@ pub(super) fn firing_post(rules: &RuleSet, obs: &Observation<'_>, unit: &Unit,
 pub(super) fn firing_here(rules: &RuleSet, obs: &Observation<'_>, unit: &Unit, target: u64) -> bool {
     if obs.engage(rules,unit.entity_id,target) != Engage::Ready
         || !obs.can_hurt(rules,unit.entity_id,target) { return false; }
-    let visible: Vec<_> = obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     !covered(&envelopes(rules,obs,unit.entity_id,&visible,false),unit.cell)
 }
 
@@ -1033,7 +1033,7 @@ pub(super) fn recover(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observatio
         if !already && !parasite && !servicing && unit.health_permille>=600
             && !brain.safety.repair_visits.contains_key(&id)
             && super::advance::decisive_member(brain,tick,id) {continue;}
-        let enemies=visible.get_or_insert_with(||obs.visible_enemy_entities().collect::<Vec<_>>());
+        let enemies=visible.get_or_insert_with(||obs.visible_enemy_snapshot());
         if !already && !parasite && !servicing && unit.controllable()
             && !unit.in_service() && !unit.traits.irreplaceable
             && unit.health_permille<=600
@@ -1230,7 +1230,7 @@ pub(super) fn recall_orphans(brain:&mut AssistBrain,rules:&RuleSet,
     obs:&Observation<'_>,out:&mut Outbox) {
     let now=obs.tick();
     if now%15!=0 {return;}
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let mut anchors:Vec<Cell>=brain.census.yard_cells.iter().chain(brain.census.refinery_cells.iter())
         .copied().collect();
     if let Some(home)=brain.census.base_cell {anchors.push(home);}
@@ -1794,7 +1794,8 @@ impl Director{
 
     pub(super) fn known_control_leg(&self,rules:&RuleSet,obs:&Observation<'_>,id:u64,
         from:Cell,to:Cell,escape:bool)->bool{
-        tactics::psychic_immune(rules,obs,id)||self.control_guns.iter().all(|(_,g)|
+        self.control_guns.is_empty() || tactics::psychic_immune(rules,obs,id)
+            || self.control_guns.iter().all(|(_,g)|
             safe_leg(std::slice::from_ref(g),from,to,escape))
     }
 }
@@ -2152,7 +2153,7 @@ fn review_rotations(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     replacements:&mut BTreeMap<u64,Option<Goal>>) {
     if brain.charge_rotating.is_empty() {return;}
     let tick=obs.tick();
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let rotating:Vec<_>=brain.census.units.iter().filter(|u|u.controllable() && !u.in_service()
         && !obs.own_repair_service(rules,u.entity_id)
         && brain.charge_rotating.get(&u.entity_id).is_some_and(|(_,until)|tick<*until))
@@ -2216,7 +2217,7 @@ fn review_isolated(brain:&mut AssistBrain,rules:&RuleSet,obs:&Observation<'_>,
     let tick=obs.tick();
     // Keep the final check bounded; unreachable new orders are checked every
     // frame, mobile threat comparisons on the ordinary short cadence.
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let units:Vec<_>=brain.census.units.iter().filter(|u|
         u.controllable() && u.traits.combat && !u.traits.engineer
         && !u.in_service() && ground_recovery_unit(rules,obs,u)
@@ -2682,7 +2683,7 @@ pub(super) fn review_strike_escape(brain:&mut AssistBrain,rules:&RuleSet,
     let guns:Vec<_>=strikes.iter().map(|s|
         Envelope{at:s.cell,reach:s.radius.saturating_add(1)}).collect();
     let proposed:BTreeMap<_,_>=out.orders.iter().map(|o|(o.actor,o.goal)).collect();
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let mut replacements=BTreeMap::new();
     let mut reserved=BTreeSet::new();
     let now=obs.tick();
@@ -2863,7 +2864,7 @@ pub(super) fn review(brain: &mut AssistBrain, rules: &RuleSet, obs: &Observation
                 || matches!(proposed.get(&u.entity_id),Some(Goal::Capture {..}))))))
         .cloned().collect();
     if !units.is_empty() {
-        let visible: Vec<_> = obs.visible_enemy_entities().collect();
+        let visible = obs.visible_enemy_snapshot();
         let mut by_type = BTreeMap::new();
         for unit in &units {
             let id = unit.entity_id;
@@ -3173,7 +3174,7 @@ pub(super) fn stop_rejected_attack(brain:&mut AssistBrain,rules:&RuleSet,
     obs:&Observation<'_>,out:&mut Outbox,target:u64,actors:&BTreeSet<u64>){
     out.review_retain_orders(|o|!actors.contains(&o.actor)||o.goal!=(Goal::Attack{target}));
     let mut ordered:BTreeSet<_>=out.orders.iter().map(|o|o.actor).collect();
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     for &id in actors{
         let Some(u)=brain.census.unit(id).copied()else{continue;};
         if ordered.contains(&id)||!u.controllable()||u.in_service()

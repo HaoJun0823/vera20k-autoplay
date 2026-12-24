@@ -53,6 +53,12 @@ pub(super) fn p3_continuity_enabled() -> bool {
     *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_P3_CONTINUITY").ok().as_deref()))
 }
 
+/// Actor 06: independently reversible native short-move continuity.
+pub(super) fn actor_continuity_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_setting(std::env::var("AUTOPLAY_ACTOR_CONTINUITY").ok().as_deref()))
+}
+
 /// P3-03A production-core budget and counter-priority policy.
 pub(super) fn p3_core_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -216,6 +222,7 @@ pub(super) mod expand;
 mod frontier;
 mod intelligence;
 pub(super) mod kite;
+mod local_motion;
 pub(super) mod joint_ops;
 pub(super) mod micro;
 pub(super) mod naval;
@@ -765,6 +772,7 @@ impl AssistBrain {
     pub fn new(_seed: u64) -> Self {
         log::info!("auto play: p3_standoff_policy enabled={}",p3_standoff_enabled());
         log::info!("auto play: p3_continuity_policy enabled={}",p3_continuity_enabled());
+        log::info!("auto play: actor06_continuity_policy enabled={}",actor_continuity_enabled());
         log::info!("auto play: p3_core_policy enabled={}",p3_core_enabled());
         log::info!("auto play: p3_asset_policy enabled={}",p3_asset_enabled());
         log::info!("auto play: p3_endgame_policy enabled={}",p3_endgame_enabled());
@@ -1116,6 +1124,7 @@ impl AssistBrain {
     fn release_actor_to_player(&mut self, actor: u64) {
         self.operations.release_actor(actor);
         self.engineer_delivery.release_actor(actor,self.last_tick);
+        self.tracked.retire_engineer_offer(actor);
         self.expansion_deploy_attempt.remove(&actor);
         let now=self.last_tick;
         self.specialist_shuttles.retain(|carrier,task|{
@@ -1263,7 +1272,11 @@ impl Brain for AssistBrain {
         // On large maps a legal multi-minute Move is not a 450-frame mistake.
         // Preserve it only when the native destination is unchanged AND the
         // actor is making observable progress; stuck walkers still expire.
+        let reconcile_local_steps = obs.forces_enabled() && actor_continuity_enabled();
         for unit in &self.census.units {
+            if reconcile_local_steps {
+                local_motion::observe_step(&mut self.tracked,self.trace,rules,obs,unit);
+            }
             self.tracked.observe_travel_progress(obs.tick(), unit.entity_id,
                 unit.cell, obs.destination(unit.entity_id));
         }
@@ -1272,6 +1285,7 @@ impl Brain for AssistBrain {
         for end in released {
             self.finish_specialist_job(obs.tick(),end);
         }
+        plan::observe_task_power(self, rules, obs);
         self.engineer_delivery.observe(obs,&self.census,&self.tracked.tasks);
         orders::observe_campaign_repairs(self,rules,obs);
         recon::Director::observe(self,rules,obs,&sightings);
@@ -1660,6 +1674,7 @@ impl Brain for AssistBrain {
             super_ops::dispatch_strikes(self,rules,obs,out);
             orders::disarm_bombs(self,rules,obs,out);
             orders::bridges(self, rules, obs, out);
+            orders::allocate_engineer_deliveries(self, rules, obs, out);
             orders::specialist_transports(self, rules, obs, out);
             // Boarding and engineer repairs reserve only a spare specialist.
             // Run them before generic capture selection, which otherwise
@@ -1676,6 +1691,7 @@ impl Brain for AssistBrain {
             asset_ops::Director::muster(self, rules, obs, out);
             orders::captures(self, rules, obs, out);
             orders::repair_garrisons(self,rules,obs,out);
+            plan::observe_task_power(self, rules, obs);
         }
         if obs.production_enabled() {
             orders::pack_captured_yard(self, rules, obs, out);
@@ -1712,8 +1728,7 @@ impl Brain for AssistBrain {
             advanced::station_home_reserve(self, rules, obs, out);
             advanced::secure_captured_assets(self,rules,obs,out,asset_review);
             advanced::repair_ifvs(self, rules, obs, out);
-            dodge::run(self, rules, obs, out);
-            kite::run(self, rules, obs, out);
+            local_motion::run(self, rules, obs, out);
             orders::crates(self, rules, obs, out);
             // V40: a safe blast route can become unsafe when friends move.
             // Check in-flight bombs *before* offering a new target.
@@ -1880,6 +1895,9 @@ impl Brain for AssistBrain {
                 super_ops::filter_native_transit(self,obs,out);
             }else{safety::clear_strike_leases(self,obs.tick());}
         }else{safety::clear_strike_leases(self,obs.tick());}
+        // L2 assigns remaining electricity capacity to actual surviving
+        // acquisition/conversion effects, before existing proposal settlement.
+        plan::allocate_power_transitions(rules, obs, &self.census, out);
         // The joint operation must not mistake an Outbox proposal erased by
         // later reviewers for a successfully submitted L2 order.
         if let Some(id)=self.trace {
@@ -1947,7 +1965,7 @@ impl Brain for AssistBrain {
         // must not survive into a later replay: otherwise command hotspots
         // can be attributed to the wrong branch during acceptance.
         if obs.tick()%600==0 {
-            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-capital-delivery-evidence parent=skylyn-native-capital-opportunity-continuity contract=1",obs.tick());
+            log::info!("auto play: skylyn_revision tick={} candidate=skylyn-native-runtime-simplification-04 parent=skylyn-native-runtime-simplification-03 contract=1",obs.tick());
             log::info!("auto play: ap020_revision tick={} revision=AP-020 parent=AP-019 batch=R5f uca={} sbe={} barracks_first={}",obs.tick(),tactics::uca_enabled(),sbe_enabled(),barracks_first_enabled());
         }
         if obs.tick() % 600 == 0 {
@@ -1975,7 +1993,7 @@ impl Brain for AssistBrain {
         // L2 receipt accounting happens in orders_admitted, below.
         if let Some(nanos)=performance.finish(){
             self.performance.record(obs,nanos,self.census.units.len(),self.census.enemies.len(),
-                out.orders.len(),out.intents.len());
+                out.orders.len(),out.intents.len(),out.actor_order_stats());
             if obs.tick()%600==0{
                 log::info!("auto play: stable_u19_lifecycle tick={} exclusive={} unavailable={} detached={} specialist_jobs={} active_ferries={} ferry_members={} handoffs={} asset_guards={} joint={:?}",
                     obs.tick(),self.census.exclusive.len(),self.census.unavailable.len(),
@@ -2109,6 +2127,7 @@ impl Brain for AssistBrain {
         for receipt in receipts {
             self.operations.admitted(receipt);
             self.engineer_delivery.admitted(receipt);
+            self.tracked.engineer_purchase_admitted(receipt);
             let attempt = receipt.attempt;
             match receipt.command {
                 Command::DeployMcv { entity_id } => self.tracked.tasks.bind_yard_attempt(entity_id, attempt),
@@ -2127,6 +2146,7 @@ impl Brain for AssistBrain {
         for receipt in receipts {
             self.operations.executed(receipt);
             self.engineer_delivery.executed(receipt);
+            self.tracked.engineer_purchase_executed(receipt);
             match receipt.command {
                 Command::QueueProduction { type_id } => {
                     // Diagnostic only: match the candidate's exact frame and
@@ -2165,6 +2185,7 @@ impl Brain for AssistBrain {
     fn work_scope_changed(&mut self, production: bool, forces: bool, _abilities: bool) {
         self.operations.scope_changed(self.last_tick,production,forces);
         self.engineer_delivery.scope_changed(self.last_tick,production,forces);
+        if !production || !forces { self.tracked.close_engineer_offers(); }
         if !forces {
             self.asset_ops.revoke_opportunities(self.last_tick);
         }

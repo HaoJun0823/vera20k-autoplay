@@ -128,8 +128,8 @@ pub(super) fn run(
     // the "attacked the base while a tank killed it" report.
     // Historic sightings are useful to pick a destination, but not a live
     // firing target. Every prioritisation below uses *current* vision only.
-    let visible_enemies: BTreeSet<u64> = obs.visible_enemy_entities()
-        .map(|enemy| enemy.entity_id).collect();
+    let visible = obs.visible_enemy_snapshot();
+    let visible_enemies = obs.visible_enemy_ids();
     let aimed_at: std::collections::BTreeMap<u64, u64> = brain
         .census
         .enemies
@@ -187,11 +187,14 @@ pub(super) fn run(
                 && obs.health(enemy).is_some_and(|hp| hp.saturating_mul(2) > ty.strength))
                 .then_some(enemy)
         }).collect();
-    let mut work=collect(brain,rules,obs,tick,&visible_enemies,&aimed_at,
+    let mut work=collect(brain,rules,obs,tick,visible_enemies.as_ref(),&aimed_at,
         &economic_raiders,&controllers,&liberators);
     let turn=work.len();
     if turn>0 {work.rotate_left((tick as usize)%turn);}
     let mut issued = 0;
+    // The power pool is consulted only by an actual selected capture
+    // weapon candidate. Ordinary fire never pays for another grid scan.
+    let power_capacity = std::cell::OnceCell::new();
     for item in work {
         if issued >= MICRO_ORDERS_PER_FRAME {
             break;
@@ -231,9 +234,8 @@ pub(super) fn run(
                 .filter(|cell| super::orders::reachable(rules, obs, item.entity_id, *cell)
                     && !super::tactics::unsafe_post(rules, obs, item.entity_id, *cell));
             if let Some(cell) = home
-                && super::orders::issue_tracked(&mut brain.tracked, brain.trace,
-                    out, rules, obs, item.entity_id, super::tracked::TrackedKind::Avoid,
-                    None, Some(cell), Goal::Move { cell })
+                && super::local_motion::submit_move(&mut brain.tracked, brain.trace,
+                    rules, obs, out, item.entity_id, super::tracked::TrackedKind::Avoid, cell)
             {
                 brain.avoid_retreat_until.insert(item.entity_id, tick.saturating_add(225));
                 issued += 1;
@@ -273,9 +275,8 @@ pub(super) fn run(
             if let Some(cell) = super::tactics::evade_controller(
                 brain,rules, obs, item.entity_id, item.cell, position)
             {
-                if super::orders::issue_tracked(&mut brain.tracked, brain.trace,
-                    out, rules, obs, item.entity_id, TrackedKind::Dodge,
-                    None, Some(cell), Goal::Move { cell }) {
+                if super::local_motion::submit_move(&mut brain.tracked, brain.trace,
+                    rules, obs, out, item.entity_id, TrackedKind::Dodge, cell) {
                     brain.avoid_retreat_until.insert(item.entity_id,
                         tick.saturating_add(150));
                     issued += 1;
@@ -320,6 +321,9 @@ pub(super) fn run(
             .is_some_and(|ty|ty.disguise_when_still);
         if let Some(enemy) = in_reach_ready(
             brain.census.enemies.iter()
+                // Keep the knowledge roster and the original circular reach.
+                // Reject distant rows before expensive capture/weapon queries.
+                .filter(|enemy| within_engage_radius(item.cell, enemy.cell, item.reach))
                 // A visible controller of our stolen unit is the legitimate
                 // target. Do not spend this cycle killing the captured tank.
                 .filter(|enemy| visible_enemies.contains(&enemy.entity_id))
@@ -366,10 +370,16 @@ pub(super) fn run(
                     && !super::advanced::protect_controlled_friend(brain,rules,obs,item.entity_id,target)
                     && super::orders::admits(rules, obs, item.entity_id, &Goal::Attack { target })
                     && obs.can_contribute_attack(rules,item.entity_id,target)
+                    && (!item.unit.traits.power_controller
+                        || super::plan::transition_demand(rules, obs, item.entity_id,
+                            Goal::Attack { target }).is_none_or(|(key, draw)|
+                                super::plan::transition_fits(power_capacity.get_or_init(||
+                                    super::plan::capture_capacity(rules, obs, &brain.census, Some(out))),
+                                    rules, obs, key, draw)))
                     && (!super::tactics::unfavourable_direct_trade(
                         rules, obs, item.entity_id, target)
                         || super::tactics::finish_window(rules,obs,item.entity_id,target,
-                            item.cell,&obs.visible_enemy_entities().collect::<Vec<_>>())
+                            item.cell,visible.as_ref())
                         || super::tactics::supported_direct_trade(&brain.census, rules, obs,
                             item.entity_id, target, item.cell))
             },
@@ -787,11 +797,12 @@ fn collect(
                     && obs.can_hurt(rules,unit.entity_id,target));
             let deployed = obs.is_deployed(unit.entity_id);
             let reach = super::tactics::actor_reach(rules,obs,unit.entity_id);
-            let under_fire = brain.census.enemies.iter().any(|enemy| {
-                visible.contains(&enemy.entity_id)
-                    && aimed_at.get(&enemy.entity_id)==Some(&unit.entity_id)
-                    && obs.engage(rules,enemy.entity_id,unit.entity_id)==Engage::Ready
-                    && obs.can_hurt(rules,enemy.entity_id,unit.entity_id)
+            // aimed_at already contains only visible enemies in the known
+            // roster. Do not scan that entire roster again for every unit.
+            let under_fire = aimed_at.iter().any(|(enemy,target)| {
+                *target==unit.entity_id
+                    && obs.engage(rules,*enemy,unit.entity_id)==Engage::Ready
+                    && obs.can_hurt(rules,*enemy,unit.entity_id)
             });
             // Preserve an ongoing attack unless the unit is *being hit* by a
             // reachable hostile. An attack on a neutral wall is not such a
@@ -812,20 +823,20 @@ fn collect(
                 && obs.entity_type(rules, unit.entity_id)
                     .is_some_and(|ty| ty.disguise_when_still)
                 && brain.census.enemies.iter().any(|enemy| {
-                    obs.is_cell_visible(enemy.cell.0, enemy.cell.1)
+                    within_candidate_radius(unit.cell, enemy.cell, reach)
+                        && obs.is_cell_visible(enemy.cell.0, enemy.cell.1)
                         && obs.entity_type(rules, enemy.entity_id)
                             .is_some_and(|ty| ty.category == ObjectCategory::Infantry)
-                        && squared_distance(unit.cell, enemy.cell) <= (reach + 1).pow(2)
                         && obs.can_hurt(rules, unit.entity_id, enemy.entity_id)
                 });
             let building_target=current_target.is_some_and(|id|
                 obs.entity_type(rules,id).is_some_and(|ty|ty.category==ObjectCategory::Building));
             let priority_contact=building_target && brain.census.enemies.iter().any(|enemy|
-                visible.contains(&enemy.entity_id) && Some(enemy.entity_id)!=current_target
+                within_candidate_radius(unit.cell,enemy.cell,reach)
+                && visible.contains(&enemy.entity_id) && Some(enemy.entity_id)!=current_target
                 && (economic_raiders.contains(&enemy.entity_id)
                     || controllers.contains(&enemy.entity_id)
                     || liberators.contains(&enemy.entity_id))
-                && squared_distance(unit.cell,enemy.cell)<=(reach+1).pow(2)
                 && !obs.visible_enemy_invulnerable(enemy.entity_id)
                 && obs.engage(rules,unit.entity_id,enemy.entity_id)==Engage::Ready
                 && obs.can_hurt(rules,unit.entity_id,enemy.entity_id));
@@ -845,12 +856,10 @@ fn collect(
             // runs (`AssistBrain::void_orders_the_world_does_not_show`), so the
             // walk that was refused, found no path or was interrupted is asked
             // again now rather than on its 450-frame term.
-            let deployed = obs.is_deployed(unit.entity_id);
             let ty = obs.object_type(rules, unit.type_id);
             let pilot = ty.map_or(super::pilots::Pilot::Structure, |ty| {
                 super::pilots::Pilot::of(rules, ty)
             });
-            let reach = super::tactics::actor_reach(rules,obs,unit.entity_id);
             work.push(Work {
                 unit:*unit,
                 entity_id: unit.entity_id,
@@ -886,6 +895,21 @@ fn in_reach(
     in_reach_ready(enemies,from,reach,answers,rank,|_|true)
 }
 
+fn cell_distance_sq(from: (u16,u16), to: (u16,u16)) -> i64 {
+    let dx = i64::from(from.0) - i64::from(to.0);
+    let dy = i64::from(from.1) - i64::from(to.1);
+    dx * dx + dy * dy
+}
+
+fn within_candidate_radius(from: (u16,u16), to: (u16,u16), reach: i32) -> bool {
+    let r = i64::from(reach) + i64::from(ENGAGE_MARGIN_CELLS);
+    cell_distance_sq(from,to) <= r * r
+}
+
+fn within_engage_radius(from: (u16,u16), to: (u16,u16), reach: i32) -> bool {
+    reach > 0 && within_candidate_radius(from,to,reach)
+}
+
 fn in_reach_ready<R:Ord>(
     enemies: impl Iterator<Item = (u64, (u16, u16), bool, bool)>,
     from: (u16, u16),
@@ -897,9 +921,8 @@ fn in_reach_ready<R:Ord>(
     if reach <= 0 {
         return None;
     }
-    let reach = (reach + ENGAGE_MARGIN_CELLS).max(1);
     enemies
-        .filter(|(_, cell, _, _)| squared_distance(*cell, from) <= reach * reach)
+        .filter(|(_, cell, _, _)| within_engage_radius(from, *cell, reach))
         .filter(|(id, _, _, _)| answers(*id))
         // The gun pointed at this unit is the first answer, whatever else is
         // in reach: a unit that answers the crowd in front of it while a tank
@@ -914,7 +937,7 @@ fn in_reach_ready<R:Ord>(
                 !ready(*id),
                 rank(*id),
                 *structure,
-                squared_distance(*cell, from),
+                cell_distance_sq(*cell,from),
                 *id,
             )
         })
@@ -1019,7 +1042,7 @@ fn safe_mining_raid_leg(
     if super::tactics::controller_covering_path(rules, obs, from, to).is_some() {
         return false;
     }
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible=obs.visible_enemy_snapshot();
     if !super::safety::safe_leg(&super::safety::envelopes(rules,obs,actor,&visible,false),from,to,false) {
         return false;
     }
@@ -1224,9 +1247,17 @@ fn emergency_raid_retreat(
 
 #[cfg(all(test, tests_sim_p_s))]
 mod v29_raid_policy_tests {
-    use super::safe_mining_raid_leg;
+    use super::{safe_mining_raid_leg, within_engage_radius};
     use crate::rules::ruleset::RuleSet;
     use crate::sim::control::observation::Observation;
+
+    #[test]
+    fn runtime_simplification_05_engagement_broad_phase_preserves_circle_and_margin() {
+        assert!(within_engage_radius((10,10),(14,10),3));
+        assert!(!within_engage_radius((10,10),(14,14),3));
+        assert!(!within_engage_radius((10,10),(10,10),0));
+        assert!(!within_engage_radius((0,0),(u16::MAX,u16::MAX),3));
+    }
 
     #[test]
     fn a_clear_retreat_path_is_not_an_automatic_combat_order() {

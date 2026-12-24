@@ -445,6 +445,9 @@ pub(super) struct Traits {
     /// the victim whole and the unit's gun on cooldown. A layer that would walk
     /// this unit must not.
     pub(super) channels: bool,
+    /// A possible ownership-transfer weapon, including elite/permanent MC.
+    /// Only native target-dependent selection confirms a particular shot.
+    pub(super) power_controller: bool,
 }
 
 /// Seats at which a type is a transport rather than a fighting unit, in the
@@ -508,6 +511,12 @@ impl Traits {
                 weapon_traits.channels |= warhead.temporal || warhead.mind_control;
             }
         }
+        let power_controller = (0..if ty.gunner { 1 } else { ty.weapon_record_count() })
+            .flat_map(|slot| [ty.weapon_at(slot), ty.elite_weapon_at(slot)])
+            .flatten().filter_map(|name| rules.weapon(name))
+            .any(|weapon| !weapon.never_use && rules.weapon_warhead(weapon).is_some_and(|head|
+                head.mind_control || rules.ares() && head.ares_combat()
+                    .is_some_and(|combat| combat.mind_control_permanent())));
         let captures = ty.engineer || ty.infiltrate;
         // A firing platform with OpenTopped=yes belongs in the attack army,
         // even with transport-sized seating. Its boarding is still handled
@@ -558,6 +567,7 @@ impl Traits {
             suicide: weapon_traits.suicide,
             splash: weapon_traits.splash || weapon_traits.area_fire,
             channels: weapon_traits.channels,
+            power_controller,
         }
     }
 }
@@ -667,6 +677,17 @@ pub(super) struct Census {
     /// way: written once per type per refresh, read once per question.
     pub(super) types: BTreeMap<InternedId, TypeFacts>,
     pub(super) lines: [Line; 6],
+    /// Unique visible native acquisition commitments, rebuilt with the census.
+    /// They are a power projection, not a second mission/task owner.
+    pub(super) power_transitions: super::plan::PowerTransitions,
+    /// Desired capacity of existing capture assignments, not native commitments.
+    /// Refreshed after task reconciliation, never an independent task owner.
+    pub(super) task_power_transitions: super::plan::PowerTransitions,
+    /// Rated generating capacity already on the native retirement path.
+    pub(super) pending_output_losses: BTreeMap<u64, i32>,
+    /// Remaining nameplate output of own plants currently building up.
+    /// None only for an unrefreshed/manual fixture census.
+    pub(super) future_construction_output: Option<i32>,
     pub(super) units: Vec<Unit>,
     pub(super) unit_index:BTreeMap<u64,usize>,
     // Immutable positions/control facts for this refresh only. Task readiness
@@ -931,6 +952,10 @@ impl Census {
         self.counts = [0; 5];
         self.by_type.clear();
         self.lines = [Line::default(); 6];
+        self.power_transitions.clear();
+        self.task_power_transitions.clear();
+        self.pending_output_losses.clear();
+        self.future_construction_output = Some(0);
         self.units.clear();
         self.unit_index.clear();
         self.combat_cells=None;
@@ -999,6 +1024,23 @@ impl Census {
                 traits.suicide=w.suicide;
                 traits.splash=w.area_fire||head.is_some_and(|wh|wh.cell_spread_f64>1.0);
                 traits.channels=head.is_some_and(|wh|wh.temporal||wh.mind_control);
+                traits.power_controller = !w.never_use && head.is_some_and(|wh|
+                    wh.mind_control || rules.ares() && wh.ares_combat()
+                        .is_some_and(|combat|combat.mind_control_permanent()));
+            }
+            // Include native actions even when the actor is player-owned by
+            // hand: their grid demand competes with automation, but this
+            // observation never claims or modifies those actors.
+            let deploy_pending = ty.deploys_into.is_some()
+                && obs.own_structure_deploy_pending(entity.entity_id);
+            if entity.health > 0 && (entity.orderable || deploy_pending) {
+                if let Some((key, draw)) = super::plan::observe_native_transition(
+                    rules, obs, entity.entity_id, entity.mission,
+                    traits.power_controller || ty.category == ObjectCategory::Building,
+                    deploy_pending) {
+                    self.power_transitions.entry(key)
+                        .and_modify(|old| *old = (*old).max(draw)).or_insert(draw);
+                }
             }
             let hand=obs.owned_by_hand(entity.entity_id);
             let combat = traits.combat;
@@ -1025,6 +1067,16 @@ impl Census {
                 self.yard_makers += 1;
             }
             if ty.category == ObjectCategory::Building {
+                let retiring = entity.mission.known() == Some(crate::sim::mission::MissionType::Selling);
+                if retiring {
+                    let loss = obs.own_structure_output_at_risk(rules, entity.entity_id);
+                    if loss > 0 { self.pending_output_losses.insert(entity.entity_id, loss); }
+                }
+                if !retiring && ty.power > 0 && obs.building_under_construction(entity.entity_id) {
+                    if let Some(output) = self.future_construction_output.as_mut() {
+                        *output = output.saturating_add(super::plan::future_plant_output(ty, entity.health));
+                    }
+                }
                 self.home_cells.push(entity.cell);
                 if strike {self.own_strike_sites+=1;}
                 self.base_cell.get_or_insert(entity.cell);

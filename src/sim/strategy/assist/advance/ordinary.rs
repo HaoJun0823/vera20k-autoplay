@@ -1267,7 +1267,7 @@ pub(in crate::sim::strategy::assist) fn run(
     let mut units:Vec<_>=brain.census.units.iter().copied()
         .filter(|u|member(brain,u.entity_id) && eligible(brain,rules,obs,u)).collect();
     if units.is_empty(){return false;}
-    let visible:Vec<_>=obs.visible_enemy_entities().collect();
+    let visible = obs.visible_enemy_snapshot();
     let by_id:BTreeMap<_,_>=visible.iter().map(|e|(e.entity_id,*e)).collect();
     let old_focus=brain.ordinary.focus;
     if offensive_allowed(brain) && brain.ordinary.groups.keys().any(|id|!by_id.contains_key(id)) {
@@ -1472,7 +1472,7 @@ pub(in crate::sim::strategy::assist) fn run(
         // Local native-ready contacts are independent of the strategic
         // target. A directly threatened unit can respond even during a
         // retreat from an unrelated stalled job.
-        let mut local_shots=Vec::new();
+        let mut best_local = None;
         for e in obs.visible_enemies_in_box(u.cell,CONTACT as u16) {
             let aims=obs.attack_target(e.entity_id)==Some(id);
             // An ordinary healthy shooter keeps its existing firing cycle;
@@ -1493,12 +1493,14 @@ pub(in crate::sim::strategy::assist) fn run(
                 && tactics::finish_window(rules,obs,id,e.entity_id,u.cell,&visible);
             if !normal && !finish {continue;}
             let (slow,volleys)=tactics::local_fire_rank(rules,obs,id,e.entity_id);
-            local_shots.push(((!aims,!finish,!better,slow,
+            let rank = (!aims,!finish,!better,slow,
                 !super::super::convergence::mobile_threat(rules,obs,&e),
-                volleys,cell_distance(u.cell,e.cell),e.entity_id),e));
+                volleys,cell_distance(u.cell,e.cell),e.entity_id);
+            if best_local.as_ref().is_none_or(|(best,_)| rank < *best) {
+                best_local = Some((rank,e));
+            }
         }
-        local_shots.sort_unstable_by_key(|(rank,_)|*rank);
-        if let Some((rank,e))=local_shots.first().copied() {
+        if let Some((rank,e))=best_local {
             let emergency=!rank.0;
             let finish=!rank.1;
             let better=!rank.2;
@@ -1604,7 +1606,7 @@ pub(in crate::sim::strategy::assist) fn run(
         if !native_ready
             &&let Some(target)=screen_candidates.get(&id).copied()
             &&let Some(hp)=obs.health(target).filter(|hp|*hp>0)
-            &&local_shots.is_empty()
+            &&best_local.is_none()
             &&!obs.visible_enemies_in_box(u.cell,8).iter().any(|enemy|
                 obs.attack_target(enemy.entity_id)==Some(id)
                     &&obs.can_hurt(rules,enemy.entity_id,id))
@@ -1670,7 +1672,10 @@ pub(in crate::sim::strategy::assist) fn run(
         // A ready, legal local target beats an approach to remote scenery.
         // Among local approaches keep the current Job first; do not chase
         // enemies beyond the local boundary just because they once existed.
-        let mut options:Vec<_>=visible.iter().copied().filter(|e|local(*e)
+        // Both local alternatives are bounded by HOME_CONTACT. The
+        // index is a broad phase; retain the exact policy and sorted rank.
+        let mut options:Vec<_>=obs.visible_enemies_in_box(u.cell, HOME_CONTACT.max(CONTACT) as u16)
+            .into_iter().filter(|e|local(*e)
             && !blocked(brain,now,id,e.entity_id)
             && *admission.entry(e.entity_id).or_insert_with(||allowed(brain,rules,obs,*e))
             && (ready(rules,obs,u,*e)
