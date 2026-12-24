@@ -1927,6 +1927,85 @@ impl<'a> Observation<'a> {
 
 
 
+    /// Own native gunner selection and rank. No passenger identity or
+    /// foreign retained state is returned.
+    pub(crate) fn l0_own_gunner_words(&self,actor:u64)->Option<(i32,i32,u16)> {
+        let e=self.sim.entities().get(actor)?;
+        if e.owner()!=self.house{return None;}
+        Some((e.current_weapon_number(),e.current_turret_index(),e.veterancy.rank()))
+    }
+
+    pub(crate) fn l0_own_rank(&self,actor:u64)->Option<u16> {
+        let e=self.sim.entities().get(actor)?;
+        (e.owner()==self.house).then(||e.veterancy.rank())
+    }
+
+    /// Direct espionage branch, not the combined engineer/garrison predicate.
+    /// Restrict to legal currently observable actors before native evaluation.
+    pub(crate) fn l0_spy_entrance(&self,rules:&RuleSet,actor:u64,target:u64)->Option<bool> {
+        if !self.current_contact(rules,actor)?.own || !self.is_hostile(self.current_contact(rules,target)?.actor) {
+            return None;
+        }
+        Some(self.sim.infiltrator_building_action(actor,target,rules))
+    }
+
+    /// The exact engineer action distinction (including Damage vs Capture).
+    /// Do not expose foreign state beyond the native contextual action.
+    pub(crate) fn l0_engineer_action(&self,rules:&RuleSet,actor:u64,target:u64)
+        ->Option<crate::sim::world::EngineerBuildingAction> {
+        if !self.current_contact(rules,actor)?.own {return None;}
+        self.current_contact(rules,target)?;
+        self.sim.engineer_building_action(actor,target,rules)
+    }
+
+    /// Installed upgrade count and three raw type slots are private to the
+    /// owning seat. The native admission is the type/host gate, not placement.
+    pub(crate) fn l0_upgrade_host(&self,rules:&RuleSet,host:u64,upgrade:&ObjectType)
+        ->Option<(i8,[Option<InternedId>;3],bool)> {
+        let e=self.sim.entities().get(host)?;
+        if e.owner()!=self.house || e.category()!=EntityCategory::Structure{return None;}
+        let installed=e.building_upgrades();
+        let admits=crate::sim::building_upgrades::can_install_building_upgrade(
+            self.sim.entities(),self.sim.interner(),host,upgrade,self.house,rules);
+        Some((installed.count(),*installed.types(),admits))
+    }
+
+    /// Full selected entry row in addition to CanEnterTransport (which
+    /// can also answer positively for a grinder that has no cargo).
+    pub(crate) fn l0_absorb_entry(&self,rules:&RuleSet,passenger:u64,building:u64)->Option<bool> {
+        if !self.current_contact(rules,passenger)?.own || !self.current_contact(rules,building)?.own {
+            return None;
+        }
+        use crate::sim::world::{EntryBaseAction,EntryClickAction};
+        Some(self.sim.entry_click_action(passenger,building,EntryBaseAction::Select,rules)
+            ==Some(EntryClickAction::Enter))
+    }
+
+    /// Raw latches for the own absorber; not the effective house meter.
+    pub(crate) fn l0_absorber_state(&self,host:u64)->Option<(bool,bool,i32)> {
+        let (e,core)=self.sim.entities().get_with_core(host)?;
+        if e.owner()!=self.house || e.category()!=EntityCategory::Structure{return None;}
+        let status=core.status();
+        Some((e.building_online(),status.is_warped_out(),e.emp_remaining()))
+    }
+
+    /// Advisor calls can run outside the Board's private query scope. Keep
+    /// legacy canonical cell lookup stamps on a detached per-thread word.
+    pub(crate) fn with_l0_advisor_dummy_scope<R>(&self, work: impl FnOnce() -> R) -> R {
+        let _scope = self.sim.resolved_terrain().map(|terrain| terrain.detach_cell_dummy());
+        work()
+    }
+
+    /// A single currently visible cell, using the native overlay registry.
+    /// No scan of hidden ore, and no distinction between hidden and missing.
+    pub(crate) fn l0_visible_ore_at(&self, rules: &RuleSet, cell: (u16,u16)) -> bool {
+        let (x,y) = cell;
+        let Some(grid) = self.sim.overlay_grid() else { return false; };
+        if x >= grid.width() || y >= grid.height() || !self.is_cell_visible(x,y) { return false; }
+        grid.cell(x,y).overlay_id.and_then(|id|rules.overlay_registry().flags(id))
+            .is_some_and(|flags|flags.tiberium)
+    }
+
     /// Keep both actual native fire results; engage_error(None) is ambiguous
     /// (Ok and missing). Only evaluate a current legal target from an own
     /// actor. The outer None does not distinguish hidden/missing targets.
@@ -2381,6 +2460,104 @@ impl<'a> Observation<'a> {
 
     pub(crate) fn extra_factory_duration(&self,rules:&RuleSet,ty:&ObjectType)->(i32,i32) {
         crate::sim::production::extra_factory_duration(self.sim,rules,self.house,ty)
+    }
+
+    // L0-06 read-only seams. Existing controller summaries retain their
+    // current semantics; the advisor additionally sees independent holders
+    // and waiting demands, without creating a second economy/queue owner.
+    pub(crate) fn l0_wallet(&self) -> Option<(i32,i32,i32)> {
+        let wallet=self.sim.houses().get(&self.house)?.economy();
+        Some((wallet.credits(),wallet.available_money(),wallet.spent_credits()))
+    }
+
+    pub(crate) fn l0_binary_frame(&self) -> u32 {
+        self.sim.session().binary_frame()
+    }
+
+    pub(crate) fn l0_own_factory(&self,holder:crate::sim::production::FactoryHolder)
+        -> Option<&crate::sim::production::Factory> {
+        self.sim.production().factories().factory(holder).filter(|f|f.owner()==self.house)
+    }
+
+    pub(crate) fn l0_factory_frozen(&self,holder:crate::sim::production::FactoryHolder)->Option<bool> {
+        use crate::sim::production::FactoryHolder::*;
+        match holder {
+            House(owner,_) => (owner==self.house).then_some(false),
+            Building(actor)|PlayerBuilding(actor,_) => {
+                let e=self.sim.entities().get(actor)?;
+                (e.owner()==self.house).then(||e.temporal().is_warped())
+            }
+        }
+    }
+
+    pub(crate) fn l0_own_factories(&self)->impl Iterator<Item=&crate::sim::production::Factory>+'_ {
+        self.sim.production().factories().holders_insertion_ordered()
+            .filter_map(move |(_,f)|(f.owner()==self.house).then_some(f))
+    }
+
+    pub(crate) fn l0_own_demands(&self)->impl Iterator<Item=&crate::sim::production::Demand>+'_ {
+        self.sim.production().demands().iter().filter(move |d|d.owner()==self.house)
+    }
+
+    pub(crate) fn l0_own_repairing_buildings(&self)->impl Iterator<Item=u64>+'_ {
+        self.sim.entities().values().filter(move |e|e.owner()==self.house
+            && e.category()==EntityCategory::Structure
+            && self.sim.entities().is_alive(e.stable_id()) && e.building.repairing.is_on())
+            .map(|e|e.stable_id())
+    }
+
+    pub(crate) fn l0_repair_remaining(&self,rules:&RuleSet,id:u64)->Option<i32> {
+        let e=self.sim.entities().get(id)?;
+        if e.owner()!=self.house || !self.sim.entities().is_alive(id)
+            || !e.building.repairing.is_on() {return None;}
+        let ty=self.object_type(rules,e.type_ref()).filter(|t|t.category==ObjectCategory::Building)?;
+        if self.eh(e).current()>=ty.strength {return Some(0);}
+        crate::sim::production::repair_remaining(e,self.eh(e),ty,rules,self.l0_binary_frame())
+            .map(|(_,cost)|cost)
+    }
+
+    pub(crate) fn l0_queue_mode(&self,rules:&RuleSet)
+        -> Option<crate::sim::control::knowledge_query::economic::QueueMode> {
+        use crate::sim::control::knowledge_query::economic::QueueMode;
+        self.sim.houses().get(&self.house)?;
+        Some(if !self.sim.owner_is_human(self.house){QueueMode::ComputerNative}
+            else if rules.general.per_factory_queues{QueueMode::IndependentPlayer}
+            else{QueueMode::SharedPlayer})
+    }
+
+    pub(crate) fn l0_production_cadence(&self,rules:&RuleSet,ty:&ObjectType)->(i32,u32,u32,u32) {
+        crate::sim::production::l0_production_cadence(self.sim,rules,self.house,ty)
+    }
+
+    pub(crate) fn l0_power_snapshot(&self)->Option<crate::sim::control::knowledge_query::economic::PowerSnapshot> {
+        use crate::sim::control::knowledge_query::economic::PowerSnapshot;
+        let state=self.sim.power_states().get(&self.house)?;
+        let (effective_output,effective_drain)=state.effective_totals();
+        Some(PowerSnapshot{retained_output:state.total_output(),retained_drain:state.total_drain(),
+            effective_output,effective_drain,low_power:state.low_power(),
+            blackout_frames:state.blackout_remaining(self.l0_binary_frame())})
+    }
+
+    pub(crate) fn l0_asset_cash_read(&self,rules:&RuleSet,id:u64)
+        -> Option<crate::sim::control::knowledge_query::economic::AssetCashRead> {
+        use crate::sim::control::knowledge_query::economic::AssetCashRead;
+        let entity=self.sim.entities().get(id)?;
+        if entity.owner()!=self.house || entity.category()!=EntityCategory::Structure {return None;}
+        let house=self.sim.houses().get(&self.house)?;
+        let kind=self.object_type(rules,entity.type_ref())?;
+        if kind.category!=ObjectCategory::Building {return None;}
+        let upgrades=entity.building_upgrades().types();
+        let upgrade_timers=std::array::from_fn(|i|upgrades[i]
+            .map(|type_id|(type_id,entity.seldom.ares.cash_upgrade_timers[i])));
+        let live=!self.el(entity).in_limbo() && self.eh(entity).current()>0
+            && !self.ed(entity).is_dying() && !entity.in_construction_bstate()
+            && !self.em(entity).is_constructing_or_selling();
+        Some(AssetCashRead{type_id:entity.type_ref(),binary_frame:self.l0_binary_frame(),
+            live,passive_owner:house.multiplay_passive(),
+            operational:self.sim.building_operational_state(id,rules),
+            warped:entity.temporal().is_warped() || self.own_warp_in_progress(id),
+            base_timer:self.sim.entities().produce_cash(id).map(|cash|cash.timer()),
+            upgrades:upgrade_timers})
     }
 
     /// Whether a rule-defined super is available to this actual house.

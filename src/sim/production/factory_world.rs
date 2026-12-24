@@ -184,6 +184,31 @@ pub(crate) fn extra_factory_duration(
     (before, duration(&inputs))
 }
 
+/// L0 calculator: rate-clamped homogeneous production durations. Keep the
+/// actual native speed count distinct from the number of eligible producers.
+/// The extra-factory case assumes one additional MFB-counting factory; the
+/// single case is the same input override used by independent player queues.
+pub(crate) fn l0_production_cadence(
+    sim: &Simulation, rules: &RuleSet, owner: InternedId, obj: &ObjectType,
+) -> (i32, u32, u32, u32) {
+    let mut inputs = time_to_build_inputs(
+        &sim.interner, &sim.houses, &sim.power_states,
+        sim.production.live_rules(), rules, owner, obj,
+    );
+    let factor = sim.houses.get(&owner)
+        .map_or(1 << 16, |house| house.module_build_time_factor());
+    let duration = |inputs: &TimeToBuildInputs| {
+        let time = compute_time_to_build(inputs, rules.ares_form(), obj.ares_production(), factor);
+        u32::from(build_step_rate(time)) * u32::from(PRODUCTION_STEPS)
+    };
+    let count = inputs.factory_count;
+    let shared = duration(&inputs);
+    inputs.factory_count = count.saturating_add(1);
+    let extra = duration(&inputs);
+    inputs.factory_count = 1;
+    (count, shared, extra, duration(&inputs))
+}
+
 /// Compute total build time in frames for `owner` building `obj`, optionally
 /// forcing single-factory speed for independent per-building queues.
 pub(super) fn object_time_to_build_with_speed(

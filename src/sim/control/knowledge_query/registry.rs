@@ -7,11 +7,11 @@
 use crate::rules::capabilities::Tag;
 use crate::rules::combat_capability::WeaponEffect;
 
-pub const REGISTRY_VERSION: u16 = 4;
+pub const REGISTRY_VERSION: u16 = 9;
 pub const PROVIDER: &str = "vera20k.native";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolKind { Interpret, Observe, Calculate, Predict }
+pub enum ToolKind { Interpret, Observe, Calculate, Predict, Advise }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidencePolicy { ResolvedRules, NativeRead, CurrentOrRemembered, Model }
@@ -24,6 +24,9 @@ pub enum Access { Public, Internal }
 pub enum ObservationScope {
     ProcessedRules, OwnSeat, CurrentContact, CurrentOrRemembered,
     VisibleCells, AuthoredMap, OwnActor,
+    /// A typed composition delegates the scope of each explicit item to
+    /// its existing source descriptor/predicate; never a broader grant.
+    PerSource,
 }
 
 /// Nominal explicit work charging, not host CPU time or a wall-clock promise.
@@ -158,6 +161,60 @@ define_tools! {
     RoutePrefix, "route_prefix", Observe, NativeRead, Public, OwnActor,
         "Own actor ID", "RoutePrefixQuote", Fixed(26),
         "Existing bounded adjacent Foot queue, no path recomputation; empty is not arrival, route safety or ETA.";
+    BaseTemplate, "base_template", Advise, ResolvedRules, Public, ProcessedRules,
+        "Ordered explicit type IDs, offset", "BaseTemplatePage", Variable("one per type plus all authored weapon slots"),
+        "Role relationships, all inspected types including unknown and non-buildings; not construction eligibility, desired quantities or a final layout.";
+    BuildingSiteAdvice, "building_site_advice", Advise, Model, Public, VisibleCells,
+        "Building type, ordered candidate origins, offset, explicit reference list", "BuildingSitePage", Variable("type plus slots, one per reference, each candidate plus references and nested sites"),
+        "Visible native placement predicate and origin distances to supplied observed references; no ranking, lane/path, safe site or complete threat/resource field.";
+    AirSortieAdvice, "air_sortie_advice", Advise, NativeRead, Public, OwnActor,
+        "Own aircraft, explicit hostile target, ordered own dock IDs, offset", "AirSortieAdvice", Variable("three initial plus weapon_cycle, effective_weapons, optional fire and one plus service per dock"),
+        "Own current fire errors, timers/ammo, alternatives and candidate dock facts; no guarantee of launch, drop, impact, return, air route or free pad.";
+    ProductionForecast, "production_forecast", Predict, Model, Public, OwnSeat,
+        "Explicit own shared, independent or native computer holder", "ProductionForecast", Fixed(3),
+        "Retained product, balance, cadence, next native charge and conditional paid future completion; held-complete is not delivery.";
+    ProductionCapacity, "production_capacity", Calculate, Model, Public, OwnSeat,
+        "Native prospective type ID", "ProductionCapacity", Fixed(5),
+        "Native current/one-extra-MFB/single-factory duration and eligible producers. Independent player slots add lanes, shared slots add rate; no computer throughput claim.";
+    EconomicAssetQuote, "economic_asset_quote", Advise, Model, Public, OwnSeat,
+        "Building type or own building, future-frame horizon", "EconomicAssetQuote", Variable("two for type plus four for own base and up to three upgrade timers"),
+        "Authored economic mechanisms; nominal periodic transactions from own native timers only under continuous live/operational/no-warp/unchanged conditions. Not startup, mine or actual wallet profit.";
+    EconomyForecast, "economy_forecast", Predict, Model, Public, OwnSeat,
+        "Explicit horizon, other inflow/outflow assumptions, own periodic asset IDs", "EconomyForecast", Variable("one initial + each own holder, queue, demand, repair and asset; nested asset quote"),
+        "All retained own commitments and explicit assumed transactions; no income clairvoyance, time-of-payment, actual balance prediction or spending permission.";
+    PowerForecast, "power_forecast", Calculate, Model, Public, OwnSeat,
+        "Explicit building additions, foreign current acquisitions, own removals", "PowerForecast", Variable("one initial plus each proposed change"),
+        "Retained/effective meter with conditional demand and rated output-at-risk; no captured/unfinished generation credit in reserve, no exact native re-assessment or command admission.";
+    CombinationQuote, "combination_quote", Interpret, NativeRead, Public, OwnActor,
+        "Own passenger and own carrier", "CombinationQuote", Variable("four fixed plus nested transport_quote"),
+        "Separate cargo, open-top, absorber and conditional ordinary Gunner mode. Does not choose a gunner or predict actual boarding/fire/temporal transfer.";
+    GarrisonEffectQuote, "garrison_effect_quote", Interpret, NativeRead, Public, CurrentContact,
+        "Own infantry and current building", "GarrisonEffectQuote", Variable("four fixed plus nested garrison_quote"),
+        "Native occupation facts, conditional infantry weapon or RA2 building slots and base reach. Foreign count/IDs private; no selected shooter or actual DPS forecast.";
+    InfiltrationEffectQuote, "infiltration_effect_quote", Interpret, NativeRead, Public, CurrentContact,
+        "Own spy and current hostile building", "InfiltrationEffectQuote", Fixed(6),
+        "Isolated direct spy entrance branch; stock priority vs Ares custom configured effects. No foreign wallet, hidden upgrade, super state, detection or success claim.";
+    CaptureEffectQuote, "capture_effect_quote", Interpret, NativeRead, Public, CurrentContact,
+        "Own engineer and current building", "CaptureEffectQuote", Fixed(6),
+        "Native engineer action distinction and base authored economic/production facts; only Capture is conditional ownership transfer. No bridge execution, damage, transfer receipt or credited income.";
+    PowerPassengerQuote, "power_passenger_quote", Calculate, Model, Public, OwnActor,
+        "Own building and optional own proposed passenger", "PowerPassengerQuote", Variable("six fixed plus optional nested transport_quote"),
+        "Native cargo count, positive ExtraPower before scaling, online/warp/EMP and selected entry gate. Not garrison count, exact house meter or forecast of successful absorption.";
+    UpgradeEffectQuote, "upgrade_effect_quote", Interpret, NativeRead, Public, OwnActor,
+        "Own building and processed candidate upgrade type", "UpgradeEffectQuote", Fixed(6),
+        "Native host/type admission, installed slots and candidate rated power/cash/super/weapon facts. No CanBuild, placement, effective installed weapon or power delta guarantee.";
+    MechanismQuote, "mechanism_quote", Interpret, Model, Public, PerSource,
+        "One explicit typed MechanismQuestion (12 supported adapters)", "MechanismReport", Variable("two fixed plus the original typed source query"),
+        "Retains original typed payload and source stamp/evidence/coverage; bounded field normalization, no aggregate admission, chosen outcome or new native read.";
+    MechanismBatch, "mechanism_batch", Interpret, Model, Public, PerSource,
+        "Caller-owned immutable question slice or same-snapshot cursor, nonzero page item limit", "MechanismPage", Variable("one per nonempty page plus nested mechanism_quote; maximum 32 attempted rows"),
+        "Ordered independent questions on one immutable observation/rules borrow; budget retry replaces unfinished index. No snapshot mixing, dependent execution, global search, wall-clock deadline or authority.";
+    DiagnosticSample, "diagnostic_sample", Interpret, Model, Public, PerSource,
+        "Caller run/rules epoch/case scope plus explicit seat-local DiagnosticCase", "DiagnosticSample", Variable("two fixed plus at most three original source probes"),
+        "Preserves independent coverage, actual nominal work and typed payloads. No implicit history, receipts, global scan, orders, or effect attribution.";
+    DiagnosticCompare, "diagnostic_compare", Interpret, Model, Public, PerSource,
+        "Two strictly ordered scoped samples; optional caller-bound native dispatch receipt", "DiagnosticComparison", Fixed(4),
+        "Requires current after stamp, same scope/seat/source hash/case; compares same-object observations. No missing-as-false, receipt-as-effect, or causal proof.";
 }
 
 /// All actually implemented registrations, including explicitly internal tools.
@@ -232,9 +289,9 @@ mod tests {
 
     #[test]
     fn l0_01_registry_current_tools_round_trip_and_exact_ids() {
-        assert_eq!(REGISTRY_VERSION, 4);
+        assert_eq!(REGISTRY_VERSION, 9);
         assert_eq!(all_tools().len(), ToolId::ALL.len());
-        assert_eq!(all_tools().len(), 24);
+        assert_eq!(all_tools().len(), 42);
         let mut seen = BTreeSet::new();
         for &id in ToolId::ALL {
             let descriptor = id.descriptor();

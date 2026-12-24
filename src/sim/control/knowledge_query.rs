@@ -17,6 +17,26 @@ pub use registry::ToolId;
 pub mod instance;
 pub mod hazard;
 pub mod composite;
+pub mod advisor;
+pub mod economic;
+pub mod special;
+pub mod mechanism;
+pub mod diagnostic;
+pub use diagnostic::*;
+pub use mechanism::{MechanismKind,MechanismQuestion,MechanismDetail,MechanismReport,SourceTrace,
+    ConditionRole,ConditionState,ConditionKey,ConditionFact,EffectKey,EffectPhase,EffectFact,
+    CompositionMode,MechanismCursor,MechanismBatchRequest,MechanismBatchItem,MechanismPage,BatchStop,
+    resolve_mechanism,MECHANISM_ADAPTER_WORK,MECHANISM_PAGE_WORK,MAX_MECHANISM_PAGE_ITEMS};
+pub use special::{CombinationQuote, GunnerModeQuote, MechanismWeapon, GarrisonEffectQuote,
+    GarrisonWeaponSource, InfiltrationEffectQuote, SpyMechanism, SpyVeterancy,
+    CaptureEffectQuote, PowerPassengerQuote, UpgradeEffectQuote};
+pub use economic::{CashMode, CashScenario, CashStream, EconomicAssetQuote, EconomicAssetSubject,
+    EconomicMechanisms, EconomyForecast, PowerChange, PowerChangeFact, PowerChangeStatus, PowerForecast,
+    PowerSnapshot, ProductionCapacity, ProductionForecast, ProductionLine, ProductionPhase, QueueMode,
+    StartupCashCondition};
+pub use advisor::{AirDockCandidate, AirSortieAdvice, BaseRole, BaseTemplatePage, BuildingCandidate,
+    BuildingRoleProfile, BuildingSitePage, RoleTemplate, SiteAdvice, SiteReference, SiteReferenceFact,
+    SpatialRelation, TemplateCandidate, BASE_TEMPLATE};
 pub use composite::{CargoFacts, AmmoFacts, TransportQuote, GarrisonQuote, DeploymentCheck,
     DeploymentStatus, DeploymentQuote, ServiceCheck, ServiceEvidence, ServiceQuote, RoutePrefixQuote};
 pub use hazard::{WeaponHazard, WarheadHazardFlags, ComplexHazardModes, HazardSource, HazardSourcePage,

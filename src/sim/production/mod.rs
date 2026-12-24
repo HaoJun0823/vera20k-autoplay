@@ -146,7 +146,7 @@ pub use self::can_build::{
     buildable_by_player, owns_prerequisites, prerequisite_on_map,
 };
 pub(crate) use self::can_build::{eligible_factories, same_primary_group};
-pub(crate) use self::factory_world::extra_factory_duration;
+pub(crate) use self::factory_world::{extra_factory_duration, l0_production_cadence};
 pub(crate) use self::can_build::{initialize_factory_primary, toggle_factory_primary};
 pub(crate) use self::factory_ai::{
     detach_all as detach_building_factory, factory_ai, npatch_ai_limit_reached,

@@ -398,9 +398,10 @@ impl Factory {
         true
     }
 
-    /// Compute the per-step credit charge for the next tentative step if this
-    /// factory is armed, unsuspended, and below final stage.
-    pub(crate) fn next_step_charge(&self) -> Option<i32> {
+    /// Compute the per-step credit charge for the next tentative step of an
+    /// unsuspended held product below final stage. Read-only calculator; the
+    /// caller separately checks cadence, timer, producer and wallet.
+    pub fn next_step_charge(&self) -> Option<i32> {
         if self.object.is_none() || self.suspended || self.progress >= PRODUCTION_STEPS {
             return None;
         }

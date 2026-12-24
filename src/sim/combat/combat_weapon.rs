@@ -1701,7 +1701,7 @@ fn select_weapon_index_against_in_query_resolved(
 /// elite occupant without `EliteOccupyWeapon=` therefore fires its elite
 /// primary, never the normal `OccupyWeapon`. No target is read; whether the
 /// weapon may fire is GetFireError's.
-fn occupant_weapon_record(occupant: &ObjectType, veterancy: u16) -> Option<WeaponRecord<'_>> {
+pub(crate) fn occupant_weapon_record(occupant: &ObjectType, veterancy: u16) -> Option<WeaponRecord<'_>> {
     let elite = veterancy >= RANK_ELITE_U16;
     let occupy = if elite {
         occupant.elite_occupy_weapon.as_deref()
