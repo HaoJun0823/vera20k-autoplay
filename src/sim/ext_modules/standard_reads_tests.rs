@@ -5,13 +5,15 @@ use super::super::orders::SimExtOrders;
 use crate::rules::ini_parser::IniFile;
 use crate::sim::arena_fixture::clear_ground_ini;
 use crate::sim::command::{Command, CommandEnvelope, CommandSender};
-use crate::sim::ext_modules::{REF_GLOBAL, REF_KIND_SHIFT, SimExtModulesExt, cell_ref};
+use crate::sim::ext_modules::{
+    ExtModulesSlotExt, REF_GLOBAL, REF_KIND_SHIFT, SimExtModulesExt, SimExtRuntime, cell_ref,
+};
 use crate::sim::ext_state::ModuleSource;
 use crate::sim::vision::FogState;
 use crate::skirmish_launch::BotSeatPolicy;
 use vera20k_wasm_ext::{
-    ActionParams, Area, Clause, ClauseSubject, Op, Order, Query, NAME_STRING, SCOPE_CELLS,
-    SCOPE_OBJECTS, SimHost, Status, property_id,
+    ActionParams, Area, Clause, ClauseSubject, DOMAIN_ALL, Op, Order, Query, NAME_STRING,
+    SCOPE_CELLS, SCOPE_OBJECTS, SimHost, Status, property_id,
 };
 use vera20k_wasm_ext::triggers::{
     ACTION_MODULE, ActionDef, ActionTarget, EVENT_COMMANDED, EVENT_ORDER_REFUSED,
@@ -69,6 +71,53 @@ fn arena(policy: BotSeatPolicy) -> Arena {
         hidden_enemy,
         visible_enemy,
     }
+}
+
+fn two_standard_arena() -> Arena {
+    let mut scene = arena(BotSeatPolicy::StandardPlayer);
+    assert!(
+        scene
+            .sim
+            .ext_modules_mut()
+            .claims_mut_for_test()
+            .seat_bot_with_policy_for_test(1, 1, BotSeatPolicy::StandardPlayer),
+        "second house is seated to StandardPlayer"
+    );
+    scene
+}
+
+fn ext_policy_hash(sim: &Simulation) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    sim.ext_modules().hash_state(&mut hasher);
+    hasher.finish()
+}
+
+/// The engine's snapshot save/load and extension restore path for this arena.
+/// The minimal arena has no overlay map authority to rebuild; claims and
+/// loaded modules are what this fixture restores.
+fn restored_arena(scene: &Arena) -> Simulation {
+    use crate::sim::drivers::SimDrivers;
+    use crate::sim::snapshot::GameSnapshot;
+    let rules = &scene.rules;
+    let bytes = GameSnapshot::save_validated(
+        &scene.sim,
+        0,
+        rules.simulation_config_hash(),
+        "standard policy roundtrip",
+        0,
+    );
+    let mut snapshot = GameSnapshot::load(&bytes).expect("snapshot loads");
+    snapshot.attach_drivers(SimDrivers {
+        ext: Some(crate::sim::ext_modules::driver()),
+        ..SimDrivers::NONE
+    });
+    let mut loaded = snapshot.sim;
+    loaded
+        .restore_after_snapshot_load()
+        .expect("snapshot modules restore");
+    loaded.resolve_type_handles(rules);
+    loaded
 }
 
 fn type_of(id: u64) -> i32 {
@@ -547,4 +596,388 @@ fn standard_seat_lists_unrevealed_cells_but_hides_dynamic_cell_props() {
             .any(|&(_, reference)| reference == cell),
         "unexplored cell is listed by Revealed=0"
     );
+}
+
+#[test]
+fn standard_policy_survives_engine_snapshot_and_keeps_gate() {
+    let mut compat = arena(BotSeatPolicy::Compatibility);
+    let mut standard = arena(BotSeatPolicy::StandardPlayer);
+    let quiet = wat::parse_str(
+        r#"(module
+  (memory (export "memory") 1)
+  (func (export "on_frame")
+    (i32.store (i32.const 0)
+      (i32.add (i32.load (i32.const 0)) (i32.const 1)))))"#,
+    )
+    .expect("quiet module parses");
+    for (scene, source) in [
+        (&mut compat, ModuleSource::Bot(0)),
+        (&mut standard, ModuleSource::Bot(0)),
+    ] {
+        scene
+            .sim
+            .install_ext_module(&scene.rules, source, &quiet)
+            .expect("snapshot module installs");
+    }
+    for scene in [&mut compat, &mut standard] {
+        let mut effects = crate::sim::world::FrameEffects::default();
+        scene
+            .sim
+            .run_ext_module_phase_impl(&scene.rules, None, &mut effects);
+    }
+    let (compat_hash, standard_hash) = (
+        ext_policy_hash(&compat.sim),
+        ext_policy_hash(&standard.sim),
+    );
+    assert_ne!(
+        compat_hash, standard_hash,
+        "the StandardPlayer claim hash is distinct from the default"
+    );
+
+    let mut loaded_standard = restored_arena(&standard);
+    assert_eq!(
+        loaded_standard
+            .ext_modules()
+            .claims()
+            .bot_policy_of_seat(0),
+        Some(BotSeatPolicy::StandardPlayer),
+        "save/restore keeps the selected policy"
+    );
+    assert_eq!(
+        compat
+            .sim
+            .ext_modules()
+            .claims()
+            .bot_policy_of_seat(0),
+        Some(BotSeatPolicy::Compatibility),
+        "Compatibility stays the default policy"
+    );
+    assert_eq!(
+        ext_policy_hash(&loaded_standard),
+        standard_hash,
+        "restored StandardPlayer state hash equals the saved state"
+    );
+
+    let (own, hidden) = (standard.own, standard.hidden_enemy);
+    let (std_own, std_hidden, std_other_money) = loaded_standard.with_module_host(
+        &standard.rules,
+        ModuleSource::Bot(0),
+        |host| {
+            (
+                host.get(own as i64, type_of(own)).expect("restored own Type"),
+                host.get(hidden as i64, type_of(hidden))
+                    .expect("restored hidden Type"),
+                host.get(house_ref(1), property_id("Money").expect("Money"))
+                    .expect("restored other house Money"),
+            )
+        },
+    );
+    assert_eq!(std_own.1, Status::Ok, "restored S seat still reads its own object");
+    assert_eq!(std_hidden.1, Status::Gone, "restored S seat still hides fogged enemy Type");
+    assert_eq!(std_other_money, HIDDEN, "restored S seat still hides other house Money");
+
+    let compat_hidden = compat
+        .sim
+        .with_module_host(&compat.rules, ModuleSource::Bot(0), |host| {
+            host.get(hidden as i64, type_of(hidden))
+                .expect("compat hidden Type")
+        });
+    assert_eq!(compat_hidden.1, Status::Ok, "Compatibility seat stays open");
+}
+
+#[test]
+fn compatibility_policy_survives_engine_snapshot_as_the_open_default() {
+    let mut compat = arena(BotSeatPolicy::Compatibility);
+    let quiet = wat::parse_str(
+        r#"(module
+  (memory (export "memory") 1)
+  (func (export "on_frame")
+    (i32.store (i32.const 0)
+      (i32.add (i32.load (i32.const 0)) (i32.const 1)))))"#,
+    )
+    .expect("quiet module parses");
+    compat
+        .sim
+        .install_ext_module(&compat.rules, ModuleSource::Bot(0), &quiet)
+        .expect("snapshot module installs");
+    let mut effects = crate::sim::world::FrameEffects::default();
+    compat
+        .sim
+        .run_ext_module_phase_impl(&compat.rules, None, &mut effects);
+    let saved_hash = ext_policy_hash(&compat.sim);
+    let mut loaded = restored_arena(&compat);
+    assert_eq!(
+        loaded.ext_modules().claims().bot_policy_of_seat(0),
+        Some(BotSeatPolicy::Compatibility),
+        "old/default seats remain Compatibility after restore"
+    );
+    assert_eq!(ext_policy_hash(&loaded), saved_hash);
+    let hidden = compat.hidden_enemy;
+    let hidden_type = loaded.with_module_host(&compat.rules, ModuleSource::Bot(0), |host| {
+        host.get(hidden as i64, type_of(hidden))
+            .expect("restored hidden Type")
+    });
+    assert_eq!(hidden_type.1, Status::Ok, "restored Compatibility seat keeps its open view");
+}
+
+#[test]
+fn standard_policy_survives_trap_takeover_and_other_seat_continues() {
+    let mut scene = two_standard_arena();
+    let quiet = wat::parse_str(
+        r#"(module
+  (memory (export "memory") 1)
+  (func (export "on_frame")
+    (i32.store (i32.const 0)
+      (i32.add (i32.load (i32.const 0)) (i32.const 1)))))"#,
+    )
+    .expect("quiet module parses");
+    let trapping = wat::parse_str(
+        r#"(module
+  (memory (export "memory") 1)
+  (func (export "on_frame")
+    (if (i32.eq (i32.load (i32.const 0)) (i32.const 2))
+      (then unreachable))
+    (i32.store (i32.const 0)
+      (i32.add (i32.load (i32.const 0)) (i32.const 1)))))"#,
+    )
+    .expect("trapping module parses");
+    scene
+        .sim
+        .install_ext_module(&scene.rules, ModuleSource::Bot(0), &quiet)
+        .expect("seat 0 module installs");
+    scene
+        .sim
+        .install_ext_module(&scene.rules, ModuleSource::Bot(1), &trapping)
+        .expect("seat 1 module installs");
+    let counter = |sim: &Simulation, slot: usize| -> i32 {
+        let memory = sim.ext_modules().slot_memory_for_test(slot);
+        i32::from_le_bytes(memory[0..4].try_into().expect("counter in memory"))
+    };
+
+    let mut effects = crate::sim::world::FrameEffects::default();
+    scene
+        .sim
+        .run_ext_module_phase_impl(&scene.rules, None, &mut effects);
+    assert_eq!((counter(&scene.sim, 0), counter(&scene.sim, 1)), (1, 1));
+
+    let mut resumed = restored_arena(&scene);
+    assert_eq!(
+        resumed.ext_modules().claims().bot_policy_of_seat(0),
+        Some(BotSeatPolicy::StandardPlayer)
+    );
+    assert_eq!(
+        resumed.ext_modules().claims().bot_policy_of_seat(1),
+        Some(BotSeatPolicy::StandardPlayer)
+    );
+    assert_eq!((counter(&resumed, 0), counter(&resumed, 1)), (1, 1));
+
+    for _ in 0..2 {
+        resumed.run_ext_module_phase_impl(&scene.rules, None, &mut effects);
+    }
+    assert_eq!(
+        (counter(&resumed, 0), counter(&resumed, 1)),
+        (3, 2),
+        "other seat runs after reload, then the trapping seat stops"
+    );
+    let status = resumed.ext_modules().status();
+    assert!(status[0].1.is_none(), "seat 0 keeps running");
+    assert!(
+        status[1]
+            .1
+            .as_deref()
+            .is_some_and(|reason| reason.contains("on_frame") && reason.contains("unreachable")),
+        "seat 1 stopped in on_frame from its trap: {status:?}"
+    );
+    let claims = resumed.ext_modules().claims();
+    assert_eq!(claims.mask(1), 0, "trapped seat's domains return to the native AI");
+    assert_eq!(claims.mask(0), DOMAIN_ALL, "other seat keeps its domains");
+    assert_eq!(claims.bot_house(1), Some(1), "trapped seat stays reserved");
+    assert_eq!(
+        claims.bot_policy_of_seat(1),
+        Some(BotSeatPolicy::StandardPlayer),
+        "trapped seat keeps StandardPlayer"
+    );
+    let owners = resumed.houses().order().to_vec();
+    assert_eq!(
+        resumed.write_module_claim(
+            owners[1],
+            1,
+            ModuleSource::Map,
+            DOMAIN_ALL as u8,
+            &scene.rules
+        ),
+        Status::Refused,
+        "a map module cannot claim the stopped Standard seat"
+    );
+
+    resumed.run_ext_module_phase_impl(&scene.rules, None, &mut effects);
+    assert_eq!(
+        (counter(&resumed, 0), counter(&resumed, 1)),
+        (4, 2),
+        "the faulted slot makes no further calls while the other seat continues"
+    );
+    let (own, hidden) = (scene.own, scene.hidden_enemy);
+    let (own_type, hidden_type, other_money) = resumed.with_module_host(
+        &scene.rules,
+        ModuleSource::Bot(0),
+        |host| {
+            (
+                host.get(own as i64, type_of(own)).expect("survivor own Type"),
+                host.get(hidden as i64, type_of(hidden))
+                    .expect("survivor hidden Type"),
+                host.get(house_ref(1), property_id("Money").expect("Money"))
+                    .expect("survivor other house Money"),
+            )
+        },
+    );
+    assert_eq!(own_type.1, Status::Ok, "surviving Standard seat reads its own");
+    assert_eq!(hidden_type.1, Status::Gone, "surviving Standard seat still hides the other seat");
+    assert_eq!(other_money, HIDDEN, "surviving Standard seat still hides other house Money");
+}
+
+#[test]
+fn released_standard_domains_with_live_slot_keep_the_gate_not_the_revocation_path() {
+    // This is a characterization of an engine-internal state. A Standard
+    // guest cannot write ControlDomains, and the normal stop path disables the
+    // slot before release; no supported host call produces this alone.
+    let mut scene = arena(BotSeatPolicy::StandardPlayer);
+    let quiet = wat::parse_str(
+        r#"(module
+  (memory (export "memory") 1)
+  (func (export "on_frame")
+    (i32.store (i32.const 0)
+      (i32.add (i32.load (i32.const 0)) (i32.const 1)))))"#,
+    )
+    .expect("quiet module parses");
+    scene
+        .sim
+        .install_ext_module(&scene.rules, ModuleSource::Bot(0), &quiet)
+        .expect("module installs");
+    let owner = scene.sim.houses().order()[0];
+    assert_eq!(
+        scene
+            .sim
+            .write_module_claim(owner, 0, ModuleSource::Bot(0), 0, &scene.rules),
+        Status::Ok,
+        "the engine can release a bot's own domain bits directly"
+    );
+    assert_eq!(scene.sim.ext_modules().claims().mask(0), 0);
+    assert_eq!(scene.sim.ext_modules().claims().bot_house(0), Some(0));
+    assert_eq!(
+        scene.sim.ext_modules().claims().bot_policy_of_seat(0),
+        Some(BotSeatPolicy::StandardPlayer)
+    );
+
+    let mut effects = crate::sim::world::FrameEffects::default();
+    scene
+        .sim
+        .run_ext_module_phase_impl(&scene.rules, None, &mut effects);
+    let memory = scene.sim.ext_modules().slot_memory_for_test(0);
+    assert_eq!(
+        i32::from_le_bytes(memory[0..4].try_into().expect("counter")),
+        1,
+        "a non-disabled slot still runs after its domain bits are released"
+    );
+
+    let (hidden, other_money, control_write, order) = scene
+        .sim
+        .with_module_host(&scene.rules, ModuleSource::Bot(0), |host| {
+            let hidden = host
+                .get(scene.hidden_enemy as i64, type_of(scene.hidden_enemy))
+                .expect("hidden Type");
+            let other_money = host
+                .get(house_ref(1), property_id("Money").expect("Money"))
+                .expect("other house Money");
+            let control_write = host
+                .set(
+                    house_ref(0),
+                    property_id("ControlDomains").expect("ControlDomains"),
+                    0,
+                )
+                .expect("ControlDomains set");
+            let order = host
+                .order(
+                    house_ref(0),
+                    &Order {
+                        kind: 0,
+                        target: cell_ref(5, 5),
+                        value: 0,
+                        units: vec![scene.own as i64],
+                    },
+                )
+                .expect("own move order");
+            (hidden, other_money, control_write, order)
+        });
+    assert_eq!(hidden.1, Status::Gone, "released claims do not weaken the Standard read gate");
+    assert_eq!(other_money, HIDDEN, "released claims still hide other-house state");
+    assert_eq!(
+        control_write,
+        Status::Refused,
+        "the Standard guest cannot re-acquire or write control domains"
+    );
+    assert_eq!(
+        order,
+        Status::Ok,
+        "seat assignment, not the temporal domain bits, still authorizes a live bot's own order"
+    );
+}
+
+#[test]
+fn standard_seat_orders_stop_when_house_control_is_lost() {
+    let mut scene = arena(BotSeatPolicy::StandardPlayer);
+    let owner = scene.sim.houses().order()[0];
+    let move_order = Order {
+        kind: 0,
+        target: cell_ref(5, 5),
+        value: 0,
+        units: vec![scene.own as i64],
+    };
+    let order = |scene: &mut Arena| {
+        scene
+            .sim
+            .with_module_host(&scene.rules, ModuleSource::Bot(0), |host| {
+                host.order(house_ref(0), &move_order).expect("move order")
+            })
+    };
+    assert_eq!(order(&mut scene), Status::Ok, "computer seat can order its own unit");
+    scene
+        .sim
+        .houses_mut_for_test()
+        .get_mut(&owner)
+        .expect("own house")
+        .set_player_control_for_test(true);
+    assert_eq!(order(&mut scene), Status::Refused, "player control loss stops new orders");
+    scene
+        .sim
+        .houses_mut_for_test()
+        .get_mut(&owner)
+        .expect("own house")
+        .set_player_control_for_test(false);
+    scene
+        .sim
+        .houses_mut_for_test()
+        .get_mut(&owner)
+        .expect("own house")
+        .set_is_human_for_test(true);
+    assert_eq!(order(&mut scene), Status::Refused, "human control stops new orders");
+    scene
+        .sim
+        .houses_mut_for_test()
+        .get_mut(&owner)
+        .expect("own house")
+        .set_is_human_for_test(false);
+    scene
+        .sim
+        .houses_mut_for_test()
+        .get_mut(&owner)
+        .expect("own house")
+        .set_is_defeated_for_test(true);
+    assert_eq!(order(&mut scene), Status::Refused, "defeat stops new orders");
+    scene
+        .sim
+        .houses_mut_for_test()
+        .get_mut(&owner)
+        .expect("own house")
+        .set_is_defeated_for_test(false);
+    assert_eq!(order(&mut scene), Status::Ok, "restored computer control allows orders again");
 }

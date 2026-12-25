@@ -184,8 +184,9 @@ struct HouseClaim {
     #[serde(default)]
     bot_seat: u8,
     /// The host contract selected for the bot of [`Self::bot_seat`]. Default
-    /// and omitted when compatible, so old claims keep their bytes and hash.
-    #[serde(default, skip_serializing_if = "BotSeatPolicy::is_compatibility")]
+    /// for old claims; the save codec always writes it, so it is not skipped
+    /// like the self-describing launch JSON's optional field.
+    #[serde(default)]
     bot_policy: BotSeatPolicy,
 }
 

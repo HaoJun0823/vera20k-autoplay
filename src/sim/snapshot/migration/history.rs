@@ -1225,6 +1225,13 @@ const HISTORY: &[Writer] = &[
             Variant("Stat", "TurretTurnLimit"),
         ],
     },
+    // The host contract selected for a bot's house: old claims keep the
+    // Compatibility policy.
+    Writer {
+        layout: 0x88B2_CA27,
+        after: &[0xE780_DEA0],
+        adds: &[Fields("HouseClaim", &["bot_policy"])],
+    },
 ];
 
 /// The layout this build writes, which every conversion targets.
