@@ -103,6 +103,7 @@ pub mod chains;
 pub mod claims;
 pub mod client_outbox;
 pub mod client_reads;
+mod standard_reads;
 pub mod decide;
 mod events;
 pub mod held;
@@ -635,6 +636,29 @@ impl Host<'_, '_> {
         }
     }
 
+    /// Whether this call is a guest the host selected as a standard player.
+    pub(super) fn is_standard_player(&self) -> bool {
+        match self.source {
+            ModuleSource::Bot(seat) => self
+                .sim
+                .ext_modules()
+                .claims()
+                .bot_policy_of_seat(seat)
+                .is_some_and(crate::skirmish_launch::BotSeatPolicy::is_standard_player),
+            _ => false,
+        }
+    }
+
+    /// The seat's simulation-vision read gate; `None` for legacy bots, mods
+    /// and map modules.
+    fn standard_view(&self) -> Option<standard_reads::StandardSeatView<'_>> {
+        if !self.is_standard_player() {
+            return None;
+        }
+        let index = self.seat_house()?;
+        standard_reads::StandardSeatView::new(self.sim, self.rules, index)
+    }
+
     /// Counts a call with which the calling bot helped its own house
     /// ([`BotHelp`]); nothing for the mod's and the map's modules.
     fn count_bot_help(&mut self, count: impl FnOnce(&mut BotHelp)) {
@@ -682,6 +706,32 @@ impl Host<'_, '_> {
                 .module_triggers()
                 .get(serial)
                 .is_some_and(|trigger| trigger.source() != self.source))
+    }
+
+    /// Whether `reference` is a module trigger this call's bot made. A
+    /// standard bot gets `Refused` for every other reference, so it cannot
+    /// use trigger handles to probe object existence.
+    fn standard_owns_trigger(&self, reference: i64) -> bool {
+        matches!(decode_ref(reference), Ok(Some(Ref::Object(serial)))
+            if self
+                .sim
+                .trigger_runtime()
+                .module_triggers()
+                .get(serial)
+                .is_some_and(|trigger| trigger.source() == self.source))
+    }
+
+    /// A standard bot may bind an event subscription to a public TechnoType
+    /// (delivery is filtered to its own actors) or to one of its own objects.
+    fn standard_binding_allowed(&self, reference: i64) -> Result<bool, Invalid> {
+        Ok(match decode_ref(reference)? {
+            Some(Ref::Type {
+                kind: NAME_TECHNO_TYPE,
+                ..
+            }) => true,
+            Some(Ref::Object(id)) => self.owns_object(id),
+            _ => false,
+        })
     }
 
     /// What this call's reads (`get`, `find`, `var_get`, filter clauses)
@@ -1044,6 +1094,11 @@ impl SimHost for Host<'_, '_> {
     }
 
     fn name_of(&mut self, kind: i32, id: i32) -> Result<(String, Status), Invalid> {
+        // The string table also holds host bot metadata and other seat data.
+        // A standard player gets stable public name kinds, not raw strings.
+        if self.is_standard_player() && kind == NAME_STRING {
+            return Ok((String::new(), Status::Refused));
+        }
         name_of_id(
             self.sim.trigger_runtime(),
             self.sim.ext_modules(),
@@ -1054,6 +1109,42 @@ impl SimHost for Host<'_, '_> {
     }
 
     fn get(&mut self, reference: i64, prop: i32) -> Result<(i64, Status), Invalid> {
+        if self.is_standard_player() {
+            let name = property_name(prop).unwrap_or_default();
+            let decoded = decode_ref(reference)?;
+            // The host's seat identity is the seat's own public identity.
+            if name == "SeatHouse" && matches!(decoded, Some(Ref::Global)) {
+                return Ok((self.seat_house().map_or(0, house_ref), Status::Ok));
+            }
+            // String properties of public types and globals get their ID the
+            // same way as for any module, but only after this reference is
+            // known to be public (never a house's bot metadata).
+            let public_text = if matches!(
+                decoded,
+                Some(Ref::Type { .. }) | Some(Ref::Global)
+            ) {
+                self.reader().property_text(decoded.expect("matched Some above"), name)?
+            } else {
+                None
+            };
+            if let Some(text) = public_text {
+                return Ok(match text {
+                    Ok(text) => (
+                        i64::from(self.sim.ext_modules_mut().ini_mut().intern(&text)),
+                        Status::Ok,
+                    ),
+                    Err(status) => (0, status),
+                });
+            }
+            let Some(index) = self.seat_house() else {
+                return Ok((0, Status::Gone));
+            };
+            let Some(view) = standard_reads::StandardSeatView::new(self.sim, self.rules, index)
+            else {
+                return Ok((0, Status::Gone));
+            };
+            return view.get(reference, prop);
+        }
         if let Some(answer) = self.trigger_property(reference, prop, None) {
             return Ok(answer);
         }
@@ -1077,6 +1168,9 @@ impl SimHost for Host<'_, '_> {
     }
 
     fn set(&mut self, reference: i64, prop: i32, value: i64) -> Result<Status, Invalid> {
+        if self.is_standard_player() {
+            return Ok(Status::Refused);
+        }
         let name = property_name(prop).unwrap_or_default();
         // A bot writes its own house's `ControlDomains`, `InstantProduction`
         // and `IgnorePrerequisites`, its objects' `Mission` and its triggers'
@@ -1272,10 +1366,16 @@ impl SimHost for Host<'_, '_> {
     }
 
     fn find(&mut self, query: &Query, cap: usize) -> Result<(FindPage, Status), Invalid> {
+        if let Some(view) = self.standard_view() {
+            return view.find(query, cap);
+        }
         self.reader().find(query, cap)
     }
 
     fn var_get(&mut self, scope: i64, var: i32) -> Result<(i64, Status), Invalid> {
+        if let Some(view) = self.standard_view() {
+            return view.var_get(scope, var);
+        }
         self.reader().read_var(scope, var)
     }
 
@@ -1293,6 +1393,9 @@ impl SimHost for Host<'_, '_> {
         params: &ActionParams,
         text: &str,
     ) -> Result<(i64, Status), Invalid> {
+        if self.is_standard_player() {
+            return Ok((0, Status::Refused));
+        }
         // A bot runs `AddMoney` on its own house and `AttachRoutine` /
         // `DetachRoutine` on its own units (RFC 0001 6j; seat ownership is
         // checked inside `attach_routine` / `detach_routine` after parameter
@@ -1353,6 +1456,9 @@ impl SimHost for Host<'_, '_> {
     }
 
     fn trigger_remove(&mut self, trigger: i64) -> Result<Status, Invalid> {
+        if self.is_standard_player() && !self.standard_owns_trigger(trigger) {
+            return Ok(Status::Refused);
+        }
         if self.source.is_bot() && self.others_trigger(trigger) {
             return Ok(Status::Refused);
         }
@@ -1360,6 +1466,12 @@ impl SimHost for Host<'_, '_> {
     }
 
     fn trigger_bind(&mut self, trigger: i64, reference: i64) -> Result<Status, Invalid> {
+        if self.is_standard_player()
+            && (!self.standard_owns_trigger(trigger)
+                || !self.standard_binding_allowed(reference)?)
+        {
+            return Ok(Status::Refused);
+        }
         if self.source.is_bot() && self.others_trigger(trigger) {
             return Ok(Status::Refused);
         }
@@ -1367,6 +1479,12 @@ impl SimHost for Host<'_, '_> {
     }
 
     fn trigger_unbind(&mut self, trigger: i64, reference: i64) -> Result<Status, Invalid> {
+        if self.is_standard_player()
+            && (!self.standard_owns_trigger(trigger)
+                || !self.standard_binding_allowed(reference)?)
+        {
+            return Ok(Status::Refused);
+        }
         if self.source.is_bot() && self.others_trigger(trigger) {
             return Ok(Status::Refused);
         }
@@ -1374,6 +1492,12 @@ impl SimHost for Host<'_, '_> {
     }
 
     fn rules_get(&mut self, section: &str, key: &str) -> Result<(Option<String>, Status), Invalid> {
+        if self.is_standard_player() {
+            return Ok(match self.rules_ini {
+                Some(ini) => client_reads::rules_get_from_ini(ini, None, section, key)?,
+                None => (None, Status::Unsupported),
+            });
+        }
         Ok(match self.rules_ini {
             Some(ini) => (rules::raw_rules_value(ini, section, key), Status::Ok),
             None => (None, Status::Unsupported),

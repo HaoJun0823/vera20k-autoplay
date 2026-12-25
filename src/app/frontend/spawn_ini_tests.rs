@@ -628,6 +628,7 @@ fn a_room_file_seats_the_rooms_bots() {
         raw_slot_index: 1,
         file: "alpha.wasm".into(),
         sha256: digest.clone(),
+        policy: Default::default(),
     }];
     // spawn.ini's computer player, after its two people.
     let computer =
@@ -888,6 +889,7 @@ fn house_bots_seat_a_bot_with_its_digest() {
             raw_slot_index: 2,
             file: "alpha.wasm".into(),
             sha256: "ab".repeat(32),
+            policy: Default::default(),
         }]
     );
     let json = serde_json::to_value(&*session).unwrap();

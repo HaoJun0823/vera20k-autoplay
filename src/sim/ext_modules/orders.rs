@@ -241,10 +241,33 @@ impl Host<'_, '_> {
         if count >= MAX_ORDERS_PER_FRAME || units + order.units.len() > MAX_UNITS_PER_FRAME {
             return Ok(Status::Refused);
         }
-        let checked = match check_order(self.sim.session(), self.rules, order)? {
-            Ok(checked) => checked,
-            Err(status) => return Ok(status),
+        let checked = if self.is_standard_player() {
+            match check_client_order(
+                self.sim.entities(),
+                self.sim.session(),
+                self.sim.houses(),
+                self.rules,
+                house,
+                order,
+            )? {
+                Ok(checked) => checked,
+                Err(status) => return Ok(status),
+            }
+        } else {
+            match check_order(self.sim.session(), self.rules, order)? {
+                Ok(checked) => checked,
+                Err(status) => return Ok(status),
+            }
         };
+        // A standard player gets Gone for an object target it cannot see now,
+        // exactly as for an object that does not exist; cells and explored
+        // ground stay valid move/harvest destinations.
+        if self.is_standard_player()
+            && let Some(id) = checked.target_object()
+            && !self.standard_view().is_some_and(|view| view.sees_object_id(id))
+        {
+            return Ok(Status::Gone);
+        }
         if !planning_admits(self.sim, self.rules, owner, &checked) {
             return Ok(Status::Refused);
         }

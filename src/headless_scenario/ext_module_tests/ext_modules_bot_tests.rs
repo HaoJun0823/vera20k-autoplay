@@ -149,6 +149,7 @@ fn battle_of_bots_and_computers(
             raw_slot_index: row as u8 + 1,
             file: (*file).to_owned(),
             sha256: crate::util::sha256::sha256_hex(bytes),
+            policy: Default::default(),
         });
     }
     crate::bot_files::set_bots_dir(Some(dir.clone()));

@@ -381,10 +381,10 @@ pub fn initialize_skirmish_launch_houses(
         &session.mod_ai_house_names(),
     );
     // VERA: bot seats (RFC 0001 6j), each played by its own bot module.
-    let bot_houses: Vec<(u8, String)> = session
+    let bot_houses: Vec<(u8, String, crate::skirmish_launch::BotSeatPolicy)> = session
         .bot_houses()
         .into_iter()
-        .map(|(seat, house)| (seat.raw_slot_index, house))
+        .map(|(seat, house)| (seat.raw_slot_index, house, seat.policy))
         .collect();
     let notices = seat_bot_houses(
         &sim.interner,
