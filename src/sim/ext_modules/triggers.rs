@@ -955,11 +955,6 @@ impl SimExtTriggersExtra for Simulation {
         let frame = self.session().binary_frame();
         let mut delivered = 0;
         while delivered < ready {
-            let slot = &mut ext_slots_mut(self.ext_modules_mut())[index];
-            if !slot.may_start_call(frame) && (delivered > 0 || messaged) {
-                break;
-            }
-            let budget = slot.frame_budget;
             let batch = self
                 .module_triggers_mut()
                 .take(source, capacity.min(ready - delivered));
@@ -967,14 +962,13 @@ impl SimExtTriggersExtra for Simulation {
                 break;
             }
             delivered += batch.len();
-            let used = self.with_ext_module(
+            self.with_ext_module(
                 rules,
                 overlay_registry,
                 frame_effects,
                 index,
-                |module: &mut SimModule, host| module.deliver(&batch, budget, host),
+                |module: &mut SimModule, host| module.deliver(&batch, 0, host),
             )?;
-            ext_slots_mut(self.ext_modules_mut())[index].charge_frame_ops(frame, used);
         }
         let triggers = self.trigger_runtime().module_triggers();
         if triggers.queue_overflowed(source) {

@@ -1,5 +1,5 @@
 //! Desktop, WASI and Horizon bindings for the rewritten module. Both runtimes use the
-//! same host imports, meter, memory accesses and saved globals.
+//! same host imports, memory accesses, recursion guard and saved globals.
 
 #[cfg_attr(
     any(target_os = "wasi", target_os = "horizon"),
@@ -12,17 +12,20 @@
 mod backend;
 use backend::*;
 
+
 use crate::client_host::{self, for_each_client_import};
 use crate::decoder_host::{self, for_each_decoder_import};
 use crate::host::{self, Ctx, Guest, for_each_import};
-use crate::instrument::METER;
 use crate::module::{Arg, Runtime, TrapKind, World};
+
+fn engine() -> &'static Engine {
+    backend::common_engine()
+}
 
 pub struct Embedded {
     store: Store<Ctx>,
     instance: Instance,
     memory: Option<Memory>,
-    deadline: Option<std::time::Duration>,
 }
 
 /// An import's view of the calling module.
@@ -58,19 +61,6 @@ impl Guest for Cx<'_, '_> {
         }
     }
 
-    fn meter(&mut self) -> u64 {
-        match self.0.get_export(METER) {
-            Some(Extern::Global(global)) => global.get(&mut *self.0).i64().unwrap_or(0) as u64,
-            _ => 0,
-        }
-    }
-
-    fn set_meter(&mut self, ops: u64) {
-        if let Some(Extern::Global(global)) = self.0.get_export(METER) {
-            // The rewrite declares the meter a mutable i64.
-            let _ = global.set(&mut *self.0, Val::I64(ops as i64));
-        }
-    }
 }
 
 /// A linker holding `world`'s imports.
@@ -110,22 +100,14 @@ fn linker(engine: &Engine, world: World) -> Linker<Ctx> {
     linker
 }
 
-/// The module compiled: a decoder on its epoch-interrupted engine (compiled to
-/// machine code where the process may run it), else on the deterministic engine
-/// simulation and client modules use.
+/// Compile a module on the common engine; decoder calls have no wall-clock interrupt.
 fn compile(bytes: &[u8], world: World) -> Result<(&'static Engine, Module), String> {
-    if world == World::Decoder {
-        if let Some(engine) = decoder_machine_code_engine()
-            && let Ok(module) = Module::new(engine, bytes)
-        {
-            return Ok((engine, module));
-        }
-        let engine = decoder_engine();
-        let module = Module::new(engine, bytes).map_err(|e| format!("{e:#}"))?;
-        return Ok((engine, module));
-    }
     let engine = engine();
-    let module = Module::new(engine, bytes).map_err(|e| format!("{e:#}"))?;
+    let module = Module::new(engine, bytes).map_err(|e| {
+        let detail = format!("{e:#}");
+        eprintln!("VERA20K_WASM_COMPILE world={world:?} bytes={} error={detail}", bytes.len());
+        detail
+    })?;
     Ok((engine, module))
 }
 
@@ -133,9 +115,7 @@ impl Runtime for Embedded {
     fn instantiate(bytes: &[u8], ctx: Ctx, world: World) -> Result<Self, String> {
         let (engine, module) = compile(bytes, world)?;
         let mut store = Store::new(engine, ctx);
-        if world == World::Decoder {
-            init_decoder_store(&mut store);
-        }
+
         let instance = instantiate(&linker(engine, world), &mut store, &module)
             .map_err(|e| format!("{e:#}"))?;
         let memory = instance.get_memory(&mut store, "memory");
@@ -143,7 +123,6 @@ impl Runtime for Embedded {
             store,
             instance,
             memory,
-            deadline: None,
         })
     }
 
@@ -152,9 +131,6 @@ impl Runtime for Embedded {
     }
 
     fn call(&mut self, name: &str, args: &[Arg]) -> Result<(), TrapKind> {
-        let _deadline = self
-            .deadline
-            .map(|limit| arm_deadline(&mut self.store, limit));
         let result = match *args {
             [] => self
                 .instance
@@ -182,9 +158,6 @@ impl Runtime for Embedded {
     }
 
     fn call_i32(&mut self, name: &str, args: &[Arg]) -> Result<i32, TrapKind> {
-        let _deadline = self
-            .deadline
-            .map(|limit| arm_deadline(&mut self.store, limit));
         let result = match *args {
             [Arg::I32(a)] => self
                 .instance
@@ -262,9 +235,5 @@ impl Runtime for Embedded {
         global
             .set(&mut self.store, value)
             .map_err(|e| e.to_string())
-    }
-
-    fn set_deadline(&mut self, deadline: Option<std::time::Duration>) {
-        self.deadline = deadline;
     }
 }
