@@ -116,10 +116,13 @@ impl<'a> StandardSeatView<'a> {
     }
 
     fn cell_listed(&self, x: u16, y: u16) -> bool {
+        // Map geometry is public. `Revealed` is the per-seat exploration
+        // question; it and the other own viewpoint cell properties are
+        // gated per property in `cell_read` (dynamic state stays hidden
+        // unless the cell is in simulation sight).
         self.sim
-            .fog()
-            .simulation_sight(self.house())
-            .shows_objects_at(x, y, false, self.sim.resolved_terrain())
+            .resolved_terrain()
+            .is_none_or(|terrain| terrain.cell(x, y).is_some())
     }
 
     fn mutually_allied(&self, a: InternedId, b: InternedId) -> bool {
@@ -306,6 +309,23 @@ impl<'a> StandardSeatView<'a> {
         }
         if name == "Selected" || name == "ControlGroup" {
             return Ok(HIDDEN);
+        }
+        // `Relation` is a viewpoint property of the owner the seat sees.
+        // For a disguised object that is the disguise's house, so the answer
+        // cannot reveal the actual owner behind it.
+        if name == "Relation" {
+            let owner = match seen {
+                Sight::AsItself => entity.owner(),
+                Sight::Disguised { house, .. } => self
+                    .sim
+                    .houses()
+                    .order()
+                    .get(house)
+                    .copied()
+                    .unwrap_or_else(|| entity.owner()),
+                Sight::Unseen => return Ok((0, Status::Gone)),
+            };
+            return Ok(self.reader().relation(owner, at));
         }
         // `Visible` is a public viewpoint question about a currently seen
         // object (the host reader answers it through `simulation_sight`);

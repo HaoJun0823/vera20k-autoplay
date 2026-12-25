@@ -8,8 +8,8 @@ use crate::sim::ext_state::ModuleSource;
 use crate::sim::vision::FogState;
 use crate::skirmish_launch::BotSeatPolicy;
 use vera20k_wasm_ext::{
-    Area, Clause, ClauseSubject, Op, Order, Query, NAME_STRING, SCOPE_OBJECTS, SimHost, Status,
-    property_id,
+    Area, Clause, ClauseSubject, Op, Order, Query, NAME_STRING, SCOPE_CELLS, SCOPE_OBJECTS,
+    SimHost, Status, property_id,
 };
 use vera20k_wasm_ext::triggers::{
     EVENT_COMMANDED, EVENT_ORDER_REFUSED, EVENT_TIMER, EventDef, Repeat,
@@ -94,6 +94,44 @@ fn visible_query() -> Query {
         value: 1,
     });
     query
+}
+
+fn relation_visible_query() -> Query {
+    let mut query = object_query();
+    for (name, op, value) in [
+        ("OnMap", Op::Eq, 1),
+        ("Visible", Op::Eq, 1),
+        ("Relation", Op::Eq, 2),
+        ("HealthPercent", Op::Gt, 0),
+    ] {
+        query.clauses.push(Clause {
+            subject: ClauseSubject::Property(property_id(name).expect(name)),
+            op,
+            value,
+        });
+    }
+    query
+}
+
+fn unrevealed_cell_query(cell: i64) -> Query {
+    Query {
+        scope: SCOPE_CELLS,
+        area: Area::Rect {
+            cell,
+            width: 1,
+            height: 1,
+        },
+        type_ref: 0,
+        owner: 0,
+        viewpoint: 0,
+        after: 0,
+        clauses: vec![Clause {
+            subject: ClauseSubject::Property(property_id("Revealed").expect("Revealed")),
+            op: Op::Eq,
+            value: 0,
+        }],
+        max_scan: 1024,
+    }
 }
 
 fn trigger(house: i64, event_kind: i32) -> vera20k_wasm_ext::TriggerDef {
@@ -333,4 +371,67 @@ fn standard_seat_answers_visible_for_seen_enemy_and_excludes_hidden() {
     assert!(listed(own), "Visible query keeps own object");
     assert!(listed(visible), "Visible query keeps seen enemy");
     assert!(!listed(hidden), "Visible query drops fogged enemy");
+}
+
+#[test]
+fn standard_seat_answers_relation_for_seen_enemy_and_keeps_other_props_hidden() {
+    let mut scene = arena(BotSeatPolicy::StandardPlayer);
+    let (visible, hidden) = (scene.visible_enemy, scene.hidden_enemy);
+    let (visible_relation, hidden_relation, visible_ammo, page) = scene
+        .sim
+        .with_module_host(&scene.rules, ModuleSource::Bot(0), |host| {
+            let relation = property_id("Relation").expect("Relation");
+            let ammo = property_id("Ammo").expect("Ammo");
+            (
+                host.get(visible as i64, relation).expect("seen Relation"),
+                host.get(hidden as i64, relation).expect("hidden Relation"),
+                host.get(visible as i64, ammo).expect("seen Ammo"),
+                host.find(&relation_visible_query(), 64)
+                    .expect("Relation query")
+                    .0,
+            )
+        });
+    assert_eq!(visible_relation, (2, Status::Ok), "visible enemy Relation is Enemy");
+    assert_eq!(hidden_relation, (0, Status::Gone), "fogged enemy Relation is Gone");
+    assert_eq!(visible_ammo, HIDDEN, "non-allowlisted Ammo stays hidden on seen enemy");
+    let listed = |id: u64| {
+        page.found
+            .iter()
+            .any(|&(_, reference)| reference == id as i64)
+    };
+    assert!(listed(visible), "combined Relation/Visible query lists seen enemy");
+    assert!(!listed(hidden), "combined query excludes fogged enemy");
+}
+
+#[test]
+fn standard_seat_lists_unrevealed_cells_but_hides_dynamic_cell_props() {
+    let mut scene = arena(BotSeatPolicy::StandardPlayer);
+    let cell = cell_ref(20, 20);
+    let (revealed, ore, cell_tag, page, status) = scene
+        .sim
+        .with_module_host(&scene.rules, ModuleSource::Bot(0), |host| {
+            let (page, status) = host
+                .find(&unrevealed_cell_query(cell), 64)
+                .expect("Revealed=0 cell query");
+            (
+                host.get(cell, property_id("Revealed").expect("Revealed"))
+                    .expect("Revealed read"),
+                host.get(cell, property_id("Ore").expect("Ore"))
+                    .expect("Ore read"),
+                host.get(cell, property_id("CellTag").expect("CellTag"))
+                    .expect("CellTag read"),
+                page,
+                status,
+            )
+        });
+    assert_eq!(revealed, (0, Status::Ok), "fogged cell is unrevealed, not Gone");
+    assert_eq!(ore, HIDDEN, "dynamic Ore cell property stays hidden out of sight");
+    assert_eq!(cell_tag, HIDDEN, "sim CellTag stays hidden out of sight");
+    assert_eq!(status, Status::Ok, "Revealed=0 cell query succeeds");
+    assert!(
+        page.found
+            .iter()
+            .any(|&(_, reference)| reference == cell),
+        "unexplored cell is listed by Revealed=0"
+    );
 }
