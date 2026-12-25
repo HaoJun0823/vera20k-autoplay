@@ -261,9 +261,10 @@ impl<'a> StandardSeatView<'a> {
                         },
                     );
                 }
-                let sim_only = sim.ext_modules().modifiers().get(id).is_some()
-                    || sim.trigger_runtime().module_triggers().get(id).is_some();
-                if sim_only { HIDDEN } else { (0, Status::Gone) }
+                // Module trigger/modifier handles share this reference space.
+                // StandardPlayer treats every non-entity/non-projectile object
+                // reference as absent, without an existence-revealing HIDDEN.
+                (0, Status::Gone)
             }
             Ref::House(index) => {
                 if sim.houses().order().get(index).is_none() {

@@ -1110,3 +1110,107 @@ fn standard_seat_orders_stop_when_house_control_is_lost() {
         .set_is_defeated_for_test(false);
     assert_eq!(order(&mut scene), Status::Ok, "restored computer control allows orders again");
 }
+
+#[test]
+fn standard_seat_does_not_reveal_sim_only_handles() {
+    let mut scene = arena(BotSeatPolicy::StandardPlayer);
+    let (trigger_handle, trigger_status) = scene
+        .sim
+        .with_module_host(&scene.rules, ModuleSource::Bot(1), |host| {
+            let mut def = trigger(0, EVENT_TIMER);
+            def.events[0].interval = 15;
+            host.trigger_create(&def)
+                .expect("other-seat trigger create")
+        });
+    assert_eq!(
+        trigger_status,
+        Status::Ok,
+        "another module source creates an existing trigger handle"
+    );
+    let (modifier_handle, modifier_status) = scene
+        .sim
+        .with_module_host(&scene.rules, ModuleSource::Mod, |host| {
+            host.modify(
+                house_ref(0),
+                property_id("BuildTimeMultiplier").expect("BuildTimeMultiplier"),
+                1,
+                1 << 15,
+                -1,
+                0,
+                0,
+            )
+            .expect("modifier create")
+        });
+    assert_eq!(
+        modifier_status,
+        Status::Ok,
+        "another module source creates an existing modifier handle"
+    );
+    assert!(
+        scene
+            .sim
+            .trigger_runtime()
+            .module_triggers()
+            .get(trigger_handle as u64)
+            .is_some(),
+        "the trigger handle exists in the module trigger store"
+    );
+    assert!(
+        scene
+            .sim
+            .ext_modules()
+            .modifiers()
+            .get(modifier_handle as u64)
+            .is_some(),
+        "the modifier handle exists in the modifier store"
+    );
+    let missing_handle = scene
+        .sim
+        .allocate_module_handle()
+        .expect("handle allocation")
+        as i64;
+    assert!(
+        scene
+            .sim
+            .trigger_runtime()
+            .module_triggers()
+            .get(missing_handle as u64)
+            .is_none()
+            && scene
+                .sim
+                .ext_modules()
+                .modifiers()
+                .get(missing_handle as u64)
+                .is_none(),
+        "the comparison handle is in neither sim-only store"
+    );
+    let (trigger_read, modifier_read, missing_read) = scene
+        .sim
+        .with_module_host(&scene.rules, ModuleSource::Bot(0), |host| {
+            let prop = type_of(0);
+            (
+                host.get(trigger_handle, prop).expect("trigger handle get"),
+                host.get(modifier_handle, prop)
+                    .expect("modifier handle get"),
+                host.get(missing_handle, prop).expect("missing handle get"),
+            )
+        });
+    assert_eq!(
+        trigger_read, missing_read,
+        "existing trigger handle is indistinguishable from an unused handle"
+    );
+    assert_eq!(
+        modifier_read, missing_read,
+        "existing modifier handle is indistinguishable from an unused handle"
+    );
+    assert_eq!(
+        trigger_read,
+        (0, Status::Gone),
+        "existing trigger handle is absent, not HIDDEN"
+    );
+    assert_eq!(
+        modifier_read,
+        (0, Status::Gone),
+        "existing modifier handle is absent, not HIDDEN"
+    );
+}
