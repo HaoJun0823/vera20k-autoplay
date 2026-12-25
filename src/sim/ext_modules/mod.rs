@@ -1083,9 +1083,9 @@ impl SimHost for Host<'_, '_> {
     }
 
     fn lookup(&mut self, kind: i32, name: &str) -> Result<(i32, Status), Invalid> {
-        // Map AI TeamTypes are simulation-only; their names and ordinals are
-        // not standard-seat reader data (client_rules_get hides TeamTypes).
-        if self.is_standard_player() && kind == NAME_TEAM_TYPE {
+        // Map AI TeamTypes and the raw string table are simulation-only; their
+        // names and ordinals are not standard-seat reader data.
+        if self.is_standard_player() && (kind == NAME_STRING || kind == NAME_TEAM_TYPE) {
             return Ok((-1, Status::Refused));
         }
         Ok(lookup_name(

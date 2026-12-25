@@ -344,7 +344,23 @@ fn standard_seat_filters_rules_and_raw_string_names() {
                 let house = host.rules_get("Houses", "0").expect("rules");
                 let public = host.rules_get("VeraStandardTest", "Value").expect("rules");
                 let string_name = host.name_of(NAME_STRING, secret).expect("name_of");
-                (house, public, string_name)
+                let string_lookup = host
+                    .lookup(NAME_STRING, "other-seat-bot.wasm")
+                    .expect("string lookup");
+                let missing_string_lookup = host
+                    .lookup(NAME_STRING, "missing-seat-bot.wasm")
+                    .expect("missing string lookup");
+                let public_type = host
+                    .lookup(NAME_TECHNO_TYPE, "MTNK")
+                    .expect("public type lookup");
+                (
+                    house,
+                    public,
+                    string_name,
+                    string_lookup,
+                    missing_string_lookup,
+                    public_type,
+                )
             })
     };
     let open = run(&mut open);
@@ -357,6 +373,32 @@ fn standard_seat_filters_rules_and_raw_string_names() {
     assert_eq!(open.2 .1, Status::Ok, "open bot resolves raw string");
     assert_eq!(open.2 .0, "other-seat-bot.wasm");
     assert_eq!(standard.2 .1, Status::Refused, "standard bot hides raw strings");
+    assert_eq!(open.3.1, Status::Ok, "open bot resolves the existing raw string");
+    assert!(open.3.0 > 0, "open bot gets the existing raw string id");
+    assert_eq!(
+        standard.3,
+        (-1, Status::Refused),
+        "standard bot hides raw string lookup"
+    );
+    assert_eq!(
+        open.4,
+        (-1, Status::NotFound),
+        "open bot reports a missing raw string as not found"
+    );
+    assert_eq!(
+        standard.4,
+        (-1, Status::Refused),
+        "standard missing raw string lookup is also refused, not not-found"
+    );
+    assert_eq!(
+        open.5.1,
+        Status::Ok,
+        "open bot keeps public static type lookups"
+    );
+    assert_eq!(
+        standard.5, open.5,
+        "standard bot keeps public static type lookups"
+    );
 }
 
 #[test]
