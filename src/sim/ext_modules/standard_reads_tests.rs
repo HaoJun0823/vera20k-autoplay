@@ -13,7 +13,7 @@ use crate::sim::vision::FogState;
 use crate::skirmish_launch::BotSeatPolicy;
 use vera20k_wasm_ext::{
     ActionParams, Area, Clause, ClauseSubject, DOMAIN_ALL, Op, Order, Query, NAME_STRING,
-    SCOPE_CELLS, SCOPE_OBJECTS, SimHost, Status, property_id,
+    NAME_TEAM_TYPE, NAME_TECHNO_TYPE, SCOPE_CELLS, SCOPE_OBJECTS, SimHost, Status, property_id,
 };
 use vera20k_wasm_ext::triggers::{
     ACTION_MODULE, ActionDef, ActionTarget, EVENT_COMMANDED, EVENT_ORDER_REFUSED,
@@ -357,6 +357,93 @@ fn standard_seat_filters_rules_and_raw_string_names() {
     assert_eq!(open.2 .1, Status::Ok, "open bot resolves raw string");
     assert_eq!(open.2 .0, "other-seat-bot.wasm");
     assert_eq!(standard.2 .1, Status::Refused, "standard bot hides raw strings");
+}
+
+#[test]
+fn standard_seat_hides_map_team_type_name_lookups() {
+    let mut open = arena(BotSeatPolicy::Compatibility);
+    let mut standard = arena(BotSeatPolicy::StandardPlayer);
+    for scene in [&mut open, &mut standard] {
+        scene
+            .sim
+            .trigger_runtime_mut_for_test()
+            .set_team_types_for_test(
+                vec!["06175EFC-G".to_owned(), "0CE4CEFC-G".to_owned()],
+                vec![None, None],
+            );
+    }
+    let run = |scene: &mut Arena| {
+        scene
+            .sim
+            .with_module_host(&scene.rules, ModuleSource::Bot(0), |host| {
+                let team = host
+                    .lookup(NAME_TEAM_TYPE, "06175EFC-G")
+                    .expect("team lookup");
+                let missing_team = host
+                    .lookup(NAME_TEAM_TYPE, "NO-SUCH-TEAM")
+                    .expect("missing team lookup");
+                let team_name = host.name_of(NAME_TEAM_TYPE, 0).expect("team name_of");
+                let missing_team_name = host.name_of(NAME_TEAM_TYPE, 99).ok();
+                let public_id = host
+                    .lookup(NAME_TECHNO_TYPE, "MTNK")
+                    .expect("public type lookup");
+                let public_name = host
+                    .name_of(NAME_TECHNO_TYPE, public_id.0)
+                    .expect("public type name_of");
+                (
+                    team,
+                    missing_team,
+                    team_name,
+                    missing_team_name,
+                    public_id,
+                    public_name,
+                )
+            })
+    };
+    let open = run(&mut open);
+    let standard = run(&mut standard);
+    assert_eq!(
+        open.0,
+        (0, Status::Ok),
+        "compatibility team name lookup still succeeds"
+    );
+    assert_eq!(
+        open.2,
+        ("06175EFC-G".to_owned(), Status::Ok),
+        "compatibility team name_of still succeeds"
+    );
+    assert_eq!(
+        standard.0,
+        (-1, Status::Refused),
+        "standard team name lookup is refused"
+    );
+    assert_eq!(
+        standard.1,
+        (-1, Status::Refused),
+        "missing standard team lookup is also refused, not NotFound"
+    );
+    assert_eq!(
+        standard.2,
+        (String::new(), Status::Refused),
+        "standard team name_of is refused"
+    );
+    assert_eq!(
+        standard.3,
+        Some((String::new(), Status::Refused)),
+        "missing standard team name_of is also refused, not NotFound"
+    );
+    assert_eq!(open.4, standard.4, "public static type lookup unchanged");
+    assert_eq!(open.5, standard.5, "public static type name_of unchanged");
+    assert_eq!(
+        standard.4 .1,
+        Status::Ok,
+        "public static type lookup still works"
+    );
+    assert_eq!(
+        standard.5,
+        ("MTNK".to_owned(), Status::Ok),
+        "public static type name_of still works"
+    );
 }
 
 #[test]
