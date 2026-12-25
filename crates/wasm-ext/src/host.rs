@@ -33,6 +33,11 @@ pub(crate) struct Ctx {
     pub client: Option<NonNull<dyn ClientHost>>,
     /// The first invalid argument or budget fault a host call raised.
     pub fault: Option<Fault>,
+    /// The desktop runtime's diagnostic for the call that just trapped: the
+    /// raw Wasmtime error chain and its captured Wasm backtrace. Consumed by
+    /// `module::run` instead of the fixed trap text; runtimes that have no
+    /// such diagnostic leave it unset.
+    pub trap_detail: Option<String>,
     /// The module's custom sections; `lookup(ModuleAction)` reads them.
     pub sections: Arc<Sections>,
     /// The export running, for imports unavailable in `vera_init`.
@@ -70,6 +75,7 @@ impl Ctx {
             host: None,
             client: None,
             fault: None,
+            trap_detail: None,
             sections,
             export: None,
             host_ops: 0,

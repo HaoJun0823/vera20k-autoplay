@@ -184,6 +184,52 @@ fn recursion_stops_at_the_weighted_depth_limit() {
 }
 
 #[test]
+fn a_trap_keeps_wasmtimes_raw_error_and_wasm_backtrace() {
+    let wat = r#"(module (memory (export "memory") 1)
+      (func $outer (export "on_frame") (call $inner))
+      (func $inner unreachable))"#;
+    let outcome = run(wat, &[0]);
+    let Err(Fault::Trap(why)) = &outcome.results[0] else {
+        panic!("expected a trap, got {:?}", outcome.results);
+    };
+    assert!(
+        why.starts_with(
+            "wasmtime error: wasm trap: wasm `unreachable` instruction executed; \
+             wasm backtrace:"
+        ),
+        "{why}"
+    );
+    assert!(why.contains("; #0 func_index="), "{why}");
+    assert!(why.contains(" func_offset=0x"), "{why}");
+    assert!(why.contains(" module_offset=0x"), "{why}");
+    assert!(why.contains(" name=\"inner\""), "{why}");
+    assert!(why.contains(" name=\"outer\""), "{why}");
+}
+
+#[test]
+fn a_trap_detail_is_capped_after_the_raw_error() {
+    let name = "a".repeat(4_000);
+    let wat = format!(
+        r#"(module (memory (export "memory") 1)
+          (func ${name} (export "on_frame") unreachable))"#
+    );
+    let outcome = run(&wat, &[0]);
+    let Err(Fault::Trap(why)) = &outcome.results[0] else {
+        panic!("expected a trap, got {:?}", outcome.results);
+    };
+    assert!(
+        why.starts_with(
+            "wasmtime error: wasm trap: wasm `unreachable` instruction executed; \
+             wasm backtrace:"
+        ),
+        "{why}"
+    );
+    assert!(why.contains("func_index="), "{why}");
+    assert_eq!(why.chars().count(), 2048, "{why}");
+    assert!(why.ends_with('…'), "{why}");
+}
+
+#[test]
 fn host_calls_do_not_spend_a_finite_allowance() {
     let wat = r#"(module
       (import "vera:sim@1.0" "frame" (func $frame (result i32)))

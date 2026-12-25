@@ -24,6 +24,12 @@ pub(super) fn trap_kind(error: &Error) -> TrapKind {
     }
 }
 
+/// Wasmi has no Wasmtime-style captured backtrace here; its traps keep the
+/// shared [`TrapKind`] text.
+pub(super) fn trap_detail(_error: &Error) -> Option<String> {
+    None
+}
+
 fn trap_kind_from_code(code: Option<TrapCode>) -> TrapKind {
     match code {
         Some(TrapCode::UnreachableCodeReached) => TrapKind::Unreachable,

@@ -63,6 +63,15 @@ impl Guest for Cx<'_, '_> {
 
 }
 
+impl Embedded {
+    /// Keeps Wasmtime's error detail for the module call's stop reason, then
+    /// classifies it as before.
+    fn record_trap(&mut self, error: &Error) -> TrapKind {
+        self.store.data_mut().trap_detail = trap_detail(error);
+        trap_kind(error)
+    }
+}
+
 /// A linker holding `world`'s imports.
 fn linker(engine: &Engine, world: World) -> Linker<Ctx> {
     let mut linker = Linker::new(engine);
@@ -154,7 +163,7 @@ impl Runtime for Embedded {
                 .and_then(|f| f.call(&mut self.store, a)),
             _ => return Err(TrapKind::Other),
         };
-        result.map_err(|e| trap_kind(&e))
+        result.map_err(|e| self.record_trap(&e))
     }
 
     fn call_i32(&mut self, name: &str, args: &[Arg]) -> Result<i32, TrapKind> {
@@ -173,7 +182,7 @@ impl Runtime for Embedded {
                 .and_then(|f| f.call(&mut self.store, (a, b, c, d, e))),
             _ => return Err(TrapKind::Other),
         };
-        result.map_err(|e| trap_kind(&e))
+        result.map_err(|e| self.record_trap(&e))
     }
 
     fn memory_len(&self) -> usize {

@@ -282,7 +282,11 @@ fn two_bots_each_play_their_own_seat() {
     assert!(
         reason.contains("beta.wasm")
             && reason.contains("seat 3")
-            && reason.contains("the native AI takes over its house"),
+            && reason.contains("the native AI takes over its house")
+            && reason.contains("wasm trap: wasm `unreachable` instruction executed")
+            && reason.contains("; wasm backtrace:")
+            && reason.contains("func_index=")
+            && reason.contains("module_offset=0x"),
         "{reason}"
     );
     let claims = scene.sim().ext_modules().claims();
@@ -1395,7 +1399,7 @@ fn a_bot_seat_attacks_its_own_and_its_allys_units() {
         for _ in 0..guest_count { battles.push(("ap022.wasm", bytes.clone(), AiDifficulty::Normal)); }
         if std::env::var("VERA20K_DIAGNOSTIC_LOG_EVENTS").ok().as_deref() == Some("1") {
             for (n, part) in battles.iter_mut().enumerate() {
-                const SENT: &[u8] = b"\0\ua30f\u030f\u030f\u130f";
+                const SENT: &[u8] = "\0\u{a30f}\u{030f}\u{030f}\u{130f}".as_bytes();
                 if let Some(at) = part.1.windows(SENT.len()).rposition(|w| w == SENT) {
                     let mut repl = part.1[at..at + SENT.len()].to_vec();
                     repl[4..8].copy_from_slice(&(part.1.len() as u32).to_le_bytes());

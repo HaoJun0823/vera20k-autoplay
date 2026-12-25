@@ -80,8 +80,9 @@ const MAX_TABLE_ELEMENTS: u64 = 65_536;
 const MAX_BODY_BYTES: usize = 1 << 20;
 const MAX_MODULE_BYTES: usize = 8 << 20;
 
-/// Why a call trapped, named the same on every runtime: the text becomes
-/// part of the module's stop reason, which every machine must agree on.
+/// Why a call trapped, named the same on every runtime. This is the stop
+/// reason's fallback text; the desktop runtime may add Wasmtime's raw error
+/// and Wasm backtrace for the same trap, which does not change the stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrapKind {
     Unreachable,
@@ -580,6 +581,7 @@ fn run<R: Runtime, T>(
     rt.with_ctx(|ctx| {
         ctx.fault = None;
         ctx.host_ops = 0;
+        ctx.trap_detail = None;
     });
     let started = [(DEPTH, 0), (STOP, 0)]
         .into_iter()
@@ -588,12 +590,14 @@ fn run<R: Runtime, T>(
         Ok(()) => call(rt),
         Err(_) => Err(TrapKind::Other),
     };
-    let fault = rt.with_ctx(|ctx| ctx.fault.take());
+    let (fault, detail) = rt.with_ctx(|ctx| (ctx.fault.take(), ctx.trap_detail.take()));
     let stop = rt.global(STOP) as u32 as i32;
     match result {
         Ok(value) => Ok(value),
         Err(trap) => Err(fault.unwrap_or_else(|| Fault::Trap(if stop == STOP_DEPTH {
             "call stack exhausted".into()
+        } else if let Some(detail) = detail {
+            detail
         } else {
             trap.text().into()
         }))),
