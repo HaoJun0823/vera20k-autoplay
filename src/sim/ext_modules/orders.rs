@@ -66,6 +66,14 @@
 //!   0 `Player` for player-stream commands, 2 `SimModule` for house orders;
 //!   the local client tags its own `client_send_order` arrivals as 1
 //!   `ClientModule` on `SimEvent` delivery);
+//! - `OrderSucceeded` (global, local provisional 1056, not an RFC-frozen
+//!   number) once for an applied command with no actor subjects: a
+//!   house-wide queue, place, take or other command whose `actors` are empty.
+//!   `subject` is 0, `house` the issuing house, `value` the command number,
+//!   `other`/`cell` its target, `value2` the same serial as `Commanded`, and
+//!   `id` its issuer (0 `Player` or 2 `SimModule`). Actor commands keep
+//!   `Commanded` per actor and never raise it; a refused command raises only
+//!   `OrderRefused`;
 //! - `OrderRefused` (global) for a refused command: once per actor, or
 //!   once with subject 0 and `id` the type (TechnoType, or superweapon
 //!   index) for a house-wide one; `house` the issuing house, `value` the
@@ -97,11 +105,14 @@
 //!   `CommandAllowed`.
 //! - The orders and unit entries per module per frame are provisional
 //!   (open question 7).
+//! - `OrderSucceeded` is a module-trigger receipt only: it is not added to
+//!   the fixed client `SimEvent` forwarded kinds, and its 1056 number is a
+//!   local provisional extension rather than a frozen RFC assignment.
 
 use super::client_outbox::SimExtClientOutbox;
 use super::ext_slots_mut;
 use super::triggers::SimExtTriggers;
-use vera20k_wasm_ext::triggers::{EVENT_COMMANDED, EVENT_ORDER_REFUSED};
+use vera20k_wasm_ext::triggers::{EVENT_COMMANDED, EVENT_ORDER_REFUSED, EVENT_ORDER_SUCCEEDED};
 use vera20k_wasm_ext::{
     Invalid, NAME_SUPER_WEAPON, NAME_TECHNO_TYPE, Order, Status, command_issuer,
 };
@@ -872,9 +883,10 @@ pub(crate) trait SimExtOrders {
 }
 
 impl SimExtOrders for Simulation {
-    /// `Commanded` and `OrderRefused` (RFC 0001 6i, module docs) for one
-    /// command the receiver ran, applied or refused with `outcome`. Nothing
-    /// is read unless a module trigger listens.
+    /// `Commanded`, `OrderRefused` and `OrderSucceeded` (RFC 0001 6i and the
+    /// local provisional success receipt) for one command the receiver ran,
+    /// applied or refused with `outcome`. Nothing is read unless a module
+    /// trigger listens.
     fn raise_module_command_outcome_impl(
         &mut self,
         rules: &RuleSet,
@@ -883,11 +895,14 @@ impl SimExtOrders for Simulation {
         command: &CommandEnvelope,
         outcome: Result<(), CommandRefusal>,
     ) {
-        let kind = match outcome {
-            Ok(()) => EVENT_COMMANDED,
-            Err(_) => EVENT_ORDER_REFUSED,
+        let listens = match outcome {
+            Ok(()) => {
+                self.trigger_runtime().module_listens(EVENT_COMMANDED)
+                    || self.trigger_runtime().module_listens(EVENT_ORDER_SUCCEEDED)
+            }
+            Err(_) => self.trigger_runtime().module_listens(EVENT_ORDER_REFUSED),
         };
-        if !self.trigger_runtime().module_listens(kind) {
+        if !listens {
             return;
         }
         let Some(request) = command_request(
@@ -902,7 +917,12 @@ impl SimExtOrders for Simulation {
         ) else {
             return;
         };
-        let Err(refusal) = outcome else {
+        // The house that issued the order.
+        let house = self
+            .houses()
+            .index_of(command.owner)
+            .and_then(|index| u32::try_from(index).ok());
+        if outcome.is_ok() {
             let key = (command.owner, request.number, request.other, request.cell);
             let frame = self.session().binary_frame();
             let serial = self.ext_modules_mut().command_serial(frame, key);
@@ -912,6 +932,25 @@ impl SimExtOrders for Simulation {
                     command_issuer::SIM_MODULE
                 }
             };
+            if request.actors.is_empty() {
+                let event = ModuleEvent {
+                    other: request.other,
+                    cell: request.cell,
+                    value: i64::from(request.number),
+                    value2: serial,
+                    id: issuer,
+                    house,
+                    ..ModuleEvent::new(EVENT_ORDER_SUCCEEDED, 0)
+                };
+                for handle in self
+                    .trigger_runtime()
+                    .module_triggers()
+                    .global(EVENT_ORDER_SUCCEEDED)
+                {
+                    self.offer_module_event(rules, frame_effects, handle, 0, &event);
+                }
+                return;
+            }
             for &actor in &request.actors {
                 let event = ModuleEvent {
                     other: request.other,
@@ -924,12 +963,10 @@ impl SimExtOrders for Simulation {
                 self.raise_module_event_impl(rules, frame_effects, event);
             }
             return;
+        }
+        let Err(refusal) = outcome else {
+            return;
         };
-        // The house that issued the order.
-        let house = self
-            .houses()
-            .index_of(command.owner)
-            .and_then(|index| u32::try_from(index).ok());
         let subjects = if request.actors.is_empty() {
             vec![0]
         } else {

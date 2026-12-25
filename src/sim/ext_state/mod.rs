@@ -1261,7 +1261,8 @@ impl Simulation {
         }
     }
 
-    /// Raise `Commanded` / `OrderRefused` for an executed player or module command.
+    /// Raise `Commanded` / `OrderRefused` / `OrderSucceeded` for an executed
+    /// player or module command.
     #[inline]
     pub(crate) fn raise_module_command_outcome(
         &mut self,
@@ -1271,11 +1272,19 @@ impl Simulation {
         command: &CommandEnvelope,
         outcome: Result<(), CommandRefusal>,
     ) {
-        let kind = match outcome {
-            Ok(()) => vera20k_wasm_ext_abi::triggers::EVENT_COMMANDED,
-            Err(_) => vera20k_wasm_ext_abi::triggers::EVENT_ORDER_REFUSED,
+        let listens = match outcome {
+            Ok(()) => {
+                self.trigger_runtime
+                    .module_listens(vera20k_wasm_ext_abi::triggers::EVENT_COMMANDED)
+                    || self
+                        .trigger_runtime
+                        .module_listens(vera20k_wasm_ext_abi::triggers::EVENT_ORDER_SUCCEEDED)
+            }
+            Err(_) => self
+                .trigger_runtime
+                .module_listens(vera20k_wasm_ext_abi::triggers::EVENT_ORDER_REFUSED),
         };
-        if !self.trigger_runtime.module_listens(kind) {
+        if !listens {
             return;
         }
         if let Some(vtable) = self.ext_driver.vtable() {

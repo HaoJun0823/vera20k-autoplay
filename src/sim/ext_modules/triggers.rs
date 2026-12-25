@@ -45,7 +45,7 @@ use super::client_outbox::SimExtClientOutbox;
 use super::{SimExtModulesExt, SimExtRuntime, ext_runtime_mut, ext_slots, ext_slots_mut};
 use vera20k_wasm_ext::triggers::{
     ACTION_MODULE, ACTION_SET_VAR, ActionDef, ActionTarget, EVENT_COMMANDED, EVENT_ORDER_REFUSED,
-    EVENT_TIMER, EventDef, FilterClause, FilterSubject, VarTarget,
+    EVENT_ORDER_SUCCEEDED, EVENT_TIMER, EventDef, FilterClause, FilterSubject, VarTarget,
 };
 use vera20k_wasm_ext::{
     EventRecord, Fault, Invalid, NAME_PROJECTILE, NAME_TECHNO_TYPE, NAME_WARHEAD, NAME_WEAPON,
@@ -149,17 +149,19 @@ impl Host<'_, '_> {
         }
         if self.is_standard_player() {
             // StandardPlayer subscriptions are the bot's own command-outcome
-            // feed: Commanded on its own actors and OrderRefused on its own
-            // issuing house. Delivery is filtered again in offer_module_event,
-            // so a public type binding cannot observe another house's actor.
+            // feed: Commanded on its own actors, and OrderRefused /
+            // OrderSucceeded on its own issuing house. Delivery is filtered
+            // again in offer_module_event, so a public type binding cannot
+            // observe another house's actor or house-wide outcome.
             let Some(own_house) = self.seat_house() else {
                 return Ok((0, Status::Refused));
             };
-            if !def
-                .events
-                .iter()
-                .all(|event| matches!(event.kind, EVENT_COMMANDED | EVENT_ORDER_REFUSED))
-            {
+            if !def.events.iter().all(|event| {
+                matches!(
+                    event.kind,
+                    EVENT_COMMANDED | EVENT_ORDER_REFUSED | EVENT_ORDER_SUCCEEDED
+                )
+            }) {
                 return Ok((0, Status::Refused));
             }
             if def.house != 0
@@ -709,10 +711,10 @@ impl SimExtTriggers for Simulation {
 }
 
 /// Whether a standard bot's trigger may be offered `event`. A standard
-/// subscription only hears its own actors' successful commands and refusals
-/// issued by its own house; event delivery is filtered here even when the
-/// trigger is bound to a public TechnoType (which would otherwise match
-/// another house's object).
+/// subscription only hears its own actors' `Commanded`, `OrderRefused` and
+/// the global `OrderSucceeded` issued by its own house; event delivery is
+/// filtered here even when the trigger is bound to a public TechnoType (which
+/// would otherwise match another house's object).
 fn standard_trigger_admits(
     sim: &Simulation,
     source: ModuleSource,
@@ -737,7 +739,7 @@ fn standard_trigger_admits(
             .entities()
             .get(event.subject)
             .is_some_and(|entity| entity.owner() == house),
-        EVENT_ORDER_REFUSED => event.house == Some(index as u32),
+        EVENT_ORDER_REFUSED | EVENT_ORDER_SUCCEEDED => event.house == Some(index as u32),
         _ => false,
     }
 }

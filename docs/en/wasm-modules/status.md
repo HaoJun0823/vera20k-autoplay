@@ -208,8 +208,14 @@ module (merge timers into one function).
   shared by one module order or by consecutive same-target commands of one house (a
   click); `OrderRefused` (1043, global) for a refused command, once per actor or once
   with subject 0 and `id` the type for a house-wide command, `house` the issuer, `value2`
-  the `RefuseReason`. Both for player commands and module orders, raised after the
-  receiver in `apply_one_due_command`, and only when a module trigger listens. The
+  the `RefuseReason`. A command applied with no actor subjects also raises the local
+  provisional `OrderSucceeded` (1056, global, not an RFC-frozen number) once: subject
+  0, `house` the issuer, `value` the command, `other`/`cell` the target, `value2` the
+  same serial as `Commanded`, and `id` the issuer (`Player` 0 or `SimModule` 2).
+  Actor commands keep per-actor `Commanded` and never raise it, and a refusal raises
+  only `OrderRefused`. All three are module-trigger events, not new client-forwarded
+  `SimEvent` kinds, raised for player commands and module orders after the receiver
+  in `apply_one_due_command`, and only when a module trigger listens. The
   receiver (`apply_command_with_overlays`) returns `Result<(), CommandRefusal>`:
   MEGAMISSION actor gate `Gone`, token gate `IllegalTarget`; `CommandAllowed` and
   `ProductionQueued` vetoes `Vetoed`; PRODUCE without a factory (or, for a module
@@ -589,7 +595,9 @@ Items 1 and 2 of the control-point plan:
 - New events from 1000 in appendix order, 4.3 then 4.4 then 4.5: `TakeDamage` =
   1000, `Killed` = 1004, `Fire` = 1005, `Birth` = 1011, `TransportEntered` = 1012,
   `PassengerAdded` = 1014, `HouseTransferred` = 1019, `Timer` = 1023,
-  `SuperWeaponLaunched` = 1024, `Commanded` = 1016, `OrderRefused` = 1043; polls 1026..1030 (`PropertyPoll`, `HousePowerPoll`,
+  `SuperWeaponLaunched` = 1024, `Commanded` = 1016, `OrderRefused` = 1043;
+  local provisional `OrderSucceeded` = 1056 (not RFC 100056; actor commands keep
+  `Commanded` and do not raise it); polls 1026..1030 (`PropertyPoll`, `HousePowerPoll`,
   `ModifierCountPoll`, `DistancePoll`, `VariablePoll`); decision-only 1031..1036
   (`ProductionAllowed` 1031, `ProductionQueued` 1032, `Defeat` 1033, `CommandAllowed`
   1034, `Launch` 1035, `ProjectileFrame` 1036); unit-level decision-only events

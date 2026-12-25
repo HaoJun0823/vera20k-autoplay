@@ -1,18 +1,21 @@
 //! Host-seat policy adversarial checks for `StandardPlayer`.
 
 use super::*;
+use super::super::orders::SimExtOrders;
 use crate::rules::ini_parser::IniFile;
 use crate::sim::arena_fixture::clear_ground_ini;
+use crate::sim::command::{Command, CommandEnvelope, CommandSender};
 use crate::sim::ext_modules::{REF_GLOBAL, REF_KIND_SHIFT, SimExtModulesExt, cell_ref};
 use crate::sim::ext_state::ModuleSource;
 use crate::sim::vision::FogState;
 use crate::skirmish_launch::BotSeatPolicy;
 use vera20k_wasm_ext::{
-    Area, Clause, ClauseSubject, Op, Order, Query, NAME_STRING, SCOPE_CELLS, SCOPE_OBJECTS,
-    SimHost, Status, property_id,
+    ActionParams, Area, Clause, ClauseSubject, Op, Order, Query, NAME_STRING, SCOPE_CELLS,
+    SCOPE_OBJECTS, SimHost, Status, property_id,
 };
 use vera20k_wasm_ext::triggers::{
-    EVENT_COMMANDED, EVENT_ORDER_REFUSED, EVENT_TIMER, EventDef, Repeat,
+    ACTION_MODULE, ActionDef, ActionTarget, EVENT_COMMANDED, EVENT_ORDER_REFUSED,
+    EVENT_ORDER_SUCCEEDED, EVENT_TIMER, EventDef, Repeat,
 };
 
 fn rules_ini() -> IniFile {
@@ -151,6 +154,21 @@ fn trigger(house: i64, event_kind: i32) -> vera20k_wasm_ext::TriggerDef {
         }],
         actions: Vec::new(),
     }
+}
+
+/// A trigger that queues a module record under `key` when it fires.
+fn recording_trigger(house: i64, event_kind: i32, key: i32) -> vera20k_wasm_ext::TriggerDef {
+    let mut def = trigger(house, event_kind);
+    def.actions.push(ActionDef {
+        kind: ACTION_MODULE,
+        target: ActionTarget::Subject,
+        params: ActionParams {
+            id: key,
+            ..ActionParams::default()
+        },
+        text: String::new(),
+    });
+    def
 }
 
 #[test]
@@ -343,6 +361,101 @@ fn standard_seat_keeps_only_own_house_command_subscriptions() {
     assert_eq!(type_bind, Status::Ok, "public TechnoType binding");
     assert_eq!(hidden_bind, Status::Refused, "hidden object binding is refused");
     assert_eq!(unbind, Status::Ok, "type unbind");
+}
+
+#[test]
+fn standard_seat_filters_order_succeeded_by_issuing_house() {
+    let mut scene = arena(BotSeatPolicy::StandardPlayer);
+    let mtnk = scene.sim.interner().get("MTNK").expect("MTNK");
+    let source = ModuleSource::Bot(0);
+    let (own, global, other) = scene.sim.with_module_host(&scene.rules, source, |host| {
+        let own = host
+            .trigger_create(&recording_trigger(
+                house_ref(0),
+                EVENT_ORDER_SUCCEEDED,
+                0x150,
+            ))
+            .expect("own-house success create");
+        let global = host
+            .trigger_create(&recording_trigger(0, EVENT_ORDER_SUCCEEDED, 0x151))
+            .expect("unbound success create");
+        let other = host
+            .trigger_create(&recording_trigger(
+                house_ref(1),
+                EVENT_ORDER_SUCCEEDED,
+                0x152,
+            ))
+            .expect("other-house success create");
+        (own, global, other)
+    });
+    assert_eq!(own.1, Status::Ok, "own-house OrderSucceeded is admitted");
+    assert_eq!(
+        global.1,
+        Status::Ok,
+        "global OrderSucceeded subscription is admitted"
+    );
+    assert_eq!(
+        other.1,
+        Status::Refused,
+        "another house's OrderSucceeded subscription is refused"
+    );
+
+    let houses = scene.sim.houses().order();
+    assert!(houses.len() >= 2, "two arena houses");
+    let (own_house, other_house) = (houses[0], houses[1]);
+    let mut effects = crate::sim::world::FrameEffects::default();
+    let own_command =
+        CommandEnvelope::new(own_house, 0, Command::QueueProduction { type_id: mtnk });
+    scene.sim.raise_module_command_outcome_impl(
+        &scene.rules,
+        &mut effects,
+        CommandSender::ModuleOrder,
+        &own_command,
+        Ok(()),
+    );
+    let count = scene.sim.module_triggers_mut().prepare_delivery(source);
+    let got = scene.sim.module_triggers_mut().take(source, count);
+    assert_eq!(
+        got.len(),
+        2,
+        "own-house and global triggers receive: {got:?}"
+    );
+    assert!(
+        got.iter().all(|record| {
+            record.kind == EVENT_ORDER_SUCCEEDED
+                && record.subject == 0
+                && record.house == house_ref(0)
+                && record.value == 9
+                && record.id == vera20k_wasm_ext::command_issuer::SIM_MODULE
+        }),
+        "{got:?}"
+    );
+    assert!(got.iter().all(|record| record.trigger != other.0));
+    let serial = got[0].value2;
+    assert_ne!(serial, 0);
+    assert!(got.iter().all(|record| record.value2 == serial));
+
+    let other_command =
+        CommandEnvelope::new(other_house, 0, Command::QueueProduction { type_id: mtnk });
+    scene.sim.raise_module_command_outcome_impl(
+        &scene.rules,
+        &mut effects,
+        CommandSender::ModuleOrder,
+        &other_command,
+        Ok(()),
+    );
+    let count = scene.sim.module_triggers_mut().prepare_delivery(source);
+    assert_eq!(
+        count, 0,
+        "another house's OrderSucceeded is not delivered to this StandardPlayer"
+    );
+    assert!(
+        scene
+            .sim
+            .module_triggers_mut()
+            .take(source, count)
+            .is_empty()
+    );
 }
 
 #[test]
