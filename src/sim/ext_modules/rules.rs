@@ -75,19 +75,15 @@ impl MapUi {
 pub struct WasmPolicy {
     /// `Api=`: the API `major.minor` the mod's modules need.
     pub api: Option<String>,
-    /// `Budget=`: the mod module's operations per frame.
+    /// `Budget=`: legacy mod allowance; always `u64::MAX` (unlimited).
     pub budget: u64,
-    /// `MapBudget=`: the map module's operations per frame.
+    /// `MapBudget=`: legacy map allowance; always `u64::MAX` (unlimited).
     pub map_budget: u64,
-    /// `SeatBudget=`: what each claimed seat adds to the mod module's
-    /// budget (RFC 0001 6i).
+    /// `SeatBudget=`: legacy per-seat allowance; always `u64::MAX` (unlimited).
     pub seat_budget: u64,
-    /// `UIBudget=`: the mod's `ui.wasm` operations per render frame. The
-    /// client reads it when it installs its modules
-    /// (`app::ui_modules::install`); a value below [`MIN_BUDGET`] refuses
-    /// the match here, as the simulation's budgets do.
+    /// `UIBudget=`: legacy mod UI allowance; always `u64::MAX` (unlimited).
     pub ui_budget: u64,
-    /// `MapUIBudget=`: the map's `ui.wasm` operations per render frame.
+    /// `MapUIBudget=`: legacy map UI allowance; always `u64::MAX` (unlimited).
     pub map_ui_budget: u64,
     /// `MapWasm=`: whether maps with modules may start under this mod.
     pub map_wasm: bool,
@@ -138,17 +134,14 @@ impl WasmPolicy {
         })
     }
 
-    /// A bot's budget is the same for every bot and no key sets it (RFC
-    /// 0001 6j).
+    /// Legacy source allowance: always `u64::MAX` (unlimited).
     pub const fn budget_of(&self, _source: ModuleSource) -> u64 { u64::MAX }
 
-    /// What each claimed seat adds to `source`'s budget: `SeatBudget=`,
-    /// nothing for a bot, whose one seat its own budget covers.
+    /// Legacy per-seat allowance: always `u64::MAX` (unlimited).
     pub const fn seat_budget_of(&self, _source: ModuleSource) -> u64 { u64::MAX }
 
-    /// The render-frame budget of the `ui.wasm` from `source`.
-    /// Player co-pilots always use the standard client frame budget,
-    /// independent of mod/map `[VeraWasm]` overrides.
+    /// Legacy render-frame allowance for the `ui.wasm` from `source`: always
+    /// `u64::MAX` (unlimited).
     pub const fn ui_budget_of(&self, _source: Source) -> u64 { u64::MAX }
 }
 

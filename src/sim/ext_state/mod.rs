@@ -886,7 +886,8 @@ impl ExtModules {
             .map_or_else(Vec::new, ExtRuntimeBackend::status)
     }
 
-    /// Operations used by each module's latest `on_frame`.
+    /// Host-call operations charged by each module's latest completed
+    /// `on_frame`; pure Wasm instructions and elapsed CPU time are excluded.
     pub fn last_frame_ops(&self) -> Vec<u64> {
         self.runtime
             .get()

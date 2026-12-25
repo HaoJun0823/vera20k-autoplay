@@ -1,7 +1,7 @@
 //! One loaded client module (`ui.wasm`, RFC 0001 section 10, appendix 2),
 //! over any [`Runtime`]: the same load checks and rewrite as a simulation
 //! module ([`crate::module`]), the `vera:client@1.0` imports
-//! ([`crate::client_host`]), a per-render-frame budget and event delivery.
+//! ([`crate::client_host`]), host-call accounting and event delivery.
 //!
 //! - **Imports.** Only `vera:client@1.0` functions; a module importing a
 //!   `vera:sim` function, or declaring `vera.vars` or `vera.notify`, does not
@@ -215,7 +215,7 @@ impl<R: Runtime> ClientModuleOn<R> {
         self.run(export, host, &[], 0).map(|_| ())
     }
 
-    /// A call on the render frame's budget, which it then has used.
+    /// A call on the render frame; the legacy budget is not enforced.
     fn frame_call(
         &mut self,
         export: ClientExport,
@@ -226,8 +226,9 @@ impl<R: Runtime> ClientModuleOn<R> {
         Ok(())
     }
 
-    /// Runs one export call with `host` and `budget`; a missing export
-    /// costs nothing.
+    /// Runs one export call with `host`; `budget` is accepted for compatibility
+    /// only and a missing export costs nothing. Returns host-call operations
+    /// charged by the invocation, not pure Wasm instructions.
     fn run(
         &mut self,
         export: ClientExport,
@@ -249,11 +250,12 @@ impl<R: Runtime> ClientModuleOn<R> {
         });
         let _ = budget;
         let result = invoke(&mut self.rt, export.name(), args);
-        self.rt.with_ctx(|ctx| {
+        let used = self.rt.with_ctx(|ctx| {
             ctx.client = None;
             ctx.client_init = false;
+            ctx.host_ops
         });
-        result.map(|_| 0)
+        result.map(|_| used)
     }
 }
 

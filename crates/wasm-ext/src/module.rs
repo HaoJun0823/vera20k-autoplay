@@ -1,6 +1,7 @@
 //! One loaded simulation module, over any [`Runtime`]: the load checks, the
-//! shared rewrite ([`crate::instrument`]), budgets, delivery and saves are
-//! the same on every platform; only executing the rewritten bytes differs.
+//! shared rewrite ([`crate::instrument`]), host-call accounting, delivery and
+//! saves are the same on every platform; only executing the rewritten bytes
+//! differs.
 
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -361,8 +362,10 @@ impl<R: Runtime> SimModuleOn<R> {
         }
     }
 
-    /// Calls `export` with `budget` operations. Returns the operations used.
-    /// A missing export costs nothing; [`Export::Events`] goes through
+    /// Calls `export` with `budget` accepted for wire compatibility only; no
+    /// allowance is enforced. Returns the host-call operations charged during
+    /// this invocation (not pure Wasm instructions or elapsed CPU time). A
+    /// missing export costs nothing; [`Export::Events`] goes through
     /// [`SimModuleOn::deliver`].
     pub fn call(
         &mut self,
@@ -379,8 +382,9 @@ impl<R: Runtime> SimModuleOn<R> {
     }
 
     /// Writes `records` into the delivery area and calls `on_events` on
-    /// them with `budget` operations. At most [`SimModuleOn::batch_capacity`]
-    /// records; an empty batch makes no call.
+    /// them; `budget` is accepted for compatibility only. Returns host-call
+    /// operations charged by the invocation. At most
+    /// [`SimModuleOn::batch_capacity`] records; an empty batch makes no call.
     pub fn deliver(
         &mut self,
         records: &[EventRecord],
@@ -406,11 +410,12 @@ impl<R: Runtime> SimModuleOn<R> {
     }
 
     /// Writes one client message's `data` at the start of the delivery area
-    /// and calls `on_message(sender, ptr, len)` with `budget` operations
-    /// (RFC 0001 section 10, appendix 1.2). `sender` is the sending player's
-    /// house reference, which the engine fills. Without the export no call
-    /// is made and nothing is used. A message over [`MAX_MESSAGE_BYTES`] is
-    /// the engine's error, refused before the call.
+    /// and calls `on_message(sender, ptr, len)`; `budget` is accepted for
+    /// compatibility only. Returns host-call operations charged by the
+    /// invocation. `sender` is the sending player's house reference, which
+    /// the engine fills. Without the export no call is made and nothing is
+    /// used. A message over [`MAX_MESSAGE_BYTES`] is the engine's error,
+    /// refused before the call.
     pub fn deliver_message(
         &mut self,
         sender: i64,
@@ -436,11 +441,11 @@ impl<R: Runtime> SimModuleOn<R> {
         self.run(Export::Message, budget, host, &args)
     }
 
-    /// Writes `record` into the delivery area and calls `on_decide(ptr, 1)`
-    /// with `budget` operations (RFC 6f). Returns the handler's answer
-    /// ([`DecideRecord::answer`]) and the operations used. Without the
-    /// export no call is made and the answer is `None`. During the call a
-    /// write import stops the module.
+    /// Writes `record` into the delivery area and calls `on_decide(ptr, 1)`;
+    /// `budget` is accepted for compatibility only. Returns the handler's
+    /// answer ([`DecideRecord::answer`]) and host-call operations charged by
+    /// the invocation. Without the export no call is made and the answer is
+    /// `None`. During the call a write import stops the module.
     ///
     /// `result` is the request's result area (RFC 6f, appendix "Fixed
     /// layouts"): it follows the record in the delivery area, its `cap`
@@ -498,7 +503,10 @@ impl<R: Runtime> SimModuleOn<R> {
         }
     }
 
-    /// Runs one export call with `host`; `budget` is accepted for compatibility only.
+    /// Runs one export call with `host`. `budget` is accepted for wire
+    /// compatibility and never caps the call. Returns the host-call operations
+    /// charged during the invocation; pure Wasm instructions and wall-clock
+    /// time are not metered.
     fn run(
         &mut self,
         export: Export,
@@ -517,12 +525,13 @@ impl<R: Runtime> SimModuleOn<R> {
         });
         let _ = budget;
         let result = invoke(&mut self.rt, export.name(), args);
-        self.rt.with_ctx(|ctx| {
+        let used = self.rt.with_ctx(|ctx| {
             ctx.host = None;
             ctx.export = None;
+            ctx.host_ops
         });
         self.read_globals();
-        result.map(|_| 0)
+        result.map(|_| used)
     }
 
     /// A copy of the module's linear memory, empty when it has none.
@@ -545,7 +554,8 @@ impl<R: Runtime> SimModuleOn<R> {
 }
 
 /// Calls export `name` with `args`. Returns the first host fault, else what
-/// stopped the module. There is no operation or wall-clock allowance.
+/// stopped the module. There is no operation or wall-clock allowance; host
+/// charges accumulate in [`Ctx::host_ops`] for the caller to read.
 pub(crate) fn invoke<R: Runtime>(
     rt: &mut R,
     name: &str,
@@ -569,6 +579,7 @@ fn run<R: Runtime, T>(
 ) -> Result<T, Fault> {
     rt.with_ctx(|ctx| {
         ctx.fault = None;
+        ctx.host_ops = 0;
     });
     let started = [(DEPTH, 0), (STOP, 0)]
         .into_iter()

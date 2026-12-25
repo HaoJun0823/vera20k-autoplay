@@ -190,15 +190,15 @@ pub(crate) struct Slot {
     pub(crate) started: bool,
     /// Why the module stopped; it is never called again.
     pub(crate) disabled: Option<String>,
-    /// Operations used by the latest `on_frame`.
+    /// Host-call operations charged by the latest completed `on_frame`.
+    /// This is import accounting only; pure Wasm instructions and elapsed
+    /// CPU time are not metered.
     pub(crate) last_frame_ops: u64,
-    /// Operations per frame this frame: `base_budget` plus `seat_budget`
-    /// for each house this module claims (RFC 15.4, 6i), set at the start
-    /// of each module phase.
+    /// Legacy allowance fields kept for save/hash compatibility. `u64::MAX`
+    /// means unlimited; no call is stopped for host-call operations.
     pub(crate) frame_budget: u64,
-    /// [`FRAME_BUDGET`], or the `[VeraWasm]` budget for this source.
+    /// Compatibility base and seat budgets, always `u64::MAX` (unlimited).
     pub(crate) base_budget: u64,
-    /// `[VeraWasm] SeatBudget=`.
     pub(crate) seat_budget: u64,
     /// The "mod AI" seats its memory limit counts.
     pub(crate) memory_seats: usize,
@@ -2622,8 +2622,8 @@ impl SimExtRuntime for Simulation {
         frame_effects: &mut FrameEffects<'_>,
     ) {
         let frame = self.session().binary_frame();
-        // Report old compatibility fields as unlimited, without accumulating
-        // a numeric frame allowance or masking genuine runtime traps.
+        // Unlimited by policy: u64::MAX is the compatibility sentinel. Host
+        // calls are counted for reporting, but never capped or skipped.
         for slot in ext_slots_mut(self.ext_modules_mut()) {
             slot.frame_budget = u64::MAX;
         }
@@ -2688,14 +2688,16 @@ impl SimExtRuntime for Simulation {
                 disable_ext_module(self, index, Export::Events, fault);
                 continue;
             }
-            // Every frame, whatever the calls before it used.
+            // Every frame, whatever the calls before it used. The legacy
+            // allowance is unlimited; only the reported count changes.
+            let budget = ext_slots(self.ext_modules())[index].frame_budget;
             match self.call_ext_module(
                 rules,
                 overlay_registry,
                 frame_effects,
                 index,
                 Export::Frame,
-                0,
+                budget,
             ) {
                 Ok(ops) => {
                     ext_slots_mut(self.ext_modules_mut())[index].last_frame_ops = ops;
