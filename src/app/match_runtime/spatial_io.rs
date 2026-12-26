@@ -79,6 +79,14 @@ impl SpatialIo {
         Ok(Self { requests: Some(send), replies, pending_order: None, cancelled, current: false, picture: None })
     }
 
+    /// Test-support constructor for another crate's input/selection tests.
+    /// Production uses `start`, which owns a real `Connection` and never retries.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spawn_for_test(
+        execute: impl FnMut(Operation) -> Completion + Send + 'static,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<Self> { Self::spawn(execute, wake) }
+
     pub fn picture(&self) -> Option<&Arc<Replica>> { self.picture.as_ref() }
     pub fn is_busy(&self) -> bool { self.pending_order.is_some() }
     pub fn is_closed(&self) -> bool { self.requests.is_none() }

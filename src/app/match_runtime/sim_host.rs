@@ -295,6 +295,8 @@ impl SimHost {
             return Err("spatial input busy; wait for the outstanding order receipt and next verified view".into());
         }
         let client_order_id = view.next_order_id;
+        let order_json = serde_json::to_string(&order)
+            .map_err(|_| "spatial order could not be serialized for its ticket".to_owned())?;
         view.io.submit(super::spatial_io::Operation::Order(order)).map_err(|error| match error {
             super::spatial_io::SubmitError::Busy =>
                 "spatial input busy; wait for the outstanding operation receipt".to_owned(),
@@ -306,6 +308,7 @@ impl SimHost {
         view.last_order = Some(SpatialOrderRecord {
             client_order_id, observed_tick, state: SpatialOrderState::Submitted,
         });
+        log::info!("spatial order submitted: client_order_id {client_order_id}, observed tick {observed_tick}, order {order_json}");
         Ok(SpatialOrderTicket { client_order_id, observed_tick })
     }
 
@@ -358,8 +361,18 @@ impl SimHost {
         });
     }
 
-    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-    fn begin_spatial_preview_for_test(
+    /// Tests need a stable one-view window between view and order probes.
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn pause_spatial_preview_polling_for_test(&mut self) {
+        if let Some(view) = self.spatial_view.as_mut() {
+            view.next_poll = Instant::now() + Duration::from_secs(3600);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn begin_spatial_preview_for_test(
         &mut self,
         io: Result<super::spatial_io::SpatialIo, String>,
     ) -> Result<(), String> {
@@ -1318,6 +1331,141 @@ mod tests {
         let mut replica = Replica::default();
         replica.apply(&expected, rect, serde_json::from_value(value).unwrap()).unwrap();
         Arc::new(replica)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn spatial_actor_test_host() -> (
+        SimHost,
+        std::sync::mpsc::Sender<super::super::spatial_io::Completion>,
+        std::sync::mpsc::Receiver<super::super::spatial_io::Operation>,
+    ) {
+        use crate::rules::ini_parser::IniFile;
+        use crate::rules::ruleset::RuleSet;
+        use crate::sim::house_state::HouseState;
+        use super::super::spatial_io::{Completion, Operation, SpatialIo};
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[VehicleTypes]\n0=AMCV\n[BuildingTypes]\n0=GACNST\n\
+             [AMCV]\nStrength=1000\nDeploysInto=GACNST\nSpeed=4\nSight=0\n\
+             [GACNST]\nStrength=1000\nUndeploysInto=AMCV\nConstructionYard=yes\n"
+        )).unwrap();
+        let mut sim = Simulation::new();
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        let owner = sim.intern("Americans");
+        sim.register_house(HouseState::new(owner, 0, None, true, 0, 10));
+        sim.session_mut_for_test()
+            .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
+        sim.session_mut_for_test().set_current_house_for_test(Some(owner));
+        let mut runtime = SimRuntime::from_simulation(sim);
+        runtime.resources_mut().rules = rules;
+
+        let (operation_sender, operation_receiver) = std::sync::mpsc::channel();
+        let (completion_sender, completion_receiver) = std::sync::mpsc::channel();
+        let io = SpatialIo::spawn(move |operation: Operation| {
+            if operation_sender.send(operation).is_err() {
+                return Completion::Failed { message: "test operation receiver gone".into(), uncertain_order: false };
+            }
+            completion_receiver.recv().unwrap_or(Completion::Failed {
+                message: "test completion sender gone".into(), uncertain_order: false,
+            })
+        }, Arc::new(|| {})).unwrap();
+        let mut host = SimHost::without_drivers_for_test();
+        host.install(Some(runtime));
+        host.begin_spatial_preview_for_test(Ok(io)).unwrap();
+        (host, completion_sender, operation_receiver)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn spatial_actor_picture(revision: u64) -> Arc<super::super::spatial_replica::Replica> {
+        use super::super::spatial_replica::{ExpectedWorld, Rect, Replica};
+        let expected = ExpectedWorld {
+            map_source_sha256: "a".repeat(64), rules_hash: "b".repeat(16), width: 490, height: 490,
+        };
+        let rect = Rect { x: 265, y: 131, width: 64, height: 64 };
+        let value = serde_json::json!({
+            "schema": "vera20k.spatial.view.v1",
+            "map_source_sha256": expected.map_source_sha256,
+            "rules_hash": expected.rules_hash,
+            "map_width": 490, "map_height": 490,
+            "rect": rect,
+            "revision": revision, "baseline": null,
+            "tick": revision * 10, "binary_frame": revision * 10,
+            "house": {"name": "Americans", "credits": 10000, "spent_credits": 0,
+                "power_output": 0, "power_drain": 0},
+            "factories": [], "build_options": [],
+            "actors": {"upsert": [{
+                "id": "42", "owner_key": "Americans", "owner": "Americans", "owned": true,
+                "type_name": "AMCV", "category": "Unit", "x": 294, "y": 162,
+                "world": [75392, 41600, 104], "level": 1, "facing": 0, "health": 1000
+            }], "remove": []},
+            "cells": {"upsert": [], "remove": []}
+        });
+        let mut replica = Replica::default();
+        replica.apply(&expected, rect, serde_json::from_value(value).unwrap()).unwrap();
+        Arc::new(replica)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn accept_spatial_view(
+        host: &mut SimHost,
+        completions: &std::sync::mpsc::Sender<super::super::spatial_io::Completion>,
+        operations: &std::sync::mpsc::Receiver<super::super::spatial_io::Operation>,
+        rect: super::super::spatial_replica::Rect,
+        picture: Arc<super::super::spatial_replica::Replica>,
+    ) {
+        host.service_spatial_preview(rect).unwrap();
+        let super::super::spatial_io::Operation::View(requested) =
+            operations.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("the next operation must be a view request");
+            };
+        assert_eq!(requested, rect);
+        host.spatial_view.as_mut().unwrap().next_poll = Instant::now() + Duration::from_secs(3600);
+        completions.send(super::super::spatial_io::Completion::View(picture)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if host.service_spatial_preview(rect).unwrap() { break; }
+            assert!(Instant::now() < deadline, "verified view was not published");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn spatial_view_draw_actor_can_be_selected_without_a_local_command() {
+        use super::super::spatial_io::Operation;
+        use super::super::spatial_replica::Rect;
+        let (mut host, completions, operations) = spatial_actor_test_host();
+        let rect = Rect { x: 265, y: 131, width: 64, height: 64 };
+        accept_spatial_view(&mut host, &completions, &operations, rect, spatial_actor_picture(1));
+        assert!(host.runtime().unwrap().simulation.entities().get(42).is_some());
+        assert_eq!(host.runtime().unwrap().simulation.session().tick(), 0);
+        assert!(matches!(operations.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        assert!(host.set_spatial_selection(&[42]));
+        assert!(host.runtime().unwrap().simulation.entities().is_selected(42));
+        assert_eq!(host.committed_tick(), 0);
+        assert!(matches!(operations.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn spatial_d_key_deploy_record_decodes_to_the_wire_deploy_order() {
+        use super::super::spatial_io::Operation;
+        use super::super::spatial_replica::Rect;
+        let (mut host, completions, operations) = spatial_actor_test_host();
+        let rect = Rect { x: 265, y: 131, width: 64, height: 64 };
+        accept_spatial_view(&mut host, &completions, &operations, rect, spatial_actor_picture(1));
+        let record = {
+            let runtime = host.runtime().unwrap();
+            let owner = runtime.simulation.interner().get("Americans").unwrap();
+            runtime.simulation.encode_deploy_record(owner, 42).unwrap()
+        };
+        host.submit_spatial_order(&crate::sim::command::Command::SynchronizedRecord { record }).unwrap();
+        match operations.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Operation::Order(order) => assert_eq!(
+                serde_json::to_value(order).unwrap(), serde_json::json!({"action": "deploy", "unit": "42"})),
+            _ => panic!("a D-key Deploy record must still submit the wire Deploy order"),
+        }
+        assert_eq!(host.committed_tick(), 0);
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

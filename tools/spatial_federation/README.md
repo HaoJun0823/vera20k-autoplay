@@ -77,3 +77,16 @@ node tools/spatial_federation/diagnose.mjs 0 0 64 64
 The probe reports host phase/tick/native dimensions and a bounded view result or the actual HTTP rejection. It sends no gameplay orders and does not print the bearer token. Share its output and the host's `spatial_gateway_rejected` line, if present. The client now preserves the bounded server error and reports a developer dialog in interactive launches. A rejected attachment still freezes local gameplay; this diagnostic change does not fix an unidentified native failure or establish playability.
 
 **The host and GUI must load the same map.** The GUI logs its local dimensions as `local map WxH`; compare them with `/state`'s `map_width`/`map_height`. A 2026-12-25 attempt had the host on `tests/maps/match.map` (160x160) while the GUI loaded Arctic Circle (490x490); the first camera rectangle was outside the host map and was rejected with HTTP 400 before map/rules identity was checked. The rejection now names the out-of-map rectangle and native map size (64x64 = 4096 cells is allowed). Restart the host with the map actually loaded by the client; never bypass the bounds or identity checks.
+
+## F1d Deploy acceptance contract (prepared, not passed)
+
+The native-mouse MCV Deploy gate is still unpassed (CUA authorization is pending).
+The offline checker is `tools/spatial_federation/f1d_acceptance.mjs`; its tests are
+`tools/spatial_federation/f1d_acceptance.test.mjs`. It validates captured `/state`
+and `/view` pairs plus the GUI log, and never sends an order. Run `capture` before
+the GUI attaches, close the GUI after the native Deploy, then `capture --from` the
+same rectangle and `check`. Never call `/view` while the GUI is still polling.
+See [docs/en/spatial-federation/F1D-ACCEPTANCE.md](../../docs/en/spatial-federation/F1D-ACCEPTANCE.md)
+for the exact steps, expected `AMCV` -> `GACNST`/`GAPOWR` fields, the required
+`spatial order submitted` / `spatial order admitted` log fields, and the non-GUI
+protocol-probe reference (not acceptance).
