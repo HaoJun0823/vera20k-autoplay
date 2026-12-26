@@ -22,10 +22,31 @@ pub struct ViewRect {
 
 impl ViewRect {
     pub fn valid(self, width: u16, height: u16) -> bool {
-        self.width != 0 && self.height != 0
-            && u32::from(self.width) * u32::from(self.height) <= MAX_CELLS
-            && self.x.checked_add(self.width).is_some_and(|end| end <= width)
-            && self.y.checked_add(self.height).is_some_and(|end| end <= height)
+        self.rejection(width, height).is_none()
+    }
+
+    /// Distinguish an oversized rectangle from one that lies outside the map.
+    /// The old shared message sent a 64x64 request on the wrong map hunting for
+    /// a cell-budget bug even though 64*64 is exactly the allowed maximum.
+    pub(super) fn rejection(self, width: u16, height: u16) -> Option<String> {
+        if self.width == 0 || self.height == 0 {
+            return Some("invalid view rectangle (zero width or height)".into());
+        }
+        let cells = u32::from(self.width) * u32::from(self.height);
+        if cells > MAX_CELLS {
+            return Some(format!(
+                "invalid view rectangle ({cells} cells exceeds maximum {MAX_CELLS} cells)"
+            ));
+        }
+        if self.x.checked_add(self.width).is_none_or(|end| end > width)
+            || self.y.checked_add(self.height).is_none_or(|end| end > height)
+        {
+            return Some(format!(
+                "invalid view rectangle (x={}, y={}, {}x{} outside native map {width}x{height})",
+                self.x, self.y, self.width, self.height
+            ));
+        }
+        None
     }
 
     fn contains(self, x: u16, y: u16) -> bool {
@@ -91,8 +112,8 @@ impl Session {
         let sim = self.sim();
         let terrain = sim.resolved_terrain().ok_or("view requires resolved terrain")?;
         let (map_width, map_height) = (terrain.width(), terrain.height());
-        if !rect.valid(map_width, map_height) {
-            return Err("invalid view rectangle (maximum 4096 cells)".into());
+        if let Some(reason) = rect.rejection(map_width, map_height) {
+            return Err(reason);
         }
         let viewer = self.viewer_house();
         let names = sim.interner();

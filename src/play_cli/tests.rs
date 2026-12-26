@@ -312,6 +312,22 @@ fn spatial_view_rect_checks_bounds_without_wraparound() {
 }
 
 #[test]
+fn spatial_view_rect_rejection_distinguishes_bounds_from_area_limit() {
+    use super::view::ViewRect;
+    // The 2026-12-25 first-view rect was legal on the 490x490 Arctic map but
+    // was sent to a 160x160 match.map host. Its 64x64 area is exactly the limit.
+    let mismatch = ViewRect { x: 264, y: 131, width: 64, height: 64 };
+    assert!(mismatch.valid(490, 490));
+    let message = mismatch.rejection(160, 160).expect("outside the 160x160 map");
+    assert!(message.contains("outside native map 160x160"), "{message}");
+    assert!(!message.contains("maximum 4096 cells"), "{message}");
+    let too_large = ViewRect { x: 0, y: 0, width: 65, height: 64 };
+    assert!(too_large.rejection(512, 512).unwrap().contains("maximum 4096 cells"));
+    assert!(ViewRect { x: 0, y: 0, width: 0, height: 1 }
+        .rejection(512, 512).unwrap().contains("zero width or height"));
+}
+
+#[test]
 fn spatial_view_without_terrain_fails_without_advancing() {
     let mut session = session();
     let tick = session.sim().session().tick();
