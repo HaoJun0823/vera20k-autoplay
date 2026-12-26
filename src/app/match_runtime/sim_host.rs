@@ -76,8 +76,10 @@ pub enum SimWrite {
 pub struct SimHost {
     /// `None` while uninstalled or lent.
     runtime: Option<SimRuntime>,
-    // Explicit read-only spatial preview. A failed attachment remains frozen
-    // until scenario removal; never fall back to a local ticking game.
+    // Explicit spatial preview. Local gameplay writes remain blocked; only a
+    // translated gameplay order may go to the server through its bounded
+    // transport. A failed attachment stays frozen until scenario removal; never
+    // fall back to a local ticking game.
     spatial_preview: bool,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     spatial_view: Option<SpatialPreview>,
@@ -173,6 +175,42 @@ struct SpatialPreview {
     last: Option<Arc<super::spatial_replica::Replica>>,
     fog: Vec<(u16, u16, bool)>,
     next_poll: Instant,
+    next_order_id: u64,
+    last_order: Option<SpatialOrderRecord>,
+    /// The latest presentation-local selection, reapplied after a new verified
+    /// view rebuilds draw-only actors. These IDs are never sent as a command.
+    selection: Vec<u64>,
+}
+
+/// Receipt for one native order accepted into the spatial transport. This is
+/// only the client's submission ticket: the server's admission receipt and
+/// a later verified view still have to establish execution.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpatialOrderTicket {
+    pub client_order_id: u64,
+    pub observed_tick: u64,
+}
+
+/// The visible state of the most recently submitted spatial order.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpatialOrderState {
+    Submitted,
+    /// Gateway/native admission receipt. Not execution: only the next
+    /// verified view can show an enacted result.
+    Queued { tick: u64, sequence: u64 },
+    Refused { message: String },
+}
+
+/// A bounded client-side trace of the latest spatial command. Client IDs are
+/// local to this attachment; they are not authority and never a server key.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpatialOrderRecord {
+    pub client_order_id: u64,
+    pub observed_tick: u64,
+    pub state: SpatialOrderState,
 }
 
 impl SimHost {
@@ -209,13 +247,96 @@ impl SimHost {
 
     pub fn spatial_preview_active(&self) -> bool { self.spatial_preview }
 
-    /// Start a deliberately read-only native-art preview. No order input or
-    /// local gameplay writes are admitted, even on content/transport failure.
+    /// Start a native-art spatial preview. Local gameplay writes are never
+    /// admitted; a translated gameplay command may go only to server admission
+    /// through the bounded spatial transport. A failed attachment remains frozen.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn begin_spatial_preview(
         &mut self,
         connection: Result<super::spatial_connection::Connection, String>,
     ) -> Result<(), String> {
+        self.begin_spatial_preview_state()?;
+        let io = super::spatial_io::SpatialIo::start(connection?, self.wake.clone().unwrap_or_else(|| Arc::new(|| {})))
+            .map_err(|e| e.to_string())?;
+        self.install_spatial_preview(io);
+        Ok(())
+    }
+
+    /// Submit one translated gameplay command to the current verified view.
+    /// The native server, not this client, admits it. A successful return is
+    /// only a local ticket: it never writes the installed simulation, starts
+    /// a local tick, or proves that the order executed. One order and one view
+    /// may be outstanding, and a new verified view is required after both.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn submit_spatial_order(
+        &mut self,
+        command: &crate::sim::command::Command,
+    ) -> Result<SpatialOrderTicket, String> {
+        let order = {
+            let runtime = self.runtime.as_ref().ok_or("missing spatial preview runtime")?;
+            // D-key and other native ingress can encode a semantic command
+            // into its synchronized record before CommandBus.schedule sees it.
+            // Decode that typed view back for the wire order; only the remote
+            // admission is submitted (never the local record queue).
+            let decoded = match command {
+                crate::sim::command::Command::SynchronizedRecord { record } =>
+                    runtime.simulation.decode_native_command_record(record, 0).map(|envelope| envelope.payload),
+                _ => None,
+            };
+            let command = decoded.as_ref().unwrap_or(command);
+            super::spatial_replica::order_from_command(command, |id| {
+                runtime.simulation.interner().try_resolve(id).map(str::to_owned)
+            }).map_err(|why| format!("spatial order not supported: {why}"))?
+        };
+        let view = self.spatial_view.as_mut().ok_or("spatial preview is not attached")?;
+        let observed_tick = view.last.as_ref().and_then(|picture| picture.header())
+            .map(|header| header.tick).ok_or("spatial order requires a verified view")?;
+        if view.io.is_busy() {
+            return Err("spatial input busy; wait for the outstanding order receipt and next verified view".into());
+        }
+        let client_order_id = view.next_order_id;
+        view.io.submit(super::spatial_io::Operation::Order(order)).map_err(|error| match error {
+            super::spatial_io::SubmitError::Busy =>
+                "spatial input busy; wait for the outstanding operation receipt".to_owned(),
+            super::spatial_io::SubmitError::NoCurrentView =>
+                "spatial order requires a new verified view".to_owned(),
+            super::spatial_io::SubmitError::Closed => "spatial attachment is closed".to_owned(),
+        })?;
+        view.next_order_id = view.next_order_id.wrapping_add(1);
+        view.last_order = Some(SpatialOrderRecord {
+            client_order_id, observed_tick, state: SpatialOrderState::Submitted,
+        });
+        Ok(SpatialOrderTicket { client_order_id, observed_tick })
+    }
+
+    /// The latest client-side ticket and admission state for UI/diagnostics.
+    /// An execution tick or resulting object identity is deliberately absent:
+    /// only a subsequent verified view can supply that evidence.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn last_spatial_order(&self) -> Option<&SpatialOrderRecord> {
+        self.spatial_view.as_ref().and_then(|view| view.last_order.as_ref())
+    }
+
+    /// Replace the client-side presentation selection only. It changes the
+    /// draw actors' selected bits so native selection and order-eligibility
+    /// queries see the clicked group, but it never writes gameplay state,
+    /// queues a command, or issues a Select order to the server.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn set_spatial_selection(&mut self, ids: &[u64]) -> bool {
+        let applied = {
+            let Some(runtime) = self.runtime.as_mut() else { return false; };
+            runtime.simulation.select_spatial_draw_actors(ids)
+        };
+        if !applied { return false; }
+        let Some(view) = self.spatial_view.as_mut() else { return false; };
+        view.selection.clear();
+        view.selection.extend_from_slice(ids);
+        self.forget_frame();
+        true
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn begin_spatial_preview_state(&mut self) -> Result<(), String> {
         if self.spatial_preview { return Err("spatial preview already started".into()); }
         self.reclaim(true);
         self.spatial_preview = true;
@@ -226,9 +347,24 @@ impl SimHost {
         runtime.simulation.replace_spatial_draw_actors(&[], &runtime.resources.rules)?;
         runtime.simulation.reset_spatial_draw_fog();
         if bootstrap_tick != 0 { return Err("spatial preview requires a fresh tick-zero skirmish".into()); }
-        let io = super::spatial_io::SpatialIo::start(connection?, self.wake.clone().unwrap_or_else(|| Arc::new(|| {})))
-            .map_err(|e| e.to_string())?;
-        self.spatial_view = Some(SpatialPreview { io, last: None, fog: Vec::new(), next_poll: Instant::now() });
+        Ok(())
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn install_spatial_preview(&mut self, io: super::spatial_io::SpatialIo) {
+        self.spatial_view = Some(SpatialPreview {
+            io, last: None, fog: Vec::new(), next_poll: Instant::now(),
+            next_order_id: 1, last_order: None, selection: Vec::new(),
+        });
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    fn begin_spatial_preview_for_test(
+        &mut self,
+        io: Result<super::spatial_io::SpatialIo, String>,
+    ) -> Result<(), String> {
+        self.begin_spatial_preview_state()?;
+        self.install_spatial_preview(io?);
         Ok(())
     }
 
@@ -256,6 +392,9 @@ impl SimHost {
                                 world: a.world, level: a.level, facing: a.facing, health: a.health,
                             }).collect();
                             runtime.simulation.replace_spatial_draw_actors(&rows, &runtime.resources.rules)?;
+                            if !runtime.simulation.select_spatial_draw_actors(&view.selection) {
+                                view.selection.clear();
+                            }
                         }
                         runtime.simulation.update_spatial_draw_fog(&view.fog, &fog);
                         view.fog = fog;
@@ -267,7 +406,29 @@ impl SimHost {
                     view.last = Some(picture);
                 }
                 Completion::Failed { message, .. } => return Err(message),
-                Completion::Order(_) => return Err("unexpected order in read-only preview".into()),
+                Completion::Order(reply) => {
+                    let Some(record) = view.last_order.as_mut() else {
+                        return Err("spatial order receipt without a submitted order".into());
+                    };
+                    match reply {
+                        super::spatial_replica::OrderReply::Queued { tick, sequence } => {
+                            let client_order_id = record.client_order_id;
+                            let observed_tick = record.observed_tick;
+                            record.state = SpatialOrderState::Queued { tick, sequence };
+                            log::info!(
+                                "spatial order admitted: client_order_id {client_order_id}, observed tick {observed_tick}, admission tick {tick}, sequence {sequence}; execution awaits a verified view"
+                            );
+                        }
+                        super::spatial_replica::OrderReply::Error { message, fatal } => {
+                            let client_order_id = record.client_order_id;
+                            log::warn!(
+                                "spatial order refused: client_order_id {client_order_id}, fatal {fatal}: {message}"
+                            );
+                            record.state = SpatialOrderState::Refused { message };
+                        }
+                    }
+                    changed = true;
+                }
             }
         }
         if !view.io.is_busy() && Instant::now() >= view.next_poll {
@@ -1108,6 +1269,111 @@ mod tests {
         host.install(Some(SimRuntime::from_simulation(Simulation::new())));
         assert!(!host.spatial_preview_active());
         assert!(host.write_sim(SimWrite::Command).is_some());
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn spatial_test_host() -> (
+        SimHost,
+        std::sync::mpsc::Sender<super::super::spatial_io::Completion>,
+        std::sync::mpsc::Receiver<super::super::spatial_io::Operation>,
+    ) {
+        use super::super::spatial_io::{Completion, Operation, SpatialIo};
+        let (operation_sender, operation_receiver) = std::sync::mpsc::channel();
+        let (completion_sender, completion_receiver) = std::sync::mpsc::channel();
+        let io = SpatialIo::spawn(move |operation: Operation| {
+            if operation_sender.send(operation).is_err() {
+                return Completion::Failed { message: "test operation receiver gone".into(), uncertain_order: false };
+            }
+            completion_receiver.recv().unwrap_or(Completion::Failed {
+                message: "test completion sender gone".into(), uncertain_order: false,
+            })
+        }, Arc::new(|| {})).unwrap();
+        let mut host = SimHost::without_drivers_for_test();
+        host.install(Some(SimRuntime::from_simulation(Simulation::new())));
+        host.begin_spatial_preview_for_test(Ok(io)).unwrap();
+        (host, completion_sender, operation_receiver)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn spatial_test_picture(revision: u64) -> Arc<super::super::spatial_replica::Replica> {
+        use super::super::spatial_replica::{ExpectedWorld, Replica, Rect};
+        let expected = ExpectedWorld {
+            map_source_sha256: "a".repeat(64), rules_hash: "b".repeat(16), width: 2, height: 2,
+        };
+        let rect = Rect { x: 0, y: 0, width: 2, height: 2 };
+        let value = serde_json::json!({
+            "schema": "vera20k.spatial.view.v1",
+            "map_source_sha256": expected.map_source_sha256,
+            "rules_hash": expected.rules_hash,
+            "map_width": 2, "map_height": 2,
+            "rect": rect,
+            "revision": revision, "baseline": null,
+            "tick": revision * 10, "binary_frame": revision * 10,
+            "house": {"name": "Home", "credits": 10000, "spent_credits": 0,
+                "power_output": 0, "power_drain": 0},
+            "factories": [], "build_options": [],
+            "actors": {"upsert": [], "remove": []},
+            "cells": {"upsert": [], "remove": []}
+        });
+        let mut replica = Replica::default();
+        replica.apply(&expected, rect, serde_json::from_value(value).unwrap()).unwrap();
+        Arc::new(replica)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn spatial_deploy_routes_to_remote_admission_and_queued_receipt_is_not_execution() {
+        use super::super::spatial_io::{Completion, Operation};
+        use super::super::spatial_replica::{OrderReply, Rect};
+        let (mut host, completions, operations) = spatial_test_host();
+        let rect = Rect { x: 0, y: 0, width: 2, height: 2 };
+        let deploy = || crate::sim::command::Command::DeployMcv { entity_id: 42 };
+        assert_eq!(host.submit_spatial_order(&deploy()).unwrap_err(),
+            "spatial order requires a verified view");
+        assert_eq!(host.service_spatial_preview(rect), Ok(false));
+        let Operation::View(requested) = operations.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("the first operation must be a view request");
+        };
+        assert_eq!(requested, rect);
+        // Stop automatic follow-up polls so this test can inspect exactly one
+        // view, one order, and its receipt without a timing window.
+        host.spatial_view.as_mut().unwrap().next_poll = Instant::now() + Duration::from_secs(3600);
+        completions.send(Completion::View(spatial_test_picture(1))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if host.service_spatial_preview(rect).unwrap() { break; }
+            assert!(Instant::now() < deadline, "verified view was not published");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let ticket = host.submit_spatial_order(&deploy()).unwrap();
+        assert_eq!(ticket, SpatialOrderTicket { client_order_id: 1, observed_tick: 10 });
+        assert_eq!(host.last_spatial_order().unwrap().state, SpatialOrderState::Submitted);
+        match operations.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Operation::Order(order) => assert_eq!(
+                serde_json::to_value(order).unwrap(), serde_json::json!({"action": "deploy", "unit": "42"})),
+            _ => panic!("the submitted order must be a native deploy operation"),
+        }
+        // A second click while the first order is outstanding is rejected with
+        // an explicit busy reason, never silently accepted or dropped.
+        assert!(host.submit_spatial_order(&deploy()).unwrap_err().contains("busy"));
+        completions.send(Completion::Order(OrderReply::Queued { tick: 10, sequence: 1 })).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = host.service_spatial_preview(rect);
+            if host.last_spatial_order().is_some_and(|record| matches!(
+                record.state, SpatialOrderState::Queued { tick: 10, sequence: 1 })) { break; }
+            assert!(Instant::now() < deadline, "queued receipt was not observed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Queued is admission, not execution: no local tick ran and no local
+        // draw actor was manufactured from the receipt.
+        assert_eq!(host.committed_tick(), 0);
+        assert_eq!(host.runtime().unwrap().simulation.session().tick(), 0);
+        assert!(host.runtime().unwrap().simulation.entities().selected_ids().next().is_none());
+        // The receipt used the last view; another order needs a new view.
+        assert_eq!(host.submit_spatial_order(&deploy()).unwrap_err(),
+            "spatial order requires a new verified view");
     }
 
     fn strike_dominator(runtime: &mut SimRuntime, cell: (i16, i16)) {

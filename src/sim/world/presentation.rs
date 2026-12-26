@@ -307,4 +307,16 @@ impl Simulation {
             self.fog.update_spatial_picture(viewer, old, new);
         }
     }
+
+    /// Replace draw-only actors' selected bits without a gameplay command.
+    /// Native selection and eligibility queries read these flags; no logic,
+    /// production, or simulation tick is woken by this client presentation write.
+    pub fn select_spatial_draw_actors(&mut self, ids: &[u64]) -> bool {
+        if ids.iter().any(|&id| self.substrate.entities.get(id).is_none()) { return false; }
+        self.substrate.entities.clear_selection_without_waking();
+        for &id in ids {
+            let _ = self.substrate.entities.set_selected_without_waking(id, true);
+        }
+        true
+    }
 }

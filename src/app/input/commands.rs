@@ -1399,6 +1399,17 @@ impl<'a> CommandBus<'a> {
     }
 
     pub fn schedule(&mut self, sounds: &mut UiSounds, owner: &str, payload: Command) {
+        if self.sim_runtime.spatial_preview_active() {
+            // The attached client owns presentation only. Translate its native
+            // command to the bounded wire order and let the server admit it;
+            // never fall through to the local simulation's command queue.
+            if let Err(message) = self.sim_runtime.submit_spatial_order(&payload) {
+                log::warn!("spatial order was not submitted: {message}");
+                let mut ctx = self.message_ctx();
+                super::messages::post_command_backpressure(&mut ctx, sounds);
+            }
+            return;
+        }
         if self.try_schedule(owner, payload).is_none()
             && self
                 .sim_runtime

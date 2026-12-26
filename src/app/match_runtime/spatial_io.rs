@@ -58,7 +58,7 @@ impl SpatialIo {
         }, wake)
     }
 
-    fn spawn(
+    pub(super) fn spawn(
         mut execute: impl FnMut(Operation) -> Completion + Send + 'static,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> std::io::Result<Self> {
