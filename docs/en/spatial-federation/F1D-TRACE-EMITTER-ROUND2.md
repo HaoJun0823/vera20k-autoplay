@@ -7,9 +7,19 @@ queue entry, not a second command queue. It is armed only for an accepted
 MCV Deploy receiver with no existing pending conversion. The actual Unload
 queue write and promotion carry provenance; replacement and override clear it.
 Direct conversion from that Unload mission reports the real replacement ID.
+The native pending-raise site also tags the actual pending continuation:
+phase 0 with a nonzero ticket means a witnessed native raise; the all-zero
+word still means no trace. Per_Cell_Process's McvDeploy follow-up consumes
+that tag only when the actual pending flag is live and the same Unload
+mission still owns it. Ordinary/competing raises and mission replacement
+cannot inherit it; retasked native pending intent remains executable but
+is deliberately not certified. The native event's via_per_cell flag records
+which real conversion entry was used. No native flag clear, retry, facing,
+placement, RNG, or frame authority rule changes.
+
 Only a successfully committed frame with an applied receiver and live owned
-replacement publishes a bounded result. Unsupported per-cell retry paths
-remain NOT_COVERED, not inferred from actor differences.
+replacement publishes a bounded result. No result is inferred from actor
+differences.
 
 The gateway joins the committed result with the admitted ticket and original
 trace, publishes stage 6 once, and carries the correlated result in the view.

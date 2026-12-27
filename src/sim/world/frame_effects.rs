@@ -310,7 +310,7 @@ pub trait FrameClient {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeDeployTraceEvent {
     Receiver { ticket: u64, actor: u64, applied: bool },
-    Conversion { ticket: u64, actor: u64, result: u64 },
+    Conversion { ticket: u64, actor: u64, result: u64, via_per_cell: bool },
 }
 
 #[derive(Default)]

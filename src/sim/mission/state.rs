@@ -76,7 +76,9 @@ pub struct MissionCom {
     queued: MissionId,
     movement_bypass_latch: u8,
     // Use existing alignment slack; never widen the dense mission column.
-    // Low two bits: armed (1), queued (2), current (3); zero = no trace.
+    // Packed ticket + two phase bits: armed (1), queued (2), current (3).
+    // Phase 0 with a NONZERO ticket is a witnessed native pending raise;
+    // the entire word zero (and only that word) means no trace.
     // Process-local diagnostics only, excluded from save/hash/equality.
     #[serde(skip)]
     deploy_trace: u16,
@@ -232,9 +234,42 @@ impl MissionCom {
     }
 
     pub fn current_deploy_trace_ticket(&self) -> u64 {
-        if self.deploy_trace & 3 == 3 && self.current.known() == Some(MissionType::Unload) {
+        if matches!(self.deploy_trace & 3, 0 | 3)
+            && self.current.known() == Some(MissionType::Unload)
+        {
             u64::from(self.deploy_trace >> 2)
         } else { 0 }
+    }
+
+    /// Evidence of a real native pending raise by this Unload continuation.
+    /// A caller must additionally observe the live native pending flag.
+    pub fn pending_deploy_trace_ticket(&self) -> u64 {
+        if self.deploy_trace & 3 == 0 { self.current_deploy_trace_ticket() } else { 0 }
+    }
+
+    /// A fresh Unload attempt may use a current ticket; a retry must carry
+    /// the actual pending-raise provenance. A stale tag after native clear
+    /// cannot be used for a fresh attempt.
+    pub fn deploy_trace_ticket_for_attempt(&self, native_pending: bool) -> u64 {
+        if native_pending {
+            self.pending_deploy_trace_ticket()
+        } else if self.deploy_trace & 3 == 3 {
+            self.current_deploy_trace_ticket()
+        } else { 0 }
+    }
+
+    /// Called at the actual native flag raise, after reading its old value.
+    /// An untraced/competing raise must not inherit another attempt's ticket.
+    /// Existing pending intent is never claimed by a fresh ticket.
+    pub fn note_deploy_trace_pending_raise(&mut self, ticket: u64, was_pending: bool) {
+        let current = self.current_deploy_trace_ticket();
+        if ticket != 0 && ticket == current
+            && ticket == self.deploy_trace_ticket_for_attempt(was_pending)
+        {
+            self.deploy_trace &= !3;
+        } else if current != 0 {
+            self.deploy_trace = 0;
+        }
     }
 
     pub fn assign_transition(&mut self, requested: MissionId, now: u32) {
@@ -416,6 +451,63 @@ mod tests {
         m.override_transition(guard);
         m.restore_transition();
         assert_eq!(m.current_deploy_trace_ticket(), 0);
+    }
+
+    #[test]
+    fn deploy_pending_provenance_requires_real_raise_and_live_matching_mission() {
+        let unload = MissionId::from_known(MissionType::Unload);
+        let guard = MissionId::from_known(MissionType::Guard);
+        let start = |ticket| {
+            let mut m = MissionCom::at_frame(0);
+            m.arm_deploy_trace(ticket);
+            m.write_queue_and_clear_b8(unload);
+            m.finish_deploy_trace_arm();
+            m.promote_queue(4);
+            m
+        };
+
+        // A promoted mission is not yet proof of a native pending raise.
+        let mut m = start(7);
+        assert_eq!(m.deploy_trace_ticket_for_attempt(false), 7);
+        assert_eq!(m.deploy_trace_ticket_for_attempt(true), 0);
+        assert_eq!(m.pending_deploy_trace_ticket(), 0);
+        let untagged = start(0);
+        m.note_deploy_trace_pending_raise(7, false);
+        assert_eq!(m.pending_deploy_trace_ticket(), 7);
+        assert_eq!(m.current_deploy_trace_ticket(), 7);
+        assert_eq!(m.deploy_trace_ticket_for_attempt(true), 7);
+        assert_eq!(m.deploy_trace_ticket_for_attempt(false), 0);
+        assert_eq!(m, untagged);
+        let bytes = crate::util::save_codec::serialize(&m).unwrap();
+        assert_eq!(bytes, crate::util::save_codec::serialize(&untagged).unwrap());
+        let restored: MissionCom = crate::util::save_codec::deserialize(&bytes).unwrap();
+        assert_eq!(restored.pending_deploy_trace_ticket(), 0);
+
+        // Tagged retry retains its own provenance.
+        m.note_deploy_trace_pending_raise(7, true);
+        assert_eq!(m.pending_deploy_trace_ticket(), 7);
+        // A competing/untraced raise cannot claim the old ticket.
+        m.note_deploy_trace_pending_raise(0, true);
+        assert_eq!(m.pending_deploy_trace_ticket(), 0);
+        // Preexisting native intent cannot be attributed to a fresh command.
+        let mut m = start(8);
+        m.note_deploy_trace_pending_raise(8, true);
+        assert_eq!(m.pending_deploy_trace_ticket(), 0);
+        let mut m = start(9);
+        m.note_deploy_trace_pending_raise(9, false);
+        // Native clear followed by a new raise without a valid provenance.
+        m.note_deploy_trace_pending_raise(0, false);
+        assert_eq!(m.pending_deploy_trace_ticket(), 0);
+        let mut m = start(10);
+        m.note_deploy_trace_pending_raise(10, false);
+        m.write_queue_and_clear_b8(guard);
+        assert_eq!(m.pending_deploy_trace_ticket(), 0);
+        let mut m = start(11);
+        m.note_deploy_trace_pending_raise(11, false);
+        m.override_transition(guard);
+        m.restore_transition();
+        assert_eq!(m.pending_deploy_trace_ticket(), 0);
+        assert_eq!(std::mem::size_of::<MissionCom>(), 36);
     }
 
     #[test]

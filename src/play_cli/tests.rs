@@ -419,7 +419,7 @@ fn traced_native_deploy_preserves_frame_hash_and_links_real_conversion() {
         let objects = owned_summary(&b);
         let transition = (mission.map(|m| (
             m.current().raw(), m.queued().raw(), m.handler_state(),
-            m.current_deploy_trace_ticket()
+            m.current_deploy_trace_ticket(), m.pending_deploy_trace_ticket()
         )), pending, b.units.iter().any(|u| u.id == actor),
             b.units.iter().filter(|u| u.category == crate::map::entities::EntityCategory::Structure)
                 .map(|u| u.id).collect::<Vec<_>>());
@@ -431,16 +431,28 @@ fn traced_native_deploy_preserves_frame_hash_and_links_real_conversion() {
             if changed { transition_logs += 1; }
         }
         last_transition = Some(transition);
-        if let Some(result) = b.trace_results.iter().find(|r| r.native_ticket == "n1") {
-            assert_eq!(result.actor_id, actor.to_string());
-            assert_ne!(result.result_actor_id, result.actor_id);
-            assert!(!b.units.iter().any(|u| u.id == actor));
-            assert!(b.units.iter().any(|u| u.id.to_string() == result.result_actor_id));
-            assert!(a.trace_results.is_empty());
-            saw_conversion = true;
-            break;
+        assert!(a.trace_results.is_empty(), "ordinary Deploy must not emit traced results");
+        assert!(b.trace_results.len() <= 1, "a single ticket must not commit twice");
+        if !saw_conversion {
+            if let Some(result) = b.trace_results.iter().find(|r| r.native_ticket == "n1") {
+                assert_eq!(result.actor_id, actor.to_string());
+                assert_ne!(result.result_actor_id, result.actor_id);
+                assert_eq!(result.commit_tick, b.tick.to_string());
+                assert!(!b.units.iter().any(|u| u.id == actor));
+                assert!(b.units.iter().any(|u| u.id.to_string() == result.result_actor_id
+                    && u.category == crate::map::entities::EntityCategory::Structure));
+                assert!(pending.is_none(), "committed ticket must leave pending correlation");
+                eprintln!("f1d_conversion_covered tick={} result={result:?}", b.tick);
+                saw_conversion = true;
+            }
         }
+        if saw_conversion {
+            assert_eq!(b.trace_results.len(), 1, "committed result must remain in bounded history");
+            assert!(pending.is_none());
+        }
+        // Keep comparing all 600 frames, including those after conversion.
     }
     eprintln!("f1d_summary hash_equal_frames={compared} traced_conversion={saw_conversion}");
-    assert!(saw_conversion, "NOT_COVERED: no directly witnessed traced Unload conversion; see f1d_* checkpoints and native events");
+    assert_eq!(compared, 600);
+    assert!(saw_conversion, "NOT_COVERED: no directly witnessed traced Unload/pending conversion; see f1d_* checkpoints and native events");
 }

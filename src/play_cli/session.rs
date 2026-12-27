@@ -373,7 +373,7 @@ impl Session {
             }
         }
         for event in events {
-            let NativeDeployTraceEvent::Conversion { ticket, actor, result } = event else { continue; };
+            let NativeDeployTraceEvent::Conversion { ticket, actor, result, .. } = event else { continue; };
             let Some((expected, Some(receiver_tick))) = self.trace_pending.remove(&ticket) else {
                 #[cfg(test)]
                 eprintln!("f1d_commit_rejected tick={tick} ticket={ticket} reason=no_applied_receiver");
