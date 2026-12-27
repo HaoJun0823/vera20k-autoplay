@@ -52,6 +52,19 @@ impl RegionEntityOwners {
         self.stores.get(&region)
     }
 
+    /// Rebind a native actor to its own physical store. Callers must use a
+    /// fresh slot from this store, never a slot from the pre-split planner.
+    pub(crate) fn local_pose_store(
+        &mut self, region: RegionId, actor: u64,
+    ) -> Result<&mut EntityStore, ContractError> {
+        if self.directory.owner(actor) != Some(region) {
+            return Err(ContractError::CrossOwnerWrite);
+        }
+        let store = self.stores.get_mut(&region).ok_or(ContractError::UnknownRegion)?;
+        if !store.contains(actor) { return Err(ContractError::UnknownActor); }
+        Ok(store)
+    }
+
     /// First real local kernel: the native per-actor visit/stage clock.
     /// This is not an entire native turn or an assertion of turn eligibility.
     /// The caller must obtain eligibility and stage_now from native planning.

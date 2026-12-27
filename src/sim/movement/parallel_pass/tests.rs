@@ -1519,3 +1519,139 @@ fn rest_and_idle_steps_leave_only_skips_and_world_visits() {
     assert_eq!(admitted, vec![true, true, true, true, false, false]);
     assert_eq!(deferred, vec![5]);
 }
+
+
+// The same native walker inputs as walk_cross_cell_commits_occupancy_pure_when_cells_clean,
+// except the successful phase's steps are strictly within their own cells.
+fn spatial_pose_fixture(second_crosses: bool) -> (Simulation, RuleSet, [MoveCandidate; 2]) {
+    let rules = RuleSet::from_ini(&clear_ground_ini(
+        "[Clear]\nFoot=100%\n\
+         [InfantryTypes]\n0=E1\n\
+         [E1]\nStrength=125\nSpeed=6\nLocomotor={4A582744-9839-11D1-B709-00A024DDAFD1}\n",
+    )).unwrap();
+    let mut sim = rival_arena(&rules, 0xA7);
+    sim.map.overlay_grid = Some(OverlayGrid::new(32,32));
+    let mut ids = Vec::new();
+    for (idx, x) in [10u16,20u16].into_iter().enumerate() {
+        let id = sim.spawn_object("E1", "Americans", x, 10, 0, &rules).unwrap();
+        for cell in [(x,10),(x+1,10)] {
+            crate::sim::world::recalculate_track_cell(
+                sim.playfield_bounds(), &mut sim.map.zone_grid, &mut sim.map.path_grid,
+                &sim.map.structure_navigation_cells, &mut sim.map.resolved_terrain,
+                &mut sim.map.overlay_grid, cell, Some(rules.overlay_registry()),
+            );
+        }
+        let entity = sim.substrate.entities.get_mut(id).unwrap();
+        let offset = if idx == 1 && second_crosses { 250 } else { 64 };
+        entity.position.put_location(DriveCoord {
+            x: i32::from(x)*256 + offset, y: 10*256+128, z: 0,
+        });
+        let mut loco = LocomotorState::for_test_kind(LocomotorKind::Walk);
+        loco.set_walk_destination(Some(DriveCoord::cell(x+2,10,0)));
+        loco.set_step_head(Some(DriveCoord::cell(x+1,10,0)));
+        entity.locomotor = Some(loco);
+        ids.push(id);
+    }
+    let candidates = [ids[0],ids[1]].map(|id|
+        MoveCandidate::new(id, sim.substrate.entities.slot_of(id).unwrap(), false));
+    (sim, rules, candidates)
+}
+
+fn spatial_pose_plan(sim: &Simulation, rules: &RuleSet, candidates: &[MoveCandidate]) -> MovementScratch {
+    let dummy = crate::sim::world::effective_shared_cell_dummy(
+        sim.map.resolved_terrain.as_ref(), &sim.map.shared_cell_dummy,
+    );
+    compute_movement_batch(&move_view(sim,rules,&dummy), candidates)
+}
+
+fn spatial_regional_pose_plan(
+    sim: &Simulation, rules: &RuleSet, candidates: &[MoveCandidate],
+    directory: &crate::sim::world::spatial_contract::OwnerDirectory,
+) -> RegionalPosePlan {
+    let dummy = crate::sim::world::effective_shared_cell_dummy(
+        sim.map.resolved_terrain.as_ref(), &sim.map.shared_cell_dummy,
+    );
+    RegionalPosePlan::prepare(&move_view(sim,rules,&dummy), candidates,
+        directory, sim.session.binary_frame()).unwrap()
+}
+
+#[test]
+fn spatial_native_pose_phase_uses_two_physical_owners_and_matches_original_commit() {
+    use crate::sim::world::spatial_contract::{OwnershipEpoch, OwnerDirectory, RegionId};
+    use crate::sim::world::spatial_entity_owners::RegionEntityOwners;
+    let (mut partitioned, rules, candidates) = spatial_pose_fixture(false);
+    let mut ordinary = partitioned.clone();
+    let ordinary_candidates = candidates.map(|c|
+        MoveCandidate::new(c.id, ordinary.substrate.entities.slot_of(c.id).unwrap(), false));
+    let native_plan = spatial_pose_plan(&ordinary,&rules,&ordinary_candidates);
+    let epoch = OwnershipEpoch(1);
+    let directory = OwnerDirectory::propose_native_vertical_split(&partitioned,epoch,16).unwrap();
+    let region_plan = spatial_regional_pose_plan(&partitioned,&rules,&candidates,&directory);
+    assert_eq!(region_plan.scratch.pages().iter().flat_map(|p| p.actions.iter())
+        .filter(|a| matches!(a,Action::Local(..))).count(), 2,
+        "NOT_COVERED: native planner did not produce two local pose writes");
+    let before = candidates.map(|c| super::super::ground_pose::position_world_coord(
+        &partitioned.substrate.entities.get(c.id).unwrap().position));
+    assert_eq!(directory.owner(candidates[0].id),Some(RegionId(0)));
+    assert_eq!(directory.owner(candidates[1].id),Some(RegionId(1)));
+    let source = std::mem::take(&mut partitioned.substrate.entities);
+    let mut owners = RegionEntityOwners::split(source,directory).unwrap();
+    let mut rests = 0;
+    ordinary.substrate.entities.begin_pass();
+    let (admitted,deferred) = commit(&mut ordinary,rules.ares_form(),
+        &ordinary_candidates,native_plan,&mut rests);
+    assert_eq!(admitted,vec![true,true]);
+    assert!(deferred.is_empty());
+    assert_eq!(region_plan.commit(&mut owners),Ok(2));
+    for (idx,c) in candidates.iter().enumerate() {
+        let owner = owners.directory().owner(c.id).unwrap();
+        let store = owners.region(owner).unwrap();
+        let after = super::super::ground_pose::position_world_coord(&store.get(c.id).unwrap().position);
+        assert_ne!(after,before[idx],"native movement must actually change pose");
+        assert_eq!(after,super::super::ground_pose::position_world_coord(
+            &ordinary.substrate.entities.get(c.id).unwrap().position));
+        assert_eq!(store.hot_of(c.id),ordinary.substrate.entities.hot_of(c.id));
+    }
+    assert!(partitioned.substrate.entities.is_empty());
+    partitioned.substrate.entities = owners.into_comparison_store();
+    assert_eq!(crate::util::save_codec::serialize(&partitioned.substrate.entities).unwrap(),
+        crate::util::save_codec::serialize(&ordinary.substrate.entities).unwrap());
+    assert_eq!(ordinary.state_hash(),partitioned.state_hash());
+    eprintln!("f2_native_pose_phase actual_planner=true owners=2 local_pose_writes=2 moved_actors=2 rejoined_hash_equal=true");
+    // No frame advance after rejoin: old occupancy/reader handles remain retired.
+}
+
+#[test]
+fn spatial_native_pose_phase_refuses_mixed_ordered_plan_before_any_write() {
+    use crate::sim::world::spatial_contract::{OwnershipEpoch, OwnerDirectory, ContractError};
+    use crate::sim::world::spatial_entity_owners::RegionEntityOwners;
+    let (mut sim,rules,candidates) = spatial_pose_fixture(true);
+    let epoch = OwnershipEpoch(1);
+    let directory = OwnerDirectory::propose_native_vertical_split(&sim,epoch,16).unwrap();
+    let plan = spatial_regional_pose_plan(&sim,&rules,&candidates,&directory);
+    assert!(plan.scratch.pages().iter().any(|p| p.actions.iter().any(|a| matches!(a,Action::Local(..)))));
+    assert!(plan.scratch.pages().iter().any(|p| p.actions.iter().any(|a| matches!(a,Action::Ordered(..)))),
+        "NOT_COVERED: native planner did not produce an ordered cell crossing");
+    let before = crate::util::save_codec::serialize(&sim.substrate.entities).unwrap();
+    let source = std::mem::take(&mut sim.substrate.entities);
+    let mut owners = RegionEntityOwners::split(source,directory).unwrap();
+    assert_eq!(plan.commit(&mut owners), Err(ContractError::UnsupportedNativeState));
+    let joined = owners.into_comparison_store();
+    assert_eq!(crate::util::save_codec::serialize(&joined).unwrap(),before);
+    eprintln!("f2_native_pose_mixed_refused actual_planner=true no_partial_write=true");
+}
+
+#[test]
+fn spatial_native_pose_phase_rejects_changed_ownership_epoch() {
+    use crate::sim::world::spatial_contract::{OwnershipEpoch, OwnerDirectory, ContractError};
+    use crate::sim::world::spatial_entity_owners::RegionEntityOwners;
+    let (mut sim,rules,candidates) = spatial_pose_fixture(false);
+    let old = OwnerDirectory::propose_native_vertical_split(&sim,OwnershipEpoch(1),16).unwrap();
+    let plan = spatial_regional_pose_plan(&sim,&rules,&candidates,&old);
+    let new = OwnerDirectory::propose_native_vertical_split(&sim,OwnershipEpoch(2),16).unwrap();
+    let before = crate::util::save_codec::serialize(&sim.substrate.entities).unwrap();
+    let source = std::mem::take(&mut sim.substrate.entities);
+    let mut owners = RegionEntityOwners::split(source,new).unwrap();
+    assert_eq!(plan.commit(&mut owners),Err(ContractError::WrongStamp));
+    assert_eq!(crate::util::save_codec::serialize(&owners.into_comparison_store()).unwrap(),before);
+}

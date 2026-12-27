@@ -501,6 +501,18 @@ enum PureMove {
 mod stream;
 use stream::{Action, Decision, WIDTH};
 
+/// The original immediate native pose publication. Both the ordinary
+/// movement commit and the regional reference invoke this same kernel.
+/// It cannot publish a cell claim, a path request or a world callback.
+fn publish_local_pose(
+    entities: &mut EntityStore, slot: EntitySlot, id: u64,
+    step: &stream::GroundUpdate, binary_frame: u32,
+) -> bool {
+    entities.edit_movement(slot, id, true, |actor, mut hot| {
+        step.apply(GroundPoseMut::borrow(actor, hot.body_facing_mut()), binary_frame);
+    }).is_some()
+}
+
 /// Ordered commits ahead of the current one whose mover record is prefetched.
 const COMMIT_AHEAD: usize = 4;
 
@@ -512,6 +524,47 @@ pub(crate) struct MovementScratch {
     deferred: Vec<usize>,
     ground_edits: Vec<u32>,
     claimed_vehicle_cells: LookupSet<(u16, u16)>,
+}
+
+/// A real native pose plan bound to its original candidate order and
+/// directory. It is single-use; only the coordinator may carry it across
+/// a quiescent ownership transition. No source mutation is allowed between
+/// prepare and consuming that source into RegionEntityOwners.
+pub(crate) struct RegionalPosePlan {
+    scratch: MovementScratch,
+    candidates: Vec<MoveCandidate>,
+    directory: crate::sim::world::spatial_contract::OwnerDirectory,
+    binary_frame: u32,
+}
+
+impl RegionalPosePlan {
+    pub(crate) fn prepare(
+        view: &ParallelMoveView<'_>, candidates: &[MoveCandidate],
+        directory: &crate::sim::world::spatial_contract::OwnerDirectory,
+        binary_frame: u32,
+    ) -> Result<Self, crate::sim::world::spatial_contract::ContractError> {
+        use crate::sim::world::spatial_contract::ContractError;
+        let mut seen = std::collections::BTreeSet::new();
+        for candidate in candidates {
+            if !seen.insert(candidate.id) { return Err(ContractError::DuplicateActor); }
+            if directory.owner(candidate.id).is_none()
+                || view.entry.entities.slot_of(candidate.id) != Some(candidate.slot)
+            { return Err(ContractError::WrongWorkset); }
+        }
+        let mut scratch = MovementScratch::default();
+        scratch.plan(view, candidates);
+        Ok(Self { scratch, candidates: candidates.to_vec(),
+            directory: directory.clone(), binary_frame })
+    }
+
+    pub(crate) fn commit(
+        self, owners: &mut crate::sim::world::spatial_entity_owners::RegionEntityOwners,
+    ) -> Result<usize, crate::sim::world::spatial_contract::ContractError> {
+        use crate::sim::world::spatial_contract::ContractError;
+        if owners.directory() != &self.directory { return Err(ContractError::WrongStamp); }
+        self.scratch.commit_pose_only_regions(owners, self.directory.epoch(),
+            self.binary_frame, &self.candidates)
+    }
 }
 
 impl MovementScratch {
@@ -620,17 +673,7 @@ impl MovementScratch {
                             );
                         } else {
                             let step = &page.local[usize::from(local_idx)];
-                            entities.edit_movement(
-                                candidate.slot,
-                                candidate.id,
-                                true,
-                                |actor, mut hot| {
-                                    step.apply(
-                                        GroundPoseMut::borrow(actor, hot.body_facing_mut()),
-                                        binary_frame,
-                                    );
-                                },
-                            );
+                            publish_local_pose(entities, candidate.slot, candidate.id, step, binary_frame);
                         }
                     }
                     Action::Ordered(offset, ordered_idx) => {
@@ -672,6 +715,72 @@ impl MovementScratch {
         if let Some(batch) = path_batch {
             batch.order_files(deferred, |index| candidates[index].id);
         }
+    }
+
+    /// Execute the pose-only portion of a freshly planned native movement
+    /// phase against physical owners, at the same quiescent planning boundary.
+    ///
+    /// This first extraction accepts ONLY a complete plan with no cell,
+    /// occupancy, wait, deferred or ordered actions. Reject the whole plan
+    /// before any write otherwise. The supplied candidates must be the exact
+    /// ordered input to `plan`, and the stores must have just consumed the
+    /// unchanged planning source. No interleaved world mutation is supported.
+    /// Old source EntitySlots are never used for a regional write.
+    ///
+    /// This is a serial regional phase reference, not the full movement
+    /// phase: planning still read the ordinary world before ownership split,
+    /// and no running Simulation is re-entered with unrebound world caches.
+    fn commit_pose_only_regions(
+        self,
+        owners: &mut crate::sim::world::spatial_entity_owners::RegionEntityOwners,
+        epoch: crate::sim::world::spatial_contract::OwnershipEpoch,
+        binary_frame: u32,
+        candidates: &[MoveCandidate],
+    ) -> Result<usize, crate::sim::world::spatial_contract::ContractError> {
+        use crate::sim::world::spatial_contract::ContractError;
+        if owners.directory().epoch() != epoch { return Err(ContractError::WrongStamp); }
+        if self.pages.len() != candidates.len().div_ceil(WIDTH) {
+            return Err(ContractError::WrongWorkset);
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        for candidate in candidates {
+            let region = owners.directory().owner(candidate.id).ok_or(ContractError::UnknownActor)?;
+            if !unique.insert(candidate.id) { return Err(ContractError::DuplicateActor); }
+            if !owners.region(region).is_some_and(|store| store.get(candidate.id).is_some()) {
+                return Err(ContractError::UnknownActor);
+            }
+        }
+        let mut planned = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        for (page_idx, page) in self.pages.iter().enumerate() {
+            if !page.ordered.is_empty() || page.rests != 0 {
+                return Err(ContractError::UnsupportedNativeState);
+            }
+            for &action in &page.actions {
+                let Action::Local(offset, local_idx) = action else {
+                    return Err(ContractError::UnsupportedNativeState);
+                };
+                let idx = page_idx * WIDTH + usize::from(offset);
+                if let Some(candidate) = candidates.get(idx)
+                    && let Some(step) = page.local.get(usize::from(local_idx))
+                    && visited.insert(idx)
+                {
+                    let owner = owners.directory().owner(candidate.id).expect("validated owner");
+                    planned.push((owner, candidate.id, step));
+                } else {
+                    return Err(ContractError::WrongWorkset);
+                }
+            }
+        }
+        // Preserve native candidate order, but publish into each actual
+        // regional store. The preflight above covers every possible refusal.
+        let count = planned.len();
+        for (region, id, step) in planned {
+            let store = owners.local_pose_store(region, id).expect("validated local owner");
+            let slot = store.slot_of(id).expect("validated owned actor");
+            assert!(publish_local_pose(store, slot, id, step, binary_frame));
+        }
+        Ok(count)
     }
 
     pub(crate) fn deferred(&self) -> &[usize] {
