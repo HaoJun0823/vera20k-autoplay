@@ -456,3 +456,66 @@ fn traced_native_deploy_preserves_frame_hash_and_links_real_conversion() {
     assert_eq!(compared, 600);
     assert!(saw_conversion, "NOT_COVERED: no directly witnessed traced Unload/pending conversion; see f1d_* checkpoints and native events");
 }
+
+/// A real stock-house production slice, without a local GUI simulation.
+#[test]
+#[ignore = "requires retail assets and a deployable Allied starting MCV"]
+fn spatial_native_sidebar_powerplant_production_reaches_ready() {
+    use crate::skirmish_launch::{AiDifficulty, LaunchCountry};
+    use crate::sim::production::{BuildQueueState, ProductionCategory};
+    let (retail_dir, _) = crate::rules::retail_ini_fixture::retail_assets()
+        .expect("retail assets required for explicit production probe");
+    let map = std::env::var("VERA20K_F1D_TEST_MAP").unwrap_or_else(|_| "XMP03T4.MAP".into());
+    let mut session = Session::start(super::session::SessionOptions {
+        retail_dir, map, seed: 24301,
+        opponents: vec![(LaunchCountry::Russia, AiDifficulty::Hard)],
+        max_ticks: None, spectate: false, bots: Vec::new(),
+    }).expect("retail skirmish starts").0;
+    let state = |session: &mut Session, request| {
+        let Event::State { observation } = session.handle(request) else {
+            panic!("expected committed running native state");
+        };
+        observation
+    };
+    let start = state(&mut session, Request::State);
+    let actor = start.units.iter().find(|u| u.type_name == "AMCV")
+        .expect("Allied starting MCV").id;
+    let admission = session.handle(Request::Order { order: Order::Deploy { unit: actor } });
+    assert!(matches!(admission, Event::Queued { .. }), "{admission:?}");
+    let mut deployed = false;
+    for _ in 0..120 {
+        let ob = state(&mut session, Request::Tick { ticks: 1 });
+        if !ob.units.iter().any(|u| u.id == actor)
+            && ob.units.iter().any(|u| u.type_name == "GACNST")
+        { deployed = true; break; }
+    }
+    assert!(deployed, "NOT_COVERED: initial MCV did not deploy");
+    let Event::BuildOptions { options } = session.handle(Request::BuildOptions) else {
+        panic!("expected authoritative build options");
+    };
+    let power = options.iter().find(|o| o.type_name == "GAPOWR"
+        && o.category == ProductionCategory::Building).expect("server offers Allied power plant");
+    let before = state(&mut session, Request::State);
+    eprintln!("f1e_before tick={} credits={} cost={}", before.tick, before.house.credits, power.cost);
+    let receipt = session.handle(Request::Order { order: Order::Build { type_name: "GAPOWR".into() } });
+    assert!(matches!(receipt, Event::Queued { .. }), "{receipt:?}");
+    let mut progressed = false;
+    for _ in 0..2400 {
+        let ob = state(&mut session, Request::Tick { ticks: 1 });
+        if let Some(factory) = ob.factories.iter().find(|f|
+            f.category == ProductionCategory::Building && f.type_name == "GAPOWR")
+        {
+            if factory.progress > 0 && factory.progress < 54 { progressed = true; }
+            if factory.state == BuildQueueState::Done {
+                assert!(progressed, "NOT_COVERED: no intermediate factory progress");
+                assert!(ob.house.spent_credits > before.house.spent_credits);
+                assert!(!ob.units.iter().any(|u| u.type_name == "GAPOWR"),
+                    "ready held product must not appear as placed actor");
+                eprintln!("f1e_native_ready tick={} progress={} credits={} spent={}",
+                    ob.tick, factory.progress, ob.house.credits, ob.house.spent_credits);
+                return;
+            }
+        }
+    }
+    panic!("NOT_COVERED: native power plant did not reach ready within 2400 ticks");
+}

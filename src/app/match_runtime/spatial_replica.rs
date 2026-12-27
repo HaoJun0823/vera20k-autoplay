@@ -160,6 +160,42 @@ pub struct Header {
     pub build_options: Vec<BuildOption>,
 }
 
+impl Header {
+    /// Stock-house production projection. Type names are wire identities,
+    /// not local interned indices. Keep ambiguous name-only commands closed.
+    pub fn build_order(&self, name: &str, category: ProductionCategory) -> Result<Order, &'static str> {
+        let mut matching = self.build_options.iter()
+            .filter(|option| option.type_name.eq_ignore_ascii_case(name));
+        let option = matching.next().ok_or("type not in authoritative build options")?;
+        if matching.next().is_some() || option.category != category {
+            return Err("ambiguous spatial production identity");
+        }
+        // First slice: one fresh build per idle stock slot. Never interpret a
+        // repeated click as resume, cancel, place or a second production order.
+        if self.factories.iter().any(|f| f.category == category) {
+            return Err("spatial factory already holds a product");
+        }
+        Ok(Order::Build { type_name: option.type_name.clone() })
+    }
+
+    pub fn same_production(&self, other: &Self) -> bool {
+        self.house == other.house && self.factories == other.factories
+            && self.build_options == other.build_options
+    }
+
+    fn valid_production(&self) -> bool {
+        let name = |s: &str| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control);
+        let mut slots = BTreeSet::new();
+        let mut options = BTreeSet::new();
+        self.factories.len() <= 6 && self.build_options.len() <= MAX_ROWS
+            && self.factories.iter().all(|f| slots.insert(f.category)
+                && name(&f.type_name) && f.progress <= 54 && f.queue.len() <= MAX_ROWS
+                && f.queue.iter().all(|n| name(n)))
+            && self.build_options.iter().all(|o| name(&o.type_name) && o.cost >= 0
+                && options.insert((o.category, o.type_name.to_ascii_lowercase())))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct Changes<T, K> {
     upsert: Vec<T>,
@@ -268,6 +304,9 @@ impl Replica {
             || self.header.as_ref().is_some_and(|old| header.revision <= old.revision || header.tick < old.tick)
         {
             return Err("view revision or tick regressed");
+        }
+        if !header.valid_production() {
+            return Err("invalid spatial production projection");
         }
         let reset = header.baseline.is_none();
         if !reset && !self.header.as_ref().is_some_and(|old| Some(old.revision) == header.baseline && old.rect == requested) {

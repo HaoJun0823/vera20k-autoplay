@@ -315,6 +315,41 @@ impl SimHost {
                 runtime.simulation.interner().try_resolve(id).map(str::to_owned)
             }).map_err(|why| format!("spatial order not supported: {why}"))?
         };
+        self.submit_spatial_wire_order(order)
+    }
+
+    /// Published remote economy/production facts; no local house or Factory
+    /// mutation. None also covers a failed attachment and its first view.
+    pub fn spatial_sidebar_header(&self) -> Option<&super::spatial_replica::Header> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        { self.spatial_view.as_ref()?.last.as_ref()?.header() }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        { None }
+    }
+
+    /// The first sidebar slice submits a named idle-slot build through the
+    /// same bounded worker as Deploy. No local QueueProduction prediction.
+    pub fn submit_spatial_build(
+        &mut self, name: &str, category: crate::sim::production::ProductionCategory,
+    ) -> Result<(), String> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let runtime = self.runtime.as_ref().ok_or("missing spatial runtime")?;
+            if runtime.resources.rules.general.per_factory_queues {
+                return Err("spatial per-factory production not supported yet".into());
+            }
+            let order = self.spatial_sidebar_header().ok_or("no verified production view")?
+                .build_order(name, category).map_err(str::to_owned)?;
+            self.submit_spatial_wire_order(order).map(|_| ())
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        { let _ = (name, category); Err("spatial attachment not supported".into()) }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn submit_spatial_wire_order(
+        &mut self, order: super::spatial_replica::Order,
+    ) -> Result<SpatialOrderTicket, String> {
         let view = self.spatial_view.as_mut().ok_or("spatial preview is not attached")?;
         let observed_tick = view.last.as_ref().and_then(|picture| picture.header())
             .map(|header| header.tick).ok_or("spatial order requires a verified view")?;
@@ -470,6 +505,12 @@ impl SimHost {
             match completion {
                 Completion::View(picture) => {
                     let actors_changed = view.last.as_ref().is_none_or(|old| old.actors() != picture.actors());
+                    let production_changed = picture.header().is_some_and(|new|
+                        view.last.as_ref().and_then(|old| old.header())
+                            .is_none_or(|old| !old.same_production(new)));
+                    // Economy-only updates must wake the GUI even if actors
+                    // and fog are unchanged. Do not modify the local world.
+                    changed |= production_changed;
                     let fog: Vec<_> = picture.cells().values().filter(|cell| cell.revealed)
                         .map(|cell| (cell.x, cell.y, cell.visible)).collect();
                     if actors_changed || fog != view.fog {

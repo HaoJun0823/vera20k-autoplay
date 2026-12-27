@@ -189,6 +189,8 @@ pub fn sidebar_cameo_wheel(
     settings: &RetailOptionsProfile,
     action: WheelAction,
 ) -> bool {
+    // Wheel queue/cancel is not part of the first remote production slice.
+    if match_state.sim_runtime.spatial_preview_active() { return false; }
     if !settings.scroll_wheel_queue()
         || match_state.is_input_locked()
         || crate::app::input::layout_edit::active(&match_state.match_presentation)
@@ -513,6 +515,7 @@ pub(crate) fn place_ready_building_for_tab(
     settings: &RetailOptionsProfile,
     tab: SidebarTab,
 ) {
+    if match_state.sim_runtime.spatial_preview_active() { return; }
     let Some(owner_name) = preferred_command_owner(match_state.sim_runtime) else {
         return;
     };
@@ -835,6 +838,16 @@ pub fn sidebar_cameo_press(
     shift: bool,
     endless: bool,
 ) {
+    if match_state.sim_runtime.spatial_preview_active() {
+        // Real sidebar left click, no local Factory lookup or prediction.
+        // Right click, shift/endless repeats and ready placement are deferred.
+        if press == sidebar_eva::CameoPress::Left && !shift && !endless {
+            if let Err(error) = match_state.sim_runtime.submit_spatial_build(type_id, category) {
+                log::info!("spatial sidebar build refused: {error}");
+            }
+        }
+        return;
+    }
     let Some(category) = crate::app::shell_rules::active_rules(
         rules_source,
         shell_rules,

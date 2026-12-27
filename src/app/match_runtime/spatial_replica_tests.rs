@@ -177,3 +177,35 @@ fn trace_outcomes_are_bounded_and_do_not_change_replica_authority() {
     assert!(replica.trace_outcomes().is_empty());
     assert_eq!(replica.baseline(), Some(2));
 }
+
+#[test]
+fn remote_sidebar_header_updates_without_actor_changes_and_builds_fail_closed() {
+    let mut replica = Replica::default();
+    let mut first = picture();
+    first["build_options"] = json!([{"type_name":"GAPOWR","category":"Building","cost":800}]);
+    apply(&mut replica, first).unwrap();
+    let original = replica.header().unwrap().clone();
+    let order = original.build_order("GAPOWR", ProductionCategory::Building).unwrap();
+    assert_eq!(serde_json::to_value(order).unwrap(), json!({"action":"build","type_name":"GAPOWR"}));
+    assert!(original.build_order("GAPOWR", ProductionCategory::Defense).is_err());
+    assert!(original.build_order("UNKNOWN", ProductionCategory::Building).is_err());
+    let mut next = patch(2,Some(1),json!({"upsert":[],"remove":[]}),json!({"upsert":[],"remove":[]}));
+    next["build_options"] = json!([{"type_name":"GAPOWR","category":"Building","cost":800}]);
+    next["house"]["credits"] = json!(9600);
+    next["factories"] = json!([{"type_name":"GAPOWR","category":"Building","progress":27,"state":"Building","queue":[]}]);
+    let mut malformed = next.clone();
+    malformed["factories"][0]["progress"] = json!(55);
+    assert!(apply(&mut replica, malformed).is_err());
+    assert_eq!(replica.header().unwrap(), &original);
+    let mut duplicate = next.clone();
+    let slot = duplicate["factories"][0].clone();
+    duplicate["factories"].as_array_mut().unwrap().push(slot);
+    assert!(apply(&mut replica, duplicate).is_err());
+    apply(&mut replica, next).unwrap();
+    let new = replica.header().unwrap();
+    assert_eq!(new.house.credits, 9600);
+    assert_eq!(new.factories[0].progress, 27);
+    assert!(!new.same_production(&original));
+    assert!(new.build_order("GAPOWR", ProductionCategory::Building).is_err());
+    assert_eq!(replica.actors().len(), 2);
+}
