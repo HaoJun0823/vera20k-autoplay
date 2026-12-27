@@ -1,0 +1,327 @@
+//! Live spatial compute scheduling for native offline skirmish.
+//!
+//! This is a bridge toward federated ownership, NOT independent world state.
+//! Native phase inputs are still immutable views of the coordinator world.
+//! Workers compute real native decisions by spatial tile. The coordinator
+//! repacks decisions into original candidate order, so native ordered cell
+//! claims, synchronous receivers, RNG and global authority are unchanged.
+//! No lookahead, guessed effects, or delayed cross-object writes.
+
+use std::collections::{BTreeMap, HashSet};
+use std::time::Instant;
+
+use super::Simulation;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeMode {
+    Ordinary,
+    Serial,
+    Parallel,
+}
+
+impl ComputeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ordinary => "ordinary",
+            Self::Serial => "serial",
+            Self::Parallel => "parallel",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputeConfig {
+    pub mode: ComputeMode,
+    pub tile_side: u16,
+}
+
+impl ComputeConfig {
+    pub const ORDINARY: Self = Self { mode: ComputeMode::Ordinary, tile_side: 64 };
+
+    pub fn region(self, x: u16, y: u16) -> (u16, u16) {
+        debug_assert!(self.tile_side > 0);
+        (x / self.tile_side, y / self.tile_side)
+    }
+
+    fn enabled(self) -> Option<Self> {
+        (self.mode != ComputeMode::Ordinary && (8..=512).contains(&self.tile_side))
+            .then_some(self)
+    }
+}
+
+/// Per-phase actual work, never part of native gameplay or save/hash state.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlanReport {
+    pub candidates: usize,
+    pub regions: usize,
+    pub unresolved: usize,
+    pub jobs: usize,
+    pub threads: usize,
+    /// Actual wall-clock overlap of jobs in different tiles on different
+    /// OS threads. Not CPU time, a speedup claim, or state isolation proof.
+    pub cross_region_overlap: bool,
+    pub elapsed_us: u128,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ComputeEvidence {
+    pub movement_phases: u64,
+    pub combat_phases: u64,
+    pub candidates: u64,
+    pub multi_region_phases: u64,
+    pub cross_region_overlap_phases: u64,
+    pub unresolved: u64,
+    pub max_regions: usize,
+    pub max_threads: usize,
+}
+
+impl ComputeEvidence {
+    pub fn add(&mut self, other: Self) {
+        self.movement_phases += other.movement_phases;
+        self.combat_phases += other.combat_phases;
+        self.candidates += other.candidates;
+        self.multi_region_phases += other.multi_region_phases;
+        self.cross_region_overlap_phases += other.cross_region_overlap_phases;
+        self.unresolved += other.unresolved;
+        self.max_regions = self.max_regions.max(other.max_regions);
+        self.max_threads = self.max_threads.max(other.max_threads);
+    }
+
+    fn record(&mut self, phase: Phase, report: PlanReport) {
+        match phase {
+            Phase::Movement => self.movement_phases += 1,
+            Phase::Combat => self.combat_phases += 1,
+        }
+        self.candidates += report.candidates as u64;
+        self.multi_region_phases += (report.regions > 1) as u64;
+        self.cross_region_overlap_phases += report.cross_region_overlap as u64;
+        self.unresolved += report.unresolved as u64;
+        self.max_regions = self.max_regions.max(report.regions);
+        self.max_threads = self.max_threads.max(report.threads);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Phase { Movement, Combat }
+
+fn process_config() -> ComputeConfig {
+    // Desktop and native headless only; the ordinary path is unchanged on wasm.
+    if cfg!(target_arch = "wasm32") { return ComputeConfig::ORDINARY; }
+    static CONFIG: std::sync::OnceLock<ComputeConfig> = std::sync::OnceLock::new();
+    *CONFIG.get_or_init(|| {
+        let raw = std::env::var("VERA20K_SPATIAL_COMPUTE").unwrap_or_default();
+        let mode = match raw.as_str() {
+            "" | "ordinary" => ComputeMode::Ordinary,
+            "serial" => ComputeMode::Serial,
+            "parallel" => ComputeMode::Parallel,
+            _ => {
+                log::error!("invalid VERA20K_SPATIAL_COMPUTE={raw:?}; spatial compute not enabled");
+                return ComputeConfig::ORDINARY;
+            }
+        };
+        if mode == ComputeMode::Ordinary { return ComputeConfig::ORDINARY; }
+        let tile_side = match std::env::var("VERA20K_SPATIAL_TILE") {
+            Ok(s) => match s.parse::<u16>() {
+                Ok(side) if (8..=512).contains(&side) => side,
+                _ => {
+                    log::error!("invalid VERA20K_SPATIAL_TILE={s:?}; spatial compute not enabled");
+                    return ComputeConfig::ORDINARY;
+                }
+            },
+            Err(_) => 64,
+        };
+        log::info!("spatial_compute_configured mode={} tile={} authority=single_world",
+            mode.label(), tile_side);
+        ComputeConfig { mode, tile_side }
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_SCOPE: std::cell::RefCell<Option<(ComputeConfig, ComputeEvidence)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Scoped overrides permit three actual native worlds to be compared in one
+/// process without modifying the process environment or any gameplay state.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_config_for_test<T>(
+    config: ComputeConfig, f: impl FnOnce() -> T,
+) -> (T, ComputeEvidence) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { TEST_SCOPE.with(|s| { s.borrow_mut().take(); }); }
+    }
+    TEST_SCOPE.with(|s| {
+        assert!(s.borrow().is_none(), "nested spatial compute test scope");
+        *s.borrow_mut() = Some((config, ComputeEvidence::default()));
+    });
+    let _reset = Reset;
+    let value = f();
+    let (_, evidence) = TEST_SCOPE.with(|s| s.borrow_mut().take().unwrap());
+    (value, evidence)
+}
+
+impl Simulation {
+    /// Opt-in is intentionally excluded from network and campaign execution.
+    /// This is a scheduling mode, not a new saved rule or gameplay topology.
+    pub(crate) fn spatial_compute_config(&self) -> Option<ComputeConfig> {
+        if cfg!(target_arch = "wasm32")
+            || self.session.execution_topology().is_lockstep()
+            || self.session.replay_observer()
+            || self.replaying_recorded_commands
+        { return None; }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(config) = TEST_SCOPE.with(|s| s.borrow().as_ref().map(|(c,_)| *c)) {
+            return config.enabled();
+        }
+        if self.session.game_mode() != crate::sim::scenario_session::ScenarioGameMode::Skirmish {
+            return None;
+        }
+        process_config().enabled()
+    }
+}
+
+thread_local! {
+    static FIRST_LOG: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn record(config: ComputeConfig, frame: u32, phase: Phase, report: PlanReport) {
+    #[cfg(any(test, feature = "test-support"))]
+    if TEST_SCOPE.with(|s| {
+        let mut scope = s.borrow_mut();
+        if let Some((_, evidence)) = scope.as_mut() {
+            evidence.record(phase, report);
+            true
+        } else { false }
+    }) { return; }
+    // Log first actual use and first observed multi-region overlap in each
+    // phase, then periodically. Never claim overlap simply from a pool size.
+    let shift = match phase { Phase::Movement => 0, Phase::Combat => 2 };
+    let first = FIRST_LOG.with(|seen| {
+        let mask = (1u8 << shift) | if report.cross_region_overlap { 2u8 << shift } else { 0 };
+        let old = seen.get();
+        seen.set(old | mask);
+        old & mask != mask
+    });
+    if first || frame % 120 == 0 {
+        log::info!("spatial_compute phase={phase:?} frame={frame} mode={} tile={} candidates={} regions={} unresolved={} jobs={} threads={} cross_region_overlap={} elapsed_us={} authority=single_world",
+            config.mode.label(), config.tile_side, report.candidates, report.regions,
+            report.unresolved, report.jobs, report.threads, report.cross_region_overlap,
+            report.elapsed_us);
+    }
+}
+
+type Tile = Option<(u16, u16)>;
+const JOB_LIMIT: usize = 128;
+
+struct Job {
+    tile: Tile,
+    indices: Vec<usize>,
+}
+
+struct Done<R> {
+    tile: Tile,
+    thread: std::thread::ThreadId,
+    started: Instant,
+    ended: Instant,
+    values: Vec<(usize, R)>,
+}
+
+/// Regional work is indexed by the original native candidate identity. A
+/// missing/dead row is placed in an explicit unresolved bucket; the actual
+/// native planner still decides admission, rather than dropping it here.
+///
+/// `init` is per job, local to the executing thread (e.g. a !Send Dummy
+/// detach guard). Each native decision is calculated exactly once. Workers
+/// own only scratch results and share a frozen native read view. The
+/// coordinator alone restores canonical order before any native commit.
+pub(crate) fn plan<R: Send, S>(
+    config: ComputeConfig,
+    count: usize,
+    tile_of: impl Fn(usize) -> Tile,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize) -> R + Sync,
+) -> (Vec<R>, PlanReport) {
+    assert!(config.enabled().is_some());
+    let clock = Instant::now();
+    let mut groups = BTreeMap::<Tile, Vec<usize>>::new();
+    for i in 0..count {
+        groups.entry(tile_of(i)).or_default().push(i);
+    }
+    let regions = groups.keys().filter(|tile| tile.is_some()).count();
+    let unresolved = groups.get(&None).map_or(0, Vec::len);
+    let jobs: Vec<_> = groups.into_iter().flat_map(|(tile, indices)| {
+        indices.chunks(JOB_LIMIT).map(|part| Job { tile, indices: part.to_vec() })
+            .collect::<Vec<_>>()
+    }).collect();
+    let run = |job: &Job| {
+        let started = Instant::now();
+        let thread = std::thread::current().id();
+        let mut local = init();
+        let values = job.indices.iter().map(|&i| (i, work(&mut local, i))).collect();
+        drop(local);
+        Done { tile: job.tile, thread, started, ended: Instant::now(), values }
+    };
+    let mut done: Vec<_> = match config.mode {
+        ComputeMode::Serial => jobs.iter().map(run).collect(),
+        ComputeMode::Parallel => crate::sim::parallel::map(&jobs, run),
+        ComputeMode::Ordinary => unreachable!("ordinary planning has its original path"),
+    };
+    let threads = done.iter().map(|d| d.thread).collect::<HashSet<_>>().len();
+
+    // Sort only diagnostic intervals; candidate order is restored separately.
+    // Stop at the first actual cross-tile overlap, without injecting delays.
+    done.sort_by_key(|d| d.started);
+    let mut cross_region_overlap = false;
+    'overlap: for (i, a) in done.iter().enumerate() {
+        if a.tile.is_none() { continue; }
+        for b in &done[i + 1..] {
+            if b.started >= a.ended { break; }
+            if b.tile.is_some() && b.tile != a.tile && b.thread != a.thread {
+                cross_region_overlap = true;
+                break 'overlap;
+            }
+        }
+    }
+    let mut indexed: Vec<Option<R>> = (0..count).map(|_| None).collect();
+    for result in done {
+        for (i, value) in result.values {
+            assert!(indexed[i].replace(value).is_none(), "duplicate native candidate result");
+        }
+    }
+    let values = indexed.into_iter().map(|v| v.expect("missing native candidate result")).collect();
+    (values, PlanReport {
+        candidates: count, regions, unresolved, jobs: jobs.len(), threads,
+        cross_region_overlap, elapsed_us: clock.elapsed().as_micros(),
+    })
+}
+
+#[cfg(all(test, tests_sim_world_p_s))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_compute_reorders_real_work_only_at_the_barrier() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for mode in [ComputeMode::Serial, ComputeMode::Parallel] {
+            let config = ComputeConfig { mode, tile_side: 16 };
+            let calls: Vec<_> = (0..515).map(|_| AtomicUsize::new(0)).collect();
+            let (values, report) = plan(config, calls.len(),
+                |i| (i != 514).then_some(((i % 4) as u16, 0)),
+                || 0usize, |local, i| {
+                    *local += 1;
+                    calls[i].fetch_add(1, Ordering::Relaxed);
+                    i * 3
+                });
+            assert_eq!(values, (0..515).map(|i| i * 3).collect::<Vec<_>>());
+            assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+            assert_eq!((report.candidates, report.regions, report.unresolved), (515, 4, 1));
+            assert!(report.jobs > report.regions);
+            if mode == ComputeMode::Serial {
+                assert_eq!(report.threads, 1);
+                assert!(!report.cross_region_overlap);
+            }
+        }
+    }
+}

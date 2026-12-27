@@ -1165,6 +1165,14 @@ impl OccupancyGrid {
         &self,
         entities: &crate::sim::entity_store::EntityStore,
     ) -> Result<(), String> {
+        self.validate_memberships_by(|id| entities.get(id).is_some())
+    }
+
+    /// Same native Cell list validation with a stable-ID resolver. A regional
+    /// directory may own the actual rows in separate stores.
+    pub fn validate_memberships_by(
+        &self, mut contains: impl FnMut(u64) -> bool,
+    ) -> Result<(), String> {
         for (cell, occupants) in self.cells.iter() {
             let mut seen = BTreeSet::new();
             for occupant in occupants.as_slice() {
@@ -1183,12 +1191,12 @@ impl OccupancyGrid {
                         occupant.entity_id, occupant.layer
                     ));
                 }
-                let Some(_entity) = entities.get(occupant.entity_id) else {
+                if !contains(occupant.entity_id) {
                     return Err(format!(
                         "cell {cell:?} references missing object {}",
                         occupant.entity_id
                     ));
-                };
+                }
             }
         }
         Ok(())
@@ -1338,6 +1346,24 @@ impl OccupancyGrid {
         });
         self.synced_layout = Some(version);
         self.has_unresolved_slots = false;
+    }
+
+    /// Retire every ordinary EntityStore slot hint at a quiescent ownership
+    /// transition. Preserve actual list membership, order, layer and sub-cell.
+    /// Layout versions from independent stores can collide, so a normal
+    /// version-based sync is not sufficient. Also retire entry-fact and
+    /// target-grid cache publications which used the previous address space.
+    /// Other world caches are the caller's responsibility.
+    pub fn retire_entity_slot_hints(&mut self) {
+        self.cells.for_each_value_mut_transient(|cell| {
+            for occ in cell.as_mut_slice() {
+                occ.slot = None;
+            }
+        });
+        self.synced_layout = None;
+        self.has_unresolved_slots = true;
+        self.entry_dirty.mark_all();
+        self.targets = scan::TargetGrid::default();
     }
 
     /// Expose the underlying dense occupancy bitset `(side, side_shift, filled)`
@@ -1589,11 +1615,18 @@ impl OccupancyGrid {
         category: EntityCategory,
         entities: &crate::sim::entity_store::EntityStore,
     ) -> Option<u64> {
+        self.first_category_on_layer_by(rx, ry, layer, category,
+            |id| entities.get(id).map(|entity| entity.category()))
+    }
+
+    /// Reuse the literal native selection order with an alternate stable-ID
+    /// category resolver, without manufacturing an ordinary global slot.
+    pub fn first_category_on_layer_by(
+        &self, rx: u16, ry: u16, layer: MovementLayer, category: EntityCategory,
+        mut category_of: impl FnMut(u64) -> Option<EntityCategory>,
+    ) -> Option<u64> {
         self.get(rx, ry)?.iter_layer(layer).find_map(|occupant| {
-            entities
-                .get(occupant.entity_id)
-                .is_some_and(|entity| entity.category() == category)
-                .then_some(occupant.entity_id)
+            (category_of(occupant.entity_id) == Some(category)).then_some(occupant.entity_id)
         })
     }
 

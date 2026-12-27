@@ -238,6 +238,67 @@ mod tests {
     }
 
     #[test]
+    fn spatial_live_compute_preserves_native_same_frame_death() {
+        use super::super::spatial_compute::{
+            ComputeConfig, ComputeMode, ComputeEvidence, with_config_for_test,
+        };
+        let rules=rules();
+        for (first,second) in [("Americans","Russians"),("Russians","Americans")] {
+            let (ordinary,a,b)=duel(&rules,first,second,true);
+            let (serial,aa,bb)=duel(&rules,first,second,true);
+            let (parallel,aaa,bbb)=duel(&rules,first,second,true);
+            assert_eq!((a,b),(aa,bb));
+            assert_eq!((a,b),(aaa,bbb));
+            let mut worlds=[ordinary,serial,parallel];
+            let configs=[
+                ComputeConfig::ORDINARY,
+                ComputeConfig{mode:ComputeMode::Serial,tile_side:11},
+                ComputeConfig{mode:ComputeMode::Parallel,tile_side:11},
+            ];
+            let grids=worlds.each_ref().map(|sim|path_grid_snapshot(&sim.map.path_grid));
+            let mut evidence=[ComputeEvidence::default();3];
+            let mut death=None;
+            assert_eq!(worlds[0].state_hash(),worlds[1].state_hash());
+            assert_eq!(worlds[0].state_hash(),worlds[2].state_hash());
+            for _ in 0..240 {
+                let tick=worlds[0].session.tick();
+                for (i,sim) in worlds.iter_mut().enumerate() {
+                    let due=sim.take_due_commands();
+                    let (result,report)=with_config_for_test(configs[i],||
+                        sim.advance_tick(&due,Some(&rules),grids[i].as_deref(),None,67));
+                    assert!(result.frame_committed,"native frame not committed: {tick}");
+                    evidence[i].add(report);
+                }
+                for peer in &worlds[1..] {
+                    assert_eq!(worlds[0].session.tick(),peer.session.tick());
+                    assert_eq!(worlds[0].state_hash(),peer.state_hash(),
+                        "live spatial compute divergence at {tick}");
+                    assert_eq!(worlds[0].live_object_order_snapshot(),peer.live_object_order_snapshot());
+                    assert_eq!((health(&worlds[0],a),health(&worlds[0],b)),
+                        (health(peer,a),health(peer,b)));
+                }
+                if !worlds[0].substrate.entities.is_object_alive(a)
+                    || !worlds[0].substrate.entities.is_object_alive(b)
+                {
+                    death=Some((tick,health(&worlds[0],a),health(&worlds[0],b)));
+                    break;
+                }
+            }
+            assert_eq!(death,Some((11,None,Some(100))),"preflight native combat outcome");
+            assert_eq!(evidence[0].candidates,0);
+            for report in &evidence[1..] {
+                assert!(report.movement_phases>0 && report.combat_phases>0);
+                assert!(report.multi_region_phases>0);
+                assert!(report.max_regions>=2);
+            }
+            assert_eq!(evidence[1].max_threads,1);
+            assert_eq!(evidence[1].cross_region_overlap_phases,0);
+            eprintln!("spatial_live_duel first={first} death={death:?} serial={:?} parallel={:?}",
+                evidence[1],evidence[2]);
+        }
+    }
+
+    #[test]
     fn spatial_serial_partition_native_shared_stream_same_frame_death() {
         compare("Americans", "Russians", false);
         compare("Russians", "Americans", false);

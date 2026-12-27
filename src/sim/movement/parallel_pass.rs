@@ -578,13 +578,30 @@ impl RegionalPosePlan {
         use crate::sim::world::spatial_contract::ContractError;
         if owners.directory() != &self.directory { return Err(ContractError::WrongStamp); }
         self.scratch.commit_pose_only_regions(owners, self.directory.epoch(),
-            self.binary_frame, &self.candidates)
+            self.binary_frame, &self.candidates, false).map(|r|r.writes)
+    }
+
+    pub(crate) fn commit_parallel(
+        self, owners: &mut crate::sim::world::spatial_entity_owners::RegionEntityOwners,
+    ) -> Result<crate::sim::world::spatial_entity_owners::RegionalLocalReport,
+        crate::sim::world::spatial_contract::ContractError> {
+        use crate::sim::world::spatial_contract::ContractError;
+        if owners.directory() != &self.directory {return Err(ContractError::WrongStamp);}
+        self.scratch.commit_pose_only_regions(owners,self.directory.epoch(),
+            self.binary_frame,&self.candidates,true)
     }
 }
 
 impl MovementScratch {
     pub(crate) fn plan(&mut self, view: &ParallelMoveView<'_>, candidates: &[MoveCandidate]) {
-        self.build_into(candidates, view.dummy, |idx| {
+        self.plan_configured(view, candidates, None);
+    }
+
+    pub(crate) fn plan_configured(
+        &mut self, view: &ParallelMoveView<'_>, candidates: &[MoveCandidate],
+        config: Option<crate::sim::world::spatial_compute::ComputeConfig>,
+    ) -> Option<crate::sim::world::spatial_compute::PlanReport> {
+        let compute = |idx: usize| {
             if let Some(ahead) = candidates.get(idx + 4) {
                 view.entry.entities.warm_at_slot(ahead.slot);
             }
@@ -595,7 +612,17 @@ impl MovementScratch {
                 .path_batch
                 .is_some_and(|batch| batch.in_file(candidate.id));
             compute_one_mover(view, candidate, in_file)
-        });
+        };
+        if let Some(config) = config {
+            Some(self.build_spatial_into(candidates, view.dummy, config, |idx| {
+                let c = candidates[idx];
+                view.entry.entities.get_at_slot(c.slot, c.id).map(|(_, actor)|
+                    config.region(actor.position.rx(), actor.position.ry()))
+            }, compute))
+        } else {
+            self.build_into(candidates, view.dummy, compute);
+            None
+        }
     }
 
     /// Publish poses, then order world callbacks and any conflicts found
@@ -751,8 +778,11 @@ impl MovementScratch {
         epoch: crate::sim::world::spatial_contract::OwnershipEpoch,
         binary_frame: u32,
         candidates: &[MoveCandidate],
-    ) -> Result<usize, crate::sim::world::spatial_contract::ContractError> {
+        parallel: bool,
+    ) -> Result<crate::sim::world::spatial_entity_owners::RegionalLocalReport,
+        crate::sim::world::spatial_contract::ContractError> {
         use crate::sim::world::spatial_contract::ContractError;
+        use crate::sim::world::spatial_entity_owners::RegionalLocalReport;
         if owners.directory().epoch() != epoch { return Err(ContractError::WrongStamp); }
         if self.pages.len() != candidates.len().div_ceil(WIDTH) {
             return Err(ContractError::WrongWorkset);
@@ -787,15 +817,27 @@ impl MovementScratch {
                 }
             }
         }
-        // Preserve native candidate order, but publish into each actual
-        // regional store. The preflight above covers every possible refusal.
+        // Every action below is an independent write to its own actor.
+        // Preserve order within each actual store; the ordinary ordered
+        // action path never enters this branch.
+        if parallel {
+            let mut jobs=std::collections::BTreeMap::<_,Vec<_>>::new();
+            for (region,id,step) in planned {jobs.entry(region).or_default().push((id,step));}
+            return owners.execute_disjoint_local_jobs(epoch,jobs,|store,id,step| {
+                let slot=store.slot_of(id).expect("validated owned actor");
+                assert!(publish_local_pose(store,slot,id,step,binary_frame));
+            });
+        }
         let count = planned.len();
+        let mut regions=std::collections::BTreeMap::<_,usize>::new();
         for (region, id, step) in planned {
             let store = owners.local_pose_store(region, id).expect("validated local owner");
             let slot = store.slot_of(id).expect("validated owned actor");
             assert!(publish_local_pose(store, slot, id, step, binary_frame));
+            *regions.entry(region).or_default()+=1;
         }
-        Ok(count)
+        Ok(RegionalLocalReport {regions:regions.into_iter().collect(),writes:count,
+            threads:(count!=0) as usize,cross_region_overlap:false})
     }
 
     /// Accept only native Local and disjoint, clean WalkCrossCell actions.

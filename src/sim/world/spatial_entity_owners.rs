@@ -4,8 +4,32 @@
 //! integration. Do not install this as a running Simulation's substrate.
 
 use std::collections::BTreeMap;
-use crate::sim::entity_store::EntityStore;
-use super::spatial_contract::{ContractError, OwnerDirectory, RegionId};
+use crate::map::entities::EntityCategory;
+use crate::sim::entity_store::{EntitySlot, EntityStore, HotRow};
+use crate::sim::game_entity::GameEntity;
+use crate::sim::movement::locomotor::MovementLayer;
+use crate::sim::occupancy::{CellObjectMember, HiddenOccupationGrid, OccupancyGrid};
+use super::spatial_contract::{ContractError, OwnerDirectory, OwnershipEpoch, RegionId};
+
+/// A native slot is valid only in its owner address space. Never publish
+/// this local slot as a CellOccupant.slot in the coordinator's grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionalActorAddress {
+    pub epoch: OwnershipEpoch,
+    pub region: RegionId,
+    pub actor: u64,
+    pub slot: EntitySlot,
+}
+
+/// Actual completed writes in independently borrowed stores. Wall-clock
+/// overlap is not CPU accounting and is not assumed from the worker count.
+#[derive(Debug)]
+pub struct RegionalLocalReport {
+    pub regions: Vec<(RegionId,usize)>,
+    pub writes: usize,
+    pub threads: usize,
+    pub cross_region_overlap: bool,
+}
 
 #[derive(Debug)]
 pub struct RegionEntityOwners {
@@ -52,6 +76,31 @@ impl RegionEntityOwners {
         self.stores.get(&region)
     }
 
+    /// Resolve the current actual row using stable identity, not an
+    /// unqualified slot cached by an old ordinary world reader.
+    pub fn address(&self, actor: u64) -> Result<RegionalActorAddress, ContractError> {
+        let region = self.directory.owner(actor).ok_or(ContractError::UnknownActor)?;
+        let slot = self.region(region).and_then(|store| store.slot_of(actor))
+            .ok_or(ContractError::UnknownActor)?;
+        Ok(RegionalActorAddress { epoch:self.directory.epoch(), region, actor, slot })
+    }
+
+    /// Strictly validate a previously issued regional address. Unlike an
+    /// ordinary lookup hint, a wrong owner/epoch/slot is not silently repaired.
+    pub fn resolve(&self, address: RegionalActorAddress)
+        -> Result<(&GameEntity, HotRow), ContractError>
+    {
+        if address.epoch != self.directory.epoch() { return Err(ContractError::WrongStamp); }
+        if self.directory.owner(address.actor) != Some(address.region) {
+            return Err(ContractError::CrossOwnerWrite);
+        }
+        let store=self.region(address.region).ok_or(ContractError::UnknownRegion)?;
+        if store.slot_of(address.actor) != Some(address.slot) {
+            return Err(ContractError::WrongWorkset);
+        }
+        store.get_with_hot(address.actor).ok_or(ContractError::UnknownActor)
+    }
+
     /// Rebind a native actor to its own physical store. Callers must use a
     /// fresh slot from this store, never a slot from the pre-split planner.
     pub(crate) fn local_pose_store(
@@ -63,6 +112,50 @@ impl RegionEntityOwners {
         let store = self.stores.get_mut(&region).ok_or(ContractError::UnknownRegion)?;
         if !store.contains(actor) { return Err(ContractError::UnknownActor); }
         Ok(store)
+    }
+
+    /// Run a fully preflighted set of actual owner-local jobs. Each worker
+    /// receives an exclusive borrow of exactly one real regional EntityStore,
+    /// never a mutable ordinary global world or another region's store.
+    /// No callback may perform external/global writes. All ordinary
+    /// rejection paths occur before the first worker is started. A panic is
+    /// a failed phase, not a rollback/commit protocol; the coordinator must
+    /// abandon that phase rather than resume a partially written world.
+    pub(crate) fn execute_disjoint_local_jobs<T: Send>(
+        &mut self, epoch: OwnershipEpoch,
+        mut jobs: BTreeMap<RegionId,Vec<(u64,T)>>,
+        apply: impl Fn(&mut EntityStore,u64,T) + Sync,
+    ) -> Result<RegionalLocalReport, ContractError> {
+        if self.directory.epoch()!=epoch {return Err(ContractError::WrongStamp);}
+        let mut seen=std::collections::BTreeSet::new();
+        for (&region,items) in &jobs {
+            let store=self.region(region).ok_or(ContractError::UnknownRegion)?;
+            for (id,_) in items {
+                if self.directory.owner(*id)!=Some(region) {return Err(ContractError::CrossOwnerWrite);}
+                if !seen.insert(*id) {return Err(ContractError::DuplicateActor);}
+                if !store.contains(*id) {return Err(ContractError::UnknownActor);}
+            }
+        }
+        // BTreeMap::iter_mut yields disjoint mutable values. Borrow them
+        // once; no store copies, detach/rejoin or global slot aliases.
+        let mut work:Vec<_>=self.stores.iter_mut().filter_map(|(&region,store)|
+            jobs.remove(&region).filter(|items|!items.is_empty())
+                .map(|items|(region,store,items))).collect();
+        let result=crate::sim::parallel::map_mut(&mut work, |(region,store,items)| {
+            let thread=std::thread::current().id();
+            let started=std::time::Instant::now();
+            let count=items.len();
+            for (id,item) in std::mem::take(items) {apply(&mut **store,id,item);}
+            (*region,count,thread,started,std::time::Instant::now())
+        });
+        let threads=result.iter().map(|r|r.2).collect::<std::collections::HashSet<_>>().len();
+        let overlap=result.iter().enumerate().any(|(i,a)|result[i+1..].iter().any(|b|
+            a.0!=b.0 && a.2!=b.2 && a.3<b.4 && b.3<a.4));
+        Ok(RegionalLocalReport {
+            regions:result.iter().map(|r|(r.0,r.1)).collect(),
+            writes:result.iter().map(|r|r.1).sum(),
+            threads, cross_region_overlap:overlap,
+        })
     }
 
     /// First real local kernel: the native per-actor visit/stage clock.
@@ -97,11 +190,111 @@ impl RegionEntityOwners {
     }
 }
 
+/// Central native Cell lists for a detached regional reference. The grid
+/// is consumed, so an ordinary Simulation must not keep using its old list.
+/// No raw mutable grid accessor is provided. Persistent regional world
+/// entry/fog/path/target consumers are not yet all converted.
+#[derive(Debug)]
+pub struct RegionalCellLists {
+    directory: OwnerDirectory,
+    grid: OccupancyGrid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionalCellMember {
+    Entity(RegionalActorAddress),
+    Terrain(u64),
+}
+
+impl RegionalCellLists {
+    /// Fail before retiring anything if a list refers to an unknown entity
+    /// or contains duplicate/invalid native memberships.
+    pub fn attach(mut grid: OccupancyGrid, owners: &RegionEntityOwners)
+        -> Result<Self, (OccupancyGrid, ContractError)>
+    {
+        if grid.validate_memberships_by(|id| owners.address(id).is_ok()).is_err() {
+            return Err((grid, ContractError::WrongWorkset));
+        }
+        grid.retire_entity_slot_hints();
+        Ok(Self { directory: owners.directory().clone(), grid })
+    }
+
+    fn check(&self, owners: &RegionEntityOwners) -> Result<(), ContractError> {
+        if &self.directory != owners.directory() { return Err(ContractError::WrongStamp); }
+        Ok(())
+    }
+
+    /// Native mixed terrain/object list in original order, with actual owner
+    /// addresses instead of ordinary slots. No health/visibility filtering.
+    pub fn members(
+        &self, owners: &RegionEntityOwners, x:u16, y:u16, layer:MovementLayer,
+        terrain_ids: impl IntoIterator<Item=u64>,
+    ) -> Result<Vec<RegionalCellMember>, ContractError> {
+        self.check(owners)?;
+        let terrain_ids:Vec<_>=terrain_ids.into_iter().collect();
+        self.grid.cell_objects(x,y,layer,terrain_ids).map(|member| match member {
+            CellObjectMember::Entity(id) => owners.address(id).map(RegionalCellMember::Entity),
+            CellObjectMember::Terrain(id) => Ok(RegionalCellMember::Terrain(id)),
+        }).collect()
+    }
+
+    /// Reuse the actual native Unit/Infantry cell-category query. The caller
+    /// still owns all native GameActive and receiver eligibility checks.
+    pub fn first_category(
+        &self, owners:&RegionEntityOwners, x:u16,y:u16, layer:MovementLayer,
+        category:EntityCategory,
+    ) -> Result<Option<RegionalActorAddress>,ContractError> {
+        self.check(owners)?;
+        // Validate all referenced actors before a first-match result. Never
+        // silently skip a stale member as an ordinary missing-row hint.
+        if let Some(cell)=self.grid.get(x,y) {
+            for member in cell.iter_layer(layer) { owners.address(member.entity_id)?; }
+        }
+        self.grid.first_category_on_layer_by(x,y,layer,category,|id| {
+            let addr=owners.address(id).ok()?;
+            owners.resolve(addr).ok().map(|(entity,_)|entity.category())
+        }).map(|id|owners.address(id)).transpose()
+    }
+
+    /// The real previously extracted serial mixed walk receiver. Only this
+    /// path edits the owned grid; new entries carry stable ID, not local slots.
+    pub(crate) fn commit_walk(
+        &mut self, owners:&mut RegionEntityOwners,
+        plan:crate::sim::movement::parallel_pass::RegionalPosePlan,
+        hidden:&HiddenOccupationGrid,
+    ) -> Result<(usize,usize),ContractError> {
+        self.check(owners)?;
+        plan.commit_walk_regions(owners,&mut self.grid,hidden)
+    }
+
+    /// Run the physical-owner native pose phase while keeping the same
+    /// actual coordinator Cell lists attached. Only pose-only plans are
+    /// admitted; any occupancy action still belongs to commit_walk.
+    pub(crate) fn commit_pose_parallel(
+        &self, owners:&mut RegionEntityOwners,
+        plan:crate::sim::movement::parallel_pass::RegionalPosePlan,
+    ) -> Result<RegionalLocalReport,ContractError> {
+        self.check(owners)?;
+        plan.commit_parallel(owners)
+    }
+
+    /// Inspect the actual stored native hint for tests, not an authority read.
+    #[cfg(test)]
+    pub(crate) fn hints_retired(&self) -> bool {
+        [MovementLayer::Ground,MovementLayer::Bridge].into_iter().all(|layer|
+            self.grid.occupied_cells_on_layer(layer).all(|(x,y)|
+                self.grid.get(x,y).unwrap().iter_layer(layer).all(|member|member.slot.is_none())))
+    }
+
+    /// Test-only rejoin comparison. Does not re-enable live readers.
+    #[cfg(any(test,feature="test-support"))]
+    pub fn into_comparison_grid(self) -> OccupancyGrid { self.grid }
+}
+
 #[cfg(all(test, tests_sim_world_p_s))]
 mod tests {
     use super::*;
     use super::super::Simulation;
-    use super::super::spatial_contract::OwnershipEpoch;
     use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
     use crate::sim::arena_fixture::rival_arena;
 

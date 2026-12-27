@@ -1629,6 +1629,7 @@ fn spatial_native_pose_phase_refuses_mixed_ordered_plan_before_any_write() {
     let epoch = OwnershipEpoch(1);
     let directory = OwnerDirectory::propose_native_vertical_split(&sim,epoch,16).unwrap();
     let plan = spatial_regional_pose_plan(&sim,&rules,&candidates,&directory);
+    let parallel = spatial_regional_pose_plan(&sim,&rules,&candidates,&directory);
     assert!(plan.scratch.pages().iter().any(|p| p.actions.iter().any(|a| matches!(a,Action::Local(..)))));
     assert!(plan.scratch.pages().iter().any(|p| p.actions.iter().any(|a| matches!(a,Action::Ordered(..)))),
         "NOT_COVERED: native planner did not produce an ordered cell crossing");
@@ -1636,6 +1637,7 @@ fn spatial_native_pose_phase_refuses_mixed_ordered_plan_before_any_write() {
     let source = std::mem::take(&mut sim.substrate.entities);
     let mut owners = RegionEntityOwners::split(source,directory).unwrap();
     assert_eq!(plan.commit(&mut owners), Err(ContractError::UnsupportedNativeState));
+    assert_eq!(parallel.commit_parallel(&mut owners).err(),Some(ContractError::UnsupportedNativeState));
     let joined = owners.into_comparison_store();
     assert_eq!(crate::util::save_codec::serialize(&joined).unwrap(),before);
     eprintln!("f2_native_pose_mixed_refused actual_planner=true no_partial_write=true");
@@ -1724,4 +1726,143 @@ fn spatial_native_walk_phase_refuses_missing_source_occupancy_before_any_write()
     assert_eq!(crate::util::save_codec::serialize(&owners.into_comparison_store()).unwrap(),before);
     assert_eq!(crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap(),occupancy_before);
     eprintln!("f2_native_walk_stale_source_refused no_partial_actor_write=true no_partial_cell_write=true");
+}
+
+
+#[test]
+fn spatial_native_regional_cell_reader_survives_real_walk_without_rejoin() {
+    use crate::map::entities::EntityCategory;
+    use crate::sim::world::spatial_contract::{OwnershipEpoch,OwnerDirectory,RegionId,ContractError};
+    use crate::sim::world::spatial_entity_owners::{RegionEntityOwners,RegionalCellLists,RegionalCellMember};
+    let (mut sim,rules,candidates)=spatial_pose_fixture(true);
+    let (a,b)=(candidates[0].id,candidates[1].id);
+    let dir=OwnerDirectory::propose_native_vertical_split(&sim,OwnershipEpoch(1),16).unwrap();
+    let plan=spatial_regional_pose_plan(&sim,&rules,&candidates,&dir);
+    let ground=MovementLayer::Ground;
+    let infantry=EntityCategory::Infantry;
+    let original_a=sim.substrate.occupancy.first_category_on_layer(
+        10,10,ground,infantry,&sim.substrate.entities);
+    let original_b=sim.substrate.occupancy.first_category_on_layer(
+        20,10,ground,infantry,&sim.substrate.entities);
+    assert_eq!((original_a,original_b),(Some(a),Some(b)));
+    // Force real source slot hints to exist before the ownership transition.
+    sim.substrate.occupancy.sync_entity_slots(&sim.substrate.entities);
+    assert!(sim.substrate.occupancy.get(20,10).unwrap().iter_layer(ground)
+        .any(|o|o.entity_id==b && o.slot.is_some()));
+    let cell_order:Vec<_>=sim.substrate.occupancy.cell_objects(20,10,ground,[]).collect();
+    let before=crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap();
+    let source=std::mem::take(&mut sim.substrate.entities);
+    let mut owners=RegionEntityOwners::split(source,dir).unwrap();
+    let grid=std::mem::replace(&mut sim.substrate.occupancy,OccupancyGrid::new());
+    let mut cells=RegionalCellLists::attach(grid,&owners).unwrap();
+    assert!(cells.hints_retired());
+    let addr_a=cells.first_category(&owners,10,10,ground,infantry).unwrap().unwrap();
+    let addr_b=cells.first_category(&owners,20,10,ground,infantry).unwrap().unwrap();
+    assert_eq!((addr_a.actor,addr_a.region),(a,RegionId(0)));
+    assert_eq!((addr_b.actor,addr_b.region),(b,RegionId(1)));
+    assert_eq!(owners.resolve(addr_a).unwrap().0.stable_id(),a);
+    assert_eq!(owners.resolve(addr_b).unwrap().0.stable_id(),b);
+    // Independent stores may issue numerically identical local slots.
+    // The address is still qualified by region, epoch and stable ID.
+    assert_ne!(addr_a,addr_b);
+    let mut forged=addr_b;
+    forged.region=addr_a.region;
+    assert_eq!(owners.resolve(forged).err(),Some(ContractError::CrossOwnerWrite));
+    let mut stale=addr_b;
+    stale.epoch=OwnershipEpoch(2);
+    assert_eq!(owners.resolve(stale).err(),Some(ContractError::WrongStamp));
+    let members=cells.members(&owners,20,10,ground,[]).unwrap();
+    let projected:Vec<_>=members.into_iter().map(|member|match member {
+        RegionalCellMember::Entity(addr)=>crate::sim::occupancy::CellObjectMember::Entity(addr.actor),
+        RegionalCellMember::Terrain(id)=>crate::sim::occupancy::CellObjectMember::Terrain(id),
+    }).collect();
+    assert_eq!(projected,cell_order);
+
+    // Real actual mixed native plan writes into the same two owned stores
+    // and the consumed coordinator grid. Do not reconstruct the world.
+    assert_eq!(cells.commit_walk(&mut owners,plan,&sim.substrate.hidden_occupation),Ok((1,1)));
+    assert!(cells.hints_retired());
+    assert_eq!(cells.first_category(&owners,20,10,ground,infantry).unwrap(),None);
+    assert_eq!(cells.first_category(&owners,21,10,ground,infantry).unwrap(),Some(addr_b));
+    assert_eq!(cells.members(&owners,21,10,ground,[]).unwrap(),
+        vec![RegionalCellMember::Entity(addr_b)]);
+    assert_eq!(cells.first_category(&owners,10,10,ground,infantry).unwrap(),Some(addr_a));
+    assert!(cells.members(&owners,20,10,ground,[]).unwrap().is_empty());
+    let moved=owners.resolve(addr_b).unwrap().0;
+    assert_eq!((moved.position.rx(),moved.position.ry()),(21,10));
+    assert!(sim.substrate.entities.is_empty());
+    assert!(sim.substrate.occupancy.get(21,10).is_none());
+    assert_ne!(crate::util::save_codec::serialize(&cells.into_comparison_grid()).unwrap(),before);
+    eprintln!("f2_regional_cell_reader owners=2 hints_retired=true old_epoch_refused=true foreign_region_refused=true native_walk=true old_cell_empty=true new_cell_resolved=true source_empty=true rejoin=false");
+}
+
+#[test]
+fn spatial_native_regional_cell_reader_refuses_orphan_membership_before_retiring_hints() {
+    use crate::sim::world::spatial_contract::{OwnershipEpoch,OwnerDirectory,ContractError};
+    use crate::sim::world::spatial_entity_owners::{RegionEntityOwners,RegionalCellLists};
+    let (mut sim,_rules,candidates)=spatial_pose_fixture(false);
+    let a=candidates[0].id;
+    let dir=OwnerDirectory::propose_native_vertical_split(&sim,OwnershipEpoch(1),16).unwrap();
+    sim.substrate.occupancy.sync_entity_slots(&sim.substrate.entities);
+    let hint=sim.substrate.entities.slot_of(a);
+    let source=std::mem::take(&mut sim.substrate.entities);
+    let owners=RegionEntityOwners::split(source,dir).unwrap();
+    let mut grid=std::mem::replace(&mut sim.substrate.occupancy,OccupancyGrid::new());
+    // Inject one orphan list reference; the existing real actor/hint must
+    // survive an unsuccessful attachment unchanged.
+    grid.add_with_slot(30,30,u64::MAX,None,MovementLayer::Ground,None,
+        CellListInsertion::PrependNonBuilding);
+    let before=crate::util::save_codec::serialize(&grid).unwrap();
+    let (returned,error)=RegionalCellLists::attach(grid,&owners).unwrap_err();
+    assert_eq!(error,ContractError::WrongWorkset);
+    assert_eq!(crate::util::save_codec::serialize(&returned).unwrap(),before);
+    assert_eq!(returned.get(10,10).unwrap().iter_layer(MovementLayer::Ground)
+        .find(|o|o.entity_id==a).unwrap().slot,hint);
+}
+
+
+#[test]
+fn spatial_native_regional_parallel_pose_keeps_physical_owners_attached() {
+    use crate::map::entities::EntityCategory;
+    use crate::sim::world::spatial_contract::{OwnershipEpoch,OwnerDirectory,RegionId};
+    use crate::sim::world::spatial_entity_owners::{RegionEntityOwners,RegionalCellLists};
+    let (mut split,rules,candidates)=spatial_pose_fixture(false);
+    let mut ordinary=split.clone();
+    let ordinary_candidates=candidates.map(|c|
+        MoveCandidate::new(c.id,ordinary.substrate.entities.slot_of(c.id).unwrap(),false));
+    let plan=spatial_pose_plan(&ordinary,&rules,&ordinary_candidates);
+    let dir=OwnerDirectory::propose_native_vertical_split(&split,OwnershipEpoch(1),16).unwrap();
+    let regional=spatial_regional_pose_plan(&split,&rules,&candidates,&dir);
+    let source=std::mem::take(&mut split.substrate.entities);
+    let mut owners=RegionEntityOwners::split(source,dir).unwrap();
+    let grid=std::mem::replace(&mut split.substrate.occupancy,OccupancyGrid::new());
+    let cells=RegionalCellLists::attach(grid,&owners).unwrap();
+    let addresses=candidates.map(|c|owners.address(c.id).unwrap());
+    let before=addresses.map(|a|super::super::ground_pose::position_world_coord(
+        &owners.resolve(a).unwrap().0.position));
+    let mut rests=0;
+    ordinary.substrate.entities.begin_pass();
+    let (admitted,deferred)=commit(&mut ordinary,rules.ares_form(),
+        &ordinary_candidates,plan,&mut rests);
+    assert_eq!(admitted,vec![true,true]);
+    assert!(deferred.is_empty());
+    let report=cells.commit_pose_parallel(&mut owners,regional).unwrap();
+    assert_eq!(report.writes,2);
+    assert_eq!(report.regions,vec![(RegionId(0),1),(RegionId(1),1)]);
+    for (i,address) in addresses.into_iter().enumerate() {
+        let (entity,hot)=owners.resolve(address).unwrap();
+        let ordinary_entity=ordinary.substrate.entities.get(address.actor).unwrap();
+        assert_ne!(super::super::ground_pose::position_world_coord(&entity.position),before[i]);
+        assert_eq!(super::super::ground_pose::position_world_coord(&entity.position),
+            super::super::ground_pose::position_world_coord(&ordinary_entity.position));
+        assert_eq!(hot,ordinary.substrate.entities.hot_of(address.actor).unwrap());
+        assert_eq!(cells.first_category(&owners,entity.position.rx(),entity.position.ry(),
+            MovementLayer::Ground,EntityCategory::Infantry).unwrap(),Some(address));
+    }
+    assert!(cells.hints_retired());
+    assert!(split.substrate.entities.is_empty());
+    eprintln!("spatial_owned_parallel_pose writes={} regions={:?} threads={} cross_region_overlap={} source_empty=true rejoin=false",
+        report.writes,report.regions,report.threads,report.cross_region_overlap);
+    // Do not infer concurrent overlap from a tiny 2-actor fixture; require
+    // actual multi-thread intervals on the real workload acceptance gate.
 }

@@ -740,15 +740,9 @@ fn f1e_chain_state(session: &mut Session, request: Request) -> super::observe::O
     }
 }
 
-fn f1e_chain_place(
+fn f1e_native_build_site(
     session: &mut Session, ready: &super::observe::Observation, name: &str,
-) -> (super::observe::Observation, u64) {
-    use crate::sim::production::{BuildQueueState, ProductionCategory};
-    let factory = ready.factories.iter().find(|f|
-        f.category == ProductionCategory::Building && f.type_name == name
-            && f.state == BuildQueueState::Done).expect("real Ready stock building");
-    let product = factory.ready_product_id.as_deref().expect("held identity").parse::<u64>().unwrap();
-    assert!(!ready.units.iter().any(|u| u.id == product));
+) -> (u16,u16) {
     let anchors: Vec<_> = ready.units.iter()
         .filter(|u| u.category == crate::map::entities::EntityCategory::Structure)
         .map(|u| (u.x,u.y)).collect();
@@ -773,7 +767,19 @@ fn f1e_chain_place(
             }
         }
     }
-    let (x,y) = origin.unwrap_or_else(|| panic!("NOT_COVERED: no legal native site for {name}"));
+    origin.unwrap_or_else(|| panic!("NOT_COVERED: no legal native site for {name}"))
+}
+
+fn f1e_chain_place(
+    session: &mut Session, ready: &super::observe::Observation, name: &str,
+) -> (super::observe::Observation, u64) {
+    use crate::sim::production::{BuildQueueState, ProductionCategory};
+    let factory = ready.factories.iter().find(|f|
+        f.category == ProductionCategory::Building && f.type_name == name
+            && f.state == BuildQueueState::Done).expect("real Ready stock building");
+    let product = factory.ready_product_id.as_deref().expect("held identity").parse::<u64>().unwrap();
+    assert!(!ready.units.iter().any(|u| u.id == product));
+    let (x,y) = f1e_native_build_site(session,ready,name);
     let receipt = session.handle(Request::Order { order: Order::PlaceHeld {
         type_name:name.into(),product,x,y,
     }});
@@ -894,4 +900,368 @@ fn spatial_native_economy_infantry_automatic_exit_chain() {
         }
     }
     panic!("NOT_COVERED: native E1 automatic exit missing; held={seen_held:?}");
+}
+
+
+/// Real native observation only. No mission assignment, cargo fixture, ore
+/// overlay edit, credit grant, or direct unload call is used by this probe.
+#[derive(Debug, Clone)]
+struct SpatialMiningSample {
+    tick: u64,
+    cell: (u16,u16),
+    cargo: usize,
+    ore: usize,
+    value: i32,
+    harvesting: bool,
+    returning: bool,
+    unloading: bool,
+    contact: Option<u64>,
+    tether: Option<u64>,
+    reciprocal: bool,
+    credits: i32,
+    spent: i32,
+}
+
+fn spatial_mining_sample(
+    session: &Session, ob: &super::observe::Observation, id: u64, refinery: u64,
+) -> Option<SpatialMiningSample> {
+    use crate::sim::miner::{MinerState,ResourceType};
+    use crate::sim::mission::{MissionId,MissionType};
+    let sim=session.sim();
+    let (actor,hot)=sim.entities().get_with_hot(id)?;
+    if actor.owner()!=session.player_house_for_preview_test() || !hot.is_alive()
+        || hot.status().in_limbo() || !hot.status().is_active()
+    { return None; }
+    let miner=sim.miner(id)?;
+    let mission=hot.mission();
+    let current=mission.current();
+    let cargo=miner.cargo();
+    let dock=sim.entities().get(refinery)?;
+    Some(SpatialMiningSample {
+        tick:ob.tick, cell:(actor.position.rx(),actor.position.ry()),
+        cargo:cargo.len(),
+        ore:cargo.iter().filter(|b| b.resource_type==ResourceType::Ore).count(),
+        value:cargo.iter().map(|b| i32::from(b.value)).sum(),
+        harvesting:miner.harvesting(),
+        returning:current==MissionId::from_known(MissionType::Harvest)
+            && actor.miner_state(Some(miner),mission)==Some(MinerState::ReturnToRefinery)
+            || (current==MissionId::from_known(MissionType::Enter) && !cargo.is_empty()),
+        unloading:miner.unload_active() || current==MissionId::from_known(MissionType::Unload),
+        contact:actor.seldom.radio_contacts.slot(0),
+        tether:actor.seldom.tether.partner(),
+        reciprocal:dock.seldom.radio_contacts.slot(0)==Some(id),
+        credits:ob.house.credits,spent:ob.house.spent_credits,
+    })
+}
+
+#[test]
+#[ignore = "requires retail assets, naturally produced miner and reachable native ore"]
+fn spatial_native_refinery_miner_harvest_return_deposit_chain() {
+    let (mut session,ready)=native_powerplant_ready_fixture();
+    let (power,_)=f1e_chain_place(&mut session,&ready,"GAPOWR");
+    // The chosen stock map starts without any local miner. Otherwise a
+    // deposit by an older miner cannot be attributed to this new refinery.
+    assert!(!power.units.iter().any(|u|session.sim().miner(u.id).is_some()),
+        "NOT_COVERED: preexisting local miner");
+    let (mut ob,refinery)=f1e_chain_build_structure(&mut session,"GAREFN");
+    let baseline=(ob.house.credits,ob.house.spent_credits);
+    let mut tracked=None;
+    let mut last=None::<SpatialMiningSample>;
+    let mut saw_empty=false;
+    let mut harvest=None::<(u64,(u16,u16))>;
+    let mut returned=false;
+    let mut docked=false;
+    let mut unloaded=false;
+    // Bounded one-tick observation: do not skip an actual cargo/credit edge.
+    // After refinery placement, issue no orders or additional purchases.
+    for _ in 0..=12000 {
+        assert_eq!(ob.house.spent_credits,baseline.1,"unexpected spending during mining probe");
+        assert!(ob.units.iter().any(|u|u.id==refinery),
+            "NOT_COVERED: refinery lost during natural mining");
+        let miners:Vec<_>=ob.units.iter().filter(|u|session.sim().miner(u.id).is_some()).collect();
+        assert!(miners.len()<=1,"NOT_COVERED: multiple possible sources of deposit");
+        if let Some(unit)=miners.first() {
+            let id=unit.id;
+            if let Some(previous)=tracked { assert_eq!(previous,id,"NOT_COVERED: miner replaced"); }
+            else {
+                tracked=Some(id);
+                eprintln!("f1e_miner_created tick={} miner={id} type={} refinery={refinery} cell=({},{})",
+                    ob.tick,unit.type_name,unit.x,unit.y);
+            }
+            let sample=spatial_mining_sample(&session,&ob,id,refinery)
+                .expect("NOT_COVERED: native miner not active");
+            saw_empty |= sample.cargo==0;
+            if let Some(before)=&last {
+                if saw_empty && sample.ore>before.ore && (sample.harvesting || before.harvesting)
+                    && sample.value>before.value && harvest.is_none()
+                {
+                    harvest=Some((sample.tick,sample.cell));
+                    eprintln!("f1e_miner_harvest tick={} miner={id} cell={:?} ore_before={} ore_after={} value_after={}",
+                        sample.tick,sample.cell,before.ore,sample.ore,sample.value);
+                }
+                if harvest.is_some() && sample.cargo>0 && sample.returning && !returned {
+                    returned=true;
+                    eprintln!("f1e_miner_return tick={} miner={id} cell={:?} cargo={} value={}",
+                        sample.tick,sample.cell,sample.cargo,sample.value);
+                }
+                let at_refinery=|s:&SpatialMiningSample| {
+                    (s.contact==Some(refinery) || s.tether==Some(refinery)) && s.reciprocal
+                };
+                if returned && at_refinery(&sample) && sample.cell!=harvest.unwrap().1 && !docked {
+                    docked=true;
+                    eprintln!("f1e_miner_dock tick={} miner={id} refinery={refinery} cell={:?}",
+                        sample.tick,sample.cell);
+                }
+                unloaded |= docked && (sample.unloading || before.unloading);
+                if docked && unloaded && sample.cargo<before.cargo && sample.ore<before.ore
+                    && (at_refinery(before) || at_refinery(&sample))
+                    && (sample.unloading || before.unloading)
+                {
+                    let removed=before.value-sample.value;
+                    let paid=sample.credits-before.credits;
+                    eprintln!("f1e_miner_deposit_candidate tick={} miner={id} cargo_before={} cargo_after={} removed_value={removed} credit_delta={paid}",
+                        sample.tick,before.cargo,sample.cargo);
+                    assert!(removed>0 && paid>0,"NOT_COVERED: cargo removal without same-frame positive income");
+                    assert_eq!(paid,removed,"native stock payout differs from removed cargo value");
+                    assert!(sample.credits>baseline.0);
+                    assert_eq!(sample.spent,baseline.1);
+                    eprintln!("f1e_miner_deposit tick={} miner={id} refinery={refinery} harvest_tick={} cargo_before={} cargo_after={} paid={paid} credits_before={} credits_after={} spent_unchanged=true",
+                        sample.tick,harvest.unwrap().0,before.cargo,sample.cargo,before.credits,sample.credits);
+                    return;
+                }
+            }
+            if sample.tick%600==0 {
+                eprintln!("f1e_miner_progress miner={id} {sample:?}");
+            }
+            last=Some(sample);
+        } else if tracked.is_some() {
+            panic!("NOT_COVERED: tracked miner disappeared from native observation");
+        }
+        ob=f1e_chain_state(&mut session,Request::Tick{ticks:1});
+    }
+    panic!("NOT_COVERED: natural mining cycle missing: miner={tracked:?} empty={saw_empty} harvest={harvest:?} returned={returned} docked={docked} unloaded={unloaded} last={last:?}");
+}
+
+
+#[test]
+#[ignore = "requires retail assets and real Allied war factory exit"]
+fn spatial_native_vehicle_automatic_exit_chain() {
+    use crate::sim::production::ProductionCategory;
+    use crate::map::entities::EntityCategory;
+    let (mut session,ready)=native_powerplant_ready_fixture();
+    let _=f1e_chain_place(&mut session,&ready,"GAPOWR");
+    let _=f1e_chain_build_structure(&mut session,"GAREFN");
+    let _=f1e_chain_build_structure(&mut session,"GAPILE");
+    let (factory,war_factory)=f1e_chain_build_structure(&mut session,"GAWEAP");
+    assert!(factory.units.iter().any(|u|u.id==war_factory && u.type_name=="GAWEAP"));
+    let (before,cost)=f1e_chain_build(&mut session,"MTNK",ProductionCategory::Vehicle);
+    let old:std::collections::BTreeSet<_>=before.units.iter().map(|u|u.id).collect();
+    let mut progressed=false;
+    let mut held=None;
+    for _ in 0..4800 {
+        let ob=f1e_chain_state(&mut session,Request::Tick{ticks:1});
+        if let Some(f)=ob.factories.iter().find(|f|
+            f.category==ProductionCategory::Vehicle && f.type_name=="MTNK")
+        {
+            progressed|=f.progress>0 && f.progress<54;
+            let sim=session.sim();
+            if let Some(view)=sim.production().factories().view(
+                session.player_house_for_preview_test(),ProductionCategory::Vehicle)
+                && let Some(id)=view.object.and_then(|product|product.entity_id)
+            {
+                if let Some(previous)=held { assert_eq!(previous,id); }
+                held=Some(id);
+            }
+        }
+        if let Some(unit)=ob.units.iter().find(|u|
+            u.type_name=="MTNK" && u.category==EntityCategory::Unit && !old.contains(&u.id))
+        {
+            assert!(progressed,"NOT_COVERED: no native intermediate vehicle progress");
+            assert_eq!(held,Some(unit.id),"native vehicle identity changed during exit");
+            assert!(!ob.factories.iter().any(|f|f.category==ProductionCategory::Vehicle && f.type_name=="MTNK"));
+            assert_eq!(ob.house.spent_credits-before.house.spent_credits,cost);
+            let id=unit.id;
+            let rect=super::view::ViewRect{x:unit.x,y:unit.y,width:1,height:1};
+            let Event::View{view}=session.handle(Request::View{rect}) else {
+                panic!("native vehicle view missing");
+            };
+            assert!(view.actors.iter().any(|a|a.id==id.to_string() && a.owned && a.type_name=="MTNK"));
+            eprintln!("f1e_vehicle_exit type=MTNK product={id} factory={war_factory} tick={} origin=({},{}) auto=true cost={cost} spent_delta={}",
+                ob.tick,unit.x,unit.y,ob.house.spent_credits-before.house.spent_credits);
+            return;
+        }
+    }
+    panic!("NOT_COVERED: native MTNK automatic exit missing; held={held:?}");
+}
+
+
+/// Real retail match, three independent ordinary native sessions. The
+/// spatial modes only change how native movement/fire decisions are planned.
+/// Check every committed frame, not only matching terminal snapshots.
+#[test]
+#[ignore = "requires retail assets; three actual skirmishes through production and movement"]
+fn spatial_live_compute_retail_three_way_gameplay_chain() {
+    use crate::sim::production::{BuildQueueState,ProductionCategory};
+    use crate::sim::world::spatial_compute::{
+        ComputeConfig,ComputeMode,ComputeEvidence,with_config_for_test,
+    };
+    use crate::skirmish_launch::{AiDifficulty,LaunchCountry};
+    let (retail_dir,_) = crate::rules::retail_ini_fixture::retail_assets()
+        .expect("retail assets required");
+    let map=std::env::var("VERA20K_F1D_TEST_MAP").unwrap_or_else(|_|"XMP03T4.MAP".into());
+    let new_session=|| Session::start(super::session::SessionOptions {
+        retail_dir:retail_dir.clone(),map:map.clone(),seed:24301,
+        opponents:vec![(LaunchCountry::Russia,AiDifficulty::Hard)],
+        max_ticks:None,spectate:false,bots:Vec::new(),
+    }).expect("actual skirmish starts").0;
+    let mut sessions=[new_session(),new_session(),new_session()];
+    // The desktop fresh-match install enables separate turn streams.
+    // Headless fixtures may use shared streams by default. Use the SAME
+    // production phase/RNG mode for all three controls, before any tick.
+    for session in &mut sessions {
+        session.sim_mut_for_test().separate_turn_streams(true);
+    }
+    let configs=[
+        ComputeConfig::ORDINARY,
+        ComputeConfig{mode:ComputeMode::Serial,tile_side:16},
+        ComputeConfig{mode:ComputeMode::Parallel,tile_side:16},
+    ];
+    let mut evidence=[ComputeEvidence::default();3];
+    let mut states=sessions.each_mut().map(|session|f1e_chain_state(session,Request::State));
+    let compare=|states:&[super::observe::Observation;3]| {
+        for peer in &states[1..] {
+            assert_eq!((states[0].tick,states[0].binary_frame,&states[0].state_hash),
+                (peer.tick,peer.binary_frame,&peer.state_hash),
+                "first native committed-frame divergence at tick {}",states[0].tick);
+        }
+    };
+    compare(&states);
+    let actor=states[0].units.iter().find(|u|u.type_name=="AMCV").expect("actual MCV").id;
+    let admit_all=|sessions:&mut [Session;3], order:&dyn Fn()->Order| {
+        let mut admission=None;
+        for session in sessions {
+            let result=session.handle(Request::Order{order:order()});
+            let Event::Queued{tick}=result else {panic!("native order refused: {result:?}")};
+            if let Some(previous)=admission {assert_eq!(previous,tick);}
+            admission=Some(tick);
+        }
+    };
+    admit_all(&mut sessions,&||Order::Deploy{unit:actor});
+    let start_tick=states[0].tick;
+    let buildings=["GAPOWR","GAREFN","GAPILE"];
+    let mut building_index=0;
+    let mut ordered_build=false;
+    let mut placed=None::<(u64,u16,u16)>;
+    let mut infantry_ordered=false;
+    let mut old_infantry=std::collections::BTreeSet::new();
+    let mut infantry_start=None::<(u64,u16,u16,u16,u16)>;
+    let mut moved=false;
+    let mut progress_seen=false;
+    let mut frames=0;
+    for _ in 0..3600 {
+        for i in 0..3 {
+            let (ob,report)=with_config_for_test(configs[i],||
+                f1e_chain_state(&mut sessions[i],Request::Tick{ticks:1}));
+            evidence[i].add(report);
+            states[i]=ob;
+        }
+        compare(&states);
+        frames+=1;
+        let ob=&states[0];
+        assert_eq!(ob.tick,start_tick+frames);
+        if ob.tick%300==0 {
+            eprintln!("spatial_live_retail tick={} hash={} building_index={building_index} serial_regions={} parallel_regions={} parallel_threads={}",
+                ob.tick,ob.state_hash,evidence[1].max_regions,evidence[2].max_regions,evidence[2].max_threads);
+        }
+        if !ob.units.iter().any(|u|u.type_name=="GACNST") {continue;}
+        if building_index<buildings.len() {
+            let name=buildings[building_index];
+            if let Some((id,x,y))=placed {
+                if let Some(unit)=ob.units.iter().find(|u|u.id==id) {
+                    assert_eq!((unit.type_name.as_str(),unit.x,unit.y),(name,x,y));
+                    assert!(progress_seen,"missing intermediate building progress: {name}");
+                    eprintln!("spatial_live_retail_placed tick={} type={name} id={id}",ob.tick);
+                    building_index+=1;
+                    placed=None;
+                    ordered_build=false;
+                    progress_seen=false;
+                }
+                continue;
+            }
+            if !ordered_build {
+                let Event::BuildOptions{options}=sessions[0].handle(Request::BuildOptions)
+                    else {panic!("native options missing")};
+                if options.iter().any(|option|option.type_name==name && option.category==ProductionCategory::Building) {
+                    admit_all(&mut sessions,&||Order::Build{type_name:name.into()});
+                    ordered_build=true;
+                }
+            } else if let Some(factory)=ob.factories.iter().find(|f|
+                f.type_name==name && f.category==ProductionCategory::Building)
+            {
+                progress_seen|=factory.progress>0 && factory.progress<54;
+                if factory.state==BuildQueueState::Done {
+                    let id=factory.ready_product_id.as_deref().unwrap().parse::<u64>().unwrap();
+                    let (x,y)=f1e_native_build_site(&mut sessions[0],ob,name);
+                    admit_all(&mut sessions,&||Order::PlaceHeld{type_name:name.into(),product:id,x,y});
+                    placed=Some((id,x,y));
+                }
+            }
+            continue;
+        }
+        if !infantry_ordered {
+            let Event::BuildOptions{options}=sessions[0].handle(Request::BuildOptions)
+                else {panic!("native options missing")};
+            if options.iter().any(|option|option.type_name=="E1" && option.category==ProductionCategory::Infantry) {
+                old_infantry.extend(ob.units.iter().map(|u|u.id));
+                admit_all(&mut sessions,&||Order::Build{type_name:"E1".into()});
+                infantry_ordered=true;
+            }
+            continue;
+        }
+        if infantry_start.is_none() {
+            if let Some(f)=ob.factories.iter().find(|f|f.type_name=="E1" && f.category==ProductionCategory::Infantry) {
+                progress_seen|=f.progress>0 && f.progress<54;
+            }
+            if let Some(unit)=ob.units.iter().find(|u|u.type_name=="E1" && !old_infantry.contains(&u.id)) {
+                assert!(progress_seen,"missing intermediate E1 production");
+                let sim=sessions[0].sim();
+                let owner=sessions[0].player_house_for_preview_test();
+                let (x,y)=(unit.x,unit.y);
+                let target=(1i32..=5).flat_map(|r|(-r..=r).flat_map(move |dy|
+                    (-r..=r).filter_map(move |dx| {
+                        if dx.abs().max(dy.abs())!=r {return None;}
+                        Some((i32::from(x)+dx,i32::from(y)+dy))
+                    }))).filter_map(|(x,y)|
+                        Some((u16::try_from(x).ok()?,u16::try_from(y).ok()?)))
+                    .find(|&(cx,cy)|sim.resolved_terrain().and_then(|t|t.cell(cx,cy))
+                        .is_some_and(|cell|!cell.ground_walk_blocked)
+                        && sim.fog().is_cell_visible(owner,cx,cy)
+                        && !ob.units.iter().any(|u|u.x==cx && u.y==cy))
+                    .expect("NOT_COVERED: no nearby visible native movement cell");
+                let id=unit.id;
+                admit_all(&mut sessions,&||Order::Move{unit:id,x:target.0,y:target.1});
+                infantry_start=Some((id,x,y,target.0,target.1));
+                eprintln!("spatial_live_retail_move tick={} id={id} from=({x},{y}) to={target:?}",ob.tick);
+            }
+        } else if let Some((id,x,y,tx,ty))=infantry_start {
+            let unit=ob.units.iter().find(|u|u.id==id).expect("native infantry survives move");
+            if (unit.x,unit.y)!=(x,y) {
+                moved=true;
+                eprintln!("spatial_live_retail_moved tick={} id={id} actual=({},{}) requested=({tx},{ty})",
+                    ob.tick,unit.x,unit.y);
+                break;
+            }
+        }
+    }
+    assert_eq!(building_index,3,"NOT_COVERED: missing building chain");
+    assert!(moved,"NOT_COVERED: produced infantry did not actually move");
+    assert_eq!(evidence[0].candidates,0);
+    for report in &evidence[1..] {
+        assert!(report.movement_phases>0 && report.combat_phases>0);
+        assert!(report.multi_region_phases>0 && report.max_regions>=2);
+    }
+    assert_eq!(evidence[1].max_threads,1);
+    assert_eq!(evidence[1].cross_region_overlap_phases,0);
+    eprintln!("spatial_live_retail_equal frames={frames} final_tick={} hash={} serial={:?} parallel={:?}",
+        states[0].tick,states[0].state_hash,evidence[1],evidence[2]);
 }

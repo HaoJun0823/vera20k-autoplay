@@ -302,6 +302,27 @@ impl Batch {
         });
     }
 
+    pub(super) fn build_spatial_into(
+        &mut self,
+        candidates: &[MoveCandidate],
+        dummy: &SharedCellDummy,
+        config: crate::sim::world::spatial_compute::ComputeConfig,
+        tile_of: impl Fn(usize) -> Option<(u16, u16)>,
+        plan: impl Fn(&mut DetachedRun, usize) -> (Option<PostMovePlan>, PostTurnPlan) + Sync,
+    ) -> crate::sim::world::spatial_compute::PlanReport {
+        let (decisions, report) = crate::sim::world::spatial_compute::plan(
+            config, candidates.len(), tile_of, || dummy.detach(), plan,
+        );
+        let needed = candidates.len().div_ceil(WIDTH);
+        self.pages.truncate(needed);
+        self.pages.extend((self.pages.len()..needed).map(Page::new));
+        for page in &mut self.pages { page.clear(); }
+        for (index, (motion, turn)) in decisions.into_iter().enumerate() {
+            self.pages[index / WIDTH].push(index, candidates[index], motion, turn);
+        }
+        report
+    }
+
     #[cfg(test)]
     pub(super) fn build(
         candidates: &[MoveCandidate],
