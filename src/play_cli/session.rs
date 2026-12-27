@@ -150,6 +150,11 @@ impl Session {
     }
 
     #[cfg(test)]
+    pub(super) fn player_house_for_preview_test(&self) -> crate::sim::intern::InternedId {
+        self.house
+    }
+
+    #[cfg(test)]
     pub(super) fn sim_mut_for_test(&mut self) -> &mut Simulation {
         &mut self.runtime.simulation
     }
@@ -172,6 +177,8 @@ impl Session {
             Request::Order { order } => self.queue(order),
             Request::TracedDeploy { unit } => self.queue_traced_deploy(unit),
             Request::Placement { type_name, x, y } => self.placement(&type_name, x, y),
+            Request::PlacementHeld { type_name, product, x, y } =>
+                self.placement_held(&type_name, product, x, y),
             Request::Cell { x, y } => self.cell(x, y),
             Request::View { rect } => self.frame_view(rect).map(|view| Event::View { view }),
         };
@@ -489,6 +496,64 @@ impl Session {
             in_build_area: preview.in_build_area,
             foundation_visible: preview.foundation_visible,
             reason: preview.reason.map(|reason| reason.label()),
+        })
+    }
+
+    /// Publish only actual native per-cell placement results. Never disclose
+    /// hidden dynamic occupancy through an otherwise read-only cursor query.
+    fn placement_held(&self, name: &str, product: u64, x: u16, y: u16) -> Result<Event, String> {
+        use super::observe::{HeldPlacementCell, HeldPlacementPreview};
+        self.terrain_cell(x, y)?;
+        let sim = self.sim();
+        let rules = &self.runtime.resources.rules;
+        let type_id = sim.interner().get(name).ok_or("unknown held building type")?;
+        if !sim.spatial_ready_product_matches(self.house, type_id, product, rules) {
+            return Err("stale or unsupported ready product placement".into());
+        }
+        let canonical_name = sim.interner().resolve(type_id);
+        if canonical_name != name { return Err("noncanonical held building type".into()); }
+        let object = rules.object_in_category(ObjectCategory::Building, canonical_name)
+            .ok_or("unknown held building type")?;
+        let (width, height) = object.foundation.dimensions();
+        // Bound the rectangle before native evaluation, including custom
+        // foundations. Out-of-map origins must not expose Dummy-cell facts.
+        if width == 0 || height == 0 || usize::from(width) * usize::from(height) > 256 {
+            return Err("unsupported held foundation size".into());
+        }
+        let visible = |cx, cy| {
+            self.terrain_cell(cx, cy).is_ok() && sim.fog().is_cell_visible(self.house, cx, cy)
+        };
+        let full_visible = (0..width).all(|dx| (0..height).all(|dy| {
+            x.checked_add(dx).zip(y.checked_add(dy))
+                .is_some_and(|(cx, cy)| visible(cx, cy))
+        }));
+        let preview = if full_visible {
+            let native = placement_preview_for_owner_with_overlays(
+                sim, rules, sim.interner().resolve(self.house), canonical_name, x, y,
+                Some(rules.overlay_registry()),
+            ).ok_or("placement preview unavailable")?;
+            let mut unique = std::collections::BTreeSet::new();
+            if native.foundation_visible && !native.cells.is_empty() && native.cells.len() <= 256
+                && native.width == width && native.height == height
+                && native.rx == x && native.ry == y
+                && native.cells.iter().all(|cell| {
+                    visible(cell.coord.0, cell.coord.1) && unique.insert(cell.coord)
+                })
+            {
+                Some(HeldPlacementPreview {
+                    width, height, valid: native.valid, in_build_area: native.in_build_area,
+                    foundation_visible: native.foundation_visible,
+                    reason: native.reason.map(|reason| reason.label()),
+                    cells: native.cells.into_iter().map(|cell| HeldPlacementCell {
+                        x: cell.coord.0, y: cell.coord.1, level: cell.level,
+                        slope: cell.slope, valid: cell.valid,
+                    }).collect(),
+                })
+            } else { None }
+        } else { None };
+        Ok(Event::PlacementHeld {
+            tick: sim.session().tick(), product: product.to_string(),
+            type_name: canonical_name.to_owned(), x, y, preview,
         })
     }
 

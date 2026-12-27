@@ -13,6 +13,13 @@ pub enum Request {
     Tick { ticks: u32 },
     BuildOptions,
     Placement { type_name: String, x: u16, y: u16 },
+    PlacementHeld {
+        type_name: String,
+        #[serde(deserialize_with = "deserialize_held_id")]
+        product: u64,
+        x: u16,
+        y: u16,
+    },
     Cell { x: u16, y: u16 },
     View { rect: super::view::ViewRect },
     Quit,

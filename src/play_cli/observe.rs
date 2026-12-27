@@ -38,6 +38,16 @@ pub enum Event {
         foundation_visible: bool,
         reason: Option<&'static str>,
     },
+    /// Read-only product-bound preview, not a reservation or admission.
+    PlacementHeld {
+        tick: u64,
+        product: String,
+        type_name: String,
+        x: u16,
+        y: u16,
+        /// None when the foundation is not safe to disclose.
+        preview: Option<HeldPlacementPreview>,
+    },
     Cell {
         x: u16,
         y: u16,
@@ -54,6 +64,26 @@ pub enum Event {
         reason: FinishReason,
         observation: Observation,
     },
+}
+
+#[derive(Debug, Serialize)]
+pub struct HeldPlacementPreview {
+    pub width: u16,
+    pub height: u16,
+    pub valid: bool,
+    pub in_build_area: bool,
+    pub foundation_visible: bool,
+    pub reason: Option<&'static str>,
+    pub cells: Vec<HeldPlacementCell>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HeldPlacementCell {
+    pub x: u16,
+    pub y: u16,
+    pub level: i8,
+    pub slope: u8,
+    pub valid: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

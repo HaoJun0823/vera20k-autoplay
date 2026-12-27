@@ -39,6 +39,11 @@ else {
       const inside = r.x <= 1 && r.x + r.width > 1 && r.y <= 1 && r.y + r.height > 1;
       const actors = mode === 'deploy-view' && inside ? [{ id: deployed ? '9007199254740993' : mcvId, owner_key: 'Multi1', owner: 'Home', owned: true, type_name: deployed ? 'GACNST' : 'AMCV', category: deployed ? 'Structure' : 'Unit', x: 1, y: 1, world: [384,384,0], level: 0, facing: 0, health: 100 }] : [];
       emit({ event: 'view', view: { schema: 'vera20k.spatial.view.v1', tick: tick + (mode === 'wrong-view' ? 1 : 0), binary_frame: tick, map_width: 512, map_height: 512, map_source_sha256: 'a'.repeat(64), rules_hash: 'b'.repeat(16), rect: req.rect, house, factories: [], build_options: deployed ? [{ type_name: "GAPOWR", category: "Building", cost: 800 }] : [], actors, cells: [], ...(traceResult ? { trace_results: [traceResult] } : {}) } });
+    } else if (req.cmd === 'placement_held') {
+      // Protocol fixture only; these are not native placement results.
+      emit({ event: 'placement_held', tick: tick + (mode === 'wrong-preview' ? 1 : 0),
+        product: req.product, type_name: req.type_name, x: req.x, y: req.y,
+        preview: null });
     } else if (req.cmd === 'build_options') emit({ event: 'build_options', options: [] });
     else emit({ event: 'error', fatal: false, message: 'fixture unsupported' });
   }

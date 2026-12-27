@@ -664,3 +664,58 @@ fn spatial_held_place_requires_canonical_positive_decimal_product() {
     assert!(matches!(serde_json::from_value::<Request>(request).unwrap(),
         Request::Order { order: Order::PlaceHeld { product: 9007199254740995, .. } }));
 }
+
+#[test]
+#[ignore = "requires retail assets and a deployable Allied starting MCV"]
+fn spatial_native_held_foundation_preview_is_read_only() {
+    use crate::sim::production::{BuildQueueState, ProductionCategory};
+    let (mut session, ready) = native_powerplant_ready_fixture();
+    let product = ready.factories.iter().find(|f|
+        f.category == ProductionCategory::Building && f.type_name == "GAPOWR"
+            && f.state == BuildQueueState::Done)
+        .and_then(|f| f.ready_product_id.as_deref()).unwrap().parse::<u64>().unwrap();
+    let yard = ready.units.iter().find(|u| u.type_name == "GACNST").unwrap();
+    let mut site = None;
+    'search: for radius in 1i32..=12 {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx.abs().max(dy.abs()) != radius { continue; }
+                let (x,y) = (i32::from(yard.x)+dx, i32::from(yard.y)+dy);
+                if x < 0 || y < 0 || x >= i32::from(ready.map_width)
+                    || y >= i32::from(ready.map_height) { continue; }
+                let (x,y) = (x as u16,y as u16);
+                let response = session.handle(Request::PlacementHeld {
+                    type_name: "GAPOWR".into(), product, x, y,
+                });
+                if let Event::PlacementHeld { tick, product: echoed, x: xx, y: yy,
+                    preview: Some(preview), .. } = response
+                {
+                    assert_eq!((tick, echoed.as_str(), xx, yy),
+                        (ready.tick, product.to_string().as_str(), x,y));
+                    assert!(!preview.cells.is_empty());
+                    assert!(preview.cells.iter().all(|cell| session.sim().fog()
+                        .is_cell_visible(session.player_house_for_preview_test(), cell.x, cell.y)));
+                    if preview.valid && preview.in_build_area && preview.foundation_visible {
+                        site = Some((x,y,preview.cells.len())); break 'search;
+                    }
+                }
+            }
+        }
+    }
+    let (x,y,cells) = site.expect("NOT_COVERED: no visible valid native foundation");
+    assert!(matches!(session.handle(Request::PlacementHeld {
+        type_name:"GAPOWR".into(), product: product ^ 1, x,y,
+    }), Event::Error { fatal:false, .. }));
+    assert!(matches!(session.handle(Request::PlacementHeld {
+        type_name:"GAPOWR".into(), product, x:u16::MAX,y:u16::MAX,
+    }), Event::Error { fatal:false, .. }));
+    let Event::State { observation: after } = session.handle(Request::State) else {
+        panic!("native preview changed match state");
+    };
+    assert_eq!(ready.tick, after.tick);
+    assert_eq!(ready.state_hash, after.state_hash);
+    assert_eq!(ready.house.credits, after.house.credits);
+    assert_eq!(ready.house.spent_credits, after.house.spent_credits);
+    eprintln!("f1e_held_preview tick={} product={product} origin=({x},{y}) cells={cells} hash_unchanged=true",
+        ready.tick);
+}

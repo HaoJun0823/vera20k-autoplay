@@ -81,3 +81,21 @@ test('uncommitted native view is refused and faults the backend', async t => {
   assert.equal(match.status().phase, 'faulted');
   assert.equal(match.status().observation.tick, 0);
 });
+
+test('held foundation query shares the native clock without an admission sequence', async t => {
+  const match = clock(t); await match.start();
+  const query = { cmd: 'placement_held', product: '9007199254740995',
+    type_name: 'GAPOWR', x: 85, y: 28 };
+  const [preview, order] = await Promise.all([
+    match.submit(query), match.submit({ cmd: 'order', order: { action: 'move' } }),
+  ]);
+  assert.deepEqual(preview, { event: 'placement_held', tick: order.tick,
+    product: query.product, type_name: query.type_name, x: query.x, y: query.y, preview: null });
+  assert.equal(order.sequence, 1);
+});
+test('held foundation query rejects a response stamped at a different native tick', async t => {
+  const match = clock(t, ['--mode', 'wrong-preview']); await match.start();
+  await assert.rejects(match.submit({ cmd: 'placement_held', product: '1421',
+    type_name: 'GAPOWR', x: 85, y: 28 }), /invalid native command receipt/);
+  assert.equal(match.status().phase, 'faulted');
+});
