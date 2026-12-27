@@ -303,12 +303,36 @@ impl Session {
         Ok(Event::Queued { tick })
     }
 
+    /// Headless stock House Factory completion links. There is no desktop
+    /// Sidebar in this session; explicitly lend the currently active mobile
+    /// factory identities to the native completion publisher. That publisher
+    /// alone emits the native PLACE record and owns completion accounting.
+    /// One stock slot per category; not the GUI's retained cameo order.
+    fn mobile_completion_visits(&self) -> Vec<crate::sim::production::ProductionFactoryVisit> {
+        use crate::sim::production::ProductionFactoryVisit;
+        if self.spectate || self.runtime.resources.rules.general.per_factory_queues {
+            return Vec::new();
+        }
+        let registry = self.sim().production().factories();
+        [ProductionCategory::Infantry, ProductionCategory::Vehicle,
+         ProductionCategory::Aircraft, ProductionCategory::Ship]
+            .into_iter().filter_map(|category| {
+                let factory = registry.view(self.house, category)?;
+                Some(ProductionFactoryVisit {
+                    type_id: factory.object?.type_id,
+                    category,
+                    construction_order: factory.construction_order(),
+                })
+            }).collect()
+    }
+
     fn step(&mut self, ticks: u32) -> Event {
         let tick = self.sim().session().tick();
         let remaining = self
             .max_ticks
             .map_or(u64::MAX, |limit| limit.saturating_sub(tick));
         for _ in 0..u64::from(ticks).min(remaining) {
+            let visits = self.mobile_completion_visits();
             let mut trace_events = Vec::new();
             let mut overflow = false;
             let frame = match {
@@ -316,10 +340,11 @@ impl Session {
                     if trace_events.len() < 128 { trace_events.push(event); }
                     else { overflow = true; }
                 };
+                let effects = FrameEffects::default().with_production_strip(&visits);
                 let mut effects = if self.trace_pending.is_empty() {
-                    FrameEffects::default()
+                    effects
                 } else {
-                    FrameEffects::default().with_native_deploy_trace(&mut observe)
+                    effects.with_native_deploy_trace(&mut observe)
                 };
                 self.runtime.advance_frame(&[], 1000 / SIM_TICK_HZ, TickLane::Ordinary, &mut effects)
             } {

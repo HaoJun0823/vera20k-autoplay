@@ -729,3 +729,169 @@ fn spatial_native_held_foundation_preview_is_read_only() {
     eprintln!("f1e_held_preview tick={} product={product} origin=({x},{y}) cells={cells} hash_unchanged=true",
         ready.tick);
 }
+
+
+// F1e.5: reuse the proven real-asset Ready power plant; do not create a
+// replacement economy, grant credits, reveal map cells or spawn units.
+fn f1e_chain_state(session: &mut Session, request: Request) -> super::observe::Observation {
+    match session.handle(request) {
+        Event::State { observation } => observation,
+        event => panic!("NOT_COVERED: native economy chain stopped: {event:?}"),
+    }
+}
+
+fn f1e_chain_place(
+    session: &mut Session, ready: &super::observe::Observation, name: &str,
+) -> (super::observe::Observation, u64) {
+    use crate::sim::production::{BuildQueueState, ProductionCategory};
+    let factory = ready.factories.iter().find(|f|
+        f.category == ProductionCategory::Building && f.type_name == name
+            && f.state == BuildQueueState::Done).expect("real Ready stock building");
+    let product = factory.ready_product_id.as_deref().expect("held identity").parse::<u64>().unwrap();
+    assert!(!ready.units.iter().any(|u| u.id == product));
+    let anchors: Vec<_> = ready.units.iter()
+        .filter(|u| u.category == crate::map::entities::EntityCategory::Structure)
+        .map(|u| (u.x,u.y)).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut origin = None;
+    'search: for radius in 1i32..=16 {
+        for &(ax,ay) in &anchors {
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx.abs().max(dy.abs()) != radius { continue; }
+                    let (x,y) = (i32::from(ax)+dx,i32::from(ay)+dy);
+                    if x < 0 || y < 0 || x >= i32::from(ready.map_width)
+                        || y >= i32::from(ready.map_height) || (x,y) == (0,0) { continue; }
+                    let (x,y) = (x as u16,y as u16);
+                    if !seen.insert((x,y)) { continue; }
+                    if matches!(session.handle(Request::Placement { type_name:name.into(),x,y }),
+                        Event::Placement { valid:true,in_build_area:true,foundation_visible:true,.. })
+                    {
+                        origin=Some((x,y)); break 'search;
+                    }
+                }
+            }
+        }
+    }
+    let (x,y) = origin.unwrap_or_else(|| panic!("NOT_COVERED: no legal native site for {name}"));
+    let receipt = session.handle(Request::Order { order: Order::PlaceHeld {
+        type_name:name.into(),product,x,y,
+    }});
+    assert!(matches!(receipt,Event::Queued{..}),"{receipt:?}");
+    for _ in 0..240 {
+        let ob = f1e_chain_state(session,Request::Tick{ticks:1});
+        if let Some(u)=ob.units.iter().find(|u|u.id==product) {
+            assert_eq!((u.type_name.as_str(),u.x,u.y),(name,x,y));
+            assert_eq!(u.category,crate::map::entities::EntityCategory::Structure);
+            assert!(!ob.factories.iter().any(|f| f.ready_product_id.as_deref()==Some(product.to_string().as_str())));
+            assert_eq!(ob.house.spent_credits,ready.house.spent_credits);
+            eprintln!("f1e_chain_placed type={name} id={product} tick={} origin=({x},{y}) credits={} spent={}",
+                ob.tick,ob.house.credits,ob.house.spent_credits);
+            return (ob,product);
+        }
+    }
+    panic!("NOT_COVERED: native PLACE did not release {name} {product}");
+}
+
+fn f1e_chain_build(
+    session: &mut Session, name: &str, category: crate::sim::production::ProductionCategory,
+) -> (super::observe::Observation, i32) {
+    // Wait for the previous building's actual construction / tech-tree gate.
+    for _ in 0..=120 {
+        let Event::BuildOptions { options } = session.handle(Request::BuildOptions) else {
+            panic!("native build options missing");
+        };
+        if let Some(option) = options.iter().find(|o| o.type_name==name && o.category==category) {
+            let cost=option.cost;
+            let before=f1e_chain_state(session,Request::State);
+            assert!(before.house.credits>=cost,"NOT_COVERED: insufficient native funds for {name}");
+            assert!(!before.factories.iter().any(|f|f.category==category),
+                "unexpected active stock factory before {name}");
+            let receipt=session.handle(Request::Order{order:Order::Build{type_name:name.into()}});
+            assert!(matches!(receipt,Event::Queued{..}),"{receipt:?}");
+            eprintln!("f1e_chain_build type={name} tick={} cost={cost}",before.tick);
+            return (before,cost);
+        }
+        let _=f1e_chain_state(session,Request::Tick{ticks:1});
+    }
+    panic!("NOT_COVERED: native build option never became available: {name}");
+}
+
+fn f1e_chain_build_structure(
+    session: &mut Session, name: &str,
+) -> (super::observe::Observation,u64) {
+    use crate::sim::production::{BuildQueueState,ProductionCategory};
+    let (before,cost)=f1e_chain_build(session,name,ProductionCategory::Building);
+    let mut progressed=false;
+    for _ in 0..4800 {
+        let ob=f1e_chain_state(session,Request::Tick{ticks:1});
+        if let Some(f)=ob.factories.iter().find(|f|
+            f.category==ProductionCategory::Building && f.type_name==name)
+        {
+            progressed |= f.progress>0 && f.progress<54;
+            if f.state==BuildQueueState::Done {
+                assert!(progressed,"NOT_COVERED: no intermediate production of {name}");
+                assert_eq!(ob.house.spent_credits-before.house.spent_credits,cost);
+                return f1e_chain_place(session,&ob,name);
+            }
+        }
+    }
+    panic!("NOT_COVERED: {name} did not reach Ready");
+}
+
+#[test]
+#[ignore = "requires retail assets and real Allied production/exit"]
+fn spatial_native_economy_infantry_automatic_exit_chain() {
+    use crate::sim::production::ProductionCategory;
+    use crate::map::entities::EntityCategory;
+    let (mut session,ready)=native_powerplant_ready_fixture();
+    let (power,_)=f1e_chain_place(&mut session,&ready,"GAPOWR");
+    let (refinery,refinery_id)=f1e_chain_build_structure(&mut session,"GAREFN");
+    assert!(refinery.units.iter().any(|u|u.id==refinery_id));
+    let (barracks,barracks_id)=f1e_chain_build_structure(&mut session,"GAPILE");
+    assert!(barracks.units.iter().any(|u|u.id==barracks_id));
+    let (before,cost)=f1e_chain_build(&mut session,"E1",ProductionCategory::Infantry);
+    let old: std::collections::BTreeSet<_>=before.units.iter().map(|u|u.id).collect();
+    let mut progressed=false;
+    let mut seen_held=None;
+    // No explicit PlaceMobile: the original native strip publisher must
+    // admit its own raw PLACE and the original native ExitObject must run.
+    for _ in 0..4800 {
+        let ob=f1e_chain_state(&mut session,Request::Tick{ticks:1});
+        if let Some(factory)=ob.factories.iter().find(|f|
+            f.category==ProductionCategory::Infantry && f.type_name=="E1")
+        {
+            progressed |= factory.progress>0 && factory.progress<54;
+            let sim=session.sim();
+            if let Some(view)=sim.production().factories().view(
+                session.player_house_for_preview_test(),ProductionCategory::Infantry)
+                && let Some(id)=view.object.and_then(|product|product.entity_id)
+            {
+                if let Some(previous)=seen_held { assert_eq!(previous,id); }
+                seen_held=Some(id);
+            }
+        }
+        if let Some(u)=ob.units.iter().find(|u|
+            u.type_name=="E1" && u.category==EntityCategory::Infantry && !old.contains(&u.id))
+        {
+            assert!(progressed,"NOT_COVERED: no intermediate E1 progress");
+            assert_eq!(seen_held,Some(u.id),"native held product identity must survive exit");
+            assert!(!ob.factories.iter().any(|f|f.category==ProductionCategory::Infantry && f.type_name=="E1"));
+            assert_eq!(ob.house.spent_credits-before.house.spent_credits,cost);
+            let id=u.id;
+            let rect=super::view::ViewRect{x:u.x,y:u.y,width:1,height:1};
+            let Event::View{view}=session.handle(Request::View{rect}) else {
+                panic!("native infantry view missing");
+            };
+            assert!(view.actors.iter().any(|a|a.id==id.to_string() && a.owned && a.type_name=="E1"));
+            eprintln!("f1e_chain_mobile_exit type=E1 product={id} tick={} origin=({},{}) auto=true cost={cost} spent_delta={}",
+                ob.tick,u.x,u.y,ob.house.spent_credits-before.house.spent_credits);
+            // Economy observation is not a proof of an ore delivery. Leave
+            // the actual miner/dock/income witness to the dedicated gate.
+            eprintln!("f1e_chain_economy power_tick={} refinery_tick={} barracks_tick={} credits={} spent={}",
+                power.tick,refinery.tick,barracks.tick,ob.house.credits,ob.house.spent_credits);
+            return;
+        }
+    }
+    panic!("NOT_COVERED: native E1 automatic exit missing; held={seen_held:?}");
+}
