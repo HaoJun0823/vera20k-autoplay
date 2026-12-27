@@ -404,6 +404,7 @@ pub enum Order {
     Stop { unit: ActorId },
     Build { type_name: String },
     Place { type_name: String, x: u16, y: u16 },
+    PlaceHeld { type_name: String, product: ActorId, x: u16, y: u16 },
     PlaceMobile { category: ProductionCategory },
 }
 

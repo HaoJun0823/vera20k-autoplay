@@ -112,6 +112,26 @@ impl Connection {
         if self.uncertain_order { return Err("previous order outcome is uncertain; stop this attachment".into()); }
         if !self.view_current { return Err("no current verified spatial view".into()); }
         let view_tick = self.replica.header().ok_or("missing spatial header")?.tick;
+        // First GUI placement slice: query the actual clicked origin on the
+        // same bounded worker before sending PLACE. The query is advisory,
+        // not a reservation. The native receiver rechecks the held ID.
+        if let Order::PlaceHeld { type_name, product, x, y } = order {
+            let header = self.replica.header().ok_or("missing spatial header")?;
+            if !header.factories.iter().any(|f|
+                header.ready_building_product(type_name, f.category) == Some(*product))
+            {
+                return Ok(OrderReply::Error { message: "ready product changed".into(), fatal: false });
+            }
+            let response: serde_json::Value = self.post("/request", json!({
+                "cmd":"placement", "type_name":type_name, "x":x, "y":y,
+            }))?;
+            if response.get("event").and_then(|v| v.as_str()) != Some("placement")
+                || !["valid", "in_build_area", "foundation_visible"].iter()
+                    .all(|key| response.get(*key).and_then(|v| v.as_bool()) == Some(true))
+            {
+                return Ok(OrderReply::Error { message: "native placement query refused this origin".into(), fatal: false });
+            }
+        }
         self.uncertain_order = true;
         let mut body = json!({"cmd": "order", "order": order});
         if let Some(trace) = trace { body["trace"] = trace; }

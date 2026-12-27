@@ -529,6 +529,16 @@ fn native_powerplant_ready_fixture() -> (Session, super::observe::Observation) {
 #[test]
 #[ignore = "requires retail assets and a deployable Allied starting MCV"]
 fn spatial_native_ready_powerplant_query_and_place_same_product() {
+    native_ready_powerplant_query_and_place(false);
+}
+
+#[test]
+#[ignore = "requires retail assets and a deployable Allied starting MCV"]
+fn spatial_native_guarded_powerplant_query_and_place_same_product() {
+    native_ready_powerplant_query_and_place(true);
+}
+
+fn native_ready_powerplant_query_and_place(guarded: bool) {
     use crate::sim::production::{BuildQueueState, ProductionCategory};
     use super::view::ViewRect;
     let (mut session, ready) = native_powerplant_ready_fixture();
@@ -580,9 +590,28 @@ fn spatial_native_ready_powerplant_query_and_place_same_product() {
     assert!(!view.actors.iter().any(|a| a.id == held_text), "held product leaked into map actors");
     eprintln!("f1e_placement_query tick={} product={held} origin=({x},{y}) queries={queries} hash_unchanged=true", ready.tick);
 
-    let receipt = session.handle(Request::Order { order: Order::Place {
-        type_name: "GAPOWR".into(), x, y,
-    } });
+    if guarded {
+        let stale = session.handle(Request::Order { order: Order::PlaceHeld {
+            type_name: "GAPOWR".into(), product: held ^ 1, x, y,
+        } });
+        assert!(matches!(stale, Event::Error { fatal: false, .. }), "{stale:?}");
+        let wrong_type = session.handle(Request::Order { order: Order::PlaceHeld {
+            type_name: "GACNST".into(), product: held, x, y,
+        } });
+        assert!(matches!(wrong_type, Event::Error { fatal: false, .. }), "{wrong_type:?}");
+        let Event::State { observation: unchanged } = session.handle(Request::State) else {
+            panic!("stale guarded admission changed match state");
+        };
+        assert_eq!(unchanged.state_hash, ready.state_hash);
+        assert_eq!(unchanged.tick, ready.tick);
+        eprintln!("f1e_guarded_refused_stale_admission product={held}");
+    }
+    let order = if guarded {
+        Order::PlaceHeld { type_name: "GAPOWR".into(), product: held, x, y }
+    } else {
+        Order::Place { type_name: "GAPOWR".into(), x, y }
+    };
+    let receipt = session.handle(Request::Order { order });
     assert!(matches!(receipt, Event::Queued { .. }), "{receipt:?}");
     let mut placed = false;
     for _ in 0..240 {
@@ -603,6 +632,13 @@ fn spatial_native_ready_powerplant_query_and_place_same_product() {
                 };
                 assert!(view.actors.iter().any(|a| a.id == held_text && a.owned
                     && a.type_name == "GAPOWR" && a.x == x && a.y == y));
+                if guarded {
+                    let stale = session.handle(Request::Order { order: Order::PlaceHeld {
+                        type_name: "GAPOWR".into(), product: held, x, y,
+                    } });
+                    assert!(matches!(stale, Event::Error { fatal: false, .. }));
+                    eprintln!("f1e_guarded_consumed_product_refused product={held}");
+                }
                 eprintln!("f1e_native_placed tick={} product={held} origin=({x},{y}) credits={} spent={} power_before={} power_after={}",
                     ob.tick, ob.house.credits, ob.house.spent_credits,
                     ready.house.power_output, ob.house.power_output);
@@ -611,4 +647,20 @@ fn spatial_native_ready_powerplant_query_and_place_same_product() {
         }
     }
     panic!("NOT_COVERED: placement or power publication missing; placed={placed}");
+}
+
+#[test]
+fn spatial_held_place_requires_canonical_positive_decimal_product() {
+    for bad in [serde_json::json!(1), serde_json::json!("01"), serde_json::json!("0")] {
+        let request = serde_json::json!({"cmd":"order","order":{
+            "action":"place_held","type_name":"GAPOWR","product":bad,"x":85,"y":28,
+        }});
+        assert!(serde_json::from_value::<Request>(request).is_err());
+    }
+    let request = serde_json::json!({"cmd":"order","order":{
+        "action":"place_held","type_name":"GAPOWR",
+        "product":"9007199254740995","x":85,"y":28,
+    }});
+    assert!(matches!(serde_json::from_value::<Request>(request).unwrap(),
+        Request::Order { order: Order::PlaceHeld { product: 9007199254740995, .. } }));
 }

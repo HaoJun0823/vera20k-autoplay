@@ -127,7 +127,49 @@ impl Simulation {
             &self.substrate.entities, &self.session, &self.houses,
             &mut self.pending_commands, &mut self.local_commands,
             &self.dispatch_reserved_slots, &mut self.frame_command_admissions,
-            self.replaying_recorded_commands, [command], ticket,
+            self.replaying_recorded_commands, [command], ticket, None,
+        )
+    }
+
+    /// Match the actual primary completed building and its live held identity.
+    /// This does not reserve a site or replace the native PLACE receiver.
+    pub fn spatial_ready_product_matches(
+        &self, owner: InternedId, type_id: InternedId, product: u64, rules: &RuleSet,
+    ) -> bool {
+        if product == 0 || rules.general.per_factory_queues { return false; }
+        let Some(object) = self.interner.object_type_in_category(
+            type_id, crate::rules::object_type::ObjectCategory::Building, rules,
+        ) else { return false; };
+        if object.wall || object.building_upgrade().host().is_some() { return false; }
+        let category = crate::sim::production::category_for_object(object);
+        self.production.factories().view(owner, category)
+            .and_then(|f| f.complete_object())
+            .is_some_and(|p| p.type_id == type_id && p.entity_id == Some(product))
+            && self.substrate.entities.get_with_hot(product).is_some_and(|(entity, hot)|
+                entity.owner() == owner && entity.type_ref() == type_id
+                    && entity.category() == crate::map::entities::EntityCategory::Structure
+                    && hot.is_alive() && hot.status().in_limbo())
+    }
+
+    /// Spatial headless live-session admission. No lockstep or replay
+    /// recording/playback contract is provided for the additional guard.
+    pub fn issue_spatial_guarded_place(
+        &mut self, owner: InternedId, type_id: InternedId, product: u64,
+        cell: (u16, u16), rules: &RuleSet,
+    ) -> bool {
+        if self.session.execution_topology().is_lockstep()
+            || matches!(cell, (0, 0) | (u16::MAX, u16::MAX))
+            || cell.0 > i16::MAX as u16 || cell.1 > i16::MAX as u16
+            || !self.spatial_ready_product_matches(owner, type_id, product, rules)
+        { return false; }
+        let Some(record) = self.encode_place_building_record(owner, type_id, cell, rules)
+            else { return false; };
+        let command = CommandEnvelope::synchronized(record, self.session.tick());
+        issue_local_commands_with_trace(
+            &self.substrate.entities, &self.session, &self.houses,
+            &mut self.pending_commands, &mut self.local_commands,
+            &self.dispatch_reserved_slots, &mut self.frame_command_admissions,
+            self.replaying_recorded_commands, [command], 0, Some(product),
         )
     }
 
@@ -224,7 +266,7 @@ pub fn issue_local_commands(
     issue_local_commands_with_trace(
         entities, session, houses, pending_commands, local_commands,
         dispatch_reserved_slots, frame_command_admissions,
-        replaying_recorded_commands, commands, 0,
+        replaying_recorded_commands, commands, 0, None,
     )
 }
 
@@ -245,6 +287,7 @@ fn issue_local_commands_with_trace(
     replaying_recorded_commands: bool,
     commands: impl IntoIterator<Item = CommandEnvelope>,
     ticket: u64,
+    expected_product: Option<u64>,
 ) -> bool {
     if replaying_recorded_commands {
         return false;
@@ -263,6 +306,17 @@ fn issue_local_commands_with_trace(
         } else {
             return false;
         }
+    }
+    if let Some(product) = expected_product {
+        if network || ticket != 0 || product == 0 || prepared.len() != 1 { return false; }
+        let Some((entry, ingress)) = prepared.first_mut() else { return false; };
+        if *ingress { return false; }
+        let QueuedCommand::Native { record, diagnostic_issue_tick, .. } = entry else { return false; };
+        if record.opcode() != crate::sim::command::PLACE_OPCODE { return false; }
+        *entry = QueuedCommand::GuardedPlace {
+            record: record.clone(), diagnostic_issue_tick: *diagnostic_issue_tick,
+            expected_product: product,
+        };
     }
     let native = prepared
         .iter()
@@ -617,7 +671,10 @@ pub(super) fn admit_queued_command(
     insertion: DoListInsertion,
 ) -> bool {
     command.clear_processed();
-    let receipt = record.then(|| command.replay_envelope());
+    // The legacy replay stream cannot encode the product guard. Never
+    // silently record a guarded spatial command as an unguarded PLACE.
+    let receipt = (record && command.guarded_place_product().is_none())
+        .then(|| command.replay_envelope());
     let accepted = pending_commands.admit_bounded(
         command,
         *dispatch_reserved_slots,
@@ -2024,7 +2081,7 @@ impl DoListHost<QueuedCommand> for WorldCommandHost<'_, '_, '_> {
 impl WorldCommandHost<'_, '_, '_> {
     fn execute_order(&mut self, entry: &QueuedCommand) {
         let command = match entry {
-            QueuedCommand::Native { record, .. } => decode_native_command_record(
+            QueuedCommand::Native { record, .. } | QueuedCommand::GuardedPlace { record, .. } => decode_native_command_record(
                 &self.sim.substrate.entities,
                 &self.sim.session,
                 &self.sim.houses,
@@ -2034,6 +2091,32 @@ impl WorldCommandHost<'_, '_, '_> {
             QueuedCommand::Semantic { envelope, .. } => Some(envelope.clone()),
         };
         if let Some(command) = command {
+            if let Some(product) = entry.guarded_place_product() {
+                // Raw PLACE selectors are kept by decode_native_command_record.
+                // Resolve the actual native House selector immediately before
+                // dispatch, then call the original raw receiver unchanged.
+                let valid = !self.sim.session.execution_topology().is_lockstep()
+                    && !self.sim.replaying_recorded_commands
+                    && entry.record().and_then(|record| {
+                        crate::sim::world::world_commands::house_record_command(
+                            self.sim.playfield_bounds(), self.sim.playfield_size_height(),
+                            &self.sim.interner, &self.sim.session, &self.sim.houses,
+                            self.sim.map.resolved_terrain.as_ref(), record, self.rules,
+                        )
+                    }).is_some_and(|payload| match payload {
+                        Command::PlaceReadyBuilding { type_id, .. } =>
+                            self.sim.spatial_ready_product_matches(
+                                command.owner, type_id, product, self.rules),
+                        _ => false,
+                    });
+                if !valid {
+                    if let Some(record) = entry.record() {
+                        self.frame_effects.command_applied(self.sim, record, false);
+                    }
+                    log::info!("spatial held PLACE refused at native receiver: product={product}");
+                    return;
+                }
+            }
             let traced = match &command.payload {
                 Command::DeployMcv { entity_id } if entry.trace_ticket() != 0 =>
                     Some((entry.trace_ticket(), *entity_id)),

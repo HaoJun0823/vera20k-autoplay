@@ -242,6 +242,7 @@ impl Session {
             self.terrain_cell(x, y)?;
         }
         let rules = &self.runtime.resources.rules;
+        let guarded_product = order.guarded_product();
         let payload = order.into_command(|name, super_weapon| {
             let known = if super_weapon {
                 rules.super_weapon(name).is_some()
@@ -260,6 +261,17 @@ impl Session {
         // the checks above only explain a refusal to the driver.
         if !sim.can_issue_local_command(&payload, rules) {
             return Err("the simulation refuses this order".into());
+        }
+        if let Some(product) = guarded_product {
+            let Command::PlaceReadyBuilding { type_id, rx, ry } = payload else {
+                return Err("invalid guarded placement".into());
+            };
+            if !self.runtime.simulation.issue_spatial_guarded_place(
+                self.house, type_id, product, (rx, ry), rules,
+            ) {
+                return Err("stale or unsupported ready product placement".into());
+            }
+            return Ok(Event::Queued { tick });
         }
         let envelope = match payload {
             Command::DeployMcv { entity_id } => {

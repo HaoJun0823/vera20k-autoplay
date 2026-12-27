@@ -315,7 +315,37 @@ impl SimHost {
                 runtime.simulation.interner().try_resolve(id).map(str::to_owned)
             }).map_err(|why| format!("spatial order not supported: {why}"))?
         };
+        if matches!(&order, super::spatial_replica::Order::Place { .. }) {
+            return Err("spatial building placement requires an exact held product".into());
+        }
         self.submit_spatial_wire_order(order)
+    }
+
+    /// Submit only the actual remote held product, at an origin resolved
+    /// from the fresh click. No local Factory or local placement authority.
+    pub fn submit_spatial_held_place(
+        &mut self, name: &str, product: u64, origin: (u16, u16),
+    ) -> Result<(), String> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let runtime = self.runtime.as_ref().ok_or("missing spatial runtime")?;
+            let object = runtime.resources.rules.object(name).ok_or("unknown building type")?;
+            if runtime.resources.rules.general.per_factory_queues
+                || object.category != crate::rules::object_type::ObjectCategory::Building
+                || object.wall || object.building_upgrade().host().is_some()
+                || matches!(origin, (0, 0) | (u16::MAX, u16::MAX))
+            { return Err("unsupported spatial placement".into()); }
+            let category = crate::sim::production::category_for_object(object);
+            let expected = super::spatial_replica::ActorId(product);
+            if self.spatial_sidebar_header().and_then(|h| h.ready_building_product(name, category))
+                != Some(expected)
+            { return Err("remote held product changed".into()); }
+            self.submit_spatial_wire_order(super::spatial_replica::Order::PlaceHeld {
+                type_name: name.to_owned(), product: expected, x: origin.0, y: origin.1,
+            }).map(|_| ())
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        { let _ = (name, product, origin); Err("spatial attachment not supported".into()) }
     }
 
     /// Published remote economy/production facts; no local house or Factory

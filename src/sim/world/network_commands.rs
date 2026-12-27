@@ -308,6 +308,13 @@ impl<'a> NetworkCommandQueues<'a> {
         &self,
         reserved: impl IntoIterator<Item = &'r CommandRecord>,
     ) -> Result<Vec<&CommandRecord>, NetworkQueueError> {
+        // Spatial guarded PLACE is never a network event. Do not strip
+        // its product guard even if a caller attempts to inspect OutList.
+        if let Some(index) = self.local_commands.iter().position(|entry|
+            entry.guarded_place_product().is_some())
+        {
+            return Err(NetworkQueueError::UnencodedLocalEvent { index });
+        }
         let mut sources = self.local_commands.iter();
         let mut reserved_count = 0;
         for retained in reserved {
@@ -415,6 +422,9 @@ impl<'a> NetworkCommandQueues<'a> {
             });
         }
         for (index, (source, mirror)) in self.local_commands.iter().zip(mirrors).enumerate() {
+            if source.guarded_place_product().is_some() {
+                return Err(NetworkQueueError::UnencodedLocalEvent { index });
+            }
             let source = source
                 .record()
                 .ok_or(NetworkQueueError::UnencodedLocalEvent { index })?;

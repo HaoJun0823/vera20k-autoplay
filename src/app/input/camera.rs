@@ -3857,6 +3857,13 @@ pub fn update_building_placement_preview(
     settings: &RetailOptionsProfile,
     centre: crate::app::match_runtime::sim_tick::FoundationCentre,
 ) {
+    // A frozen draw world has neither the held native object nor the live
+    // placement authority. This first remote click slice deliberately has
+    // no local green/red foundation preview; query on the actual click.
+    if world.sim_runtime.spatial_preview_active() {
+        input.clear_building_placement_preview();
+        return;
+    }
     let over_viewport = cursor_over_battlefield(
         platform,
         renderer,

@@ -590,6 +590,24 @@ pub fn place_ready_building_at_cell(
     type_id: &str,
     cursor_cell: (u16, u16),
 ) -> Option<Option<u64>> {
+    if bus.sim_runtime.spatial_preview_active() {
+        let product = input.building_placement_product()?;
+        let origin = bus.sim_runtime.runtime().and_then(|runtime|
+            runtime.resources.rules.object(type_id)
+                .map(|object| object.foundation.placement_origin_at_cursor(cursor_cell)))?;
+        match bus.sim_runtime.submit_spatial_held_place(type_id, product, origin) {
+            Ok(()) => {
+                // Only client submission, not a completed placement.
+                // No local saved foundation/Factory mutation. A refusal can
+                // be retried by re-arming from a new verified Ready header.
+                input.clear_building_placement();
+                log::info!("spatial held placement submitted: product={product} type={type_id} origin={origin:?}");
+            }
+            Err(error) => log::info!("spatial held placement not submitted: {error}"),
+        }
+        // The ordinary caller's local ready-building cleanup must not run.
+        return None;
+    }
     // The original producer refuses a null current product and uses the
     // issuer captured by ManualPlace, rather than choosing a House again.
     let issuer = input.building_placement_issuer()?;

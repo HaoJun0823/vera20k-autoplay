@@ -201,3 +201,37 @@ test('unknown, duplicate and future commit facts are not execution evidence', as
   await (await fetch(url+'/state',{headers})).json();
   assert.equal(rows.length,2);
 });
+
+test('placement query and product-bound order preserve exact wire identity', async t => {
+  const seen = [];
+  const clock = {
+    status: () => ({ phase: 'running', observation: { tick: 514 } }),
+    submit: async request => {
+      seen.push(request);
+      if (request.cmd === 'placement') {
+        return { event: 'placement', valid: true, in_build_area: true, foundation_visible: true, reason: null };
+      }
+      return { event: 'queued', tick: 514, sequence: 1 };
+    },
+  };
+  const { server, token } = createGateway(clock);
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/request`;
+  const post = async body => {
+    const res = await fetch(url, { method: 'POST', headers: {
+      Authorization: `Bearer ${token}`, 'Content-Type': 'application/json',
+    }, body: JSON.stringify(body) });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const query = { cmd: 'placement', type_name: 'GAPOWR', x: 85, y: 28 };
+  const order = { cmd: 'order', order: {
+    action: 'place_held', type_name: 'GAPOWR', product: '9007199254740995', x: 85, y: 28,
+  } };
+  const result = await post(query);
+  assert.equal(result.event, 'placement');
+  assert.equal(result.sequence, undefined);
+  assert.deepEqual(await post(order), { event: 'queued', tick: 514, sequence: 1 });
+  assert.deepEqual(seen, [query, order]);
+});

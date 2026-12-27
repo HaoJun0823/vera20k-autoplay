@@ -84,6 +84,14 @@ pub enum Order {
         x: u16,
         y: u16,
     },
+    /// Spatial-only placement of a specific completed native product.
+    PlaceHeld {
+        type_name: String,
+        #[serde(deserialize_with = "deserialize_held_id")]
+        product: u64,
+        x: u16,
+        y: u16,
+    },
     PlaceMobile {
         category: ProductionCategory,
     },
@@ -137,6 +145,12 @@ impl WireId {
 fn deserialize_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     WireId::deserialize(d)?.exact()
 }
+fn deserialize_held_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let text = String::deserialize(d)?;
+    let id = WireId::Text(text).exact::<D::Error>()?;
+    if id == 0 { return Err(serde::de::Error::custom("zero held product ID")); }
+    Ok(id)
+}
 fn deserialize_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
     Vec::<WireId>::deserialize(d)?.into_iter().map(WireId::exact).collect()
 }
@@ -145,6 +159,10 @@ impl Order {
     /// An order the simulation admits nothing for. Native's own admission
     /// owner drops such an order; the CLI answers an error instead of
     /// queueing one that silently does nothing.
+    pub(super) fn guarded_product(&self) -> Option<u64> {
+        match self { Self::PlaceHeld { product, .. } => Some(*product), _ => None }
+    }
+
     pub(super) fn rejects(&self) -> Option<&'static str> {
         match self {
             Self::Rally { producers, .. } if producers.is_empty() => {
@@ -192,6 +210,7 @@ impl Order {
             | Self::Guard { x, y, .. }
             | Self::Rally { x, y, .. }
             | Self::Place { x, y, .. }
+            | Self::PlaceHeld { x, y, .. }
             | Self::SuperWeapon { x, y, .. } => Some((x, y)),
             _ => None,
         }
@@ -239,7 +258,7 @@ impl Order {
                 type_id: type_id(&type_name, false)?,
                 all,
             },
-            Self::Place { type_name, x, y } => Command::PlaceReadyBuilding {
+            Self::Place { type_name, x, y } | Self::PlaceHeld { type_name, x, y, .. } => Command::PlaceReadyBuilding {
                 type_id: type_id(&type_name, false)?,
                 rx: x,
                 ry: y,

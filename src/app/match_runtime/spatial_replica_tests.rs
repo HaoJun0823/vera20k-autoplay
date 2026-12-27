@@ -256,3 +256,15 @@ fn remote_ready_building_identity_is_exact_and_fail_closed() {
     assert_eq!(replica.header().unwrap().ready_building_product(
         "GAPOWR", ProductionCategory::Building), None);
 }
+
+#[test]
+fn spatial_held_place_wire_preserves_exact_product_identity() {
+    let order = Order::PlaceHeld {
+        type_name: "GAPOWR".into(),
+        product: ActorId(9007199254740995), x: 85, y: 28,
+    };
+    assert_eq!(serde_json::to_value(order).unwrap(), json!({
+        "action":"place_held", "type_name":"GAPOWR",
+        "product":"9007199254740995", "x":85, "y":28,
+    }));
+}
