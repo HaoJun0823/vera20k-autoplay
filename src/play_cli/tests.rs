@@ -1101,9 +1101,19 @@ fn spatial_native_vehicle_automatic_exit_chain() {
 #[test]
 #[ignore = "requires retail assets; three actual skirmishes through production and movement"]
 fn spatial_live_compute_retail_three_way_gameplay_chain() {
+    spatial_retail_three_way(false);
+}
+
+#[test]
+#[ignore = "requires retail assets; persistent physical stores in actual native frames"]
+fn spatial_persistent_retail_three_way_gameplay_chain() {
+    spatial_retail_three_way(true);
+}
+
+fn spatial_retail_three_way(regional:bool) {
     use crate::sim::production::{BuildQueueState,ProductionCategory};
     use crate::sim::world::spatial_compute::{
-        ComputeConfig,ComputeMode,ComputeEvidence,with_config_for_test,
+        ComputeConfig,ComputeMode,ComputeEvidence,with_config_for_test,with_regional_config_for_test,
     };
     use crate::skirmish_launch::{AiDifficulty,LaunchCountry};
     let (retail_dir,_) = crate::rules::retail_ini_fixture::retail_assets()
@@ -1160,10 +1170,19 @@ fn spatial_live_compute_retail_three_way_gameplay_chain() {
     let mut frames=0;
     for _ in 0..3600 {
         for i in 0..3 {
-            let (ob,report)=with_config_for_test(configs[i],||
-                f1e_chain_state(&mut sessions[i],Request::Tick{ticks:1}));
+            let advance=|| f1e_chain_state(&mut sessions[i],Request::Tick{ticks:1});
+            let (ob,report)=if regional {
+                with_regional_config_for_test(configs[i],advance)
+            } else {
+                with_config_for_test(configs[i],advance)
+            };
             evidence[i].add(report);
             states[i]=ob;
+            let entities=sessions[i].sim().entities();
+            assert_eq!(entities.regional_storage_enabled(),regional && i!=0);
+            if regional && i!=0 {
+                assert_eq!(entities.regional_storage_summary().unwrap().1,entities.len());
+            }
         }
         compare(&states);
         frames+=1;
@@ -1264,4 +1283,24 @@ fn spatial_live_compute_retail_three_way_gameplay_chain() {
     assert_eq!(evidence[1].cross_region_overlap_phases,0);
     eprintln!("spatial_live_retail_equal frames={frames} final_tick={} hash={} serial={:?} parallel={:?}",
         states[0].tick,states[0].state_hash,evidence[1],evidence[2]);
+    if regional {
+        for i in 1..=2 {
+            let store=sessions[i].sim().entities();
+            let pose=store.regional_write_evidence();
+            let motion=store.regional_motion_write_evidence();
+            let (regions,actors)=store.regional_storage_summary().unwrap();
+            assert!(regions>=2);
+            assert!(pose.writes>0 || motion.writes>0,"no real owned native writes");
+            assert!(pose.multi_region_phases>0 || motion.multi_region_phases>0,
+                "no actual multiple-owner local publication");
+            if i==1 {
+                assert!(pose.max_threads<=1 && motion.max_threads<=1);
+                assert_eq!(pose.overlap_phases+motion.overlap_phases,0);
+            }
+            // Record real parallel owner threads/overlap; do not infer them
+            // from the read-only planner's separate compute evidence.
+            eprintln!("spatial_persistent_retail mode={} frames={frames} regions={regions} actors={actors} pose={pose:?} motion={motion:?} all_frame_hashes_equal=true",
+                configs[i].mode.label());
+        }
+    }
 }

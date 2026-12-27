@@ -217,7 +217,7 @@ impl EntityStore {
         let start = self.cols.slots.ids().partition_point(|&id| id < after);
         self.cols.slots.ids()[start..]
             .iter()
-            .zip(&self.cols.entities[start..])
+            .zip(self.cols.entities.iter().skip(start))
             .filter_map(|(&id, entity)| Some((id, entity.as_ref()?)))
     }
 
@@ -251,7 +251,7 @@ impl EntityStore {
             .classes
             .tags()
             .iter()
-            .zip(&self.cols.entities)
+            .zip(self.cols.entities.iter())
             .filter(move |&(stored, _)| stored.is_some_and(&mut keep))
             .filter_map(|(_, entity)| entity.as_ref())
     }
@@ -357,8 +357,8 @@ impl EntityStore {
             .classes
             .tags()
             .iter()
-            .zip(&self.cols.entities)
-            .zip(self.cols.hot.core_slice())
+            .zip(self.cols.entities.iter())
+            .zip(self.cols.hot.core_slice().iter())
             .filter(move |&((&stored, _), _)| stored == Some(category))
             .filter_map(|((_, entity), core)| Some((entity.as_ref()?, core.status())))
     }

@@ -1866,3 +1866,54 @@ fn spatial_native_regional_parallel_pose_keeps_physical_owners_attached() {
     // Do not infer concurrent overlap from a tiny 2-actor fixture; require
     // actual multi-thread intervals on the real workload acceptance gate.
 }
+
+
+#[test]
+fn spatial_persistent_native_pose_and_ordered_crossing_use_live_store() {
+    for crosses in [false,true] {
+        let (mut regional,rules,candidates)=spatial_pose_fixture(crosses);
+        let mut dense=regional.clone();
+        let dense_candidates=candidates.map(|c|
+            MoveCandidate::new(c.id,dense.substrate.entities.slot_of(c.id).unwrap(),false));
+        let tile=if crosses {21} else {16};
+        let a=candidates[0].id;
+        let b=candidates[1].id;
+        let old_slot=regional.substrate.entities.slot_of(b).unwrap();
+        let old_bytes=crate::util::save_codec::serialize(&regional.substrate.entities).unwrap();
+        assert!(regional.substrate.entities.enable_regional_storage(tile,true));
+        assert_eq!(crate::util::save_codec::serialize(&regional.substrate.entities).unwrap(),old_bytes);
+        assert_eq!(regional.substrate.entities.slot_of(b),Some(old_slot));
+        let before=regional.substrate.entities.regional_owner(b);
+        let dense_plan=spatial_pose_plan(&dense,&rules,&dense_candidates);
+        // Actual native planner now reads through the persistent store.
+        let regional_plan=spatial_pose_plan(&regional,&rules,&candidates);
+        let mut left_rests=0;
+        let mut right_rests=0;
+        dense.substrate.entities.begin_pass();
+        regional.substrate.entities.begin_pass();
+        let left=commit(&mut dense,rules.ares_form(),&dense_candidates,dense_plan,&mut left_rests);
+        let right=commit(&mut regional,rules.ares_form(),&candidates,regional_plan,&mut right_rests);
+        assert_eq!(left,right);
+        assert_eq!(left,(vec![true,true],Vec::<usize>::new()));
+        assert_eq!(left_rests,right_rests);
+        assert_eq!(crate::util::save_codec::serialize(&regional.substrate.entities).unwrap(),
+            crate::util::save_codec::serialize(&dense.substrate.entities).unwrap());
+        assert_eq!(crate::util::save_codec::serialize(&regional.substrate.occupancy).unwrap(),
+            crate::util::save_codec::serialize(&dense.substrate.occupancy).unwrap());
+        assert_eq!(regional.state_hash(),dense.state_hash());
+        assert_eq!(regional.substrate.entities.regional_owner(b),before);
+        assert_eq!(regional.substrate.entities.regional_owner(a),Some((0,0)));
+        let stats=regional.substrate.entities.regional_write_evidence();
+        if crosses {
+            let actor=regional.substrate.entities.get(b).unwrap();
+            assert_eq!((actor.position.rx(),actor.position.ry()),(21,10));
+            assert_eq!(before,Some((0,0)));
+            assert_eq!(stats.writes,0,"small mixed native commit remains ordered");
+        } else {
+            assert_eq!(before,Some((1,0)));
+            assert_eq!(stats.writes,2);
+            assert_eq!(stats.multi_region_phases,1);
+        }
+        eprintln!("spatial_persistent_native_pose crosses={crosses} owner={before:?} physical={stats:?} hash_equal=true global_slots_preserved=true");
+    }
+}

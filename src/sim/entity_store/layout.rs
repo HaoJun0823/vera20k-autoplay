@@ -36,8 +36,10 @@ impl Columns {
         edit.write(&mut self.owners, entity.owner());
         self.classes.write(edit, entity.category());
         self.rest.write(edit);
-        self.hot.write(edit, hot);
-        edit.write(&mut self.entities, Some(entity));
+        let region=self.regional_storage.map_or((0,0),|config|
+            config.region(entity.position.rx(),entity.position.ry()));
+        self.hot.write(edit, region, hot);
+        self.entities.write(edit,region,Some(entity));
         (i, changed_owner)
     }
 }
@@ -57,6 +59,62 @@ impl EntityStore {
         }
         self.blocker_changes.mark(index);
         id
+    }
+
+    /// Install real persistent actor/hot storage at a quiescent frame
+    /// boundary. The existing global slot ABI and all derived cache indices
+    /// are preserved; no owner/house/lifecycle semantics change.
+    pub fn enable_regional_storage(&mut self,tile_side:u16,parallel:bool)->bool {
+        use super::regional_column::StorageConfig;
+        assert!((8..=512).contains(&tile_side));
+        let config=StorageConfig{tile_side,parallel};
+        if let Some(old)=self.cols.regional_storage {
+            assert_eq!(old,config,"cannot change regional policy within a live world");
+            return false;
+        }
+        assert!(self.spatial_rows_extractable(),"regional transition inside native pass");
+        let keys:Vec<_>=self.cols.entities.iter().map(|row|
+            row.as_ref().map_or((0,0),|actor|
+                config.region(actor.position.rx(),actor.position.ry()))).collect();
+        self.cols.entities.regionalize(&keys);
+        self.cols.hot.regionalize(&keys);
+        self.cols.regional_storage=Some(config);
+        true
+    }
+
+    pub fn regional_storage_enabled(&self)->bool {self.cols.regional_storage.is_some()}
+
+    pub fn regional_write_evidence(&self)->super::RegionalWriteEvidence {
+        self.cols.regional_writes
+    }
+
+    pub fn regional_motion_write_evidence(&self)->super::RegionalWriteEvidence {
+        self.cols.regional_motion_writes
+    }
+
+    /// Physical owner, not current position. Crossing alone does not silently
+    /// migrate an actor or invalidate a native reference.
+    pub fn regional_owner_at(&self,slot:super::EntitySlot)->Option<super::RegionKey> {
+        if !self.slot_matches(slot) {return None;}
+        self.cols.entities.region(slot.index())
+    }
+
+    pub fn regional_owner(&self,id:u64)->Option<super::RegionKey> {
+        self.regional_owner_at(self.slot_of(id)?)
+    }
+
+    /// Diagnostic only: validate that all authoritative hot columns follow
+    /// the same real owner as the cold record, including vacant native slots.
+    pub fn regional_storage_summary(&self)->Option<(usize,usize)> {
+        self.cols.regional_storage?;
+        let mut regions=std::collections::BTreeSet::new();
+        let mut live=0;
+        for (slot,row) in self.cols.entities.iter().enumerate() {
+            let region=self.cols.entities.region(slot).expect("regional address");
+            assert!(self.cols.hot.matches_region(slot,region),"split row ownership");
+            if row.is_some() {live+=1;regions.insert(region);}
+        }
+        Some((regions.len(),live))
     }
 
     /// A spatial ownership transition may consume rows only outside a live
@@ -115,18 +173,21 @@ impl EntityStore {
     /// in place in the same order, avoiding full actor swaps.
     pub(super) fn compact(&mut self) {
         let cols = &mut self.cols;
+        let keep=cols.regional_storage.map(|_|cols.entities.iter().map(Option::is_some).collect::<Vec<_>>());
+        let regional=keep.is_some();
         cols.slots.compact(|src, dest| {
             cols.owners[dest] = cols.owners[src];
             cols.rest.move_row(src, dest);
-            cols.hot.move_row(src, dest);
+            if !regional {cols.hot.move_row(src, dest);}
         });
         let kept = cols.slots.len();
-        cols.entities.retain(Option::is_some);
+        if let Some(mask)=&keep {cols.entities.retain_mask(mask);}
+        else {cols.entities.retain_dense(Option::is_some);}
         debug_assert_eq!(cols.entities.len(), kept);
         cols.owners.truncate(kept);
         cols.classes.compact();
         cols.rest.truncate(kept);
-        cols.hot.truncate(kept);
+        if let Some(mask)=&keep {cols.hot.retain_regional(mask);} else {cols.hot.truncate(kept);}
     }
 }
 

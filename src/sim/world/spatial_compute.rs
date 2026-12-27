@@ -138,7 +138,7 @@ fn process_config() -> ComputeConfig {
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static TEST_SCOPE: std::cell::RefCell<Option<(ComputeConfig, ComputeEvidence)>> =
+    static TEST_SCOPE: std::cell::RefCell<Option<(ComputeConfig, ComputeEvidence, bool)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -148,17 +148,31 @@ thread_local! {
 pub fn with_config_for_test<T>(
     config: ComputeConfig, f: impl FnOnce() -> T,
 ) -> (T, ComputeEvidence) {
+    with_storage_for_test(config,false,f)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_regional_config_for_test<T>(
+    config: ComputeConfig, f: impl FnOnce() -> T,
+) -> (T, ComputeEvidence) {
+    with_storage_for_test(config,true,f)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn with_storage_for_test<T>(
+    config: ComputeConfig, regional:bool, f: impl FnOnce() -> T,
+) -> (T, ComputeEvidence) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) { TEST_SCOPE.with(|s| { s.borrow_mut().take(); }); }
     }
     TEST_SCOPE.with(|s| {
         assert!(s.borrow().is_none(), "nested spatial compute test scope");
-        *s.borrow_mut() = Some((config, ComputeEvidence::default()));
+        *s.borrow_mut() = Some((config, ComputeEvidence::default(),regional));
     });
     let _reset = Reset;
     let value = f();
-    let (_, evidence) = TEST_SCOPE.with(|s| s.borrow_mut().take().unwrap());
+    let (_, evidence, _) = TEST_SCOPE.with(|s| s.borrow_mut().take().unwrap());
     (value, evidence)
 }
 
@@ -172,13 +186,42 @@ impl Simulation {
             || self.replaying_recorded_commands
         { return None; }
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(config) = TEST_SCOPE.with(|s| s.borrow().as_ref().map(|(c,_)| *c)) {
+        if let Some(config) = TEST_SCOPE.with(|s| s.borrow().as_ref().map(|(c,_,_)| *c)) {
             return config.enabled();
         }
         if self.session.game_mode() != crate::sim::scenario_session::ScenarioGameMode::Skirmish {
             return None;
         }
         process_config().enabled()
+    }
+
+    /// Called before the actual master Logic frame, never inside a live
+    /// actor pass. Keep the original global slot ABI and native registries.
+    /// Only the actor and hot-row columns are physically partitioned.
+    pub(super) fn prepare_regional_storage(&mut self) {
+        let Some(config)=self.spatial_compute_config() else {return;};
+        #[cfg(any(test,feature="test-support"))]
+        let scoped=TEST_SCOPE.with(|s|s.borrow().as_ref().map(|(_,_,regional)|*regional));
+        #[cfg(not(any(test,feature="test-support")))]
+        let scoped:Option<bool>=None;
+        static REGIONAL:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let enabled=scoped.unwrap_or_else(||*REGIONAL.get_or_init(||
+            match std::env::var("VERA20K_SPATIAL_STORAGE").as_deref() {
+                Ok("regional")=>true,
+                Ok("dense"|"")|Err(_)=>false,
+                Ok(other)=>{
+                    log::error!("invalid VERA20K_SPATIAL_STORAGE={other:?}; regional storage not enabled");
+                    false
+                }
+            }));
+        if !enabled {return;}
+        if self.substrate.entities.enable_regional_storage(
+            config.tile_side,config.mode==ComputeMode::Parallel)
+        {
+            let (regions,actors)=self.substrate.entities.regional_storage_summary().unwrap();
+            log::info!("spatial_storage_installed mode={} tile={} regions={} actors={} authoritative_cold_and_hot=true global_slot_abi=true",
+                config.mode.label(),config.tile_side,regions,actors);
+        }
     }
 }
 
@@ -190,7 +233,7 @@ pub(crate) fn record(config: ComputeConfig, frame: u32, phase: Phase, report: Pl
     #[cfg(any(test, feature = "test-support"))]
     if TEST_SCOPE.with(|s| {
         let mut scope = s.borrow_mut();
-        if let Some((_, evidence)) = scope.as_mut() {
+        if let Some((_, evidence,_)) = scope.as_mut() {
             evidence.record(phase, report);
             true
         } else { false }

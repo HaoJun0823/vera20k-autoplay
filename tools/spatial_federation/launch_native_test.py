@@ -1,7 +1,7 @@
 """Pure launch-contract tests. These are not native gameplay evidence."""
 import unittest
 from pathlib import Path
-from launch_native import child_environment, native_log_summary
+from launch_native import child_environment, native_log_summary, native_storage_summary
 
 
 class LaunchContract(unittest.TestCase):
@@ -51,6 +51,30 @@ class LaunchContract(unittest.TestCase):
             "spatial_compute phase=Combat authority=single_world regions=2\n"
             "spatial_compute phase=Movement authority=other candidates=2 regions=2 threads=2\n"
         ), {})
+
+    def test_regional_storage_is_explicit_and_not_ordinary(self):
+        env=child_environment({"VERA20K_SPATIAL_STORAGE":"regional"},
+                              Path("retail"),"parallel",64)
+        self.assertEqual(env["VERA20K_SPATIAL_STORAGE"],"dense")
+        env=child_environment({},Path("retail"),"parallel",64,storage="regional")
+        self.assertEqual(env["VERA20K_SPATIAL_STORAGE"],"regional")
+        with self.assertRaises(ValueError):
+            child_environment({},Path("retail"),"ordinary",64,storage="regional")
+
+    def test_native_storage_evidence_requires_physical_records(self):
+        old="spatial_compute phase=Movement mode=parallel regions=9 threads=8 authority=single_world"
+        self.assertEqual(native_storage_summary(old)["installed_modes"],[])
+        text=old+"\n"+"\n".join([
+            "spatial_storage_installed mode=parallel tile=64 regions=4 actors=40 authoritative_cold_and_hot=true global_slot_abi=true",
+            "spatial_regional_pose mode=parallel phases=1 writes=12 regions=2 threads=2 cross_region_overlap=false physical_columns=true",
+            "spatial_regional_motion mode=parallel phases=120 writes=400 regions=3 threads=3 cross_region_overlap=true physical_columns=true",
+            "spatial_regional_motion mode=parallel phases=120 writes=99999 regions=99 threads=99 physical_columns=false",
+        ])
+        evidence=native_storage_summary(text)
+        self.assertEqual(evidence["installed_modes"],["parallel"])
+        self.assertEqual(evidence["pose"]["parallel"]["max_cumulative_writes"],12)
+        self.assertEqual(evidence["motion"]["parallel"]["max_regions"],3)
+        self.assertEqual(evidence["motion"]["parallel"]["overlap_samples"],1)
 
 
 if __name__ == "__main__":

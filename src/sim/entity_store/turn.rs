@@ -15,10 +15,7 @@ impl EntityStore {
         if let Some(slot) = self.resolve_slot(Some(slot), id) {
             let idx = slot.index();
             self.cols.rest.wake_preserving_steady(idx);
-            crate::sim::animation_state::tick_foot_body_frame_counter(
-                self.cols.hot.body_frame_counter_mut(idx),
-                true,
-            );
+            self.cols.hot.apply_motion_edit_at(idx,super::RegionalMotionEdit::AdvanceBody);
         }
     }
 
@@ -27,7 +24,37 @@ impl EntityStore {
         if let Some(slot) = self.resolve_slot(Some(slot), id) {
             let idx = slot.index();
             self.cols.rest.wake_preserving_steady(idx);
-            self.cols.hot.move_sound_mut(idx).update_countdown(count);
+            self.cols.hot.apply_motion_edit_at(idx,super::RegionalMotionEdit::SoundCountdown(count));
+        }
+    }
+
+    /// Regional post-movement local clock phase. Resolve and wake in the
+    /// original native publication order. The actual HotAux receivers then
+    /// own disjoint physical region columns, before sounds/fire are applied.
+    pub fn publish_regional_motion_edits(
+        &mut self, edits:impl IntoIterator<Item=(EntitySlot,u64,super::RegionalMotionEdit)>,
+    ) {
+        let config=self.cols.regional_storage.expect("regional motion publication");
+        let mut resolved=std::collections::BTreeMap::<usize,Vec<_>>::new();
+        for (hint,id,edit) in edits {
+            if let Some(slot)=self.resolve_slot(Some(hint),id) {
+                let idx=slot.index();
+                self.cols.rest.wake_preserving_steady(idx);
+                resolved.entry(idx).or_default().push(edit);
+            }
+        }
+        if resolved.is_empty() {return;}
+        let (writes,regions,threads,overlap)=self.cols.hot.publish_regional_motion(resolved,config.parallel);
+        let stats=&mut self.cols.regional_motion_writes;
+        stats.phases+=1;
+        stats.writes+=writes as u64;
+        stats.multi_region_phases+=(regions>1) as u64;
+        stats.max_threads=stats.max_threads.max(threads);
+        stats.overlap_phases+=overlap as u64;
+        if stats.phases==1 || stats.phases%120==0 {
+            log::info!("spatial_regional_motion mode={} phases={} writes={} regions={} threads={} cross_region_overlap={} physical_columns=true",
+                if config.parallel {"parallel"} else {"serial"},stats.phases,
+                stats.writes,regions,threads,overlap);
         }
     }
 

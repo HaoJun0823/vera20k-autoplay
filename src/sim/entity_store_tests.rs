@@ -1421,3 +1421,89 @@ fn the_blocker_filter_never_filters_pointer_expiry_or_unclassified_edits() {
     assert_eq!(store.take_blocker_sources(true), Touched::Ids(vec![3]));
     assert_eq!(store.take_expiry_touches_for_test(), Touched::Ids(vec![3]));
 }
+
+
+#[test]
+fn spatial_persistent_store_keeps_native_rows_slots_and_lifecycle() {
+    let mut dense=EntityStore::new();
+    for id in [2u64,18,33,70] {
+        dense.insert(GameEntity::test_default(id,"MTNK","Americans",id as u16,5));
+    }
+    dense.set_selected_for_test(18,true);
+    let mut regional=dense.clone();
+    let before=save(&regional);
+    let slots=[2,18,33,70].map(|id|regional.slot_of(id).unwrap());
+    let layout=regional.slot_layout_version();
+    assert!(regional.enable_regional_storage(16,true));
+    assert!(!regional.enable_regional_storage(16,true));
+    assert_eq!(regional.slot_layout_version(),layout);
+    assert_eq!(save(&regional),before);
+    assert_eq!(regional.regional_storage_summary(),Some((4,4)));
+    assert_eq!(regional.regional_owner(18),Some((1,0)));
+    for (id,slot) in [2,18,33,70].into_iter().zip(slots) {
+        assert!(regional.slot_matches(slot));
+        assert_eq!(regional.get_at_slot(slot,id).unwrap().1.stable_id(),id);
+    }
+    for store in [&mut dense,&mut regional] {
+        store.get_mut_for_test(18).unwrap().position.set_rx_for_test(50);
+        store.insert(GameEntity::test_default(10,"MTNK","Americans",48,5));
+        store.insert(GameEntity::test_default(33,"MTNK","Americans",80,5));
+        assert!(store.remove(2).is_some());
+        store.set_selected_for_test(10,true);
+        store.compact();
+    }
+    // Position changed without an explicit migration. Native replacement
+    // and insertion, on the other hand, are actual row admissions.
+    assert_eq!(regional.regional_owner(18),Some((1,0)));
+    assert_eq!(regional.regional_owner(10),Some((3,0)));
+    assert_eq!(regional.regional_owner(33),Some((5,0)));
+    assert_eq!(regional.regional_storage_summary(),Some((4,4)));
+    assert_eq!(save(&regional),save(&dense));
+    assert_eq!(regional.selected_ids().collect::<Vec<_>>(),dense.selected_ids().collect::<Vec<_>>());
+    assert_eq!(regional.iter_sorted().map(|(id,_)|id).collect::<Vec<_>>(),vec![10,18,33,70]);
+    // Clone preserves physical layout; save bytes stay the existing
+    // canonical native format and deserialize into ordinary dense storage.
+    let cloned=regional.clone();
+    assert_eq!(cloned.regional_storage_summary(),Some((4,4)));
+    assert_eq!(save(&cloned),save(&regional));
+    let restored:EntityStore=crate::util::save_codec::deserialize(&save(&regional)).unwrap();
+    assert!(!restored.regional_storage_enabled());
+    assert_eq!(save(&restored),save(&dense));
+    eprintln!("spatial_persistent_store rows=4 regions=4 stable_slots=true insert_replace_remove_compact=true canonical_save_equal=true sticky_owner=true");
+}
+
+
+#[test]
+fn spatial_persistent_hot_motion_uses_native_receivers() {
+    use super::RegionalMotionEdit;
+    let mut dense=store_of([2,18,33]);
+    let mut regional=dense.clone();
+    assert!(regional.enable_regional_storage(16,true));
+    let hints=[2,18,33].map(|id|dense.slot_of(id).unwrap());
+    for store in [&mut dense,&mut regional] {
+        // Native out-of-order insertion invalidates the old global hint for
+        // some actors; native stable-ID fallback is still authoritative.
+        store.insert(GameEntity::test_default(10,"MTNK","Americans",5,5));
+    }
+    let edits=[
+        (hints[0],2,RegionalMotionEdit::AdvanceBody),
+        (hints[1],18,RegionalMotionEdit::AdvanceBody),
+        (hints[2],33,RegionalMotionEdit::SoundCountdown(7)),
+        (hints[0],2,RegionalMotionEdit::SoundCountdown(3)),
+        (hints[2],33,RegionalMotionEdit::AdvanceBody),
+    ];
+    for (slot,id,edit) in edits {
+        match edit {
+            RegionalMotionEdit::AdvanceBody=>dense.advance_body_frame_at(slot,id),
+            RegionalMotionEdit::SoundCountdown(count)=>dense.update_move_sound_countdown_at(slot,id,count),
+        }
+    }
+    regional.publish_regional_motion_edits(edits);
+    assert_eq!(save(&regional),save(&dense));
+    let evidence=regional.regional_motion_write_evidence();
+    assert_eq!(evidence.writes,5);
+    assert_eq!(evidence.phases,1);
+    assert_eq!(evidence.multi_region_phases,1);
+    assert_eq!(regional.regional_storage_summary().unwrap().1,4);
+    eprintln!("spatial_persistent_hot_motion physical={evidence:?} canonical_save_equal=true");
+}

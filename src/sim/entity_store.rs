@@ -48,6 +48,7 @@ mod indexes;
 mod layout;
 mod mut_views;
 mod records;
+mod regional_column;
 mod rest;
 mod turn;
 mod views;
@@ -65,6 +66,24 @@ pub use ground_motion::{GroundPoseMut, GroundSteps};
 pub use hot_status::HotStatus;
 pub use rest::{RestDecision, RestState};
 pub use views::ChecksumColumns;
+pub use regional_column::RegionKey;
+
+/// Diagnostics only; never serialized or used for gameplay admission.
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+pub struct RegionalWriteEvidence {
+    pub phases:u64,
+    pub writes:u64,
+    pub multi_region_phases:u64,
+    pub max_threads:usize,
+    pub overlap_phases:u64,
+}
+
+#[derive(Debug,Clone,Copy)]
+pub enum RegionalMotionEdit {
+    AdvanceBody,
+    SoundCountdown(i32),
+}
+
 
 use crate::map::entities::EntityCategory;
 use crate::sim::game_entity_state::GameEntity;
@@ -130,7 +149,10 @@ struct Columns {
     indexes: indexes::Indexes,
     /// Records share the hot columns’ slot order. Movement, combat and team
     /// reads can address the actor without chasing an allocation per slot.
-    entities: Vec<Option<GameEntity>>,
+    entities: regional_column::Column<Option<GameEntity>>,
+    regional_storage: Option<regional_column::StorageConfig>,
+    regional_writes: RegionalWriteEvidence,
+    regional_motion_writes: RegionalWriteEvidence,
     /// VERA-only: each slot's owner, beside the records for walks that
     /// ask only whose an object is ([`EntityStore::owner_of`]). The entity's
     /// own owner is the source of truth: [`EntityStore::insert`] copies it

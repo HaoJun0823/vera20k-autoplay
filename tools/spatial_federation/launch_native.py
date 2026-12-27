@@ -29,9 +29,12 @@ def file_hash_or_none(path: Path) -> str | None:
 
 def child_environment(parent: dict[str, str], game_dir: Path,
                       mode: str, tile: int,
-                      settings_dir: Path | None = None) -> dict[str, str]:
+                      settings_dir: Path | None = None,
+                      storage: str = "dense") -> dict[str, str]:
     if mode not in {"ordinary", "serial", "parallel"} or not 8 <= tile <= 512:
         raise ValueError("invalid spatial mode or tile size")
+    if storage not in {"dense", "regional"} or (storage == "regional" and mode == "ordinary"):
+        raise ValueError("regional storage requires serial or parallel compute mode")
     env = {
         key: value for key, value in parent.items()
         if not key.upper().startswith(("RA2_", "VERA20K_SPATIAL_"))
@@ -41,6 +44,7 @@ def child_environment(parent: dict[str, str], game_dir: Path,
     env["VERA20K_GAME_DIR"] = str(game_dir)
     env["VERA20K_SPATIAL_COMPUTE"] = mode
     env["VERA20K_SPATIAL_TILE"] = str(tile)
+    env["VERA20K_SPATIAL_STORAGE"] = storage
     if settings_dir is not None:
         env["VERA20K_SETTINGS_DIR"] = str(settings_dir)
     return env
@@ -80,6 +84,50 @@ def native_log_summary(text: str) -> dict:
     return phases
 
 
+def native_storage_summary(text: str) -> dict:
+    """Separate actual physical writes from the read-only planner evidence."""
+    result = {"installed_modes": [], "max_install_regions": 0,
+              "pose": {}, "motion": {}}
+    for line in text.splitlines():
+        fields = dict(re.findall(r"([A-Za-z_]+)=([^\s]+)", line))
+        if "spatial_storage_installed " in line:
+            if (fields.get("authoritative_cold_and_hot") != "true"
+                    or fields.get("global_slot_abi") != "true"):
+                continue
+            try:
+                regions, actors = int(fields["regions"]), int(fields["actors"])
+            except (KeyError, ValueError):
+                continue
+            mode = fields.get("mode")
+            if mode not in {"serial", "parallel"} or min(regions, actors) < 0:
+                continue
+            if mode not in result["installed_modes"]:
+                result["installed_modes"].append(mode)
+            result["max_install_regions"] = max(result["max_install_regions"], regions)
+        for phase in ("pose", "motion"):
+            if ("spatial_regional_" + phase + " ") not in line:
+                continue
+            if fields.get("physical_columns") != "true":
+                continue
+            try:
+                writes, regions, threads = (int(fields[k]) for k in
+                    ("writes", "regions", "threads"))
+            except (KeyError, ValueError):
+                continue
+            mode = fields.get("mode")
+            if mode not in {"serial", "parallel"} or min(writes, regions, threads) <= 0:
+                continue
+            row = result[phase].setdefault(mode, {
+                "samples": 0, "max_cumulative_writes": 0, "max_regions": 0,
+                "max_threads": 0, "overlap_samples": 0})
+            row["samples"] += 1
+            row["max_cumulative_writes"] = max(row["max_cumulative_writes"], writes)
+            row["max_regions"] = max(row["max_regions"], regions)
+            row["max_threads"] = max(row["max_threads"], threads)
+            row["overlap_samples"] += fields.get("cross_region_overlap") == "true"
+    return result
+
+
 def git_text(worktree: Path, *args: str) -> str:
     return subprocess.check_output(
         ["git", "-C", str(worktree), *args], text=True, timeout=20,
@@ -116,11 +164,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("ordinary", "serial", "parallel"),
                     default="parallel")
     ap.add_argument("--tile", type=int, default=64)
+    ap.add_argument("--storage", choices=("dense","regional"), default="dense",
+                    help="Wave 2 actual persistent actor/hot column storage")
     ap.add_argument("--dry-run", action="store_true",
                     help="probe executable and write manifest, but do not open game")
     args = ap.parse_args(argv)
     if not 8 <= args.tile <= 512:
         ap.error("--tile must be 8..512")
+    if args.storage == "regional" and args.mode == "ordinary":
+        ap.error("regional storage requires serial or parallel compute")
     exe, worktree, game_dir = (v.resolve() for v in
                                (args.exe, args.worktree, args.game_dir))
     source_profile = (args.source_profile or
@@ -151,15 +203,18 @@ def main(argv: list[str] | None = None) -> int:
     for name in config_names:
         if (source_profile / name).is_file():
             shutil.copy2(source_profile / name, profile / name)
-    env = child_environment(dict(os.environ), game_dir, args.mode, args.tile, profile)
+    env = child_environment(dict(os.environ), game_dir, args.mode, args.tile, profile, args.storage)
     manifest = evidence / "launch_manifest.json"
     config_path = profile / "VERA.INI"
     data = {
-        "schema": "vera20k.spatial.playable-wave1.launch.v1",
+        "schema": "vera20k.spatial.playable-wave2.launch.v1",
+        "storage": args.storage,
+        "persistent_regional_authority": "actor_and_hot_columns_only" if args.storage=="regional" else "not_requested",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "status": "PREPARING",
         "mode": args.mode, "tile": args.tile,
-        "authority": "single_world_spatial_compute_bridge",
+        "authority": ("single_world_coordinator_regional_columns"
+                      if args.storage=="regional" else "single_world_spatial_compute_bridge"),
         "exe": str(exe), "exe_sha256": sha256(exe),
         "worktree": str(worktree),
         "git_head": git_text(worktree, "rev-parse", "HEAD"),
@@ -245,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
         current = combined[starts[-1].start():] if starts else ""
         data["current_native_start_banner"] = bool(starts)
         data["spatial_phase_log_summary"] = native_log_summary(current)
+        data["regional_storage_log_summary"] = native_storage_summary(current)
         data["config_sha256_after"] = file_hash_or_none(config_path)
         data["config_changed_during_client_run"] = (
             data["config_sha256_before"] != data["config_sha256_after"])
@@ -263,6 +319,12 @@ def main(argv: list[str] | None = None) -> int:
             for phase in ("Movement", "Combat")
         ):
             data["status"] = "NO_COMPLETE_SPATIAL_PHASE_LOG_EVIDENCE"
+        elif args.storage == "regional" and args.mode not in data["regional_storage_log_summary"]["installed_modes"]:
+            data["status"] = "NO_ACTUAL_REGIONAL_STORAGE_INSTALL_EVIDENCE"
+        elif args.storage == "regional" and not any(
+            args.mode in data["regional_storage_log_summary"][phase] for phase in ("pose","motion")
+        ):
+            data["status"] = "NO_ACTUAL_REGIONAL_WRITE_EVIDENCE"
         else:
             data["status"] = "CLIENT_EXITED_AWAITING_HUMAN_GAMEPLAY_EVIDENCE"
         write_manifest(manifest, data)

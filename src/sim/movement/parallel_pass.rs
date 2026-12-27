@@ -616,8 +616,9 @@ impl MovementScratch {
         if let Some(config) = config {
             Some(self.build_spatial_into(candidates, view.dummy, config, |idx| {
                 let c = candidates[idx];
-                view.entry.entities.get_at_slot(c.slot, c.id).map(|(_, actor)|
-                    config.region(actor.position.rx(), actor.position.ry()))
+                view.entry.entities.get_at_slot(c.slot, c.id).map(|(slot, actor)|
+                    view.entry.entities.regional_owner_at(slot)
+                        .unwrap_or_else(|| config.region(actor.position.rx(), actor.position.ry())))
             }, compute))
         } else {
             self.build_into(candidates, view.dummy, compute);
@@ -647,7 +648,9 @@ impl MovementScratch {
             ground_edits,
             claimed_vehicle_cells,
         } = self;
-        let mut local = GroundSteps::for_batch(entities, candidates.len(), ground_edits);
+        let pure_local_phase=entities.regional_storage_enabled() && pages.iter().all(|page|
+            page.actions.iter().all(|action| matches!(action,Action::Local(..)|Action::NotAdmitted(..))));
+        let mut local = GroundSteps::for_batch(entities, candidates.len(), ground_edits,pure_local_phase);
         deferred.clear();
         claimed_vehicle_cells.clear();
         for (page_idx, page) in pages.iter().enumerate() {

@@ -336,6 +336,20 @@ impl Batch {
 
     /// Apply the motion clocks before delivering sounds.
     pub(crate) fn apply_motion(&self, entities: &mut EntityStore, candidates: &[MoveCandidate]) {
+        if entities.regional_storage_enabled() {
+            use crate::sim::entity_store::RegionalMotionEdit;
+            let edits=self.pages.iter().zip(candidates.chunks(WIDTH)).flat_map(|(page,actors)| {
+                let body=members(page.bodies).map(move |offset| {
+                    let c=actors[offset];(c.slot,c.id,RegionalMotionEdit::AdvanceBody)
+                });
+                let sound=members(page.counts).zip(&page.countdowns).map(move |(offset,&count)| {
+                    let c=actors[offset];(c.slot,c.id,RegionalMotionEdit::SoundCountdown(count))
+                });
+                body.chain(sound)
+            });
+            entities.publish_regional_motion_edits(edits);
+            return;
+        }
         for (page, actors) in self.pages.iter().zip(candidates.chunks(WIDTH)) {
             for offset in members(page.bodies) {
                 let c = actors[offset];

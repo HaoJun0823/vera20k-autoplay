@@ -523,8 +523,9 @@ pub(crate) fn compute_post_move_and_turn_spatial_into(
 ) -> crate::sim::world::spatial_compute::PlanReport {
     batch.build_spatial_into(candidates, view.dummy, config, |idx| {
         let c = candidates[idx];
-        view.world.entities.get_at_slot(c.slot, c.id).map(|(_, actor)|
-            config.region(actor.position.rx(), actor.position.ry()))
+        view.world.entities.get_at_slot(c.slot, c.id).map(|(slot, actor)|
+                    view.world.entities.regional_owner_at(slot)
+                        .unwrap_or_else(|| config.region(actor.position.rx(), actor.position.ry())))
     }, post_planner(view, candidates))
 }
 
