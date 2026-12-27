@@ -59,6 +59,30 @@ impl EntityStore {
         id
     }
 
+    /// A spatial ownership transition may consume rows only outside a live
+    /// pass. This is a storage precondition, NOT a world-frame certificate.
+    pub fn spatial_rows_extractable(&self) -> bool {
+        !self.detached && !self.defer_compaction
+    }
+
+    /// Move the actual cold records, with their complete hot rows, out of
+    /// this store. No serialization, clone, UnInit, or constructor. The
+    /// caller must own a quiescent frame boundary and retire ALL old slot,
+    /// pass-stamp, occupancy, expiry and reader-cache handles. New stores
+    /// rebuild indexes and start awake; derived Rest state is not transferred.
+    /// Do not use as a live-world migration until those boundaries are wired.
+    pub fn into_spatial_rows(mut self) -> Result<Vec<(GameEntity, HotRow)>, Self> {
+        if !self.spatial_rows_extractable() { return Err(self); }
+        let mut rows = Vec::with_capacity(self.len());
+        let hot = &self.cols.hot;
+        for (slot, entity) in self.cols.entities.iter_mut().enumerate() {
+            if let Some(entity) = entity.take() {
+                rows.push((entity, hot.row(slot)));
+            }
+        }
+        Ok(rows)
+    }
+
     /// Remove one live actor. Leave its row in place until compaction.
     pub fn remove(&mut self, stable_id: u64) -> Option<GameEntity> {
         let slot = self.cols.slots.remove(stable_id)?;

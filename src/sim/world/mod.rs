@@ -158,6 +158,7 @@ mod kratos_wreck_tests;
 pub mod lifecycle;
 mod master_frame;
 pub mod spatial_contract;
+pub mod spatial_entity_owners;
 #[cfg(all(test, tests_sim_world_p_s))]
 mod spatial_serial_partition;
 #[cfg(any(test, feature = "test-support"))]

@@ -73,6 +73,10 @@ impl OwnerDirectory {
 
     pub fn epoch(&self) -> OwnershipEpoch { self.epoch }
 
+    pub fn regions(&self) -> impl Iterator<Item = RegionId> + '_ {
+        self.regions.iter().copied()
+    }
+
     pub fn owner(&self, actor: u64) -> Option<RegionId> {
         self.owners.get(&actor).copied()
     }
