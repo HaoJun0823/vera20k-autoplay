@@ -112,6 +112,25 @@ impl Simulation {
     /// Submit a freshly produced local command. Native events share the local
     /// command bound; local selection/Options use their ingress.
     /// The result describes queue admission, not whether input was handled.
+    /// Headless diagnostic admission: tag precisely the native entry, not
+    /// an actor-id lookup or a second queue. The ordinary admission contract
+    /// is shared; traced commands are never sent into multiplayer/replay.
+    pub fn issue_traced_deploy_command(&mut self, command: CommandEnvelope, ticket: u64) -> bool {
+        if !crate::sim::mission::MissionCom::valid_deploy_trace_ticket(ticket)
+            || self.session.execution_topology().is_lockstep()
+            || !matches!(&command.payload, Command::SynchronizedRecord { record }
+                if record.opcode() == crate::sim::command::DEPLOY_OPCODE)
+        {
+            return false;
+        }
+        issue_local_commands_with_trace(
+            &self.substrate.entities, &self.session, &self.houses,
+            &mut self.pending_commands, &mut self.local_commands,
+            &self.dispatch_reserved_slots, &mut self.frame_command_admissions,
+            self.replaying_recorded_commands, [command], ticket,
+        )
+    }
+
     pub fn issue_local_command(&mut self, command: CommandEnvelope) -> bool {
         issue_local_command(
             &self.substrate.entities,
@@ -202,6 +221,31 @@ pub fn issue_local_commands(
     replaying_recorded_commands: bool,
     commands: impl IntoIterator<Item = CommandEnvelope>,
 ) -> bool {
+    issue_local_commands_with_trace(
+        entities, session, houses, pending_commands, local_commands,
+        dispatch_reserved_slots, frame_command_admissions,
+        replaying_recorded_commands, commands, 0,
+    )
+}
+
+fn issue_local_commands_with_trace(
+    entities: &EntityStore,
+    session: &ScenarioSession,
+    houses: &Houses,
+    pending_commands: &mut DoList<
+        crate::sim::world::queued_command::QueuedCommand,
+        { crate::sim::command_queue::NETWORK_COMMAND_CAPACITY },
+    >,
+    local_commands: &mut LocalCommandStage<
+        crate::sim::world::queued_command::QueuedCommand,
+        { crate::sim::command_queue::NETWORK_SOURCE_COMMAND_CAPACITY },
+    >,
+    dispatch_reserved_slots: &NativeCommandOccupancy,
+    frame_command_admissions: &mut Vec<CommandEnvelope>,
+    replaying_recorded_commands: bool,
+    commands: impl IntoIterator<Item = CommandEnvelope>,
+    ticket: u64,
+) -> bool {
     if replaying_recorded_commands {
         return false;
     }
@@ -210,6 +254,15 @@ pub fn issue_local_commands(
     let mut valid = true;
     for command in commands {
         valid &= prepare_local_command(entities, session, houses, command, &mut prepared);
+    }
+    if ticket != 0 {
+        if prepared.len() != 1 { return false; }
+        if let Some((QueuedCommand::Native { trace_ticket, .. }, ingress)) = prepared.first_mut() {
+            if *ingress { return false; }
+            *trace_ticket = ticket;
+        } else {
+            return false;
+        }
     }
     let native = prepared
         .iter()
@@ -631,6 +684,7 @@ pub fn admit_native_command_record(
         QueuedCommand::Native {
             record,
             diagnostic_issue_tick: session.tick(),
+            trace_ticket: 0,
         },
         true,
         DoListInsertion::Back,
@@ -1955,6 +2009,7 @@ impl DoListHost<QueuedCommand> for WorldCommandHost<'_, '_, '_> {
                     self.execute_order(&QueuedCommand::Native {
                         record: order,
                         diagnostic_issue_tick: self.execute_tick,
+                        trace_ticket: 0,
                     });
                 }
                 self.sim.planning.unarmed_in_batch = None;
@@ -1979,6 +2034,12 @@ impl WorldCommandHost<'_, '_, '_> {
             QueuedCommand::Semantic { envelope, .. } => Some(envelope.clone()),
         };
         if let Some(command) = command {
+            let traced = match &command.payload {
+                Command::DeployMcv { entity_id } if entry.trace_ticket() != 0 =>
+                    Some((entry.trace_ticket(), *entity_id)),
+                _ => None,
+            };
+            let previous_trace = self.frame_effects.replace_active_deploy_trace(traced);
             let (applied, spawned) = self.sim.apply_one_due_command(
                 CommandSender::Player(entry.record().map(|record| record.house_id())),
                 &command,
@@ -1986,6 +2047,11 @@ impl WorldCommandHost<'_, '_, '_> {
                 Some(self.rules.overlay_registry()),
                 &mut self.frame_effects,
             );
+            let _ = self.frame_effects.replace_active_deploy_trace(previous_trace);
+            if let Some((ticket, actor)) = traced {
+                self.frame_effects.native_deploy_trace_event(
+                    super::NativeDeployTraceEvent::Receiver { ticket, actor, applied });
+            }
             if let Some(record) = entry.record() {
                 self.frame_effects
                     .command_applied(self.sim, record, applied);

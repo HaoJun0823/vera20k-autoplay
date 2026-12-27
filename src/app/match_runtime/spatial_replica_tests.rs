@@ -155,3 +155,25 @@ fn centered_interest_clamps_to_native_map_edges_and_budget() {
     assert!(small.valid(9, 23));
     assert!(!Rect::centered(0, 0, 0, 0).valid(0, 0));
 }
+
+#[test]
+fn trace_outcomes_are_bounded_and_do_not_change_replica_authority() {
+    let row = json!({
+        "session_id": "s1", "trace_id": "t1", "evidence_mode": "native_gui",
+        "client_order_id": "1", "actor_id": "18446744073709551615",
+        "result_actor_id": "9007199254740993", "native_ticket": "n1",
+        "admission_tick": "1", "receiver_tick": "2", "commit_tick": "3", "sequence": "1"
+    });
+    let mut first = picture();
+    first["trace_outcomes"] = json!([row.clone()]);
+    let mut replica = Replica::default();
+    apply(&mut replica, first).unwrap();
+    assert_eq!(replica.trace_outcomes().len(), 1);
+    let mut bad = delta();
+    let mut future = row.clone();
+    future["commit_tick"] = json!("7");
+    bad["trace_outcomes"] = json!([future]);
+    apply(&mut replica, bad).unwrap();
+    assert!(replica.trace_outcomes().is_empty());
+    assert_eq!(replica.baseline(), Some(2));
+}

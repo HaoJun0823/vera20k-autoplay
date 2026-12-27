@@ -10,13 +10,16 @@ use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::world::command_schedule::command_dispatch_mode;
 use crate::sim::world::world_commands::decode_native_command_record;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum QueuedCommand {
     Native {
         record: CommandRecord,
         /// Original Rust issue ordinal for diagnostic views only. The native
         /// Event+3 frame, never this value, decides dispatch and retirement.
         diagnostic_issue_tick: u64,
+        /// Process-local evidence only. Never part of EventClass or a save.
+        #[serde(skip)]
+        trace_ticket: u64,
     },
     Semantic {
         envelope: CommandEnvelope,
@@ -24,7 +27,28 @@ pub enum QueuedCommand {
     },
 }
 
+// A diagnostic ticket must not change queue equality, replay or save state.
+impl PartialEq for QueuedCommand {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Native { record: a, diagnostic_issue_tick: at, .. },
+             Self::Native { record: b, diagnostic_issue_tick: bt, .. }) => a == b && at == bt,
+            (Self::Semantic { envelope: a, processed: ap },
+             Self::Semantic { envelope: b, processed: bp }) => a == b && ap == bp,
+            _ => false,
+        }
+    }
+}
+impl Eq for QueuedCommand {}
+
 impl QueuedCommand {
+    pub(super) fn trace_ticket(&self) -> u64 {
+        match self {
+            Self::Native { trace_ticket, .. } => *trace_ticket,
+            _ => 0,
+        }
+    }
+
     /// Unwrap the compatibility carrier before inspecting its outer owner or
     /// tick. They must never replace any part of the native EventClass header.
     pub(super) fn from_envelope(envelope: CommandEnvelope) -> Self {
@@ -36,6 +60,7 @@ impl QueuedCommand {
             } => Self::Native {
                 record,
                 diagnostic_issue_tick: execute_tick,
+                trace_ticket: 0,
             },
             envelope => Self::Semantic {
                 envelope,
@@ -72,6 +97,7 @@ impl QueuedCommand {
             Self::Native {
                 record,
                 diagnostic_issue_tick,
+                ..
             } => CommandEnvelope::synchronized(record.clone(), *diagnostic_issue_tick),
             Self::Semantic { envelope, .. } => envelope.clone(),
         }
@@ -87,6 +113,7 @@ impl QueuedCommand {
             Self::Native {
                 record,
                 diagnostic_issue_tick,
+                ..
             } => decode_native_command_record(
                 entities,
                 session,

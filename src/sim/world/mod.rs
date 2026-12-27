@@ -96,7 +96,7 @@ mod unit_repair_seek;
 pub use frame_channel::FrameChannel;
 pub(crate) use frame_effects::client_world;
 pub use frame_effects::{
-    ClientWorld, FrameClient, FrameEffects, LocalPlanningBoundary, NetworkCommandBoundary,
+    ClientWorld, FrameClient, FrameEffects, LocalPlanningBoundary, NativeDeployTraceEvent, NetworkCommandBoundary,
     NetworkCommandError, OutcomeWaitBoundary, SoundBoundary, TacticalRadarBoundary,
 };
 pub use network_commands::{

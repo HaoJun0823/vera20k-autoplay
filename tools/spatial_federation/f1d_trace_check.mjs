@@ -71,6 +71,15 @@ export function checkTrace(records, sessionId, traceId) {
     return invalid('missing committed native conversion');
   if (queued && executed && (queued.native_ticket !== executed.native_ticket
       || !le(queued.admission_tick, executed.commit_tick))) return invalid('execution does not match admission');
+  if (executed?.receiver_tick !== undefined &&
+      (!uint(executed.receiver_tick) || !le(executed.receiver_tick, executed.commit_tick)
+       || (queued && !le(queued.admission_tick, executed.receiver_tick))))
+    return invalid('receiver tick outside admission/commit interval');
+  if (executed && (replica?.native_ticket !== undefined && replica.native_ticket !== executed.native_ticket
+      || render?.native_ticket !== undefined && render.native_ticket !== executed.native_ticket))
+    return invalid('client result ticket does not match native commit');
+  if (replica?.native_ticket !== undefined && render?.native_ticket !== undefined
+      && replica.native_ticket !== render.native_ticket) return invalid('client result tickets disagree');
   if (replica && (replica.verified !== true || !uint(replica.replica_tick)
       || !positive(replica.revision) || !positive(replica.result_actor_id)
       || replica.result_actor_id === actor || replica.local_tick !== '0')) return invalid('invalid replica');

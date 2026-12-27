@@ -188,6 +188,8 @@ struct SpatialPreview {
     last_trace: Option<spatial_trace::TraceContext>,
     // At most one supplementary observation per submitted command.
     trace_view_observed: bool,
+    trace_render: Option<spatial_trace::RenderCandidate>,
+    trace_render_done: bool,
 }
 
 /// Receipt for one native order accepted into the spatial transport. This is
@@ -345,12 +347,42 @@ impl SimHost {
         if let Some(trace) = &trace { trace.submitted(observed_tick); }
         view.last_trace = trace;
         view.trace_view_observed = false;
+        view.trace_render = None;
+        view.trace_render_done = false;
         view.next_order_id = view.next_order_id.wrapping_add(1);
         view.last_order = Some(SpatialOrderRecord {
             client_order_id, observed_tick, state: SpatialOrderState::Submitted,
         });
         log::info!("spatial order submitted: client_order_id {client_order_id}, observed tick {observed_tick}, order {order_json}");
         Ok(SpatialOrderTicket { client_order_id, observed_tick })
+    }
+
+    /// Optional exact building result for this render, never an authority input.
+    pub fn spatial_trace_render_target(&self) -> Option<u64> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        { self.spatial_view.as_ref()?.trace_render.as_ref().map(|candidate| candidate.actor) }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        { None }
+    }
+
+    /// Called only after the actual draw observer and successful hand-off.
+    pub fn finish_spatial_trace_present(&mut self, actor: u64) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if let Some(view) = self.spatial_view.as_mut()
+            && !view.trace_render_done
+            && let Some(candidate) = view.trace_render.clone()
+            && candidate.actor == actor
+            && let Some(trace) = &view.last_trace
+            && view.last.as_ref().and_then(|picture| picture.header())
+                .is_some_and(|h| h.revision == candidate.revision && h.tick == candidate.tick)
+            && self.runtime.as_ref().is_some_and(|r| r.simulation.session().tick() == 0)
+        {
+            trace.presented(candidate);
+            view.trace_render_done = true;
+            view.trace_render = None;
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let _ = actor;
     }
 
     /// The latest client-side ticket and admission state for UI/diagnostics.
@@ -402,6 +434,7 @@ impl SimHost {
             next_order_id: 1, last_order: None, selection: Vec::new(),
             trace: spatial_trace::TraceState::from_env(self.scenario_generation),
             last_trace: None, trace_view_observed: false,
+            trace_render: None, trace_render_done: false,
         });
     }
 
@@ -474,6 +507,21 @@ impl SimHost {
                             picture.actors().contains_key(&super::spatial_replica::ActorId(trace.actor())),
                             runtime.simulation.session().tick());
                         view.trace_view_observed = true;
+                    }
+                    view.trace_render = None;
+                    if !view.trace_render_done
+                        && let Some(trace) = &view.last_trace
+                        && let Some(record) = &view.last_order
+                        && let SpatialOrderState::Queued { tick, sequence } = &record.state
+                        && record.client_order_id == trace.client_order_id
+                        && let Some(runtime) = self.runtime.as_ref()
+                    {
+                        view.trace_render = trace.candidate(&picture, *tick, *sequence,
+                            runtime.simulation.session().tick());
+                    }
+                    if view.trace_render.is_some() && !changed {
+                        self.forget_frame();
+                        changed = true;
                     }
                     view.last = Some(picture);
                 }

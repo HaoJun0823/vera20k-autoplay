@@ -130,3 +130,74 @@ test('traced native admission keeps exact ids and ordinary receipt shape', async
   assert.equal((await refused.json()).event, 'error');
   assert.equal(rows.length, 1, 'refusal must not emit admission');
 });
+
+test('native commit joins the admitted ticket exactly once and reaches view', async t => {
+  const backend = new NativeBackend(process.execPath, [fixture, '--mode', 'deploy-view'], { timeoutMs: 3000 });
+  const match = new MatchClock(backend, { intervalMs: 20 });
+  const rows = [];
+  const { server, token } = createGateway(match, undefined, {
+    traceSession: 'run-test', traceSink: row => rows.push(row),
+  });
+  t.after(() => { match.stop(); server.close(); server.closeAllConnections(); });
+  await match.start();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  const post = async (path, body) => {
+    const res = await fetch(url + path, { method: 'POST', headers, body: JSON.stringify(body) });
+    assert.equal(res.status, 200); return res.json();
+  };
+  const actor = '18446744073709551615';
+  const trace = { session_id: 'run-test', trace_id: 't1', evidence_mode: 'fixture', actor_id: actor, client_order_id: '1' };
+  const receipt = await post('/request', { cmd: 'order', order: { action: 'deploy', unit: actor }, trace });
+  assert.equal(receipt.event, 'queued');
+  assert.equal(rows.length, 1);
+  let view;
+  for (let i = 0; i < 20; i++) {
+    view = await post('/view', { rect: { x: 0, y: 0, width: 4, height: 4 }, baseline: null });
+    if (view.trace_outcomes?.length) break;
+    await sleep(10);
+  }
+  assert.equal(view.trace_outcomes.length, 1);
+  const result = view.trace_outcomes[0];
+  assert.equal(result.native_ticket, 'n1');
+  assert.equal(result.result_actor_id, '9007199254740993');
+  assert.equal(result.trace_id, 't1');
+  assert.ok(BigInt(result.commit_tick) >= BigInt(result.receiver_tick));
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].event, 'native_order_executed');
+  assert.equal(rows[1].evidence_mode, 'fixture');
+  assert.ok(!Object.hasOwn(view, 'trace_results'));
+  await fetch(url + '/state', { headers });
+  await post('/view', { rect: { x: 0, y: 0, width: 4, height: 4 }, baseline: null });
+  assert.equal(rows.length, 2);
+});
+test('unknown, duplicate and future commit facts are not execution evidence', async t => {
+  let raw = [];
+  const rows = [];
+  const clock = {
+    status: () => ({ phase: 'running', observation: { tick: 10, trace_results: raw } }),
+    submit: async () => ({ event: 'traced_queued', tick: 5, sequence: 1, native_ticket: 'n1' }),
+  };
+  const { server, token } = createGateway(clock, undefined, { traceSession: 's', traceSink: r => rows.push(r) });
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  const trace = {session_id:'s', trace_id:'t', evidence_mode:'fixture', actor_id:'1',client_order_id:'1'};
+  const r = await fetch(url + '/request', {method:'POST', headers, body:JSON.stringify({cmd:'order',order:{action:'deploy',unit:'1'},trace})});
+  assert.equal(r.status, 200); await r.json();
+  const valid = {native_ticket:'n1', actor_id:'1',result_actor_id:'2',receiver_tick:'6',commit_tick:'7'};
+  for (const invalid of [
+    [{...valid,native_ticket:'n2'}], [{...valid,actor_id:'9'}],
+    [{...valid,commit_tick:'11'}], [{...valid,receiver_tick:'4'}],
+    [valid, {...valid,result_actor_id:'3'}],
+  ]) {
+    raw = invalid;
+    await (await fetch(url+'/state',{headers})).json();
+    assert.equal(rows.length,1);
+  }
+  raw = [valid];
+  await (await fetch(url+'/state',{headers})).json();
+  assert.equal(rows.length,2);
+});

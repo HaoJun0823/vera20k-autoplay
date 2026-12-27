@@ -347,3 +347,50 @@ fn traced_deploy_for_unknown_actor_is_not_admitted() {
     assert_eq!(events[0]["fatal"], false);
     assert!(events[0].get("native_ticket").is_none());
 }
+
+/// Requires real retail assets; an ordinary and traced order must execute the
+/// same native simulation, not merely produce matching diagnostics.
+#[test]
+#[ignore = "requires retail assets and a deployable starting MCV"]
+fn traced_native_deploy_preserves_frame_hash_and_links_real_conversion() {
+    use crate::skirmish_launch::{AiDifficulty, LaunchCountry};
+    let (retail_dir, _) = crate::rules::retail_ini_fixture::retail_assets()
+        .expect("retail assets are required for this explicit native probe");
+    let start = || Session::start(super::session::SessionOptions {
+        retail_dir: retail_dir.clone(), map: "XMP03T4.MAP".into(), seed: 24301,
+        opponents: vec![(LaunchCountry::Russia, AiDifficulty::Hard)],
+        max_ticks: None, spectate: false, bots: Vec::new(),
+    }).expect("retail skirmish starts").0;
+    let mut plain = start();
+    let mut traced = start();
+    let Event::State { observation } = plain.handle(Request::State) else {
+        panic!("initial state absent");
+    };
+    let actor = observation.units.iter().find(|u|
+        matches!(u.type_name.as_str(), "AMCV" | "SMCV" | "PCV"))
+        .expect("starting owned MCV").id;
+    let admission = plain.handle(Request::Order { order: Order::Deploy { unit: actor } });
+    assert!(matches!(admission, Event::Queued { .. }), "{admission:?}");
+    let admission = traced.handle(Request::TracedDeploy { unit: actor });
+    assert!(matches!(admission, Event::TracedQueued { .. }), "{admission:?}");
+    let mut saw_conversion = false;
+    for _ in 0..600 {
+        let a = plain.handle(Request::Tick { ticks: 1 });
+        let b = traced.handle(Request::Tick { ticks: 1 });
+        let (Event::State { observation: a }, Event::State { observation: b }) = (a, b) else {
+            panic!("match ended before probe completed");
+        };
+        assert_eq!(a.tick, b.tick);
+        assert_eq!(a.state_hash, b.state_hash, "trace changed native state at tick {}", a.tick);
+        if let Some(result) = b.trace_results.iter().find(|r| r.native_ticket == "n1") {
+            assert_eq!(result.actor_id, actor.to_string());
+            assert_ne!(result.result_actor_id, result.actor_id);
+            assert!(!b.units.iter().any(|u| u.id == actor));
+            assert!(b.units.iter().any(|u| u.id.to_string() == result.result_actor_id));
+            assert!(a.trace_results.is_empty());
+            saw_conversion = true;
+            break;
+        }
+    }
+    assert!(saw_conversion, "NOT_COVERED: no directly witnessed traced Unload conversion");
+}

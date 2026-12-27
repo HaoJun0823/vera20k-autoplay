@@ -89,7 +89,56 @@ impl TraceState {
         })
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RenderCandidate {
+    pub actor: u64,
+    pub revision: u64,
+    pub tick: u64,
+    pub native_ticket: String,
+}
+
 impl TraceContext {
+    pub(super) fn candidate(
+        &self, picture: &super::super::spatial_replica::Replica, admission_tick: u64,
+        sequence: u64, local_tick: u64,
+    ) -> Option<RenderCandidate> {
+        use super::super::spatial_replica::ActorId;
+        if local_tick != 0 { return None; }
+        let header = picture.header()?;
+        let result = picture.trace_outcomes().iter().find(|r| {
+            r.session_id == self.session && r.trace_id == self.trace
+                && r.evidence_mode == "native_gui" && r.actor_id.0 == self.actor()
+                && r.client_order_id == self.client_order_id.to_string()
+                && r.admission_tick == admission_tick.to_string()
+                && r.sequence == sequence.to_string()
+        })?;
+        let actor = picture.actors().get(&result.result_actor_id)?;
+        if !actor.owned || actor.category != crate::map::entities::EntityCategory::Structure
+            || picture.actors().contains_key(&ActorId(self.actor()))
+        { return None; }
+        Some(RenderCandidate { actor: actor.id.0, revision: header.revision,
+            tick: header.tick, native_ticket: result.native_ticket.clone() })
+    }
+
+    pub(super) fn presented(&self, candidate: RenderCandidate) {
+        let fields = json!({
+            "verified":true, "revision":candidate.revision.to_string(),
+            "replica_tick":candidate.tick.to_string(),
+            "result_actor_id":candidate.actor.to_string(), "local_tick":"0",
+            "native_ticket":candidate.native_ticket
+        });
+        // The accepted revision is observed earlier on the app thread. Emit
+        // its evidence only when the same revision has an actual present.
+        self.emit("verified_replica_applied", "client_replica", fields);
+        self.emit("presentation_actor_observed", "client_render", json!({
+            "presented":true, "revision":candidate.revision.to_string(),
+            "replica_tick":candidate.tick.to_string(),
+            "result_actor_id":candidate.actor.to_string(), "local_tick":"0",
+            "native_ticket":candidate.native_ticket,
+            "render_frame_id":format!("{}-r{}", self.trace, candidate.revision)
+        }));
+    }
+
     pub(super) fn actor(&self) -> u64 { self.selection.actor }
     fn base(&self, event: &str, source: &str) -> Value {
         json!({

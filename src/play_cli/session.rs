@@ -1,6 +1,7 @@
 //! Own the CLI's match and adapt requests to the headless engine APIs.
 
 use std::path::PathBuf;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::headless_scenario;
 use crate::rules::object_type::ObjectCategory;
@@ -12,13 +13,13 @@ use crate::sim::production::{
     power_balance_for_owner,
 };
 use crate::sim::runtime::SimRuntime;
-use crate::sim::world::{FrameEffects, Simulation, TickLane};
+use crate::sim::world::{FrameEffects, NativeDeployTraceEvent, Simulation, TickLane};
 use crate::skirmish_launch::{AiDifficulty, LaunchCountry};
 use crate::util::fixed_math::SIM_TICK_HZ;
 
 use super::command::{Order, Request};
 use super::observe::{
-    BuildOption, Event, Factory, FinishReason, House, Object, Observation, SCHEMA,
+    BuildOption, Event, Factory, FinishReason, House, NativeDeployTraceResult, Object, Observation, SCHEMA,
 };
 
 const MAX_STEP: u32 = 4096;
@@ -53,6 +54,8 @@ pub struct Session {
     map_source_sha256: Option<String>,
     rules_hash: String,
     next_trace_ticket: u64,
+    trace_pending: BTreeMap<u64, (u64, Option<u64>)>,
+    trace_results: VecDeque<NativeDeployTraceResult>,
 }
 
 impl Session {
@@ -137,6 +140,8 @@ impl Session {
             map_source_sha256: None,
             rules_hash,
             next_trace_ticket: 1,
+            trace_pending: BTreeMap::new(),
+            trace_results: VecDeque::new(),
         }
     }
 
@@ -177,18 +182,26 @@ impl Session {
     }
 
     fn queue_traced_deploy(&mut self, unit: u64) -> Result<Event, String> {
-        // Allocate only after the exact same native admission path succeeds.
-        // The ticket identifies this enqueue call, not a completed receiver.
         let ticket = self.next_trace_ticket;
-        let next = ticket.checked_add(1).ok_or("native trace ticket exhausted")?;
-        let Event::Queued { tick } = self.queue(Order::Deploy { unit })? else {
+        // Reject before native admission; no wrap, truncation or reuse.
+        if !crate::sim::mission::MissionCom::valid_deploy_trace_ticket(ticket) {
+            return Err("native trace ticket exhausted".into());
+        }
+        let Event::Queued { tick } = self.queue_with_trace(Order::Deploy { unit }, ticket)? else {
             return Err("unexpected native deploy admission event".into());
         };
-        self.next_trace_ticket = next;
+        self.next_trace_ticket += 1;
+        // Diagnostic eviction never modifies gameplay or queued commands.
+        if self.trace_pending.len() >= 32 { let _ = self.trace_pending.pop_first(); }
+        self.trace_pending.insert(ticket, (unit, None));
         Ok(Event::TracedQueued { tick, native_ticket: format!("n{ticket}") })
     }
 
     fn queue(&mut self, order: Order) -> Result<Event, String> {
+        self.queue_with_trace(order, 0)
+    }
+
+    fn queue_with_trace(&mut self, order: Order, ticket: u64) -> Result<Event, String> {
         let sim = self.sim();
         if sim.session().input_locked() {
             return Err("scenario input is locked".into());
@@ -262,9 +275,12 @@ impl Session {
             }
             payload => CommandEnvelope::new(self.house, tick, payload),
         };
-        if !self.runtime.simulation.issue_local_command(envelope) {
-            return Err("local command queue refused the order".into());
-        }
+        let admitted = if ticket == 0 {
+            self.runtime.simulation.issue_local_command(envelope)
+        } else {
+            self.runtime.simulation.issue_traced_deploy_command(envelope, ticket)
+        };
+        if !admitted { return Err("local command queue refused the order".into()); }
         Ok(Event::Queued { tick })
     }
 
@@ -273,14 +289,21 @@ impl Session {
         let remaining = self
             .max_ticks
             .map_or(u64::MAX, |limit| limit.saturating_sub(tick));
-        let mut effects = FrameEffects::default();
         for _ in 0..u64::from(ticks).min(remaining) {
-            let frame = match self.runtime.advance_frame(
-                &[],
-                1000 / SIM_TICK_HZ,
-                TickLane::Ordinary,
-                &mut effects,
-            ) {
+            let mut trace_events = Vec::new();
+            let mut overflow = false;
+            let frame = match {
+                let mut observe = |event| {
+                    if trace_events.len() < 128 { trace_events.push(event); }
+                    else { overflow = true; }
+                };
+                let mut effects = if self.trace_pending.is_empty() {
+                    FrameEffects::default()
+                } else {
+                    FrameEffects::default().with_native_deploy_trace(&mut observe)
+                };
+                self.runtime.advance_frame(&[], 1000 / SIM_TICK_HZ, TickLane::Ordinary, &mut effects)
+            } {
                 Ok(frame) => frame,
                 Err(error) => {
                     return Event::Error {
@@ -294,6 +317,10 @@ impl Session {
                     message: "headless skirmish suspended its frame".into(),
                     fatal: true,
                 };
+            }
+            if frame.tick.frame_committed {
+                if overflow { self.trace_pending.clear(); }
+                else { self.commit_deploy_trace(trace_events); }
             }
             if !frame.tick.frame_committed {
                 // A spectator's view holds the end of a match it took no
@@ -320,6 +347,44 @@ impl Session {
         Event::State {
             observation: self.observe(),
         }
+    }
+
+    fn commit_deploy_trace(&mut self, events: Vec<NativeDeployTraceEvent>) {
+        let tick = self.sim().session().tick();
+        for event in &events {
+            if let NativeDeployTraceEvent::Receiver { ticket, actor, applied } = *event {
+                if let Some((expected, receiver_tick)) = self.trace_pending.get_mut(&ticket) {
+                    if *expected == actor && applied && receiver_tick.is_none() {
+                        *receiver_tick = Some(tick);
+                    } else {
+                        let _ = self.trace_pending.remove(&ticket);
+                    }
+                }
+            }
+        }
+        for event in events {
+            let NativeDeployTraceEvent::Conversion { ticket, actor, result } = event else { continue; };
+            let Some((expected, Some(receiver_tick))) = self.trace_pending.remove(&ticket) else { continue; };
+            if expected != actor || actor == result || receiver_tick > tick { continue; }
+            let sim = self.sim();
+            let original_alive = sim.entities().get_with_hot(actor)
+                .is_some_and(|(_, hot)| hot.is_alive() && !hot.status().in_limbo());
+            let result_live = sim.entities().get_with_hot(result).is_some_and(|(entity, hot)| {
+                entity.owner() == self.house && entity.category() == crate::map::entities::EntityCategory::Structure
+                    && hot.is_alive() && !hot.status().in_limbo()
+            });
+            if original_alive || !result_live { continue; }
+            if self.trace_results.len() >= 32 { let _ = self.trace_results.pop_front(); }
+            self.trace_results.push_back(NativeDeployTraceResult {
+                native_ticket: format!("n{ticket}"), actor_id: actor.to_string(),
+                result_actor_id: result.to_string(), receiver_tick: receiver_tick.to_string(),
+                commit_tick: tick.to_string(),
+            });
+        }
+    }
+
+    pub(super) fn trace_results(&self) -> Vec<NativeDeployTraceResult> {
+        self.trace_results.iter().cloned().collect()
     }
 
     fn finish(&self, reason: FinishReason) -> Event {
@@ -477,6 +542,7 @@ impl Session {
             units,
             contacts,
             factories: self.observe_factories(),
+            trace_results: self.trace_results(),
         }
     }
 
@@ -502,5 +568,43 @@ impl Session {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod trace_ticket_budget_tests {
+    use super::*;
+    use crate::sim::mission::MissionCom;
+
+    #[test]
+    fn exhausted_trace_ticket_refuses_before_admission_without_reuse() {
+        let mut sim = Simulation::new();
+        let house = sim.interner_mut_for_test().intern("Player");
+        let mut session = Session::from_runtime(SimRuntime::from_simulation(sim), house, None);
+        let exhausted = MissionCom::MAX_DEPLOY_TRACE_TICKET + 1;
+        session.next_trace_ticket = exhausted;
+        let before = session.sim().state_hash();
+        let pending = session.sim().pending_local_command_count();
+        for _ in 0..2 {
+            match session.handle(Request::TracedDeploy { unit: 1 }) {
+                Event::Error { message, fatal: false } => {
+                    assert_eq!(message, "native trace ticket exhausted");
+                }
+                other => panic!("exhausted ticket must refuse before admission: {other:?}"),
+            }
+            assert_eq!(session.next_trace_ticket, exhausted);
+            assert!(session.trace_pending.is_empty());
+            assert!(session.trace_results.is_empty());
+            assert_eq!(session.sim().pending_local_command_count(), pending);
+            assert_eq!(session.sim().state_hash(), before);
+        }
+        // Ordinary Deploy still uses the ordinary admission path, not the
+        // trace counter; this empty fixture refuses only for its own reasons.
+        match session.handle(Request::Order { order: Order::Deploy { unit: 1 } }) {
+            Event::Error { message, fatal: false } => {
+                assert_ne!(message, "native trace ticket exhausted");
+            }
+            other => panic!("absent actor must be refused: {other:?}"),
+        }
     }
 }

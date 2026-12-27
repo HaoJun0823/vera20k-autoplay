@@ -71,3 +71,15 @@ test('runtime client order identity cannot change or disappear', () => {
   delete r[4].client_order_id;
   assert.equal(check(r).status, 'INVALID');
 });
+
+test('committed receiver and presentation ticket must agree', () => {
+  const r = rows();
+  r[5].receiver_tick = '322';
+  r[6].native_ticket = r[7].native_ticket = 'q1';
+  assert.equal(check(r).status, 'TRACE_COMPLETE');
+  r[5].receiver_tick = '320';
+  assert.equal(check(r).status, 'INVALID');
+  r[5].receiver_tick = '322';
+  r[7].native_ticket = 'q2';
+  assert.equal(check(r).status, 'INVALID');
+});

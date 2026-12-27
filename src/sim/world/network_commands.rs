@@ -378,6 +378,7 @@ impl<'a> NetworkCommandQueues<'a> {
                 QueuedCommand::Native {
                     record: mirror.clone(),
                     diagnostic_issue_tick,
+                    trace_ticket: 0,
                 },
                 true,
                 crate::sim::command_queue::DoListInsertion::Back,

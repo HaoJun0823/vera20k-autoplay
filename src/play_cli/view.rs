@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::map::entities::EntityCategory;
 use crate::sim::movement::ground_pose::position_world_coord;
-use super::observe::{BuildOption, Factory, House};
+use super::observe::{BuildOption, Factory, House, NativeDeployTraceResult};
 use super::session::Session;
 
 pub const VIEW_SCHEMA: &str = "vera20k.spatial.view.v1";
@@ -105,6 +105,8 @@ pub struct FrameView {
     pub build_options: Vec<BuildOption>,
     pub actors: Vec<ViewActor>,
     pub cells: Vec<ViewCell>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trace_results: Vec<NativeDeployTraceResult>,
 }
 
 impl Session {
@@ -176,6 +178,7 @@ impl Session {
             factories: self.observe_factories(),
             build_options: self.observe_build_options(),
             actors, cells,
+            trace_results: self.trace_results(),
         })
     }
 }

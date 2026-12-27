@@ -3221,6 +3221,26 @@ impl Simulation {
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
     ) -> bool {
+        self.deploy_mcv_impl(stable_id, rules, registry, frame_effects, 0)
+    }
+
+    /// Only Mission_Unload's actual conversion call carries its continuation.
+    /// The Per_Cell_Process retry path is deliberately not certified here.
+    pub(crate) fn deploy_mcv_from_unload(
+        &mut self, stable_id: u64, rules: &RuleSet,
+        registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        frame_effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        let ticket = self.substrate.entities.mission(stable_id)
+            .map_or(0, |mission| mission.current_deploy_trace_ticket());
+        self.deploy_mcv_impl(stable_id, rules, registry, frame_effects, ticket)
+    }
+
+    fn deploy_mcv_impl(
+        &mut self, stable_id: u64, rules: &RuleSet,
+        registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        frame_effects: &mut FrameEffects<'_>, trace_ticket: u64,
+    ) -> bool {
         // Native early exits on a NavCom (0x7393E4) or the locomotor's
         // Is_Moving (vt+0x10 at 0x00739405, 0x73940A) retain runtime +0x68C.
         // They must not attempt placement while stopping.
@@ -3929,6 +3949,11 @@ impl Simulation {
             });
         }
 
+        if trace_ticket != 0 && is_construction_yard {
+            frame_effects.native_deploy_trace_event(super::NativeDeployTraceEvent::Conversion {
+                ticket: trace_ticket, actor: stable_id, result: new_sid,
+            });
+        }
         true
     }
 

@@ -166,6 +166,61 @@ struct Changes<T, K> {
     remove: Vec<K>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(super) struct TraceOutcome {
+    pub session_id: String,
+    pub trace_id: String,
+    pub evidence_mode: String,
+    pub actor_id: ActorId,
+    pub client_order_id: String,
+    pub native_ticket: String,
+    pub result_actor_id: ActorId,
+    pub receiver_tick: String,
+    pub commit_tick: String,
+    pub admission_tick: String,
+    pub sequence: String,
+}
+
+fn canonical_counter(s: &str) -> Option<u64> {
+    let n: u64 = s.parse().ok()?;
+    (n.to_string() == s && n <= MAX_WIRE_COUNTER).then_some(n)
+}
+
+impl TraceOutcome {
+    fn valid_at(&self, tick: u64) -> bool {
+        let key = |s: &str| !s.is_empty() && s.len() <= 128 &&
+            s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b));
+        let (Some(admission), Some(receiver), Some(commit), Some(sequence)) = (
+            canonical_counter(&self.admission_tick), canonical_counter(&self.receiver_tick),
+            canonical_counter(&self.commit_tick), canonical_counter(&self.sequence),
+        ) else { return false; };
+        let Some(ticket) = self.native_ticket.strip_prefix('n').and_then(|s| s.parse::<u64>().ok()) else {
+            return false;
+        };
+        key(&self.session_id) && key(&self.trace_id)
+            && matches!(self.evidence_mode.as_str(), "native_gui" | "fixture" | "protocol")
+            && self.actor_id.0 != 0 && self.result_actor_id.0 != 0 && self.actor_id != self.result_actor_id
+            && ticket != 0 && format!("n{ticket}") == self.native_ticket
+            && self.client_order_id.parse::<u64>().is_ok_and(|id| id != 0 && id.to_string() == self.client_order_id)
+            && sequence != 0 && admission <= receiver && receiver <= commit && commit <= tick
+    }
+}
+
+fn validated_trace_outcomes(raw: serde_json::Value, tick: u64) -> Vec<TraceOutcome> {
+    // Malformed optional diagnostics cannot authorize or invalidate a gameplay view.
+    if !raw.as_array().is_some_and(|rows| rows.len() <= 32) { return Vec::new(); }
+    let Ok(rows) = serde_json::from_value::<Vec<TraceOutcome>>(raw) else { return Vec::new(); };
+    let mut tickets = BTreeSet::new();
+    let mut traces = BTreeSet::new();
+    if rows.iter().any(|row| !row.valid_at(tick)
+        || !tickets.insert(row.native_ticket.as_str())
+        || !traces.insert((row.session_id.as_str(), row.trace_id.as_str())))
+    {
+        return Vec::new();
+    }
+    rows
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Patch {
     schema: String,
@@ -177,6 +232,8 @@ pub struct Patch {
     header: Header,
     actors: Changes<Actor, ActorId>,
     cells: Changes<Cell, String>,
+    #[serde(default)]
+    trace_outcomes: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -184,6 +241,7 @@ pub struct Replica {
     header: Option<Header>,
     actors: BTreeMap<ActorId, Actor>,
     cells: BTreeMap<(u16, u16), Cell>,
+    trace_outcomes: Vec<TraceOutcome>,
 }
 
 impl Replica {
@@ -191,12 +249,13 @@ impl Replica {
     pub fn actors(&self) -> &BTreeMap<ActorId, Actor> { &self.actors }
     pub fn cells(&self) -> &BTreeMap<(u16, u16), Cell> { &self.cells }
     pub fn baseline(&self) -> Option<u64> { self.header.as_ref().map(|h| h.revision) }
+    pub(super) fn trace_outcomes(&self) -> &[TraceOutcome] { &self.trace_outcomes }
 
     /// Validate the complete patch before touching any published row. A bad
     /// packet never advances the acknowledged revision, nor partially changes
     /// the picture. A removal only means a row left this interest rectangle.
     pub fn apply(&mut self, expected: &ExpectedWorld, requested: Rect, patch: Patch) -> Result<(), &'static str> {
-        let Patch { schema, map_source_sha256, rules_hash, map_width, map_height, header, actors, cells } = patch;
+        let Patch { schema, map_source_sha256, rules_hash, map_width, map_height, header, actors, cells, trace_outcomes } = patch;
         if schema != SCHEMA || !expected.valid()
             || !map_source_sha256.eq_ignore_ascii_case(&expected.map_source_sha256)
             || !rules_hash.eq_ignore_ascii_case(&expected.rules_hash)
@@ -234,6 +293,7 @@ impl Replica {
         for row in actors.upsert { self.actors.insert(row.id, row); }
         for key in cell_removals { self.cells.remove(&key); }
         for row in cells.upsert { self.cells.insert((row.x, row.y), row); }
+        self.trace_outcomes = validated_trace_outcomes(trace_outcomes, header.tick);
         self.header = Some(header);
         Ok(())
     }

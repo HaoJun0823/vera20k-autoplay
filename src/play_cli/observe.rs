@@ -67,6 +67,16 @@ pub enum FinishReason {
     MatchEnded,
 }
 
+/// Committed diagnostic result; decimal strings preserve all ID bits.
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeDeployTraceResult {
+    pub native_ticket: String,
+    pub actor_id: String,
+    pub result_actor_id: String,
+    pub receiver_tick: String,
+    pub commit_tick: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Observation {
     pub tick: u64,
@@ -79,6 +89,8 @@ pub struct Observation {
     /// Non-owned objects in visible cells. This is a diagnostic view of those cells.
     pub contacts: Vec<Object>,
     pub factories: Vec<Factory>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trace_results: Vec<NativeDeployTraceResult>,
 }
 
 #[derive(Debug, Serialize)]
