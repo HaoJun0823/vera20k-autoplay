@@ -103,11 +103,19 @@ impl Connection {
     /// response is admission, not execution; the subsequent picture is the
     /// evidence for the outcome. An explicit nonfatal refusal is not retried.
     pub fn issue(&mut self, order: &Order) -> Result<OrderReply, String> {
+        self.issue_with_trace(order, None)
+    }
+
+    pub(super) fn issue_with_trace(
+        &mut self, order: &Order, trace: Option<serde_json::Value>,
+    ) -> Result<OrderReply, String> {
         if self.uncertain_order { return Err("previous order outcome is uncertain; stop this attachment".into()); }
         if !self.view_current { return Err("no current verified spatial view".into()); }
         let view_tick = self.replica.header().ok_or("missing spatial header")?.tick;
         self.uncertain_order = true;
-        let reply: OrderReply = self.post("/request", json!({"cmd": "order", "order": order}))?;
+        let mut body = json!({"cmd": "order", "order": order});
+        if let Some(trace) = trace { body["trace"] = trace; }
+        let reply: OrderReply = self.post("/request", body)?;
         match &reply {
             OrderReply::Queued { tick, sequence } if *tick >= view_tick && *tick >= self.last_order_tick
                 && *tick <= 9_007_199_254_740_991 && *sequence > self.last_sequence && *sequence <= 9_007_199_254_740_991 => {

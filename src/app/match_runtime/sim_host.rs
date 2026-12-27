@@ -27,6 +27,10 @@
 //! moves to the simulation thread, and the few routes that must stay
 //! synchronous are the ones still named here.
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[path = "spatial_trace.rs"]
+mod spatial_trace;
+
 use std::any::Any;
 use std::sync::{Arc, Condvar, PoisonError};
 
@@ -180,6 +184,10 @@ struct SpatialPreview {
     /// The latest presentation-local selection, reapplied after a new verified
     /// view rebuilds draw-only actors. These IDs are never sent as a command.
     selection: Vec<u64>,
+    trace: spatial_trace::TraceState,
+    last_trace: Option<spatial_trace::TraceContext>,
+    // At most one supplementary observation per submitted command.
+    trace_view_observed: bool,
 }
 
 /// Receipt for one native order accepted into the spatial transport. This is
@@ -247,6 +255,23 @@ impl SimHost {
 
     pub fn spatial_preview_active(&self) -> bool { self.spatial_preview }
 
+    /// Scope provenance to actual desktop window-event dispatch, not the
+    /// shared replay/input-driver entry points. No gameplay state changes.
+    pub fn begin_spatial_native_input(&mut self, d_key: bool) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if let Some(view) = self.spatial_view.as_mut() {
+            view.trace.begin(if d_key { spatial_trace::InputKind::DKey }
+                else { spatial_trace::InputKind::Left });
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let _ = d_key;
+    }
+
+    pub fn end_spatial_native_input(&mut self) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if let Some(view) = self.spatial_view.as_mut() { view.trace.end(); }
+    }
+
     /// Start a native-art spatial preview. Local gameplay writes are never
     /// admitted; a translated gameplay command may go only to server admission
     /// through the bounded spatial transport. A failed attachment remains frozen.
@@ -297,13 +322,29 @@ impl SimHost {
         let client_order_id = view.next_order_id;
         let order_json = serde_json::to_string(&order)
             .map_err(|_| "spatial order could not be serialized for its ticket".to_owned())?;
-        view.io.submit(super::spatial_io::Operation::Order(order)).map_err(|error| match error {
+        let trace = match &order {
+            super::spatial_replica::Order::Deploy { unit } =>
+                view.trace.deploy(unit.0, &view.selection, client_order_id),
+            _ => None,
+        };
+        if let Some(trace) = &trace { trace.generated(); }
+        let submitted = view.io.submit_with_trace(
+            super::spatial_io::Operation::Order(order),
+            trace.as_ref().map(|trace| trace.wire()),
+        ).map_err(|error| match error {
             super::spatial_io::SubmitError::Busy =>
                 "spatial input busy; wait for the outstanding operation receipt".to_owned(),
             super::spatial_io::SubmitError::NoCurrentView =>
                 "spatial order requires a new verified view".to_owned(),
             super::spatial_io::SubmitError::Closed => "spatial attachment is closed".to_owned(),
-        })?;
+        });
+        if let Err(error) = submitted {
+            if let Some(trace) = &trace { trace.abort(); }
+            return Err(error);
+        }
+        if let Some(trace) = &trace { trace.submitted(observed_tick); }
+        view.last_trace = trace;
+        view.trace_view_observed = false;
         view.next_order_id = view.next_order_id.wrapping_add(1);
         view.last_order = Some(SpatialOrderRecord {
             client_order_id, observed_tick, state: SpatialOrderState::Submitted,
@@ -334,6 +375,7 @@ impl SimHost {
         let Some(view) = self.spatial_view.as_mut() else { return false; };
         view.selection.clear();
         view.selection.extend_from_slice(ids);
+        view.trace.selected(ids);
         self.forget_frame();
         true
     }
@@ -358,6 +400,8 @@ impl SimHost {
         self.spatial_view = Some(SpatialPreview {
             io, last: None, fog: Vec::new(), next_poll: Instant::now(),
             next_order_id: 1, last_order: None, selection: Vec::new(),
+            trace: spatial_trace::TraceState::from_env(self.scenario_generation),
+            last_trace: None, trace_view_observed: false,
         });
     }
 
@@ -407,6 +451,7 @@ impl SimHost {
                             runtime.simulation.replace_spatial_draw_actors(&rows, &runtime.resources.rules)?;
                             if !runtime.simulation.select_spatial_draw_actors(&view.selection) {
                                 view.selection.clear();
+                                view.trace.selected(&[]);
                             }
                         }
                         runtime.simulation.update_spatial_draw_fog(&view.fog, &fog);
@@ -416,9 +461,26 @@ impl SimHost {
                     if view.last.is_none() && let Some(header) = picture.header() {
                         log::info!("spatial native preview received first verified view: server tick {}, actors {}, local tick remains 0", header.tick, picture.actors().len());
                     }
+                    if !view.trace_view_observed
+                        && let Some(trace) = &view.last_trace
+                        && let Some(record) = &view.last_order
+                        && let SpatialOrderState::Queued { tick, .. } = &record.state
+                        && record.client_order_id == trace.client_order_id
+                        && let Some(header) = picture.header()
+                        && header.tick >= *tick
+                        && let Some(runtime) = self.runtime.as_ref()
+                    {
+                        trace.view_observed(header.revision, header.tick,
+                            picture.actors().contains_key(&super::spatial_replica::ActorId(trace.actor())),
+                            runtime.simulation.session().tick());
+                        view.trace_view_observed = true;
+                    }
                     view.last = Some(picture);
                 }
-                Completion::Failed { message, .. } => return Err(message),
+                Completion::Failed { message, .. } => {
+                    if let Some(trace) = &view.last_trace { trace.abort(); }
+                    return Err(message);
+                }
                 Completion::Order(reply) => {
                     let Some(record) = view.last_order.as_mut() else {
                         return Err("spatial order receipt without a submitted order".into());
@@ -437,6 +499,7 @@ impl SimHost {
                             log::warn!(
                                 "spatial order refused: client_order_id {client_order_id}, fatal {fatal}: {message}"
                             );
+                            if let Some(trace) = &view.last_trace { trace.abort(); }
                             record.state = SpatialOrderState::Refused { message };
                         }
                     }

@@ -337,3 +337,13 @@ fn spatial_view_without_terrain_fails_without_advancing() {
     assert!(matches!(result, Event::Error { fatal: false, .. }));
     assert_eq!(session.sim().session().tick(), tick);
 }
+
+#[test]
+fn traced_deploy_for_unknown_actor_is_not_admitted() {
+    let (events, _) = events(
+        "{\"cmd\":\"traced_deploy\",\"unit\":\"18446744073709551615\"}\n{\"cmd\":\"quit\"}\n"
+    );
+    assert_eq!(events[0]["event"], "error");
+    assert_eq!(events[0]["fatal"], false);
+    assert!(events[0].get("native_ticket").is_none());
+}

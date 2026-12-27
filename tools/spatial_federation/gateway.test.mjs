@@ -91,3 +91,42 @@ test('diagnostic probe reports the server rejection without a GUI or game comman
     return true;
   });
 });
+
+test('traced native admission keeps exact ids and ordinary receipt shape', async t => {
+  const backend = new NativeBackend(process.execPath, [fixture, '--mode', 'deploy-view'], { timeoutMs: 3000 });
+  const match = new MatchClock(backend, { intervalMs: 20 });
+  const rows = [];
+  const { server, token } = createGateway(match, undefined, {
+    traceSession: 'run-test', traceSink: row => rows.push(row),
+  });
+  t.after(() => { match.stop(); server.close(); server.closeAllConnections(); });
+  await match.start();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/request`;
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  const post = body => fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+  const actor = '18446744073709551615';
+  const trace = { session_id: 'run-test', trace_id: 't1', evidence_mode: 'fixture', actor_id: actor, client_order_id: '1' };
+  const request = { cmd: 'order', order: { action: 'deploy', unit: actor }, trace };
+  // Direct use of the private native command is not exposed via HTTP.
+  assert.equal((await post({ cmd: 'traced_deploy', unit: actor })).status, 400);
+  assert.equal((await post({ ...request, trace: { ...trace, session_id: 'wrong' } })).status, 400);
+  assert.equal((await post({ ...request, trace: { ...trace, actor_id: '1' } })).status, 400);
+  assert.equal((await post({ ...request, trace: { ...trace, evidence_mode: 'invented' } })).status, 400);
+  assert.equal(rows.length, 0);
+  const res = await post(request);
+  assert.equal(res.status, 200);
+  const receipt = await res.json();
+  assert.deepEqual(Object.keys(receipt).sort(), ['event', 'sequence', 'tick']);
+  assert.equal(receipt.event, 'queued');
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0], {
+    schema: 'vera20k.spatial.f1d.trace.v1', ...trace,
+    event: 'server_order_queued', source: 'server_admission', command: 'DeployMcv',
+    receipt: 'queued', admission_tick: String(receipt.tick), sequence: String(receipt.sequence),
+    native_ticket: 'n1',
+  });
+  const refused = await post({ ...request, trace: { ...trace, trace_id: 't2', client_order_id: '2' } });
+  assert.equal((await refused.json()).event, 'error');
+  assert.equal(rows.length, 1, 'refusal must not emit admission');
+});

@@ -24,6 +24,11 @@ pub enum Event {
     Queued {
         tick: u64,
     },
+    /// Native CLI admission identity, not an execution acknowledgement.
+    TracedQueued {
+        tick: u64,
+        native_ticket: String,
+    },
     BuildOptions {
         options: Vec<BuildOption>,
     },

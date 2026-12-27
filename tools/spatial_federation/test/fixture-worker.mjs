@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 const args = process.argv.slice(2);
 const opt = (name, fallback) => args.includes(name) ? args[args.indexOf(name) + 1] : fallback;
 let tick = 0;
-let deployPending = false, deployed = false;
+let deployPending = false, deployed = false, traceTicket = 0;
 const mcvId = "18446744073709551615";
 const house = { name: "Home", credits: 10000, spent_credits: 0, power_output: 0, power_drain: 0 };
 const mode = opt('--mode', 'normal');
@@ -21,6 +21,10 @@ else {
       tick = Math.min(limit, tick + req.ticks + (mode === 'wrong-tick' ? 1 : 0));
       if (tick === limit) { emit({ event: 'finished', reason: 'tick_limit', observation: obs() }); break; }
       emit({ event: 'state', observation: obs() });
+    } else if (req.cmd === 'traced_deploy') {
+      if (mode !== 'deploy-view' || req.unit !== mcvId || deployed || deployPending)
+        emit({ event: 'error', fatal: false, message: 'fixture refused deploy' });
+      else { deployPending = true; emit({ event: 'traced_queued', tick, native_ticket: `n${++traceTicket}` }); }
     } else if (req.cmd === 'order') {
       if (req.order?.action === 'reject') emit({ event: 'error', fatal: false, message: 'fixture refusal' });
       else if (mode === 'deploy-view') {

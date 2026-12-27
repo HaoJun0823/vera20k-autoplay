@@ -5,7 +5,29 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { parseSafeJson } from './backend.mjs';
 import { ViewStream } from './view.mjs';
 
-export function createGateway(clock, token = randomBytes(32).toString('hex')) {
+const key = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value);
+const positiveU64 = value => typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value) && BigInt(value) <= 0xffffffffffffffffn;
+
+function tracedDeploy(request, session) {
+  const trace = request.trace;
+  if (!key(session) || !trace || typeof trace !== 'object' || Array.isArray(trace) ||
+      Object.keys(trace).sort().join(',') !== 'actor_id,client_order_id,evidence_mode,session_id,trace_id' ||
+      trace.session_id !== session || !key(trace.trace_id) ||
+      !['native_gui', 'fixture', 'protocol'].includes(trace.evidence_mode) ||
+      !positiveU64(trace.actor_id) || !positiveU64(trace.client_order_id) ||
+      request.cmd !== 'order' || request.order?.action !== 'deploy' ||
+      request.order?.unit !== trace.actor_id ||
+      Object.keys(request).sort().join(',') !== 'cmd,order,trace' ||
+      Object.keys(request.order).sort().join(',') !== 'action,unit') {
+    throw new Error('invalid or disabled spatial trace metadata');
+  }
+  return { trace, native: { cmd: 'traced_deploy', unit: trace.actor_id } };
+}
+
+export function createGateway(clock, token = randomBytes(32).toString('hex'), {
+  traceSession = process.env.VERA20K_SPATIAL_TRACE_SESSION,
+  traceSink = row => console.info('spatial_f1d_trace ' + JSON.stringify(row)),
+} = {}) {
   const views = new ViewStream(clock);
   const authorized = req => {
     const provided = Buffer.from(req.headers.authorization ?? '');
@@ -26,7 +48,28 @@ export function createGateway(clock, token = randomBytes(32).toString('hex')) {
         chunks.push(chunk);
       }
       request = parseSafeJson(Buffer.concat(chunks).toString('utf8'));
-      const result = req.url === '/view' ? await views.poll(request) : await clock.submit(request);
+      let result;
+      if (req.url === '/view') {
+        result = await views.poll(request);
+      } else if (request && Object.hasOwn(request, 'trace')) {
+        const { trace, native } = tracedDeploy(request, traceSession);
+        result = await clock.submit(native);
+        if (result.event === 'traced_queued') {
+          // The ticket comes from native CLI, sequence from MatchClock.
+          // GUI provenance is client-asserted, not authenticated by this log.
+          try {
+            traceSink({ schema: 'vera20k.spatial.f1d.trace.v1', ...trace,
+              event: 'server_order_queued', source: 'server_admission',
+              command: 'DeployMcv', receipt: 'queued', admission_tick: String(result.tick),
+              sequence: String(result.sequence), native_ticket: result.native_ticket });
+          } catch { /* diagnostics must not change an admitted order's response */ }
+          result = { event: 'queued', tick: result.tick, sequence: result.sequence };
+        }
+      } else {
+        // The diagnostic native request is not a public HTTP command.
+        if (request?.cmd === 'traced_deploy') throw new Error('unsupported client request');
+        result = await clock.submit(request);
+      }
       send(res, 200, result);
     } catch (error) {
       // Do not log Authorization, request payloads, or unbounded worker text.

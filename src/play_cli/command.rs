@@ -17,6 +17,11 @@ pub enum Request {
     View { rect: super::view::ViewRect },
     Quit,
     Order { order: Order },
+    /// Diagnostic-only admission of the same native Deploy order.
+    TracedDeploy {
+        #[serde(deserialize_with = "deserialize_id")]
+        unit: u64,
+    },
 }
 
 #[derive(Debug, Deserialize)]

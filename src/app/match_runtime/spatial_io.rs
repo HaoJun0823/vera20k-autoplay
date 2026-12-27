@@ -15,6 +15,11 @@ pub enum Operation {
     Order(Order),
 }
 
+struct Work {
+    operation: Operation,
+    trace: Option<serde_json::Value>,
+}
+
 pub enum Completion {
     View(Arc<Replica>),
     Order(OrderReply),
@@ -35,7 +40,7 @@ pub enum SubmitError {
 /// not reuse a capability with an uncertain order outcome. No blocking join
 /// is performed on the event loop.
 pub struct SpatialIo {
-    requests: Option<mpsc::SyncSender<Operation>>,
+    requests: Option<mpsc::SyncSender<Work>>,
     replies: mpsc::Receiver<Completion>,
     pending_order: Option<bool>,
     cancelled: Arc<AtomicBool>,
@@ -45,11 +50,11 @@ pub struct SpatialIo {
 
 impl SpatialIo {
     pub fn start(mut connection: Connection, wake: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Self> {
-        Self::spawn(move |operation| {
-            let result = match operation {
+        Self::spawn_work(move |work| {
+            let result = match work.operation {
                 Operation::View(rect) => connection.poll(rect)
                     .map(|picture| Completion::View(Arc::new(picture.clone()))),
-                Operation::Order(order) => connection.issue(&order).map(Completion::Order),
+                Operation::Order(order) => connection.issue_with_trace(&order, work.trace).map(Completion::Order),
             };
             result.unwrap_or_else(|message| Completion::Failed {
                 message,
@@ -60,6 +65,13 @@ impl SpatialIo {
 
     pub(super) fn spawn(
         mut execute: impl FnMut(Operation) -> Completion + Send + 'static,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<Self> {
+        Self::spawn_work(move |work| execute(work.operation), wake)
+    }
+
+    fn spawn_work(
+        mut execute: impl FnMut(Work) -> Completion + Send + 'static,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> std::io::Result<Self> {
         let (send, receive) = mpsc::sync_channel(1);
@@ -92,13 +104,19 @@ impl SpatialIo {
     pub fn is_closed(&self) -> bool { self.requests.is_none() }
 
     pub fn submit(&mut self, operation: Operation) -> Result<(), SubmitError> {
+        self.submit_with_trace(operation, None)
+    }
+
+    pub(super) fn submit_with_trace(
+        &mut self, operation: Operation, trace: Option<serde_json::Value>,
+    ) -> Result<(), SubmitError> {
         let sender = self.requests.as_ref().ok_or(SubmitError::Closed)?;
         if self.is_busy() { return Err(SubmitError::Busy); }
         let order = matches!(&operation, Operation::Order(_));
         if order && !self.current {
             return Err(SubmitError::NoCurrentView);
         }
-        match sender.try_send(operation) {
+        match sender.try_send(Work { operation, trace }) {
             Ok(()) => {
                 self.pending_order = Some(order);
                 // Require a new verified view after every order or poll. Old

@@ -62,3 +62,12 @@ test('duplicate, wrong session, explicit abort and partial contradiction', () =>
   assert.equal(check([...r, { ...r[0], event: 'trace_aborted' }]).status, 'INVALID');
   assert.equal(check([{ ...r[3], accepted: false }]).status, 'INVALID');
 });
+
+test('runtime client order identity cannot change or disappear', () => {
+  const r = rows().map(x => ({ ...x, client_order_id: '3' }));
+  assert.equal(check(r).status, 'TRACE_COMPLETE');
+  r[4].client_order_id = '4';
+  assert.equal(check(r).status, 'INVALID');
+  delete r[4].client_order_id;
+  assert.equal(check(r).status, 'INVALID');
+});

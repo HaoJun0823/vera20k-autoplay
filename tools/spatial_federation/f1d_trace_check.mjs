@@ -25,7 +25,7 @@ export function checkTrace(records, sessionId, traceId) {
   const invalid = reason => ({ status: 'INVALID', reason });
   if (!key(sessionId) || !key(traceId)) return invalid('invalid target identity');
   const found = new Map();
-  let mode, actor;
+  let mode, actor, clientOrderId;
   for (const r of records) {
     if (!r || typeof r !== 'object' || Array.isArray(r) || r.schema !== SCHEMA
       || !key(r.session_id) || !key(r.trace_id)) return invalid('invalid trace record or schema');
@@ -39,8 +39,15 @@ export function checkTrace(records, sessionId, traceId) {
     if (!positive(r.actor_id) || (actor !== undefined && actor !== r.actor_id))
       return invalid('invalid or inconsistent MCV identity');
     actor = r.actor_id;
+    if (r.client_order_id !== undefined) {
+      if (!positive(r.client_order_id) || (clientOrderId !== undefined && clientOrderId !== r.client_order_id))
+        return invalid('invalid or inconsistent client order identity');
+      clientOrderId = r.client_order_id;
+    }
     found.set(r.event, r);
   }
+  if (clientOrderId !== undefined && [...found.values()].some(r => r.client_order_id !== clientOrderId))
+    return invalid('mixed legacy and correlated trace records');
   const get = index => found.get(stages[index][0]);
   const [input, selection, command, submit, queued, executed, replica, render] =
     stages.map((_, index) => get(index));

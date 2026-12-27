@@ -52,6 +52,7 @@ pub struct Session {
     spectate: bool,
     map_source_sha256: Option<String>,
     rules_hash: String,
+    next_trace_ticket: u64,
 }
 
 impl Session {
@@ -135,6 +136,7 @@ impl Session {
             spectate: false,
             map_source_sha256: None,
             rules_hash,
+            next_trace_ticket: 1,
         }
     }
 
@@ -163,6 +165,7 @@ impl Session {
             Request::Tick { ticks } if (1..=MAX_STEP).contains(&ticks) => return self.step(ticks),
             Request::Tick { .. } => Err(format!("ticks must be in 1..={MAX_STEP}")),
             Request::Order { order } => self.queue(order),
+            Request::TracedDeploy { unit } => self.queue_traced_deploy(unit),
             Request::Placement { type_name, x, y } => self.placement(&type_name, x, y),
             Request::Cell { x, y } => self.cell(x, y),
             Request::View { rect } => self.frame_view(rect).map(|view| Event::View { view }),
@@ -171,6 +174,18 @@ impl Session {
             message,
             fatal: false,
         })
+    }
+
+    fn queue_traced_deploy(&mut self, unit: u64) -> Result<Event, String> {
+        // Allocate only after the exact same native admission path succeeds.
+        // The ticket identifies this enqueue call, not a completed receiver.
+        let ticket = self.next_trace_ticket;
+        let next = ticket.checked_add(1).ok_or("native trace ticket exhausted")?;
+        let Event::Queued { tick } = self.queue(Order::Deploy { unit })? else {
+            return Err("unexpected native deploy admission event".into());
+        };
+        self.next_trace_ticket = next;
+        Ok(Event::TracedQueued { tick, native_ticket: format!("n{ticket}") })
     }
 
     fn queue(&mut self, order: Order) -> Result<Event, String> {

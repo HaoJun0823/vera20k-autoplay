@@ -131,7 +131,7 @@ export class MatchClock {
   }
   submit(request) {
     if (this.#phase !== 'running') return Promise.reject(new Error('match is not running'));
-    if (!request || !['order', 'build_options', 'placement', 'cell', 'view'].includes(request.cmd)) return Promise.reject(new Error('unsupported client request'));
+    if (!request || !['order', 'traced_deploy', 'build_options', 'placement', 'cell', 'view'].includes(request.cmd)) return Promise.reject(new Error('unsupported client request'));
     if (this.#queue.length >= this.#limit) return Promise.reject(new Error('command queue full'));
     return new Promise((resolve, reject) => this.#queue.push({ request, resolve, reject }));
   }
@@ -157,10 +157,13 @@ export class MatchClock {
         try {
           const event = await this.#backend.request(item.request);
           if (this.#phase !== 'running') throw new Error('match stopped');
-          const expected = { order: 'queued', build_options: 'build_options', placement: 'placement', cell: 'cell', view: 'view' }[item.request.cmd];
+          const expected = { order: 'queued', traced_deploy: 'traced_queued', build_options: 'build_options', placement: 'placement', cell: 'cell', view: 'view' }[item.request.cmd];
           if (event?.event === 'error' && event.fatal === false) { item.resolve(event); continue; }
-          if (event?.event !== expected || (expected === 'queued' && event.tick !== this.#state.tick) || (expected === 'view' && event.view?.tick !== this.#state.tick)) throw new Error('invalid native command receipt');
-          item.resolve(expected === 'queued' ? { ...event, sequence: ++this.#sequence } : event);
+          const admission = expected === 'queued' || expected === 'traced_queued';
+          if (event?.event !== expected || (admission && event.tick !== this.#state.tick) ||
+              (expected === 'traced_queued' && (typeof event.native_ticket !== 'string' || (!/^n[1-9]\d{0,19}$/.test(event.native_ticket) || BigInt(event.native_ticket.slice(1)) > 0xffffffffffffffffn))) ||
+              (expected === 'view' && event.view?.tick !== this.#state.tick)) throw new Error('invalid native command receipt');
+          item.resolve(admission ? { ...event, sequence: ++this.#sequence } : event);
         } catch (error) { item.reject(error); throw error; }
       }
       if (this.#phase !== 'running') return;
