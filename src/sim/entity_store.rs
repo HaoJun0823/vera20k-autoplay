@@ -80,6 +80,23 @@ pub struct RegionalWriteEvidence {
     pub overlap_phases:u64,
 }
 
+/// Actual native closed walk phase publications; separate from pose-only
+/// and motion-timer evidence. Never saved/hashed, never used for admission.
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+pub struct RegionalClosedWalkEvidence {
+    pub batches:u64,
+    pub actor_writes:u64,
+    pub cell_writes:u64,
+    pub crossings:u64,
+    pub cross_region_walks:u64,
+    pub max_actor_regions:usize,
+    pub max_cell_regions:usize,
+    pub max_actor_threads:usize,
+    pub max_cell_threads:usize,
+    pub actor_overlap_phases:u64,
+    pub cell_overlap_phases:u64,
+}
+
 #[derive(Debug,Clone,Copy)]
 pub enum RegionalMotionEdit {
     AdvanceBody,
@@ -158,6 +175,7 @@ struct Columns {
     regional_epoch: u64,
     regional_transfer: RegionalTransferEvidence,
     regional_receiver: RegionalReceiverEvidence,
+    regional_closed_walk: RegionalClosedWalkEvidence,
     /// VERA-only: each slot's owner, beside the records for walks that
     /// ask only whose an object is ([`EntityStore::owner_of`]). The entity's
     /// own owner is the source of truth: [`EntityStore::insert`] copies it

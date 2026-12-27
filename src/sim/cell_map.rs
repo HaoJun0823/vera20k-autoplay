@@ -65,6 +65,15 @@ impl<V> Default for CellMap<V> {
 
 type CellKey = (u16,u16);
 
+/// Measured publication of actual physical rows, not planner intervals.
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+pub struct RegionalBatchReport {
+    pub writes:usize,
+    pub regions:usize,
+    pub threads:usize,
+    pub overlap:bool,
+}
+
 #[derive(Clone)]
 struct RegionalCells<V> {
     tile:u16,
@@ -340,6 +349,53 @@ impl<V: Default> CellMap<V> {
         self.mark=Default::default();
         self.regional=Some(regional);
         true
+    }
+
+    /// Publish a proven unique-cell workset against the real regional maps.
+    /// Validate every key before creating a destination bucket. The worker
+    /// receives only the value of its assigned cell, never a map or another
+    /// region's mutable reference. The caller owns all native side effects.
+    pub fn publish_regional_unique<T:Send>(
+        &mut self, edits:Vec<(CellKey,T)>, parallel:bool,
+        apply:impl Fn(CellKey,Option<V>,T)->Option<V>+Sync,
+    )->Option<RegionalBatchReport> where V:Send {
+        let r=self.regional.as_mut()?;
+        let mut by_region=BTreeMap::<CellKey,Vec<(CellKey,T)>>::new();
+        let mut seen=std::collections::BTreeSet::new();
+        for (key,payload) in edits {
+            if !seen.insert(key) {return None;}
+            by_region.entry(r.owner(key)).or_default().push((key,payload));
+        }
+        if seen.is_empty() {return Some(RegionalBatchReport::default());}
+        for &owner in by_region.keys() {r.buckets.entry(owner).or_default();}
+        let mut work=Vec::new();
+        for (&owner,bucket) in r.buckets.iter_mut() {
+            if let Some(items)=by_region.remove(&owner) {work.push((owner,bucket,items));}
+        }
+        assert!(by_region.is_empty());
+        let run=|(owner,bucket,items):&mut (CellKey,&mut BTreeMap<CellKey,V>,Vec<(CellKey,T)>)| {
+            let start=std::time::Instant::now();
+            let thread=std::thread::current().id();
+            let mut delta=0isize;
+            for (key,payload) in items.drain(..) {
+                let previous=bucket.remove(&key);
+                delta-=previous.is_some() as isize;
+                if let Some(value)=apply(key,previous,payload) {
+                    assert!(bucket.insert(key,value).is_none());
+                    delta+=1;
+                }
+            }
+            (*owner,thread,start,std::time::Instant::now(),delta)
+        };
+        let done:Vec<_>=if parallel {crate::sim::parallel::map_mut(&mut work,run)}
+            else {work.iter_mut().map(run).collect()};
+        drop(work);
+        r.buckets.retain(|_,bucket|!bucket.is_empty());
+        r.len=r.len.checked_add_signed(done.iter().map(|d|d.4).sum()).expect("regional cell count");
+        let threads=done.iter().map(|d|d.1).collect::<std::collections::HashSet<_>>().len();
+        let overlap=done.iter().enumerate().any(|(i,a)|done[i+1..].iter().any(|b|
+            a.0!=b.0 && a.1!=b.1 && a.2<b.3 && b.2<a.3));
+        Some(RegionalBatchReport{writes:seen.len(),regions:done.len(),threads,overlap})
     }
 
     /// Actual routing key for a real cell, including a not-yet-created

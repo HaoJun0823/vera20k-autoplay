@@ -1951,3 +1951,162 @@ fn spatial_transfer_native_crossing_preserves_occupancy_and_continuation() {
     assert_eq!(regional.state_hash(),dense.state_hash());
     eprintln!("spatial_transfer_native_crossing actor={actor} from=(0,0) to=(1,0) actual_native_crossing=true occupancy_equal=true continuation_equal=true old_address_refused=true");
 }
+
+
+fn spatial_closed_walk_fixture() -> (Simulation,RuleSet,[MoveCandidate;2]) {
+    let (mut sim,rules,candidates)=spatial_pose_fixture(true);
+    // The original fixture already makes actor 2 cross 20->21.
+    // Put actor 1 at its own native cell edge, with the same real Walk
+    // locomotor step head and destination installed by that fixture.
+    sim.substrate.entities.get_mut(candidates[0].id).unwrap().position.put_location(
+        DriveCoord{x:10*256+250,y:10*256+128,z:0});
+    (sim,rules,candidates)
+}
+
+#[test]
+fn spatial_closed_walk_native_phase_writes_actual_actor_and_cell_buckets() {
+    for parallel in [false,true] {
+        let (mut regional,rules,candidates)=spatial_closed_walk_fixture();
+        let mut dense=regional.clone();
+        let ordinary=candidates.map(|c|MoveCandidate::new(c.id,dense.substrate.entities.slot_of(c.id).unwrap(),false));
+        assert!(regional.substrate.entities.enable_regional_storage(11,parallel));
+        assert!(regional.substrate.occupancy.enable_regional_storage(11));
+        for sim in [&mut dense,&mut regional] {
+            sim.substrate.occupancy.drain_entry_dirty(|_|{});
+            sim.substrate.entities.drain_blocker_changes(|_|{});
+        }
+        let dp=spatial_pose_plan(&dense,&rules,&ordinary);
+        let rp=spatial_pose_plan(&regional,&rules,&candidates);
+        let count=rp.pages.iter().flat_map(|p|p.ordered.iter()).filter(|(_,update)|
+            matches!(update,PureMove::WalkCrossCell{..})).count();
+        assert_eq!(count,2,"NOT_COVERED: two actual native WalkCrossCell plans required");
+        let generation=dense.substrate.occupancy.generation();
+        let mut a=0;let mut b=0;
+        dense.substrate.entities.begin_pass();
+        regional.substrate.entities.begin_pass();
+        let left=commit(&mut dense,rules.ares_form(),&ordinary,dp,&mut a);
+        let right=commit(&mut regional,rules.ares_form(),&candidates,rp,&mut b);
+        assert_eq!(left,right);
+        assert_eq!(left,(vec![true,true],Vec::<usize>::new()));
+        assert_eq!(a,b);
+        assert_eq!(regional.substrate.occupancy.generation(),generation.wrapping_add(4));
+        assert_eq!(regional.substrate.occupancy.generation(),dense.substrate.occupancy.generation());
+        for (i,c) in candidates.iter().enumerate() {
+            let cell=if i==0 {11}else{21};
+            assert_eq!(regional.substrate.entities.get(c.id).unwrap().position.rx(),cell);
+            assert!(regional.substrate.occupancy.get(cell-1,10).is_none());
+            assert!(regional.substrate.occupancy.get(cell,10).unwrap().iter().any(|o|o.entity_id==c.id));
+        }
+        assert_eq!(crate::util::save_codec::serialize(&regional.substrate.entities).unwrap(),
+            crate::util::save_codec::serialize(&dense.substrate.entities).unwrap());
+        assert_eq!(crate::util::save_codec::serialize(&regional.substrate.occupancy).unwrap(),
+            crate::util::save_codec::serialize(&dense.substrate.occupancy).unwrap());
+        assert_eq!(crate::util::save_codec::serialize(&regional.substrate.raw_cell_occupation).unwrap(),
+            crate::util::save_codec::serialize(&dense.substrate.raw_cell_occupation).unwrap());
+        assert_eq!(regional.state_hash(),dense.state_hash());
+        let (mut left_cells,mut right_cells)=(Vec::new(),Vec::new());
+        let l=dense.substrate.occupancy.drain_entry_dirty(|c|left_cells.push(c));
+        let r=regional.substrate.occupancy.drain_entry_dirty(|c|right_cells.push(c));
+        assert_eq!((l,left_cells),(r,right_cells));
+        let (mut left_slots,mut right_slots)=(Vec::new(),Vec::new());
+        let l=dense.substrate.entities.drain_blocker_changes(|slot|left_slots.push(slot));
+        let r=regional.substrate.entities.drain_blocker_changes(|slot|right_slots.push(slot));
+        assert_eq!((l,left_slots),(r,right_slots));
+        let stats=regional.substrate.entities.regional_closed_walk_evidence();
+        assert_eq!(stats.batches,1);
+        assert_eq!(stats.actor_writes,2);
+        assert_eq!(stats.cell_writes,4);
+        assert_eq!(stats.crossings,2);
+        assert_eq!(stats.cross_region_walks,1);
+        assert_eq!(stats.max_actor_regions,2);
+        assert_eq!(stats.max_cell_regions,2);
+        if !parallel {
+            assert_eq!(stats.max_actor_threads,1);
+            assert_eq!(stats.max_cell_threads,1);
+            assert_eq!(stats.actor_overlap_phases,0);
+            assert_eq!(stats.cell_overlap_phases,0);
+        }
+        eprintln!("spatial_closed_walk_native parallel={parallel} actual_planner=true actual_rows=true phase_closed=true exact_native_bytes=true stats={stats:?}");
+    }
+}
+
+#[test]
+fn spatial_closed_walk_mixed_local_and_crossing_matches_original() {
+    let (mut regional,rules,candidates)=spatial_pose_fixture(true);
+    let mut dense=regional.clone();
+    let ordinary=candidates.map(|c|MoveCandidate::new(c.id,dense.substrate.entities.slot_of(c.id).unwrap(),false));
+    assert!(regional.substrate.entities.enable_regional_storage(16,true));
+    assert!(regional.substrate.occupancy.enable_regional_storage(16));
+    let dp=spatial_pose_plan(&dense,&rules,&ordinary);
+    let rp=spatial_pose_plan(&regional,&rules,&candidates);
+    assert_eq!(rp.pages.iter().flat_map(|p|p.actions.iter()).filter(|a|matches!(a,Action::Local(..))).count(),1);
+    assert_eq!(rp.pages.iter().flat_map(|p|p.ordered.iter()).filter(|(_,update)|matches!(update,PureMove::WalkCrossCell{..})).count(),1);
+    let mut a=0;let mut b=0;
+    dense.substrate.entities.begin_pass();
+    regional.substrate.entities.begin_pass();
+    assert_eq!(commit(&mut dense,rules.ares_form(),&ordinary,dp,&mut a),
+        commit(&mut regional,rules.ares_form(),&candidates,rp,&mut b));
+    assert_eq!(a,b);
+    assert_eq!(regional.state_hash(),dense.state_hash());
+    assert_eq!(crate::util::save_codec::serialize(&regional.substrate.entities).unwrap(),
+        crate::util::save_codec::serialize(&dense.substrate.entities).unwrap());
+    assert_eq!(crate::util::save_codec::serialize(&regional.substrate.occupancy).unwrap(),
+        crate::util::save_codec::serialize(&dense.substrate.occupancy).unwrap());
+    let stats=regional.substrate.entities.regional_closed_walk_evidence();
+    assert_eq!((stats.batches,stats.actor_writes,stats.cell_writes,stats.crossings),(1,2,2,1));
+    assert_eq!(stats.max_actor_regions,2);
+    eprintln!("spatial_closed_walk_mixed local_and_crossing=true canonical_equal=true stats={stats:?}");
+}
+
+#[test]
+fn spatial_closed_walk_refuses_conflicting_or_stale_workset_before_writes() {
+    let (mut sim,rules,candidates)=spatial_closed_walk_fixture();
+    assert!(sim.substrate.entities.enable_regional_storage(11,true));
+    assert!(sim.substrate.occupancy.enable_regional_storage(11));
+    let plan=spatial_pose_plan(&sim,&rules,&candidates);
+    assert_eq!(plan.pages.iter().flat_map(|p|p.ordered.iter()).filter(|(_,update)|
+        matches!(update,PureMove::WalkCrossCell{..})).count(),2);
+    let claims:Vec<_>=plan.pages.iter().enumerate().flat_map(|(page_idx,page)|
+        page.actions.iter().filter_map(move |action|{
+            let Action::Ordered(offset,i)=*action else {return None;};
+            let candidate=candidates[page_idx*WIDTH+usize::from(offset)];
+            let (_,update)=&page.ordered[usize::from(i)];
+            let &PureMove::WalkCrossCell{old_cell,old_layer,new_cell,new_layer,new_sub_cell,..}=update else {return None;};
+            Some(crate::sim::occupancy::ClosedWalkCell{actor:candidate.id,slot:candidate.slot,
+                old_cell,old_layer,new_cell,new_layer,sub_cell:new_sub_cell})
+        })).collect();
+    assert_eq!(claims.len(),2);
+    assert!(sim.substrate.occupancy.closed_walk_cells_valid(&claims));
+    let mut conflict=claims.clone();
+    conflict[1].new_cell=conflict[0].new_cell;
+    let before=crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap();
+    let generation=sim.substrate.occupancy.generation();
+    assert!(sim.substrate.occupancy.publish_closed_walk_cells(&conflict,true).is_none());
+    assert_eq!(crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap(),before);
+    assert_eq!(sim.substrate.occupancy.generation(),generation);
+    // Explicit negative fixture: change a real recipient AFTER native
+    // planning. No fake movement success, only fail-before-write proof.
+    sim.substrate.occupancy.add(11,10,u64::MAX,MovementLayer::Ground,Some(2),
+        CellListInsertion::PrependNonBuilding);
+    let actor_bytes=crate::util::save_codec::serialize(&sim.substrate.entities).unwrap();
+    let cell_bytes=crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap();
+    let generation=sim.substrate.occupancy.generation();
+    let mut work=candidates;
+    let mut rests=0;
+    assert!(try_commit_closed_walk_phase(&plan.pages,&mut sim.substrate.entities,
+        &mut sim.substrate.occupancy,&sim.substrate.hidden_occupation,sim.session.binary_frame(),
+        &mut work,&mut rests).is_none());
+    assert_eq!(rests,0);
+    assert_eq!(sim.substrate.occupancy.generation(),generation);
+    assert_eq!(crate::util::save_codec::serialize(&sim.substrate.entities).unwrap(),actor_bytes);
+    assert_eq!(crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap(),cell_bytes);
+    let address=sim.substrate.entities.regional_address(candidates[0].id).unwrap();
+    assert!(sim.substrate.entities.publish_regional_movement_batch(
+        &[(address,true,0),(address,true,1)],|_,_,_|panic!("duplicate grant executed")).is_none());
+    let foreign=sim.substrate.entities.clone().regional_address(candidates[0].id).unwrap();
+    assert!(sim.substrate.entities.publish_regional_movement_batch(
+        &[(address,true,0),(foreign,true,1)],|_,_,_|panic!("foreign grant executed")).is_none());
+    assert_eq!(crate::util::save_codec::serialize(&sim.substrate.entities).unwrap(),actor_bytes);
+    assert_eq!(sim.substrate.entities.regional_closed_walk_evidence().batches,0);
+    eprintln!("spatial_closed_walk_refusal occupied_destination=true duplicate_cell=true duplicate_actor=true foreign_address=true no_partial_write=true");
+}

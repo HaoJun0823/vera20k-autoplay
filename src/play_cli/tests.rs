@@ -1123,6 +1123,17 @@ fn spatial_world_retail_three_way_gameplay_chain() {
 }
 
 fn spatial_retail_three_way(regional:bool,migrate:bool,world:bool) {
+    // Three complete native sessions and their debug-profile load/tick
+    // frames must use the same fixed stack budget as the game, not the
+    // smaller libtest stack. Do not change RUST_MIN_STACK or native code.
+    eprintln!("spatial_retail_stack game_stack_bytes={} regional={regional} migrate={migrate} world={world}",
+        crate::util::GAME_STACK_BYTES);
+    crate::util::test_fixture::on_game_stack(move || {
+        spatial_retail_three_way_on_game_stack(regional,migrate,world);
+    });
+}
+
+fn spatial_retail_three_way_on_game_stack(regional:bool,migrate:bool,world:bool) {
     use crate::sim::production::{BuildQueueState,ProductionCategory};
     use crate::sim::world::spatial_compute::{
         ComputeConfig,ComputeMode,ComputeEvidence,with_config_for_test,with_regional_config_for_test,with_migrating_config_for_test,with_regional_world_config_for_test,
@@ -1136,7 +1147,16 @@ fn spatial_retail_three_way(regional:bool,migrate:bool,world:bool) {
         opponents:vec![(LaunchCountry::Russia,AiDifficulty::Hard)],
         max_ticks:None,spectate:false,bots:Vec::new(),
     }).expect("actual skirmish starts").0;
-    let mut sessions=[new_session(),new_session(),new_session()];
+    let mut index=0usize;
+    let mut start_session=|| {
+        eprintln!("spatial_retail_startup stage=session_start index={index}");
+        let session=new_session();
+        eprintln!("spatial_retail_startup stage=session_ready index={index}");
+        index+=1;
+        session
+    };
+    let mut sessions=[start_session(),start_session(),start_session()];
+    eprintln!("spatial_retail_startup stage=all_sessions_ready");
     // The desktop fresh-match install enables separate turn streams.
     // Headless fixtures may use shared streams by default. Use the SAME
     // production phase/RNG mode for all three controls, before any tick.
@@ -1155,7 +1175,9 @@ fn spatial_retail_three_way(regional:bool,migrate:bool,world:bool) {
         ComputeConfig{mode:ComputeMode::Parallel,tile_side:tile},
     ];
     let mut evidence=[ComputeEvidence::default();3];
+    eprintln!("spatial_retail_startup stage=initial_state_begin");
     let mut states=sessions.each_mut().map(|session|f1e_chain_state(session,Request::State));
+    eprintln!("spatial_retail_startup stage=initial_state_ready");
     let compare=|states:&[super::observe::Observation;3]| {
         for peer in &states[1..] {
             assert_eq!((states[0].tick,states[0].binary_frame,&states[0].state_hash),
@@ -1175,6 +1197,7 @@ fn spatial_retail_three_way(regional:bool,migrate:bool,world:bool) {
         }
     };
     admit_all(&mut sessions,&||Order::Deploy{unit:actor});
+    eprintln!("spatial_retail_startup stage=deploy_admitted");
     let start_tick=states[0].tick;
     let buildings=["GAPOWR","GAREFN","GAPILE"];
     let mut building_index=0;
@@ -1192,6 +1215,9 @@ fn spatial_retail_three_way(regional:bool,migrate:bool,world:bool) {
     let mut frames=0;
     for _ in 0..3600 {
         for i in 0..3 {
+            if frames==0 {
+                eprintln!("spatial_retail_startup stage=first_tick_begin index={i} mode={:?}",configs[i].mode);
+            }
             let advance=|| f1e_chain_state(&mut sessions[i],Request::Tick{ticks:1});
             let (ob,report)=if world {
                 with_regional_world_config_for_test(configs[i],advance)
@@ -1202,6 +1228,9 @@ fn spatial_retail_three_way(regional:bool,migrate:bool,world:bool) {
             } else {
                 with_config_for_test(configs[i],advance)
             };
+            if frames==0 {
+                eprintln!("spatial_retail_startup stage=first_tick_ready index={i} tick={}",ob.tick);
+            }
             evidence[i].add(report);
             states[i]=ob;
             let entities=sessions[i].sim().entities();
@@ -1421,6 +1450,9 @@ fn spatial_retail_three_way(regional:bool,migrate:bool,world:bool) {
             assert!(managers[0].unwrap().1>0,"native refinery miner side record not covered");
             let eligibility=deps.full_frame_eligibility();
             assert!(!eligibility.independent_frame_eligible);
+            let closed=sim.entities().regional_closed_walk_evidence();
+            eprintln!("spatial_closed_walk_retail mode={} evidence={closed:?} actual_rows=true full_frame_eligible=false",
+                configs[i].mode.label());
             eprintln!("spatial_scope_retail mode={} managers={managers:?} reservations={:?} eligibility={eligibility:?} actual_side_bytes_equal=true",
                 configs[i].mode.label(),sim.regional_reservation_summary());
             eprintln!("spatial_world_retail mode={} cells={columns:?} bullets={:?} deps={deps:?} exact_cell_and_bullet_bytes=true all_frame_hashes_equal=true",

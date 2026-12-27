@@ -598,6 +598,103 @@ impl RegionalPosePlan {
     }
 }
 
+#[derive(Clone,Copy)]
+enum ClosedWalkWrite<'a> {
+    Local(&'a stream::GroundUpdate),
+    Crossing(&'a PureMove),
+}
+
+/// A deliberately narrow executable closure, computed from the current
+/// native admitted actions and actual source/destination cells, not from
+/// the observational dependency graph. No write before whole-set
+/// validation. Refusal falls back to the original ordered path.
+fn try_commit_closed_walk_phase(
+    pages:&[stream::Page],entities:&mut EntityStore,occupancy:&mut OccupancyGrid,
+    hidden:&HiddenOccupationGrid,binary_frame:u32,candidates:&mut [MoveCandidate],
+    rests:&mut u64,
+)->Option<()> {
+    let parallel=entities.regional_movement_parallel()?;
+    if occupancy.regional_summary().is_none()
+        || !pages.iter().any(|p|p.ordered.iter().any(|(_,update)|
+            matches!(update,PureMove::WalkCrossCell{..}))) {return None;}
+    let mut seen=std::collections::BTreeSet::new();
+    let mut all_ids=std::collections::BTreeSet::new();
+    if !candidates.iter().all(|c|all_ids.insert(c.id)){return None;}
+    let mut writes=Vec::new();
+    let mut actor_edits=Vec::new();
+    let mut claims=Vec::new();
+    let mut local_cells=Vec::new();
+    let mut skipped=Vec::new();
+    let mut cross_region=0usize;
+    for (page_idx,page) in pages.iter().enumerate() {
+        for &action in &page.actions {
+            let offset=match action {
+                Action::NotAdmitted(offset)|Action::Local(offset,_)|Action::Ordered(offset,_)=>offset,
+                _=>return None,
+            };
+            let idx=page_idx*WIDTH+usize::from(offset);
+            let candidate=*candidates.get(idx)?;
+            if !seen.insert(idx){return None;}
+            if matches!(action,Action::NotAdmitted(_)){
+                skipped.push(idx);continue;
+            }
+            if entities.slot_of(candidate.id)!=Some(candidate.slot){return None;}
+            let address=entities.regional_address(candidate.id)?;
+            let actor=entities.get(candidate.id)?;
+            let pos=(actor.position.rx(),actor.position.ry());
+            let (write,preserve)=match action {
+                Action::Local(_,i)=>{
+                    // Use only the already classified native pose kernel.
+                    // UnmarkLocal and separate Wait entries were refused.
+                    let step=page.local.get(usize::from(i))?;
+                    local_cells.push(pos);
+                    (ClosedWalkWrite::Local(step),true)
+                }
+                Action::Ordered(_,i)=>{
+                    let (slot,update)=page.ordered.get(usize::from(i))?;
+                    if *slot!=candidate.slot{return None;}
+                    let &PureMove::WalkCrossCell{old_cell,old_layer,new_cell,new_layer,
+                        new_pos,new_sub_cell,..}=update else {return None;};
+                    if old_cell!=pos || (new_pos.rx(),new_pos.ry())!=new_cell {return None;}
+                    let source=occupancy.regional_cell_owner(old_cell)?;
+                    let destination=occupancy.regional_cell_owner(new_cell)?;
+                    cross_region+=usize::from(source!=destination);
+                    claims.push(crate::sim::occupancy::ClosedWalkCell{
+                        actor:candidate.id,slot:candidate.slot,old_cell,old_layer,new_cell,new_layer,
+                        sub_cell:new_sub_cell,
+                    });
+                    (ClosedWalkWrite::Crossing(update),
+                        hidden.entry_count()==0 || hidden.count(new_cell.0,new_cell.1)==0)
+                }
+                _=>unreachable!(),
+            };
+            actor_edits.push((address,preserve,writes.len()));
+            writes.push(write);
+        }
+    }
+    // No authorization from an empty observed dependency graph. The
+    // actual cell set must be complete, unique and still match occupancy.
+    if !occupancy.closed_walk_cells_valid(&claims){return None;}
+    let mut crossing_cells=std::collections::BTreeSet::new();
+    for claim in &claims {crossing_cells.insert(claim.old_cell);crossing_cells.insert(claim.new_cell);}
+    if local_cells.iter().any(|cell|crossing_cells.contains(cell)){return None;}
+    let actor=entities.publish_regional_movement_batch(&actor_edits,|entity,mut hot,payload|{
+        match writes[payload] {
+            ClosedWalkWrite::Local(step)=>step.apply(GroundPoseMut::borrow(entity,hot.body_facing_mut()),binary_frame),
+            ClosedWalkWrite::Crossing(update)=>apply_walk_crossing_actor(entity,hot,update),
+        }
+    })?;
+    // The actor-only kernels cannot alter the actual CellMap. No native
+    // observer, callback, RNG or other phase runs before the cell barrier.
+    // A failed invariant here is fail-stop, never a partial fallback.
+    let cell=occupancy.publish_closed_walk_cells(&claims,parallel)
+        .expect("preflighted closed walk cell workset");
+    for idx in skipped {candidates[idx].outcome=Motion::Skipped;}
+    for page in pages {*rests+=u64::from(page.rests);}
+    entities.record_closed_walk_publication(claims.len(),cross_region,actor,cell);
+    Some(())
+}
+
 impl MovementScratch {
     pub(crate) fn plan(&mut self, view: &ParallelMoveView<'_>, candidates: &[MoveCandidate]) {
         self.plan_configured(view, candidates, None);
@@ -648,6 +745,15 @@ impl MovementScratch {
         binary_frame: u32,
         candidates: &mut [MoveCandidate],
     ) {
+        if try_commit_closed_walk_phase(&self.pages,entities,occupancy,hidden_occupation,
+            binary_frame,candidates,locomotor_rests).is_some() {
+            self.deferred.clear();
+            self.claimed_vehicle_cells.clear();
+            if let Some(batch)=path_batch {
+                batch.order_files(&mut self.deferred,|index|candidates[index].id);
+            }
+            return;
+        }
         let Self {
             pages,
             deferred,
@@ -3149,6 +3255,29 @@ fn install_batched_route(
 /// Original native clean walking cell crossing. The coordinator owns the
 /// ordered Cell list edit; the actor store owns the pose. A regional slot
 /// must never be inserted into the ordinary global occupancy hint field.
+fn apply_walk_crossing_actor(
+    entity:&mut GameEntity,mut hot:crate::sim::entity_store::MovementHotMut<'_>,
+    update:&PureMove,
+) {
+    let &PureMove::WalkCrossCell{new_pos,new_facing,bridge_update,new_sub_cell,..}=update
+        else {unreachable!("walk crossing actor kernel");};
+    if let Some(loco) = entity.locomotor.as_mut() {
+        loco.begin_walk_motion();
+    }
+    entity.foot_speed.set_speed_fraction(SIM_ONE);
+    *hot.body_facing_mut() = new_facing;
+    entity.position = new_pos;
+    super::movement_bridge::apply_bridge_layer_state(
+        &mut entity.locomotor,
+        hot.on_bridge_mut(),
+        bridge_update,
+    );
+    entity.seldom.sub_cell.hold(new_sub_cell);
+    let runtime = entity.navigation.path_runtime_mut();
+    runtime.clear_blockage();
+    runtime.clear_scold_latch();
+}
+
 fn publish_walk_crossing(
     entities: &mut EntityStore,
     occupancy: &mut OccupancyGrid,
@@ -3159,8 +3288,7 @@ fn publish_walk_crossing(
     update: &PureMove,
 ) {
     let &PureMove::WalkCrossCell {
-        old_cell, old_layer, new_cell, new_layer, new_pos, new_facing,
-        bridge_update, new_sub_cell,
+        old_cell, old_layer, new_cell, new_layer, new_sub_cell,..
     } = update else { unreachable!("walk crossing receiver requires WalkCrossCell"); };
     let cell_unhidden = hidden_occupation.entry_count() == 0
         || hidden_occupation.count(new_cell.0, new_cell.1) == 0;
@@ -3179,23 +3307,8 @@ fn publish_walk_crossing(
     } else {
         occupancy.remove_on_layer(old_cell.0,old_cell.1,id,old_layer);
     }
-    let apply=|entity:&mut GameEntity,mut hot:crate::sim::entity_store::MovementHotMut<'_>| {
-        if let Some(loco) = entity.locomotor.as_mut() {
-            loco.begin_walk_motion();
-        }
-        entity.foot_speed.set_speed_fraction(SIM_ONE);
-        *hot.body_facing_mut() = new_facing;
-        entity.position = new_pos;
-        super::movement_bridge::apply_bridge_layer_state(
-            &mut entity.locomotor,
-            hot.on_bridge_mut(),
-            bridge_update,
-        );
-        entity.seldom.sub_cell.hold(new_sub_cell);
-        let runtime = entity.navigation.path_runtime_mut();
-        runtime.clear_blockage();
-        runtime.clear_scold_latch();
-    };
+    let apply=|entity:&mut GameEntity,hot:crate::sim::entity_store::MovementHotMut<'_>|
+        apply_walk_crossing_actor(entity,hot,update);
     if let Some(address)=address {
         entities.with_regional_movement(address,address.region(),cell_unhidden,apply)
             .expect("current walk receiver actor");

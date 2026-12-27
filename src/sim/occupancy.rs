@@ -917,6 +917,19 @@ pub struct CellOccupant {
     pub slot: Option<EntitySlot>,
 }
 
+/// A native pure WalkCrossCell plan's exact list recipients. This is a
+/// phase workset, not a future path lease or arbitrary cell permission.
+#[derive(Debug,Clone,Copy)]
+pub struct ClosedWalkCell {
+    pub actor:u64,
+    pub slot:EntitySlot,
+    pub old_cell:(u16,u16),
+    pub old_layer:MovementLayer,
+    pub new_cell:(u16,u16),
+    pub new_layer:MovementLayer,
+    pub sub_cell:u8,
+}
+
 impl PartialEq for CellOccupant {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -1379,6 +1392,58 @@ impl OccupancyGrid {
         for (cell,occupants) in self.cells.iter() {
             for member in occupants.iter() {visit(cell,member.entity_id);}
         }
+    }
+
+    /// Validate every current recipient before any native dirty write.
+    /// This intentionally refuses occupied destinations, shared sources,
+    /// duplicate actors and every repeated source/destination coordinate.
+    pub fn closed_walk_cells_valid(&self,claims:&[ClosedWalkCell])->bool {
+        if self.regional_summary().is_none() || claims.is_empty(){return false;}
+        let mut cells=BTreeSet::new();
+        let mut actors=BTreeSet::new();
+        claims.iter().all(|c| {
+            actors.insert(c.actor)
+                && cells.insert(c.old_cell) && cells.insert(c.new_cell)
+                && self.regional_cell_owner(c.old_cell).is_some()
+                && self.regional_cell_owner(c.new_cell).is_some()
+                && self.get(c.old_cell.0,c.old_cell.1).is_some_and(|list|
+                    list.len()==1 && list.first().is_some_and(|o|
+                        o.entity_id==c.actor && o.layer==c.old_layer && !o.is_building))
+                && self.get(c.new_cell.0,c.new_cell.1).is_none_or(CellOccupancy::is_empty)
+        })
+    }
+
+    /// Exact original native dirty/generation effects in issue order,
+    /// followed by disjoint actual physical cell list publication.
+    /// No native caller can observe intermediate cell state in this
+    /// quiescent phase. The actor writer has no access to these cells.
+    pub fn publish_closed_walk_cells(&mut self,claims:&[ClosedWalkCell],parallel:bool)
+        ->Option<crate::sim::cell_map::RegionalBatchReport> {
+        if !self.closed_walk_cells_valid(claims){return None;}
+        let mut edits=Vec::with_capacity(claims.len()*2);
+        for c in claims {
+            for cell in [c.old_cell,c.new_cell] {
+                self.bump_generation();
+                self.entry_dirty.note(cell.0,cell.1);
+                self.targets.note(cell.0,cell.1);
+            }
+            // The source is one non-building member, so native removal
+            // drops the entire empty list; add uses its original kernel.
+            edits.push((c.old_cell,None));
+            edits.push((c.new_cell,Some(CellOccupant{entity_id:c.actor,layer:c.new_layer,
+                sub_cell:Some(c.sub_cell),is_building:false,slot:Some(c.slot)})));
+        }
+        self.cells.publish_regional_unique(edits,parallel,|_,previous,member|{
+            if let Some(member)=member {
+                let mut list=previous.unwrap_or_default();
+                assert!(list.is_empty());
+                list.insert_occupant(member,CellListInsertion::PrependNonBuilding);
+                Some(list)
+            } else {
+                assert!(previous.is_some_and(|list|list.len()==1));
+                None
+            }
+        })
     }
 
     pub fn regional_cell_owner(&self,cell:(u16,u16))->Option<(u16,u16)> {

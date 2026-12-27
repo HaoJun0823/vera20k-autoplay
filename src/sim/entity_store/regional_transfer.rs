@@ -128,6 +128,100 @@ impl EntityStore {
         self.edit_movement(address.slot,address.actor,preserve_steady,apply)
     }
 
+    /// Publish a complete movement-only workset. Address and uniqueness
+    /// preflight is before every journal write. Original per-actor wake
+    /// and non-expiry notifications retain issue order; workers borrow
+    /// matching real cold/core buckets and no other world state.
+    pub fn publish_regional_movement_batch(
+        &mut self,items:&[(RegionalAddress,bool,usize)],
+        apply:impl Fn(&mut crate::sim::game_entity_state::GameEntity,super::MovementHotMut<'_>,usize)+Sync,
+    )->Option<crate::sim::cell_map::RegionalBatchReport> {
+        use crate::sim::cell_map::RegionalBatchReport;
+        let config=self.cols.regional_storage?;
+        let mut edits=std::collections::BTreeMap::new();
+        for &(address,_,payload) in items {
+            if !self.regional_address_current(address)
+                || self.cols.entities[address.slot.index()].is_none()
+                || !self.cols.hot.matches_region(address.slot.index(),address.region)
+                || edits.insert(address.slot.index(),payload).is_some() {
+                return None;
+            }
+        }
+        if items.is_empty(){return Some(RegionalBatchReport::default());}
+        for &(address,preserve,_) in items {
+            let idx=address.slot.index();
+            self.note_hand_out_without_expiry(address.actor,idx);
+            if preserve {self.cols.rest.wake_preserving_steady(idx);}
+            else {self.cols.rest.wake(idx);}
+        }
+        let cols=&mut self.cols;
+        let actors=cols.entities.buckets_mut().expect("regional cold rows");
+        let cores=cols.hot.ground_cores_mut().buckets_mut().expect("regional hot rows");
+        assert_eq!(actors.len(),cores.len());
+        let mut work=Vec::new();
+        for ((&key,a),(&core_key,c)) in actors.iter_mut().zip(cores.iter_mut()) {
+            assert_eq!(key,core_key);
+            assert_eq!(a.slots,c.slots);
+            let mut local=Vec::new();
+            for (index,slot) in a.slots.iter().enumerate() {
+                if let Some(payload)=edits.remove(slot) {local.push((index,payload));}
+            }
+            if !local.is_empty(){work.push((key,&mut a.values,&mut c.values,local));}
+        }
+        assert!(edits.is_empty());
+        let run=|(key,actors,cores,local):&mut (RegionKey,
+            &mut Vec<Option<crate::sim::game_entity_state::GameEntity>>,
+            &mut Vec<super::HotCore>,Vec<(usize,usize)>)| {
+            let start=std::time::Instant::now();
+            let thread=std::thread::current().id();
+            for &(index,payload) in local.iter() {
+                let actor=actors[index].as_mut().expect("admitted movement actor");
+                #[cfg(debug_assertions)]
+                let unread=actor.names_unread();
+                apply(actor,super::MovementHotMut::from_core(&mut cores[index]),payload);
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(actor.names_unread(),unread,"scoped movement changed expiry names");
+            }
+            (*key,thread,start,std::time::Instant::now())
+        };
+        let done:Vec<_>=if config.parallel {crate::sim::parallel::map_mut(&mut work,run)}
+            else {work.iter_mut().map(run).collect()};
+        let threads=done.iter().map(|d|d.1).collect::<std::collections::HashSet<_>>().len();
+        let overlap=done.iter().enumerate().any(|(i,a)|done[i+1..].iter().any(|b|
+            a.0!=b.0 && a.1!=b.1 && a.2<b.3 && b.2<a.3));
+        Some(RegionalBatchReport{writes:items.len(),regions:done.len(),threads,overlap})
+    }
+
+    pub fn regional_closed_walk_evidence(&self)->super::RegionalClosedWalkEvidence {
+        self.cols.regional_closed_walk
+    }
+
+    pub fn record_closed_walk_publication(&mut self,crossings:usize,cross_region:usize,
+        actor:crate::sim::cell_map::RegionalBatchReport,cell:crate::sim::cell_map::RegionalBatchReport) {
+        assert_eq!(cell.writes,crossings*2);
+        let s=&mut self.cols.regional_closed_walk;
+        s.batches+=1;
+        s.actor_writes+=actor.writes as u64;
+        s.cell_writes+=cell.writes as u64;
+        s.crossings+=crossings as u64;
+        s.cross_region_walks+=cross_region as u64;
+        s.max_actor_regions=s.max_actor_regions.max(actor.regions);
+        s.max_cell_regions=s.max_cell_regions.max(cell.regions);
+        s.max_actor_threads=s.max_actor_threads.max(actor.threads);
+        s.max_cell_threads=s.max_cell_threads.max(cell.threads);
+        s.actor_overlap_phases+=actor.overlap as u64;
+        s.cell_overlap_phases+=cell.overlap as u64;
+        if s.batches==1 || s.batches%120==0 {
+            log::info!("spatial_closed_walk_publication batches={} actor_writes={} cell_writes={} crossings={} cross_region_walks={} actor_regions={} cell_regions={} actor_threads={} cell_threads={} actor_overlap={} cell_overlap={} actual_rows=true phase_closed=true independent_frame_eligible=false",
+                s.batches,s.actor_writes,s.cell_writes,s.crossings,s.cross_region_walks,
+                actor.regions,cell.regions,actor.threads,cell.threads,actor.overlap,cell.overlap);
+        }
+    }
+
+    pub fn regional_movement_parallel(&self)->Option<bool> {
+        self.cols.regional_storage.map(|config|config.parallel)
+    }
+
     /// Checked synchronous native health receiver. The closure is the
     /// existing ObjectClass HP kernel, not a new damage rule. No global
     /// world is handed to it. Native wake/pass invalidation uses the same
