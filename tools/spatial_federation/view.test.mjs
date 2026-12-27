@@ -61,3 +61,18 @@ test('manifest rejection identifies the failing predicate without consuming a re
   await assert.rejects(stream.poll({ rect }), /rectangle outside native map/);
   assert.equal((await stream.poll({ rect })).revision, 1);
 });
+
+test('ready product identity remains exact in header and disappears when placed', async () => {
+  const id = '9007199254740995';
+  const ready = fixture(3);
+  ready.view.factories = [{ category: 'Building', type_name: 'GAPOWR',
+    state: 'Done', progress: 54, queue: [], ready_product_id: id }];
+  const placed = fixture(4, [actor(id)]);
+  const stream = make(ready, placed);
+  const first = await stream.poll({ rect });
+  assert.equal(first.factories[0].ready_product_id, id);
+  assert.deepEqual(first.actors.upsert, []);
+  const next = await stream.poll({ rect, baseline: first.revision });
+  assert.deepEqual(next.factories, []);
+  assert.equal(next.actors.upsert[0].id, id);
+});

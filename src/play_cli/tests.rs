@@ -461,6 +461,10 @@ fn traced_native_deploy_preserves_frame_hash_and_links_real_conversion() {
 #[test]
 #[ignore = "requires retail assets and a deployable Allied starting MCV"]
 fn spatial_native_sidebar_powerplant_production_reaches_ready() {
+    let _ = native_powerplant_ready_fixture();
+}
+
+fn native_powerplant_ready_fixture() -> (Session, super::observe::Observation) {
     use crate::skirmish_launch::{AiDifficulty, LaunchCountry};
     use crate::sim::production::{BuildQueueState, ProductionCategory};
     let (retail_dir, _) = crate::rules::retail_ini_fixture::retail_assets()
@@ -513,9 +517,98 @@ fn spatial_native_sidebar_powerplant_production_reaches_ready() {
                     "ready held product must not appear as placed actor");
                 eprintln!("f1e_native_ready tick={} progress={} credits={} spent={}",
                     ob.tick, factory.progress, ob.house.credits, ob.house.spent_credits);
-                return;
+                return (session, ob);
             }
         }
     }
     panic!("NOT_COVERED: native power plant did not reach ready within 2400 ticks");
+}
+
+/// Native placement positive coverage. No desktop input or client-side
+/// placement prediction is manufactured by this test.
+#[test]
+#[ignore = "requires retail assets and a deployable Allied starting MCV"]
+fn spatial_native_ready_powerplant_query_and_place_same_product() {
+    use crate::sim::production::{BuildQueueState, ProductionCategory};
+    use super::view::ViewRect;
+    let (mut session, ready) = native_powerplant_ready_fixture();
+    let held = ready.factories.iter()
+        .find(|f| f.category == ProductionCategory::Building && f.type_name == "GAPOWR"
+            && f.state == BuildQueueState::Done)
+        .and_then(|f| f.ready_product_id.as_deref())
+        .expect("actual ready held product identity").parse::<u64>().unwrap();
+    let yard = ready.units.iter().find(|u| u.type_name == "GACNST").expect("placed yard");
+    assert!(!ready.units.iter().any(|u| u.id == held));
+    let mut site = None;
+    let mut queries = 0;
+    // Read-only native queries, bounded 25 x 25 around the actual yard.
+    'search: for radius in 1i32..=12 {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx.abs().max(dy.abs()) != radius { continue; }
+                let (x, y) = (i32::from(yard.x)+dx, i32::from(yard.y)+dy);
+                if x < 0 || y < 0 || x >= i32::from(ready.map_width)
+                    || y >= i32::from(ready.map_height) || (x, y) == (0, 0) { continue; }
+                let (x, y) = (x as u16, y as u16);
+                queries += 1;
+                if matches!(session.handle(Request::Placement { type_name: "GAPOWR".into(), x, y }),
+                    Event::Placement { valid: true, in_build_area: true, foundation_visible: true, .. })
+                {
+                    site = Some((x,y)); break 'search;
+                }
+            }
+        }
+    }
+    let (x,y) = site.expect("NOT_COVERED: no valid native placement origin near yard");
+    assert!(matches!(session.handle(Request::Placement {
+        type_name: "GAPOWR".into(), x: u16::MAX, y: u16::MAX,
+    }), Event::Error { fatal: false, .. }));
+    let held_text = held.to_string();
+    let Event::State { observation: queried } = session.handle(Request::State) else {
+        panic!("query must leave match running");
+    };
+    assert_eq!(queried.tick, ready.tick);
+    assert_eq!(queried.state_hash, ready.state_hash, "placement query changed native state");
+    assert_eq!(queried.house.credits, ready.house.credits);
+    assert_eq!(queried.factories.iter().find(|f| f.category == ProductionCategory::Building)
+        .and_then(|f| f.ready_product_id.as_deref()), Some(held_text.as_str()));
+    let rect = ViewRect { x, y, width: 1, height: 1 };
+    let Event::View { view } = session.handle(Request::View { rect }) else {
+        panic!("native view query failed");
+    };
+    assert!(view.factories.iter().any(|f| f.ready_product_id.as_deref() == Some(held_text.as_str())));
+    assert!(!view.actors.iter().any(|a| a.id == held_text), "held product leaked into map actors");
+    eprintln!("f1e_placement_query tick={} product={held} origin=({x},{y}) queries={queries} hash_unchanged=true", ready.tick);
+
+    let receipt = session.handle(Request::Order { order: Order::Place {
+        type_name: "GAPOWR".into(), x, y,
+    } });
+    assert!(matches!(receipt, Event::Queued { .. }), "{receipt:?}");
+    let mut placed = false;
+    for _ in 0..240 {
+        let Event::State { observation: ob } = session.handle(Request::Tick { ticks: 1 }) else {
+            panic!("native match ended during placement");
+        };
+        if let Some(actor) = ob.units.iter().find(|u| u.id == held) {
+            assert_eq!(actor.type_name, "GAPOWR");
+            assert_eq!(actor.category, crate::map::entities::EntityCategory::Structure);
+            assert_eq!((actor.x, actor.y), (x,y));
+            assert!(!ob.factories.iter().any(|f| f.ready_product_id.as_deref() == Some(held_text.as_str())));
+            assert_eq!(ob.house.spent_credits, ready.house.spent_credits,
+                "placement must not charge the completed product a second time");
+            placed = true;
+            if ob.house.power_output > ready.house.power_output {
+                let Event::View { view } = session.handle(Request::View { rect }) else {
+                    panic!("committed placement view missing");
+                };
+                assert!(view.actors.iter().any(|a| a.id == held_text && a.owned
+                    && a.type_name == "GAPOWR" && a.x == x && a.y == y));
+                eprintln!("f1e_native_placed tick={} product={held} origin=({x},{y}) credits={} spent={} power_before={} power_after={}",
+                    ob.tick, ob.house.credits, ob.house.spent_credits,
+                    ready.house.power_output, ob.house.power_output);
+                return;
+            }
+        }
+    }
+    panic!("NOT_COVERED: placement or power publication missing; placed={placed}");
 }

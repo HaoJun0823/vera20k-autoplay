@@ -139,6 +139,8 @@ pub struct Factory {
     pub progress: u16,
     pub state: BuildQueueState,
     pub queue: Vec<String>,
+    #[serde(default)]
+    pub ready_product_id: Option<ActorId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -178,6 +180,20 @@ impl Header {
         Ok(Order::Build { type_name: option.type_name.clone() })
     }
 
+    /// Presentation identity only. No authority to place, and no synthetic
+    /// local actor. Older views lacking a held ID cannot arm remote placement.
+    pub fn ready_building_product(
+        &self, name: &str, category: ProductionCategory,
+    ) -> Option<ActorId> {
+        if !matches!(category, ProductionCategory::Building | ProductionCategory::Defense) {
+            return None;
+        }
+        self.factories.iter().find(|f| f.category == category
+            && f.type_name.eq_ignore_ascii_case(name)
+            && f.state == BuildQueueState::Done && f.progress == 54)
+            .and_then(|f| f.ready_product_id)
+    }
+
     pub fn same_production(&self, other: &Self) -> bool {
         self.house == other.house && self.factories == other.factories
             && self.build_options == other.build_options
@@ -187,10 +203,15 @@ impl Header {
         let name = |s: &str| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control);
         let mut slots = BTreeSet::new();
         let mut options = BTreeSet::new();
+        let mut products = BTreeSet::new();
         self.factories.len() <= 6 && self.build_options.len() <= MAX_ROWS
             && self.factories.iter().all(|f| slots.insert(f.category)
                 && name(&f.type_name) && f.progress <= 54 && f.queue.len() <= MAX_ROWS
-                && f.queue.iter().all(|n| name(n)))
+                && f.queue.iter().all(|n| name(n))
+                && f.ready_product_id.is_none_or(|id| id.0 != 0
+                    && products.insert(id)
+                    && matches!(f.category, ProductionCategory::Building | ProductionCategory::Defense)
+                    && f.state == BuildQueueState::Done && f.progress == 54))
             && self.build_options.iter().all(|o| name(&o.type_name) && o.cost >= 0
                 && options.insert((o.category, o.type_name.to_ascii_lowercase())))
     }
@@ -326,6 +347,13 @@ impl Replica {
         validate_changes(&self.actors, reset, actor_keys, &actors.remove, MAX_ROWS)?;
         validate_changes(&self.cells, reset, cells.upsert.iter().map(|c| (c.x, c.y)), &cell_removals,
             usize::from(requested.width) * usize::from(requested.height))?;
+        for id in header.factories.iter().filter_map(|f| f.ready_product_id) {
+            if actors.upsert.iter().any(|a| a.id == id)
+                || (!reset && self.actors.contains_key(&id) && !actors.remove.contains(&id))
+            {
+                return Err("ready product also present as map actor");
+            }
+        }
         // From here all operations are infallible (except allocation failure).
         if reset { self.actors.clear(); self.cells.clear(); }
         for id in actors.remove { self.actors.remove(&id); }

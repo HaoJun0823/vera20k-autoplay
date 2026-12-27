@@ -209,3 +209,50 @@ fn remote_sidebar_header_updates_without_actor_changes_and_builds_fail_closed() 
     assert!(new.build_order("GAPOWR", ProductionCategory::Building).is_err());
     assert_eq!(replica.actors().len(), 2);
 }
+
+#[test]
+fn remote_ready_building_identity_is_exact_and_fail_closed() {
+    let mut replica = Replica::default();
+    let mut first = picture();
+    first["factories"] = json!([{"type_name":"GAPOWR","category":"Building",
+        "progress":54,"state":"Done","queue":[],"ready_product_id":"9007199254740995"}]);
+    apply(&mut replica, first).unwrap();
+    let header = replica.header().unwrap();
+    assert_eq!(header.ready_building_product("GAPOWR", ProductionCategory::Building),
+        Some(ActorId(9007199254740995)));
+    assert_eq!(header.ready_building_product("GAPILE", ProductionCategory::Building), None);
+    assert_eq!(header.ready_building_product("GAPOWR", ProductionCategory::Defense), None);
+    let original = replica.clone();
+    let mut next = patch(2,Some(1),json!({"upsert":[],"remove":[]}),json!({"upsert":[],"remove":[]}));
+    next["factories"] = json!([{"type_name":"GAPOWR","category":"Building",
+        "progress":54,"state":"Done","queue":[],"ready_product_id":"0"}]);
+    for id in [json!("0"), json!("09007199254740995"), json!(9007199254740995_u64)] {
+        next["factories"][0]["ready_product_id"] = id;
+        let decoded = serde_json::from_value::<Patch>(next.clone());
+        if let Ok(decoded) = decoded {
+            assert!(replica.apply(&expected(), rect(), decoded).is_err());
+        }
+        assert_eq!(replica, original);
+    }
+    next["factories"][0]["ready_product_id"] = json!("9007199254740995");
+    next["factories"][0]["state"] = json!("Building");
+    next["factories"][0]["progress"] = json!(27);
+    assert!(apply(&mut replica, next.clone()).is_err());
+    assert_eq!(replica, original);
+    next["factories"][0]["state"] = json!("Done");
+    next["factories"][0]["progress"] = json!(54);
+    let mut collision = next.clone();
+    collision["factories"][0]["ready_product_id"] = json!("18446744073709551615");
+    assert!(apply(&mut replica, collision).is_err());
+    assert_eq!(replica, original);
+    let mut duplicate = next.clone();
+    let mut slot = duplicate["factories"][0].clone();
+    slot["category"] = json!("Defense");
+    duplicate["factories"].as_array_mut().unwrap().push(slot);
+    assert!(apply(&mut replica, duplicate).is_err());
+    assert_eq!(replica, original);
+    next["factories"][0].as_object_mut().unwrap().remove("ready_product_id");
+    apply(&mut replica, next).unwrap();
+    assert_eq!(replica.header().unwrap().ready_building_product(
+        "GAPOWR", ProductionCategory::Building), None);
+}

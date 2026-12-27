@@ -120,6 +120,10 @@ pub struct Factory {
     pub progress: u16,
     pub state: BuildQueueState,
     pub queue: Vec<String>,
+    /// Actual completed building still held by this stock House Factory.
+    /// Decimal text is lossless across the JS gateway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_product_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

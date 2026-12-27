@@ -582,6 +582,17 @@ impl Session {
                     type_name: names.resolve(object.type_id).to_owned(),
                     progress: view.progress,
                     state: view.cameo_state(),
+                    ready_product_id: if !self.runtime.resources.rules.general.per_factory_queues
+                        && matches!(category, ProductionCategory::Building | ProductionCategory::Defense)
+                    {
+                        view.complete_object().and_then(|product| product.entity_id)
+                            .filter(|&id| id != 0 && sim.entities().get_with_hot(id)
+                                .is_some_and(|(entity, hot)| entity.owner() == self.house
+                                    && entity.type_ref() == object.type_id
+                                    && entity.category() == crate::map::entities::EntityCategory::Structure
+                                    && hot.is_alive() && hot.status().in_limbo()))
+                            .map(|id| id.to_string())
+                    } else { None },
                     queue: view
                         .queue
                         .iter()
