@@ -515,6 +515,172 @@ mod tests {
     }
 
     #[test]
+    fn spatial_world_live_projectile_physical_ownership() {
+        use super::super::spatial_compute::{
+            ComputeConfig,ComputeMode,with_regional_world_config_for_test,with_native_flight_trace_for_test,
+        };
+        use crate::sim::projectile::ProjectileTarget;
+        // Persistent non-Inviso projectile, one armed source, one unarmed
+        // receiver. Actual Attack order and ordinary native projectile turn.
+        // No preloaded bullet, injected damage, or synthetic impact packet.
+        // The arena's relaxed LocalSize is not the native Bullet Size
+        // diamond. The old source (10,10) lies outside Size=(20,20).
+        // Keep the entire crossing inside the actual native flight bounds.
+        const SOURCE:(u16,u16)=(14,16);
+        const TARGET:(u16,u16)=(18,16);
+        const TILE:u16=16;
+        let rules=RuleSet::from_ini_with_fixed_art_for_test(&IniFile::from_str(
+            "[General]\nGravity=6\n[Sides]\nGDI=Americans\nNod=Russians\n\
+             [Countries]\n0=Americans\n1=Russians\n\
+             [Americans]\nSide=GDI\n[Russians]\nSide=Nod\n\
+             [VehicleTypes]\n0=SHOOTER\n1=TARGET\n\
+             [SHOOTER]\nStrength=300\nArmor=heavy\nSpeed=6\nSight=8\nROT=5\nTurret=yes\nPrimary=GUN\nSpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+             [TARGET]\nStrength=500\nArmor=heavy\nSpeed=6\nSight=8\nROT=5\nSpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+             [GUN]\nDamage=10\nROF=200\nRange=10\nSpeed=40\nProjectile=TESTPROJ\nWarhead=TESTWH\n\
+             [TESTPROJ]\nInviso=no\nAG=yes\nAA=no\nArcing=yes\nROT=0\nRanged=yes\nInaccurate=no\nImage=TESTBULLET\n\
+             [TESTWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n"
+        ),&IniFile::from_str("[SHOOTER]\nPrimaryFireFLH=0,0,128\n")).unwrap();
+        let projectile_rule=rules.projectile("TESTPROJ").expect("fixture projectile");
+        assert!(projectile_rule.ag && projectile_rule.arcing && projectile_rule.ranged);
+        assert!(!projectile_rule.inviso && !projectile_rule.inaccurate);
+        assert_eq!(projectile_rule.rot,0);
+        let scene=|| {
+            let mut sim=rival_arena(&rules,0xF3_0001);
+            sim.separate_turn_streams(true);
+            sim.input_delay_ticks=0;
+            sim.intern_rule_type_ids(&rules);
+            sim.resolve_type_handles(&rules);
+            let (width,height)=sim.map_size_diamond().expect("native Size diamond");
+            assert_eq!((width,height),(20,20));
+            assert!(!crate::map::playfield::size_diamond_contains(width,height,(10,10)),
+                "old fixture's launch cell was outside the native Bullet Size");
+            for x in SOURCE.0..=TARGET.0 {
+                assert!(crate::map::playfield::size_diamond_contains(width,height,
+                    (x as i16,SOURCE.1 as i16)),"fixture flight corridor outside native Size");
+            }
+            let a=sim.spawn_object("SHOOTER","Americans",SOURCE.0,SOURCE.1,0,&rules).unwrap();
+            let b=sim.spawn_object("TARGET","Russians",TARGET.0,TARGET.1,0,&rules).unwrap();
+            assert_eq!(health(&sim,a),Some(300));
+            assert_eq!(health(&sim,b),Some(500));
+            let _=sim.reveal(a);let _=sim.reveal(b);
+            assert!(sim.rebuild_dynamic_navigation(&rules));
+            for id in [a,b] {
+                let owner=sim.substrate.entities.get(id).unwrap().owner();
+                sim.houses.get_mut(&owner).unwrap().set_player_control_for_test(true);
+            }
+            let owner=sim.substrate.entities.get(a).unwrap().owner();
+            sim.queue_command(CommandEnvelope::new(owner,sim.session.tick()+1,
+                Command::Attack{attacker_id:a,target_id:b}));
+            (sim,a,b)
+        };
+        let (ordinary,a,b)=scene();
+        let (serial,aa,bb)=scene();
+        let (parallel,aaa,bbb)=scene();
+        assert_eq!((a,b),(aa,bb));assert_eq!((a,b),(aaa,bbb));
+        let mut worlds=[ordinary,serial,parallel];
+        let configs=[ComputeConfig::ORDINARY,
+            ComputeConfig{mode:ComputeMode::Serial,tile_side:TILE},
+            ComputeConfig{mode:ComputeMode::Parallel,tile_side:TILE}];
+        let grids=worlds.each_ref().map(|sim|path_grid_snapshot(&sim.map.path_grid));
+        let mut projectile=None;
+        let mut source_side=None;
+        let mut target_side=None;
+        let mut impact=None;
+        let mut previous=Vec::new();
+        eprintln!("spatial_flight_fixture source={SOURCE:?} target={TARGET:?} seam_x={TILE} native_size=(20,20) arcing=true ranged=true");
+        for _ in 0..180 {
+            let tick=worlds[0].session.tick();
+            for (i,sim) in worlds.iter_mut().enumerate() {
+                let due=sim.take_due_commands();
+                let (result,_)=with_native_flight_trace_for_test(configs[i].mode,||
+                    with_regional_world_config_for_test(configs[i],||
+                        sim.advance_tick(&due,Some(&rules),grids[i].as_deref(),None,67)));
+                assert!(result.frame_committed);
+            }
+            let flight=|sim:&Simulation|sim.projectiles.iter().map(|(&id,p)|
+                (id,p.source_id(),p.target(),p.position())).collect::<Vec<_>>();
+            let left=flight(&worlds[0]);
+            if tick<20 || tick%20==0 || left!=previous {
+                let entities=&worlds[0].substrate.entities;
+                eprintln!("spatial_flight_frame tick={tick} source_cell={:?} target_cell={:?} source_target={:?} source_mission={:?} target_hp={:?} bullets={left:?}",
+                    entities.get(a).map(|e|(e.position.rx(),e.position.ry())),
+                    entities.get(b).map(|e|(e.position.rx(),e.position.ry())),
+                    entities.attack_target_of(a),entities.mission(a),health(&worlds[0],b));
+            }
+            for &(id,_,_,_) in &previous {
+                if !left.iter().any(|p|p.0==id) {
+                    eprintln!("spatial_flight_retired tick={tick} bullet={id} target_hp={:?}",health(&worlds[0],b));
+                }
+            }
+            previous=left.clone();
+            for peer in &worlds[1..] {
+                assert_eq!(worlds[0].state_hash(),peer.state_hash(),"flight parity at {tick}");
+                assert_eq!(left,flight(peer),"exact live bullet trajectory at {tick}");
+                assert_eq!(crate::util::save_codec::serialize(&peer.projectiles).unwrap(),
+                    crate::util::save_codec::serialize(&worlds[0].projectiles).unwrap());
+                assert_eq!(crate::util::save_codec::serialize(&peer.substrate.occupancy).unwrap(),
+                    crate::util::save_codec::serialize(&worlds[0].substrate.occupancy).unwrap());
+                assert_eq!(crate::util::save_codec::serialize(&peer.substrate.raw_cell_occupation).unwrap(),
+                    crate::util::save_codec::serialize(&worlds[0].substrate.raw_cell_occupation).unwrap());
+                assert!(peer.substrate.occupancy.regional_summary().is_some());
+                assert!(peer.substrate.raw_cell_occupation.regional_summary().is_some());
+                assert!(peer.substrate.hidden_occupation.regional_summary().is_some());
+                assert!(peer.substrate.air_slots.regional_summary().is_some());
+                assert_eq!(crate::util::save_codec::serialize(&peer.substrate.hidden_occupation).unwrap(),
+                    crate::util::save_codec::serialize(&worlds[0].substrate.hidden_occupation).unwrap());
+                assert_eq!(crate::util::save_codec::serialize(&peer.substrate.air_slots).unwrap(),
+                    crate::util::save_codec::serialize(&worlds[0].substrate.air_slots).unwrap());
+                let cells=&peer.substrate.occupancy;
+                assert!(cells.regional_cell((0,1),TARGET,0).is_none());
+                assert!(cells.regional_cell((0,1),TARGET,3).unwrap().iter().any(|o|o.entity_id==b));
+                for &(id,_,_,pos) in &left {
+                    let side=i32::from(TILE)*256;
+                    assert_eq!(peer.projectiles.regional_owner(id),Some((pos.x.div_euclid(side),pos.y.div_euclid(side))));
+                    let deps=peer.regional_dependency_snapshot(TILE);
+                    assert!(deps.projectile_links>=2);
+                    assert!(deps.edges.contains(&((0,1),(1,1))));
+                }
+                assert_eq!(health(&worlds[0],b),health(peer,b));
+                assert_eq!(peer.substrate.entities.regional_owner(a),Some((SOURCE.0/TILE,SOURCE.1/TILE)));
+                assert_eq!(peer.substrate.entities.regional_owner(b),Some((TARGET.0/TILE,TARGET.1/TILE)));
+            }
+            for &(id,source,target,position) in &left {
+                if source!=a || target!=ProjectileTarget::Entity(b) {continue;}
+                if let Some(old)=projectile {assert_eq!(id,old,"more than one test shot");}
+                projectile=Some(id);
+                if position.x<i32::from(TILE)*256 {source_side=Some(tick);}
+                else {target_side=Some(tick);}
+            }
+            if health(&worlds[0],b).is_some_and(|hp|hp<500) {
+                let id=projectile.expect("NOT_COVERED: native persistent projectile not observed");
+                assert!(source_side.is_some() && target_side.is_some(),
+                    "NOT_COVERED: same live projectile not observed on both sides");
+                assert!(!left.iter().any(|p|p.0==id),"impact did not retire the observed projectile");
+                assert_eq!(health(&worlds[0],b),Some(490));
+                for peer in &worlds[1..] {
+                    let report=peer.substrate.entities.regional_receiver_evidence();
+                    assert_eq!(report.cross_owner_hp_losses,1);
+                    assert_eq!(report.cross_owner_projectile_hp_losses,1);
+                    assert_eq!(report.last_cross_owner_projectile_hp_loss,Some(id));
+                    assert!(report.cross_owner_commits>=1);
+                    assert!(peer.projectiles.regional_owner(id).is_none());
+                    let stats=peer.projectiles.regional_summary().unwrap().2;
+                    assert!(stats.transfers>0 && stats.pure_writes>0);
+                    eprintln!("spatial_world_live_bullet id={id} physical={stats:?} same_bullet_crossed=true native_hp_receiver=true");
+                }
+                impact=Some(tick);
+                break;
+            }
+        }
+        assert!(impact.is_some(),
+            "NOT_COVERED: no actual native projectile damage; observed_bullet={projectile:?} source_side={source_side:?} target_side={target_side:?} last_live={previous:?} target_hp={:?}",
+            health(&worlds[0],b));
+        assert!(source_side.unwrap()<target_side.unwrap());
+        assert!(target_side.unwrap()<impact.unwrap());
+        eprintln!("spatial_world_projectile id={projectile:?} source_side={source_side:?} target_side={target_side:?} impact={impact:?} hp=490 actual_cross_owner_hp_receiver=true all_frame_hashes_equal=true");
+    }
+
+    #[test]
     fn spatial_serial_partition_native_shared_stream_same_frame_death() {
         compare("Americans", "Russians", false);
         compare("Russians", "Americans", false);

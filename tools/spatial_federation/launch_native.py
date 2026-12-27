@@ -33,7 +33,7 @@ def child_environment(parent: dict[str, str], game_dir: Path,
                       storage: str = "dense") -> dict[str, str]:
     if mode not in {"ordinary", "serial", "parallel"} or not 8 <= tile <= 512:
         raise ValueError("invalid spatial mode or tile size")
-    if storage not in {"dense", "regional", "migrating"} or (storage != "dense" and mode == "ordinary"):
+    if storage not in {"dense", "regional", "migrating", "regional-world"} or (storage != "dense" and mode == "ordinary"):
         raise ValueError("regional storage requires serial or parallel compute mode")
     env = {
         key: value for key, value in parent.items()
@@ -163,6 +163,40 @@ def native_transfer_summary(text: str) -> dict:
     return result
 
 
+def native_world_summary(text: str) -> dict:
+    result={"installed_modes": [], "bullet_transfer_samples": 0,
+            "max_bullet_transfers": 0, "pure_flight_samples": 0,
+            "max_pure_writes": 0, "max_pure_regions": 0,
+            "max_pure_threads": 0, "pure_overlap_samples": 0,
+            "dependency_samples": 0}
+    for line in text.splitlines():
+        fields=dict(re.findall(r"([A-Za-z_]+)=([^\s]+)",line))
+        if "spatial_world_columns_installed " in line and fields.get("actual_rows")=="true":
+            mode=fields.get("mode")
+            if mode in {"serial","parallel"} and fields.get("bullets")=="true" and all(
+                fields.get(k,"").startswith("Some(") for k in ("cells","raw","hidden","air")
+            ) and mode not in result["installed_modes"]:
+                result["installed_modes"].append(mode)
+        if "spatial_bullet_transfer " in line and fields.get("actual_rows")=="true" and fields.get("frame_boundary")=="true":
+            try: moved,total=int(fields["moved"]),int(fields["cumulative"])
+            except (KeyError,ValueError): continue
+            if 0<moved<=total:
+                result["bullet_transfer_samples"]+=1
+                result["max_bullet_transfers"]=max(result["max_bullet_transfers"],total)
+        if "spatial_owned_bullet_flight " in line and fields.get("actual_rows")=="true":
+            try: writes,regions,threads=(int(fields[k]) for k in ("writes","regions","threads"))
+            except (KeyError,ValueError): continue
+            if min(writes,regions,threads)>0:
+                result["pure_flight_samples"]+=1
+                result["max_pure_writes"]=max(result["max_pure_writes"],writes)
+                result["max_pure_regions"]=max(result["max_pure_regions"],regions)
+                result["max_pure_threads"]=max(result["max_pure_threads"],threads)
+                result["pure_overlap_samples"]+=fields.get("overlap")=="true"
+        if "spatial_native_dependency_observation " in line and fields.get("closure_complete")=="false":
+            result["dependency_samples"]+=1
+    return result
+
+
 def git_text(worktree: Path, *args: str) -> str:
     return subprocess.check_output(
         ["git", "-C", str(worktree), *args], text=True, timeout=20,
@@ -199,8 +233,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("ordinary", "serial", "parallel"),
                     default="parallel")
     ap.add_argument("--tile", type=int, default=64)
-    ap.add_argument("--storage", choices=("dense","regional","migrating"), default="dense",
-                    help="dense, sticky regional, or frame-boundary migrating storage")
+    ap.add_argument("--storage", choices=("dense","regional","migrating","regional-world"), default="dense",
+                    help="dense, sticky regional, migrating, or regional-world physical cells and bullets")
     ap.add_argument("--dry-run", action="store_true",
                     help="probe executable and write manifest, but do not open game")
     args = ap.parse_args(argv)
@@ -242,10 +276,10 @@ def main(argv: list[str] | None = None) -> int:
     manifest = evidence / "launch_manifest.json"
     config_path = profile / "VERA.INI"
     data = {
-        "schema": "vera20k.spatial.playable-wave3.launch.v1",
+        "schema": "vera20k.spatial.playable-wave4.launch.v1",
         "storage": args.storage,
-        "migration": "committed_frame_boundary" if args.storage=="migrating" else "disabled",
-        "persistent_regional_authority": "actor_and_hot_columns_only" if args.storage!="dense" else "not_requested",
+        "migration": "committed_frame_boundary" if args.storage in {"migrating","regional-world"} else "disabled",
+        "persistent_regional_authority": ("actor_hot_cell_bullet_columns" if args.storage=="regional-world" else "actor_and_hot_columns_only" if args.storage!="dense" else "not_requested"),
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "status": "PREPARING",
         "mode": args.mode, "tile": args.tile,
@@ -338,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
         data["spatial_phase_log_summary"] = native_log_summary(current)
         data["regional_storage_log_summary"] = native_storage_summary(current)
         data["regional_transfer_log_summary"] = native_transfer_summary(current)
+        data["regional_world_log_summary"] = native_world_summary(current)
         data["config_sha256_after"] = file_hash_or_none(config_path)
         data["config_changed_during_client_run"] = (
             data["config_sha256_before"] != data["config_sha256_after"])
@@ -362,8 +397,12 @@ def main(argv: list[str] | None = None) -> int:
             args.mode in data["regional_storage_log_summary"][phase] for phase in ("pose","motion")
         ):
             data["status"] = "NO_ACTUAL_REGIONAL_WRITE_EVIDENCE"
-        elif args.storage == "migrating" and not data["regional_transfer_log_summary"]["transfer_samples"]:
+        elif args.storage in {"migrating","regional-world"} and not data["regional_transfer_log_summary"]["transfer_samples"]:
             data["status"] = "NO_ACTUAL_REGIONAL_TRANSFER_EVIDENCE"
+        elif args.storage == "regional-world" and args.mode not in data["regional_world_log_summary"]["installed_modes"]:
+            data["status"] = "NO_ACTUAL_REGIONAL_WORLD_COLUMNS_EVIDENCE"
+        elif args.storage == "regional-world" and not data["regional_world_log_summary"]["bullet_transfer_samples"]:
+            data["status"] = "NO_ACTUAL_REGIONAL_BULLET_TRANSFER_EVIDENCE"
         else:
             data["status"] = "CLIENT_EXITED_AWAITING_HUMAN_GAMEPLAY_EVIDENCE"
         write_manifest(manifest, data)

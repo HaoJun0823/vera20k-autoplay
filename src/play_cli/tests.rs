@@ -1101,25 +1101,31 @@ fn spatial_native_vehicle_automatic_exit_chain() {
 #[test]
 #[ignore = "requires retail assets; three actual skirmishes through production and movement"]
 fn spatial_live_compute_retail_three_way_gameplay_chain() {
-    spatial_retail_three_way(false,false);
+    spatial_retail_three_way(false,false,false);
 }
 
 #[test]
 #[ignore = "requires retail assets; persistent physical stores in actual native frames"]
 fn spatial_persistent_retail_three_way_gameplay_chain() {
-    spatial_retail_three_way(true,false);
+    spatial_retail_three_way(true,false,false);
 }
 
 #[test]
 #[ignore = "requires retail assets; actual human-issued cross-tile movement and persistent relocation"]
 fn spatial_transfer_retail_three_way_gameplay_chain() {
-    spatial_retail_three_way(true,true);
+    spatial_retail_three_way(true,true,false);
 }
 
-fn spatial_retail_three_way(regional:bool,migrate:bool) {
+#[test]
+#[ignore = "requires retail assets; actual regional cell and Bullet stores"]
+fn spatial_world_retail_three_way_gameplay_chain() {
+    spatial_retail_three_way(true,true,true);
+}
+
+fn spatial_retail_three_way(regional:bool,migrate:bool,world:bool) {
     use crate::sim::production::{BuildQueueState,ProductionCategory};
     use crate::sim::world::spatial_compute::{
-        ComputeConfig,ComputeMode,ComputeEvidence,with_config_for_test,with_regional_config_for_test,with_migrating_config_for_test,
+        ComputeConfig,ComputeMode,ComputeEvidence,with_config_for_test,with_regional_config_for_test,with_migrating_config_for_test,with_regional_world_config_for_test,
     };
     use crate::skirmish_launch::{AiDifficulty,LaunchCountry};
     let (retail_dir,_) = crate::rules::retail_ini_fixture::retail_assets()
@@ -1187,7 +1193,9 @@ fn spatial_retail_three_way(regional:bool,migrate:bool) {
     for _ in 0..3600 {
         for i in 0..3 {
             let advance=|| f1e_chain_state(&mut sessions[i],Request::Tick{ticks:1});
-            let (ob,report)=if migrate {
+            let (ob,report)=if world {
+                with_regional_world_config_for_test(configs[i],advance)
+            } else if migrate {
                 with_migrating_config_for_test(configs[i],advance)
             } else if regional {
                 with_regional_config_for_test(configs[i],advance)
@@ -1215,6 +1223,24 @@ fn spatial_retail_three_way(regional:bool,migrate:bool) {
             }
         }
         compare(&states);
+        if world {
+            let sim=sessions[0].sim();
+            let cells=crate::util::save_codec::serialize(sim.occupancy()).unwrap();
+            let raw=crate::util::save_codec::serialize(sim.raw_cell_occupation()).unwrap();
+            let air=crate::util::save_codec::serialize(sim.air_slots()).unwrap();
+            let bullets=crate::util::save_codec::serialize(sim.projectiles()).unwrap();
+            assert!(sim.regional_world_columns_summary().iter().all(Option::is_none));
+            assert!(sim.projectiles().regional_summary().is_none());
+            for peer in &sessions[1..] {
+                let sim=peer.sim();
+                assert!(sim.regional_world_columns_summary().iter().all(Option::is_some));
+                assert!(sim.projectiles().regional_summary().is_some());
+                assert_eq!(crate::util::save_codec::serialize(sim.occupancy()).unwrap(),cells);
+                assert_eq!(crate::util::save_codec::serialize(sim.raw_cell_occupation()).unwrap(),raw);
+                assert_eq!(crate::util::save_codec::serialize(sim.air_slots()).unwrap(),air);
+                assert_eq!(crate::util::save_codec::serialize(sim.projectiles()).unwrap(),bullets);
+            }
+        }
         if migrate {
             let canonical=crate::util::save_codec::serialize(sessions[0].sim().entities()).unwrap();
             for peer in &sessions[1..] {
@@ -1377,6 +1403,17 @@ fn spatial_retail_three_way(regional:bool,migrate:bool) {
     assert_eq!(evidence[1].cross_region_overlap_phases,0);
     eprintln!("spatial_live_retail_equal frames={frames} final_tick={} hash={} serial={:?} parallel={:?}",
         states[0].tick,states[0].state_hash,evidence[1],evidence[2]);
+    if world {
+        for i in 1..=2 {
+            let sim=sessions[i].sim();
+            let columns=sim.regional_world_columns_summary();
+            let deps=sim.regional_dependency_snapshot(tile);
+            assert!(columns[0].unwrap().0>=2 && columns[1].unwrap().0>=2);
+            assert!(deps.cell_links>0);
+            eprintln!("spatial_world_retail mode={} cells={columns:?} bullets={:?} deps={deps:?} exact_cell_and_bullet_bytes=true all_frame_hashes_equal=true",
+                configs[i].mode.label(),sim.projectiles().regional_summary());
+        }
+    }
     if regional {
         for i in 1..=2 {
             let store=sessions[i].sim().entities();

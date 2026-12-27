@@ -138,7 +138,7 @@ fn process_config() -> ComputeConfig {
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static TEST_SCOPE: std::cell::RefCell<Option<(ComputeConfig, ComputeEvidence, bool, bool)>> =
+    static TEST_SCOPE: std::cell::RefCell<Option<(ComputeConfig, ComputeEvidence, bool, bool, bool)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -148,21 +148,26 @@ thread_local! {
 pub fn with_config_for_test<T>(
     config: ComputeConfig, f: impl FnOnce() -> T,
 ) -> (T, ComputeEvidence) {
-    with_storage_for_test(config,false,false,f)
+    with_storage_for_test(config,false,false,false,f)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_regional_config_for_test<T>(
     config: ComputeConfig, f: impl FnOnce() -> T,
 ) -> (T, ComputeEvidence) {
-    with_storage_for_test(config,true,false,f)
+    with_storage_for_test(config,true,false,false,f)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_migrating_config_for_test<T>(
     config:ComputeConfig,f:impl FnOnce()->T,
 )->(T,ComputeEvidence) {
-    with_storage_for_test(config,true,true,f)
+    with_storage_for_test(config,true,true,false,f)
+}
+
+#[cfg(any(test,feature="test-support"))]
+pub fn with_regional_world_config_for_test<T>(config:ComputeConfig,f:impl FnOnce()->T)->(T,ComputeEvidence) {
+    with_storage_for_test(config,true,true,true,f)
 }
 
 #[cfg(all(test,tests_sim_world_p_s))]
@@ -191,7 +196,7 @@ pub(crate) fn with_native_flight_trace_for_test<T>(mode:ComputeMode,f:impl FnOnc
 
 #[cfg(any(test, feature = "test-support"))]
 fn with_storage_for_test<T>(
-    config: ComputeConfig, regional:bool, migrate:bool, f: impl FnOnce() -> T,
+    config: ComputeConfig, regional:bool, migrate:bool, world:bool, f: impl FnOnce() -> T,
 ) -> (T, ComputeEvidence) {
     struct Reset;
     impl Drop for Reset {
@@ -199,15 +204,74 @@ fn with_storage_for_test<T>(
     }
     TEST_SCOPE.with(|s| {
         assert!(s.borrow().is_none(), "nested spatial compute test scope");
-        *s.borrow_mut() = Some((config, ComputeEvidence::default(),regional,migrate));
+        *s.borrow_mut() = Some((config, ComputeEvidence::default(),regional,migrate,world));
     });
     let _reset = Reset;
     let value = f();
-    let (_, evidence, _, _) = TEST_SCOPE.with(|s| s.borrow_mut().take().unwrap());
+    let (_, evidence, _, _, _) = TEST_SCOPE.with(|s| s.borrow_mut().take().unwrap());
     (value, evidence)
 }
 
+/// Observed synchronous dependencies in the actual current native state.
+/// Incomplete by design: absence of an edge NEVER authorizes execution.
+/// Path reservations, future movement, recursive receivers, managers,
+/// cargo, terrain/bridge changes, RNG and House dependencies are not closed.
+#[derive(Debug,Clone,Default,PartialEq,Eq)]
+pub struct RegionalDependencySnapshot {
+    pub edges:std::collections::BTreeSet<((i32,i32),(i32,i32))>,
+    pub cell_links:u64,
+    pub target_links:u64,
+    pub projectile_links:u64,
+    pub unresolved:u64,
+}
+impl RegionalDependencySnapshot {
+    fn link(&mut self,a:(i32,i32),b:Option<(i32,i32)>) {
+        if let Some(b)=b {
+            if a!=b {self.edges.insert(if a<b {(a,b)} else {(b,a)});}
+        } else {self.unresolved+=1;}
+    }
+}
+
 impl Simulation {
+    pub fn regional_world_columns_summary(&self)->[Option<(usize,usize)>;4] {
+        [self.substrate.occupancy.regional_summary(),
+         self.substrate.raw_cell_occupation.regional_summary(),
+         self.substrate.hidden_occupation.regional_summary(),
+         self.substrate.air_slots.regional_summary()]
+    }
+
+    pub fn regional_dependency_snapshot(&self,tile:u16)->RegionalDependencySnapshot {
+        assert!((8..=512).contains(&tile));
+        let mut snapshot=RegionalDependencySnapshot::default();
+        let entities=&self.substrate.entities;
+        let owner=|id|entities.regional_owner(id).map(|(x,y)|(i32::from(x),i32::from(y)));
+        self.substrate.occupancy.visit_memberships(|(x,y),id|{
+            snapshot.cell_links+=1;
+            snapshot.link((i32::from(x/tile),i32::from(y/tile)),owner(id));
+        });
+        for (id,_,_) in entities.iter_with_hot() {
+            let Some(region)=owner(id) else {continue;};
+            if let Some(target)=entities.attack_target_of(id) {
+                snapshot.target_links+=1;
+                let remote=match target {
+                    crate::sim::combat::TargetKind::Entity(target)=>owner(target),
+                    crate::sim::combat::TargetKind::Cell(x,y)=>Some((i32::from(x/tile),i32::from(y/tile))),
+                };
+                snapshot.link(region,remote);
+            }
+        }
+        for (&id,bullet) in self.projectiles.iter() {
+            let Some(region)=self.projectiles.regional_owner(id) else {snapshot.unresolved+=1;continue;};
+            snapshot.projectile_links+=1;
+            snapshot.link(region,owner(bullet.source_id()));
+            if let Some(target)=bullet.target().object_id() {
+                snapshot.projectile_links+=1;
+                snapshot.link(region,owner(target));
+            }
+        }
+        snapshot
+    }
+
     /// Opt-in is intentionally excluded from network and campaign execution.
     /// This is a scheduling mode, not a new saved rule or gameplay topology.
     pub(crate) fn spatial_compute_config(&self) -> Option<ComputeConfig> {
@@ -217,7 +281,7 @@ impl Simulation {
             || self.replaying_recorded_commands
         { return None; }
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(config) = TEST_SCOPE.with(|s| s.borrow().as_ref().map(|(c,_,_,_)| *c)) {
+        if let Some(config) = TEST_SCOPE.with(|s| s.borrow().as_ref().map(|(c,_,_,_,_)| *c)) {
             return config.enabled();
         }
         if self.session.game_mode() != crate::sim::scenario_session::ScenarioGameMode::Skirmish {
@@ -232,13 +296,13 @@ impl Simulation {
     pub(super) fn prepare_regional_storage(&mut self) {
         let Some(config)=self.spatial_compute_config() else {return;};
         #[cfg(any(test,feature="test-support"))]
-        let scoped=TEST_SCOPE.with(|s|s.borrow().as_ref().map(|(_,_,regional,_)|*regional));
+        let scoped=TEST_SCOPE.with(|s|s.borrow().as_ref().map(|(_,_,regional,_,_)|*regional));
         #[cfg(not(any(test,feature="test-support")))]
         let scoped:Option<bool>=None;
         static REGIONAL:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
         let enabled=scoped.unwrap_or_else(||*REGIONAL.get_or_init(||
             match std::env::var("VERA20K_SPATIAL_STORAGE").as_deref() {
-                Ok("regional"|"migrating")=>true,
+                Ok("regional"|"migrating"|"regional-world")=>true,
                 Ok("dense"|"")|Err(_)=>false,
                 Ok(other)=>{
                     log::error!("invalid VERA20K_SPATIAL_STORAGE={other:?}; regional storage not enabled");
@@ -254,20 +318,58 @@ impl Simulation {
                 config.mode.label(),config.tile_side,regions,actors);
         }
     }
+    fn regional_world_requested(&self)->bool {
+        #[cfg(any(test,feature="test-support"))]
+        if let Some(world)=TEST_SCOPE.with(|s|s.borrow().as_ref().map(|(_,_,_,_,world)|*world)) {
+            return world;
+        }
+        static WORLD:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        *WORLD.get_or_init(||std::env::var("VERA20K_SPATIAL_STORAGE").is_ok_and(|v|v=="regional-world"))
+    }
+
+    pub(super) fn prepare_regional_world(&mut self) {
+        let Some(config)=self.spatial_compute_config() else {return;};
+        if !self.regional_world_requested() {return;}
+        assert!(self.substrate.entities.regional_storage_enabled());
+        let tile=config.tile_side;
+        let installed=[
+            self.substrate.occupancy.enable_regional_storage(tile),
+            self.substrate.raw_cell_occupation.enable_regional_storage(tile),
+            self.substrate.hidden_occupation.enable_regional_storage(tile),
+            self.substrate.air_slots.enable_regional_storage(tile),
+            self.projectiles.enable_regional_storage(tile,config.mode==ComputeMode::Parallel),
+        ];
+        if installed.into_iter().any(|v|v) {
+            log::info!("spatial_world_columns_installed tile={} mode={} cells={:?} raw={:?} hidden={:?} air={:?} bullets=true actual_rows=true",
+                tile,config.mode.label(),self.substrate.occupancy.regional_summary(),
+                self.substrate.raw_cell_occupation.regional_summary(),
+                self.substrate.hidden_occupation.regional_summary(),self.substrate.air_slots.regional_summary());
+        }
+    }
+
     /// Only a completed native frame can publish new physical owners.
     /// All work in that frame used the previous ownership epoch.
     pub(super) fn finish_regional_transfer(&mut self) {
         if !self.substrate.entities.regional_storage_enabled() || self.spatial_compute_config().is_none() {return;}
         #[cfg(any(test,feature="test-support"))]
-        let scoped=TEST_SCOPE.with(|s|s.borrow().as_ref().map(|(_,_,_,migrate)|*migrate));
+        let scoped=TEST_SCOPE.with(|s|s.borrow().as_ref().map(|(_,_,_,migrate,_)|*migrate));
         #[cfg(not(any(test,feature="test-support")))]
         let scoped:Option<bool>=None;
         static MIGRATING:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
         if !scoped.unwrap_or_else(||*MIGRATING.get_or_init(||
-            std::env::var("VERA20K_SPATIAL_STORAGE").is_ok_and(|v|v=="migrating"))) {return;}
+            std::env::var("VERA20K_SPATIAL_STORAGE").is_ok_and(|v|v=="migrating" || v=="regional-world"))) {return;}
         let Some(terrain)=self.map.resolved_terrain.as_ref() else {return;};
         let (width,height)=(terrain.width(),terrain.height());
         self.substrate.entities.relocate_completed_frame(width,height);
+        if self.regional_world_requested() {
+            self.projectiles.relocate_completed_frame();
+            if self.session.tick()%120==0 {
+                let config=self.spatial_compute_config().expect("regional world configured");
+                let deps=self.regional_dependency_snapshot(config.tile_side);
+                log::info!("spatial_native_dependency_observation tick={} edges={} cell_links={} target_links={} projectile_links={} unresolved={} closure_complete=false",
+                    self.session.tick(),deps.edges.len(),deps.cell_links,deps.target_links,deps.projectile_links,deps.unresolved);
+            }
+        }
     }
 }
 
@@ -279,7 +381,7 @@ pub(crate) fn record(config: ComputeConfig, frame: u32, phase: Phase, report: Pl
     #[cfg(any(test, feature = "test-support"))]
     if TEST_SCOPE.with(|s| {
         let mut scope = s.borrow_mut();
-        if let Some((_, evidence,_,_)) = scope.as_mut() {
+        if let Some((_, evidence,_,_,_)) = scope.as_mut() {
             evidence.record(phase, report);
             true
         } else { false }

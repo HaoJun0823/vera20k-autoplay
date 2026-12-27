@@ -1373,6 +1373,20 @@ impl OccupancyGrid {
         self.cells.dense_filled()
     }
 
+    /// Current native membership pointers, in canonical cell/list order.
+    /// Does not reconstruct footprints or filter native pending removals.
+    pub fn visit_memberships(&self,mut visit:impl FnMut((u16,u16),u64)) {
+        for (cell,occupants) in self.cells.iter() {
+            for member in occupants.iter() {visit(cell,member.entity_id);}
+        }
+    }
+
+    /// Borrow the actual physical cell list through a bounded owner halo.
+    /// Terrain, dummy-cell and global rule receivers are not synthesized.
+    pub fn regional_cell(&self,owner:(u16,u16),key:(u16,u16),halo:u16)->Option<&CellOccupancy> {
+        self.cells.regional_read(owner,key,halo)
+    }
+
     /// Direct dense slot read after confirming the slot's bit in `dense_filled()`.
     #[inline]
     pub fn get_dense_slot(&self, slot: usize) -> Option<&CellOccupancy> {
@@ -1681,6 +1695,14 @@ impl OccupancyGrid {
 }
 
 impl OccupancyGrid {
+    pub fn enable_regional_storage(&mut self,tile:u16)->bool {
+        let installed=self.cells.enable_regional_storage(tile);
+        if installed {self.targets=scan::TargetGrid::default();self.entry_dirty.mark_all();}
+        installed
+    }
+
+    pub fn regional_summary(&self)->Option<(usize,usize)> {self.cells.regional_summary()}
+
     /// Bring `mirror`, the presentation copy of the world's grid, up to
     /// this one (docs/en/sim-thread.md).
     pub fn sync_into(&mut self, mirror: &mut Self) {
@@ -1704,6 +1726,14 @@ impl OccupancyGrid {
 }
 
 impl RawCellOccupationGrid {
+    pub fn enable_regional_storage(&mut self,tile:u16)->bool {
+        let installed=self.cells.enable_regional_storage(tile);
+        if installed {self.entry_dirty.mark_all();}
+        installed
+    }
+
+    pub fn regional_summary(&self)->Option<(usize,usize)> {self.cells.regional_summary()}
+
     /// Bring `mirror`, the presentation copy, up to this grid.
     pub fn sync_into(&mut self, mirror: &mut Self) {
         let Self {
@@ -1721,6 +1751,12 @@ impl RawCellOccupationGrid {
 }
 
 impl HiddenOccupationGrid {
+    pub fn enable_regional_storage(&mut self,tile:u16)->bool {
+        self.cells.enable_regional_storage(tile)
+    }
+
+    pub fn regional_summary(&self)->Option<(usize,usize)> {self.cells.regional_summary()}
+
     /// Bring `mirror`, the presentation copy, up to this grid.
     pub fn sync_into(&mut self, mirror: &mut Self) {
         let Self { cells } = self;
@@ -1729,6 +1765,12 @@ impl HiddenOccupationGrid {
 }
 
 impl AirSlotGrid {
+    pub fn enable_regional_storage(&mut self,tile:u16)->bool {
+        self.cells.enable_regional_storage(tile)
+    }
+
+    pub fn regional_summary(&self)->Option<(usize,usize)> {self.cells.regional_summary()}
+
     /// Bring `mirror`, the presentation copy, up to this grid.
     pub fn sync_into(&mut self, mirror: &mut Self) {
         let Self { cells } = self;
@@ -1739,6 +1781,66 @@ impl AirSlotGrid {
 #[cfg(all(test, tests_sim_world))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_world_native_cell_planes_preserve_mutation_and_lists() {
+        use crate::rules::foundation::Foundation;
+        use crate::rules::object_type::BuildingHiddenOccupancyProfile;
+        let ground=MovementLayer::Ground;
+        let deck=MovementLayer::Bridge;
+        let mobile=CellListInsertion::PrependNonBuilding;
+        let building=CellListInsertion::AppendBuilding;
+        let house=InternedId::from_index(41);
+        let foundation=Foundation::from("2x2");
+        let profile=BuildingHiddenOccupancyProfile::default();
+        let mut cells=OccupancyGrid::new();
+        let mut raw=RawCellOccupationGrid::new();
+        let mut hidden=HiddenOccupationGrid::new();
+        let mut air=AirSlotGrid::default();
+        for key in [(7,7),(8,7),(7,8),(8,8)] {
+            cells.add(key.0,key.1,100,ground,None,building);
+            raw.write_occupant(RawCellKey::Real(key.0,key.1),ground,BUILDING_OCCUPATION_BIT,None,true);
+        }
+        cells.add(7,7,101,ground,Some(2),mobile);
+        cells.add(7,7,102,deck,Some(3),mobile);
+        raw.write_occupant(RawCellKey::Real(7,7),ground,1<<2,Some(house),true);
+        raw.write_occupant(RawCellKey::Real(7,7),deck,1<<3,Some(house),true);
+        raw.write_occupant(RawCellKey::Dummy,ground,1<<4,Some(house),true);
+        hidden.enter_building((7,7),&foundation,profile,Some((32,32)),false).unwrap();
+        air.set_holder((8,8),Some(103));
+        let (mut rc,mut rr,mut rh,mut ra)=(cells.clone(),raw.clone(),hidden.clone(),air.clone());
+        assert!(rc.enable_regional_storage(8));
+        assert!(rr.enable_regional_storage(8));
+        assert!(rh.enable_regional_storage(8));
+        assert!(ra.enable_regional_storage(8));
+        assert_eq!(rc.regional_summary(),Some((4,4)));
+        assert_eq!(rr.regional_summary(),Some((4,4)));
+        assert!(rh.regional_summary().unwrap().1>0);
+        assert_eq!(ra.regional_summary(),Some((1,1)));
+        for (c,r,h,a) in [(&mut cells,&mut raw,&mut hidden,&mut air),(&mut rc,&mut rr,&mut rh,&mut ra)] {
+            c.remove_on_layer(7,7,101,ground);
+            c.add(8,7,101,ground,Some(2),mobile);
+            r.write_occupant(RawCellKey::Real(7,7),ground,1<<2,Some(house),false);
+            r.write_occupant(RawCellKey::Real(8,7),ground,1<<2,Some(house),true);
+            h.exit_building((7,7),&foundation,profile,Some((32,32)),false).unwrap();
+            a.set_holder((8,8),None);
+            a.set_holder((7,8),Some(103));
+        }
+        let save=|v:&OccupancyGrid|crate::util::save_codec::serialize(v).unwrap();
+        assert_eq!(save(&rc),save(&cells));
+        assert_eq!(crate::util::save_codec::serialize(&rr).unwrap(),crate::util::save_codec::serialize(&raw).unwrap());
+        assert_eq!(crate::util::save_codec::serialize(&rh).unwrap(),crate::util::save_codec::serialize(&hidden).unwrap());
+        assert_eq!(crate::util::save_codec::serialize(&ra).unwrap(),crate::util::save_codec::serialize(&air).unwrap());
+        assert_eq!(rr.occupant_at(RawCellKey::Dummy,ground),raw.occupant_at(RawCellKey::Dummy,ground));
+        assert_eq!(rr.ground_infantry_count(8,7),raw.ground_infantry_count(8,7));
+        assert_eq!(rc.first_building_on_layer(8,7,ground),Some(100));
+        assert!(rc.regional_cell((0,0),(8,7),0).is_none());
+        let list=rc.regional_cell((0,0),(8,7),1).unwrap();
+        assert_eq!(list.iter_layer(ground).map(|o|o.entity_id).collect::<Vec<_>>(),vec![101,100]);
+        assert_eq!(ra.holder(7,8),Some(103));
+        assert_eq!(rh.entry_count(),0);
+        eprintln!("spatial_world_native_cell_planes ground_deck=true raw_dummy=true hidden_native_enter_exit=true air_slot=true exact_bytes=true halo=true");
+    }
 
     #[test]
     fn infantry_owner_indices_follow_selected_plane_and_functional_bits() {

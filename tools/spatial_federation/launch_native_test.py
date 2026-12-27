@@ -1,7 +1,7 @@
 """Pure launch-contract tests. These are not native gameplay evidence."""
 import unittest
 from pathlib import Path
-from launch_native import child_environment, native_log_summary, native_storage_summary, native_transfer_summary
+from launch_native import child_environment, native_log_summary, native_storage_summary, native_transfer_summary, native_world_summary
 
 
 class LaunchContract(unittest.TestCase):
@@ -97,6 +97,26 @@ class LaunchContract(unittest.TestCase):
         self.assertEqual(result["max_cross_owner_hp_losses"],3)
         self.assertEqual(result["max_cross_owner_projectile_hp_losses"],2)
         self.assertEqual(native_transfer_summary("spatial_compute phase=Movement")["transfer_samples"],0)
+
+    def test_regional_world_mode_and_actual_bullet_evidence(self):
+        env=child_environment({},Path("retail"),"parallel",64,storage="regional-world")
+        self.assertEqual(env["VERA20K_SPATIAL_STORAGE"],"regional-world")
+        with self.assertRaises(ValueError):
+            child_environment({},Path("retail"),"ordinary",64,storage="regional-world")
+        text="\n".join([
+            "spatial_world_columns_installed tile=64 mode=parallel cells=Some((2, 8)) raw=Some((2, 8)) hidden=Some((0, 0)) air=Some((0, 0)) bullets=true actual_rows=true",
+            "spatial_bullet_transfer moved=1 cumulative=2 actual_rows=true frame_boundary=true",
+            "spatial_bullet_transfer moved=99 cumulative=99 actual_rows=false frame_boundary=true",
+            "spatial_owned_bullet_flight writes=4 regions=2 threads=2 overlap=true actual_rows=true",
+            "spatial_native_dependency_observation tick=120 edges=1 closure_complete=false",
+        ])
+        report=native_world_summary(text)
+        self.assertEqual(report["installed_modes"],["parallel"])
+        self.assertEqual(report["max_bullet_transfers"],2)
+        self.assertEqual(report["max_pure_writes"],4)
+        self.assertEqual(report["pure_overlap_samples"],1)
+        self.assertEqual(report["dependency_samples"],1)
+        self.assertEqual(native_world_summary("spatial_compute phase=Combat")["installed_modes"],[])
 
 
 if __name__ == "__main__":

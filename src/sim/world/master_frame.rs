@@ -377,6 +377,7 @@ impl Simulation {
             "a placement scope was left open between frames"
         );
         self.prepare_regional_storage();
+        self.prepare_regional_world();
         // The disabled path reads no clock and does not construct a ledger.
         let frame_clock = self
             .frame_profiling
