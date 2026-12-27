@@ -116,6 +116,18 @@ impl EntityStore {
         moves.len()
     }
 
+    /// Native movement publication capability. Only the named live
+    /// physical actor can be borrowed; stale or foreign owner requests
+    /// are refused before the native wake/dirty journal is touched.
+    /// The callback receives the original movement-only native borrow.
+    pub fn with_regional_movement<R>(
+        &mut self,address:RegionalAddress,owner:RegionKey,preserve_steady:bool,
+        apply:impl FnOnce(&mut crate::sim::game_entity_state::GameEntity,super::MovementHotMut<'_>)->R,
+    )->Option<R> {
+        if address.region!=owner || !self.regional_address_current(address) {return None;}
+        self.edit_movement(address.slot,address.actor,preserve_steady,apply)
+    }
+
     /// Checked synchronous native health receiver. The closure is the
     /// existing ObjectClass HP kernel, not a new damage rule. No global
     /// world is handed to it. Native wake/pass invalidation uses the same

@@ -1536,6 +1536,10 @@ fn spatial_transfer_moves_all_columns_retires_addresses_without_native_lifecycle
     assert_eq!(store.regional_owner(1),Some((1,0)));
     assert_eq!(store.regional_owner(2),Some((0,0)));
     assert!(!store.regional_address_current(before));
+    assert!(store.with_regional_movement::<()>(before,before.region(),true,|_,_|panic!("stale movement ran")).is_none());
+    let current=store.regional_address(1).unwrap();
+    assert!(store.with_regional_movement::<()>(current,(0,0),true,|_,_|panic!("foreign movement ran")).is_none());
+    assert_eq!(save(&store),bytes);
     assert!(!store.regional_address_current(other));
     assert!(store.with_regional_health::<()>(before,3,None,|_|panic!("stale receiver ran")).is_none());
     assert_eq!(save(&store),bytes);

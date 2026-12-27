@@ -515,6 +515,83 @@ mod tests {
     }
 
     #[test]
+    fn spatial_scope_retained_path_windows_link_conflicting_owners() {
+        use crate::sim::components::{FootPathQueue,NavTargetRef};
+        use super::super::spatial_compute::{ComputeConfig,ComputeMode,with_regional_world_config_for_test};
+        let rules=rules();
+        let mut sim=rival_arena(&rules,0xF4B2);
+        let a=sim.spawn_object("MTNK","Americans",14,16,0,&rules).unwrap();
+        let b=sim.spawn_object("MTNK","Russians",18,16,0,&rules).unwrap();
+        // Actual Foot path replay values in an explicit conflict fixture;
+        // not evidence that native Find_Path admitted a new reservation.
+        let east=crate::util::direction::DIRECTION_DELTAS.iter().position(|&(x,y)|x==1 && y==0).unwrap() as u8;
+        let west=crate::util::direction::DIRECTION_DELTAS.iter().position(|&(x,y)|x == -1 && y==0).unwrap() as u8;
+        for (id,anchor,dir) in [(a,(14,16),east),(b,(18,16),west)] {
+            let actor=sim.substrate.entities.get_mut_for_test(id).unwrap();
+            actor.navigation.set_path_replay_for_test(FootPathQueue::for_test(vec![dir,dir],0,Some(anchor)));
+            actor.navigation.set_nav_com_for_test(Some(NavTargetRef::cell(16,16)));
+        }
+        with_regional_world_config_for_test(ComputeConfig{mode:ComputeMode::Serial,tile_side:16},||{
+            sim.prepare_regional_storage();
+            sim.prepare_regional_world();
+        });
+        let deps=sim.regional_dependency_snapshot(16);
+        assert!(deps.navigation_links>=2 && deps.path_claims>=4);
+        assert!(deps.path_conflicts>=1);
+        assert!(deps.edges.contains(&((0,1),(1,1))));
+        assert!(!deps.full_frame_eligibility().independent_frame_eligible);
+        eprintln!("spatial_scope_path_windows path_claims={} path_conflicts={} closure_complete=false independent_frame_eligible=false",deps.path_claims,deps.path_conflicts);
+    }
+
+    #[test]
+    fn spatial_scope_native_boarding_retains_cross_owner_cargo() {
+        use crate::sim::passenger::{board_passenger,BoardingArm};
+        use super::super::spatial_compute::{ComputeConfig,ComputeMode,with_regional_world_config_for_test};
+        let rules=RuleSet::from_ini(&IniFile::from_str(
+            "[General]\n[Sides]\nGDI=Americans\nNod=Russians\n\
+             [Countries]\n0=Americans\n1=Russians\n\
+             [Americans]\nSide=GDI\n[Russians]\nSide=Nod\n\
+             [VehicleTypes]\n0=TRNS\n[InfantryTypes]\n0=E1\n\
+             [TRNS]\nStrength=300\nArmor=heavy\nSpeed=6\nSight=8\nPassengers=5\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+             [E1]\nStrength=125\nArmor=none\nSpeed=4\nSight=8\nSize=1\n\
+             Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}\n"
+        )).unwrap();
+        let mut dense=rival_arena(&rules,0xF4B);
+        dense.intern_rule_type_ids(&rules);
+        dense.resolve_type_handles(&rules);
+        let passenger=dense.spawn_object("E1","Americans",15,16,0,&rules).unwrap();
+        let carrier=dense.spawn_object("TRNS","Americans",16,16,0,&rules).unwrap();
+        let mut regional=dense.clone();
+        with_regional_world_config_for_test(ComputeConfig{mode:ComputeMode::Serial,tile_side:16},|| {
+            regional.prepare_regional_storage();
+            regional.prepare_regional_world();
+        });
+        assert_eq!(regional.substrate.entities.regional_owner(passenger),Some((0,1)));
+        assert_eq!(regional.substrate.entities.regional_owner(carrier),Some((1,1)));
+        // This is the real receiver after native admission, not a claim
+        // of full GUI/command approach coverage.
+        for sim in [&mut dense,&mut regional] {
+            assert!(board_passenger(sim,&rules,passenger,carrier,BoardingArm::InfantryTransport,
+                None,&mut crate::sim::world::FrameEffects::default()));
+            let entities=&sim.substrate.entities;
+            assert_eq!(entities.get(passenger).unwrap().passenger_role().inside_transport_id(),Some(carrier));
+            assert!(entities.get(carrier).unwrap().passenger_role().cargo().unwrap().passengers().contains(&passenger));
+        }
+        assert_eq!(dense.state_hash(),regional.state_hash());
+        assert_eq!(crate::util::save_codec::serialize(&dense.substrate.entities).unwrap(),
+            crate::util::save_codec::serialize(&regional.substrate.entities).unwrap());
+        assert_eq!(crate::util::save_codec::serialize(&dense.substrate.occupancy).unwrap(),
+            crate::util::save_codec::serialize(&regional.substrate.occupancy).unwrap());
+        let deps=regional.regional_dependency_snapshot(16);
+        assert!(deps.cargo_links>=2);
+        assert!(deps.edges.contains(&((0,1),(1,1))));
+        assert!(!deps.full_frame_eligibility().independent_frame_eligible);
+        eprintln!("spatial_scope_native_boarding actual_receiver=true cargo_links={} cross_owner_edge=true canonical_equal=true ordered_coordinator=true",
+            deps.cargo_links);
+    }
+
+    #[test]
     fn spatial_world_live_projectile_physical_ownership() {
         use super::super::spatial_compute::{
             ComputeConfig,ComputeMode,with_regional_world_config_for_test,with_native_flight_trace_for_test,

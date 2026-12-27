@@ -508,9 +508,15 @@ fn publish_local_pose(
     entities: &mut EntityStore, slot: EntitySlot, id: u64,
     step: &stream::GroundUpdate, binary_frame: u32,
 ) -> bool {
-    entities.edit_movement(slot, id, true, |actor, mut hot| {
+    let apply=|actor:&mut GameEntity,mut hot:crate::sim::entity_store::MovementHotMut<'_>| {
         step.apply(GroundPoseMut::borrow(actor, hot.body_facing_mut()), binary_frame);
-    }).is_some()
+    };
+    if entities.regional_storage_enabled() {
+        let Some(address)=entities.regional_address(id) else {return false;};
+        entities.with_regional_movement(address,address.region(),true,apply).is_some()
+    } else {
+        entities.edit_movement(slot,id,true,apply).is_some()
+    }
 }
 
 /// Ordered commits ahead of the current one whose mover record is prefetched.
@@ -3158,8 +3164,22 @@ fn publish_walk_crossing(
     } = update else { unreachable!("walk crossing receiver requires WalkCrossCell"); };
     let cell_unhidden = hidden_occupation.entry_count() == 0
         || hidden_occupation.count(new_cell.0, new_cell.1) == 0;
-    occupancy.remove_on_layer(old_cell.0, old_cell.1, id, old_layer);
-    entities.edit_movement(slot, id, cell_unhidden, |entity, mut hot| {
+    // This ordered native receiver has one actor and two real cell
+    // recipients. Resolve all three before the first authoritative write.
+    // No arbitrary callback or foreign worker runs between the grants.
+    let address=if entities.regional_storage_enabled() {
+        let address=entities.regional_address(id).expect("walk receiver actor owner");
+        assert!(entities.regional_address_current(address));
+        Some(address)
+    } else {None};
+    let owners=occupancy.regional_cell_owner(old_cell).map(|old_owner|
+        (old_owner,occupancy.regional_cell_owner(new_cell).expect("regional new cell")));
+    if let Some((old_owner,_))=owners {
+        assert!(occupancy.remove_on_layer_owned(old_owner,old_cell,id,old_layer));
+    } else {
+        occupancy.remove_on_layer(old_cell.0,old_cell.1,id,old_layer);
+    }
+    let apply=|entity:&mut GameEntity,mut hot:crate::sim::entity_store::MovementHotMut<'_>| {
         if let Some(loco) = entity.locomotor.as_mut() {
             loco.begin_walk_motion();
         }
@@ -3175,16 +3195,23 @@ fn publish_walk_crossing(
         let runtime = entity.navigation.path_runtime_mut();
         runtime.clear_blockage();
         runtime.clear_scold_latch();
-    });
-    occupancy.add_with_slot(
-        new_cell.0,
-        new_cell.1,
-        id,
-        occupancy_hint,
-        new_layer,
-        Some(new_sub_cell),
-        CellListInsertion::PrependNonBuilding,
-    );
+    };
+    if let Some(address)=address {
+        entities.with_regional_movement(address,address.region(),cell_unhidden,apply)
+            .expect("current walk receiver actor");
+    } else {
+        entities.edit_movement(slot,id,cell_unhidden,apply);
+    }
+    if let Some((old_owner,new_owner))=owners {
+        assert!(occupancy.add_with_slot_owned(new_owner,new_cell,id,occupancy_hint,new_layer,
+            Some(new_sub_cell),CellListInsertion::PrependNonBuilding));
+        if old_owner!=new_owner {
+            log::debug!("spatial_ordered_walk_receiver actor={id} old_owner={old_owner:?} new_owner={new_owner:?} actual_rows=true");
+        }
+    } else {
+        occupancy.add_with_slot(new_cell.0,new_cell.1,id,occupancy_hint,new_layer,
+            Some(new_sub_cell),CellListInsertion::PrependNonBuilding);
+    }
 }
 
 fn apply_pure_one(

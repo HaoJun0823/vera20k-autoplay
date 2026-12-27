@@ -1381,6 +1381,25 @@ impl OccupancyGrid {
         }
     }
 
+    pub fn regional_cell_owner(&self,cell:(u16,u16))->Option<(u16,u16)> {
+        self.cells.regional_owner(cell)
+    }
+
+    /// Narrow synchronous cell receiver. Refusal is before native list,
+    /// generation, dirty-index or target-grid mutation.
+    pub fn remove_on_layer_owned(&mut self,owner:(u16,u16),cell:(u16,u16),id:u64,layer:MovementLayer)->bool {
+        if self.regional_cell_owner(cell)!=Some(owner) {return false;}
+        self.remove_on_layer(cell.0,cell.1,id,layer);
+        true
+    }
+
+    pub fn add_with_slot_owned(&mut self,owner:(u16,u16),cell:(u16,u16),id:u64,
+        slot:Option<EntitySlot>,layer:MovementLayer,sub_cell:Option<u8>,insertion:CellListInsertion)->bool {
+        if self.regional_cell_owner(cell)!=Some(owner) {return false;}
+        self.add_with_slot(cell.0,cell.1,id,slot,layer,sub_cell,insertion);
+        true
+    }
+
     /// Borrow the actual physical cell list through a bounded owner halo.
     /// Terrain, dummy-cell and global rule receivers are not synthesized.
     pub fn regional_cell(&self,owner:(u16,u16),key:(u16,u16),halo:u16)->Option<&CellOccupancy> {
@@ -1781,6 +1800,24 @@ impl AirSlotGrid {
 #[cfg(all(test, tests_sim_world))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_scope_cell_receiver_refuses_foreign_owner_before_write() {
+        let mut grid=OccupancyGrid::new();
+        grid.add(7,7,17,MovementLayer::Ground,Some(2),CellListInsertion::PrependNonBuilding);
+        assert!(grid.enable_regional_storage(8));
+        let before=crate::util::save_codec::serialize(&grid).unwrap();
+        assert!(!grid.remove_on_layer_owned((1,0),(7,7),17,MovementLayer::Ground));
+        assert!(!grid.add_with_slot_owned((0,0),(8,7),17,None,MovementLayer::Ground,
+            Some(2),CellListInsertion::PrependNonBuilding));
+        assert_eq!(crate::util::save_codec::serialize(&grid).unwrap(),before);
+        assert!(grid.remove_on_layer_owned((0,0),(7,7),17,MovementLayer::Ground));
+        assert!(grid.add_with_slot_owned((1,0),(8,7),17,None,MovementLayer::Ground,
+            Some(2),CellListInsertion::PrependNonBuilding));
+        assert!(grid.regional_cell((0,0),(7,7),0).is_none());
+        assert!(grid.regional_cell((1,0),(8,7),0).unwrap().iter().any(|o|o.entity_id==17));
+        eprintln!("spatial_scope_cell_receiver foreign_refused=true actual_remove_add=true");
+    }
 
     #[test]
     fn spatial_world_native_cell_planes_preserve_mutation_and_lists() {

@@ -119,5 +119,17 @@ class LaunchContract(unittest.TestCase):
         self.assertEqual(native_world_summary("spatial_compute phase=Combat")["installed_modes"],[])
 
 
+    def test_native_side_columns_and_incomplete_scope(self):
+        text="\n".join([
+            "spatial_native_side_columns_installed managers=[Some((0, 0, 0, 0)), Some((0, 0, 0, 0)), Some((0, 0, 0, 0))] reservations=Some((0, 0)) actual_rows=true authority=ordered_coordinator",
+            "spatial_native_side_columns_installed managers=[None, None, None] reservations=None actual_rows=true authority=ordered_coordinator",
+            "spatial_native_dependency_observation tick=120 edges=0 closure_complete=false independent_frame_eligible=false authority=ordered_coordinator",
+            "spatial_native_dependency_observation tick=240 edges=0 closure_complete=false independent_frame_eligible=true authority=ordered_coordinator",
+        ])
+        report=native_world_summary(text)
+        self.assertEqual(report["side_columns_install_samples"],1)
+        self.assertEqual(report["ordered_scope_samples"],1)
+
+
 if __name__ == "__main__":
     unittest.main()

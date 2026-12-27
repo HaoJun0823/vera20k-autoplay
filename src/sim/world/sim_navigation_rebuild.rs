@@ -402,6 +402,9 @@ pub fn finalize_frame_overlays_and_navigation(
     bridge_state_changed: bool,
     structures_changed: bool,
 ) -> Vec<OverlayEntry> {
+    if entities.regional_storage_enabled() && (land_changed || bridge_state_changed || structures_changed) {
+        log::debug!("spatial_native_terrain_publication land={land_changed} bridge={bridge_state_changed} structures={structures_changed} authority=ordered_coordinator independent_frame_eligible=false");
+    }
     let mut overlay_updates = Vec::new();
     let mut navigation_cells = Vec::new();
     let overlay_ready = resolved_terrain.as_ref().is_some() && overlay_registry.is_some();
@@ -741,6 +744,10 @@ pub(super) fn finish_terrain_navigation_changes(
         .chain(terrain_changed_cells)
         .copied()
         .collect();
+    if entities.regional_storage_enabled() && !all_cells.is_empty() {
+        log::debug!("spatial_native_terrain_recalc overlay_cells={} terrain_cells={} authority=ordered_coordinator independent_frame_eligible=false",
+            overlay_cells.len(),terrain_changed_cells.len());
+    }
     let blocked = navigation::structure_blocked_among(
         entities,
         interner,

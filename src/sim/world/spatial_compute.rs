@@ -223,8 +223,35 @@ pub struct RegionalDependencySnapshot {
     pub target_links:u64,
     pub projectile_links:u64,
     pub unresolved:u64,
+    pub navigation_links:u64,
+    pub path_claims:u64,
+    pub cargo_links:u64,
+    pub manager_links:u64,
+    pub reservation_cells:u64,
+    pub radar_dirty_cells:u64,
+    pub path_conflicts:u64,
+}
+/// Full-frame admission is intentionally fail-closed. Known references
+/// are not a complete forecast of synchronous effects and future claims.
+/// This report cannot be used as a worker capability.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct RegionalFrameEligibility {
+    pub independent_frame_eligible:bool,
+    pub unresolved_links:u64,
+    pub observed_cross_owner_edges:usize,
+    pub ordered_reasons:&'static [&'static str],
 }
 impl RegionalDependencySnapshot {
+    pub fn full_frame_eligibility(&self)->RegionalFrameEligibility {
+        RegionalFrameEligibility{
+            independent_frame_eligible:false,
+            unresolved_links:self.unresolved,
+            observed_cross_owner_edges:self.edges.len(),
+            ordered_reasons:&["recursive_receivers","future_native_path_admission",
+                "terrain_zone_publication","house_economy_diplomacy","global_rng_and_logic",
+                "unclosed_manager_and_extension_callbacks"],
+        }
+    }
     fn link(&mut self,a:(i32,i32),b:Option<(i32,i32)>) {
         if let Some(b)=b {
             if a!=b {self.edges.insert(if a<b {(a,b)} else {(b,a)});}
@@ -244,12 +271,13 @@ impl Simulation {
         assert!((8..=512).contains(&tile));
         let mut snapshot=RegionalDependencySnapshot::default();
         let entities=&self.substrate.entities;
+        let mut path_claimants=std::collections::BTreeMap::<(u16,u16),(i32,i32)>::new();
         let owner=|id|entities.regional_owner(id).map(|(x,y)|(i32::from(x),i32::from(y)));
         self.substrate.occupancy.visit_memberships(|(x,y),id|{
             snapshot.cell_links+=1;
             snapshot.link((i32::from(x/tile),i32::from(y/tile)),owner(id));
         });
-        for (id,_,_) in entities.iter_with_hot() {
+        for (id,actor,_) in entities.iter_with_hot() {
             let Some(region)=owner(id) else {continue;};
             if let Some(target)=entities.attack_target_of(id) {
                 snapshot.target_links+=1;
@@ -259,7 +287,82 @@ impl Simulation {
                 };
                 snapshot.link(region,remote);
             }
+            let nav=&actor.navigation;
+            for target in [nav.nav_com(),nav.nav_com_aux(),nav.suspended_nav_com()].into_iter().flatten()
+                .chain(nav.nav_queue().iter().copied()).chain(nav.nav_list().iter().copied()) {
+                snapshot.navigation_links+=1;
+                let remote=match target {
+                    crate::sim::components::NavTargetRef::Object{id}=>owner(id),
+                    crate::sim::components::NavTargetRef::Cell{rx,ry}=>Some((i32::from(rx/tile),i32::from(ry/tile))),
+                };
+                snapshot.link(region,remote);
+            }
+            // Replay the retained native path window, not a guessed
+            // straight line. These are potential path claims, not
+            // admission tokens or proof that a future route is fixed.
+            let path=nav.path_replay();
+            let remaining=path.remaining_directions();
+            if !remaining.is_empty() {
+                if let Some((x,y))=path.reference_cell() {
+                    let (mut x,mut y)=(i32::from(x),i32::from(y));
+                    for &dir in remaining {
+                        let Some(&(dx,dy))=crate::util::direction::DIRECTION_DELTAS.get(usize::from(dir)) else {
+                            snapshot.unresolved+=1;break;
+                        };
+                        x+=i32::from(dx);y+=i32::from(dy);
+                        snapshot.path_claims+=1;
+                        let remote=self.map.resolved_terrain.as_ref().and_then(|terrain|{
+                            let (rx,ry)=(u16::try_from(x).ok()?,u16::try_from(y).ok()?);
+                            terrain.cell(rx,ry)?;
+                            if let Some(previous)=path_claimants.insert((rx,ry),region) {
+                                if previous!=region {
+                                    snapshot.path_conflicts+=1;
+                                    snapshot.link(region,Some(previous));
+                                }
+                            }
+                            Some((i32::from(rx/tile),i32::from(ry/tile)))
+                        });
+                        snapshot.link(region,remote);
+                    }
+                } else {snapshot.unresolved+=1;}
+            }
+            let role=actor.passenger_role();
+            for target in [role.inside_transport_id(),role.transporter(),actor.pending_entry(),actor.bunker.occupant(),actor.bunker.link().installed_in()]
+                .into_iter().flatten()
+                .chain(role.cargo().into_iter().flat_map(|c|c.passengers().iter().copied()))
+                .chain(role.occupants().ids().iter().copied()) {
+                snapshot.cargo_links+=1;
+                snapshot.link(region,owner(target));
+            }
+            if let Some(manager)=actor.capture_manager() {
+                for victim in manager.victims() {
+                    snapshot.manager_links+=1;snapshot.link(region,owner(victim));
+                }
+            }
         }
+        for (id,manager) in self.substrate.spawn_managers.records() {
+            for child in manager.expiry_names() {
+                snapshot.manager_links+=1;
+                if let Some(region)=owner(id) {snapshot.link(region,owner(child));}
+                else {snapshot.unresolved+=1;}
+            }
+        }
+        for (id,manager) in self.substrate.slave_managers.records() {
+            for slave in manager.slaves() {
+                snapshot.manager_links+=1;
+                if let Some(region)=owner(id) {snapshot.link(region,owner(slave));}
+                else {snapshot.unresolved+=1;}
+            }
+        }
+        for (id,miner) in self.substrate.miners.records() {
+            if let Some(refinery)=miner.reserved_refinery() {
+                snapshot.manager_links+=1;
+                if let Some(region)=owner(id) {snapshot.link(region,owner(refinery));}
+                else {snapshot.unresolved+=1;}
+            }
+        }
+        snapshot.reservation_cells=self.substrate.base_reservations.entries().len() as u64;
+        snapshot.radar_dirty_cells=self.radar_terrain_dirty_cells().len() as u64;
         for (&id,bullet) in self.projectiles.iter() {
             let Some(region)=self.projectiles.regional_owner(id) else {snapshot.unresolved+=1;continue;};
             snapshot.projectile_links+=1;
@@ -327,11 +430,62 @@ impl Simulation {
         *WORLD.get_or_init(||std::env::var("VERA20K_SPATIAL_STORAGE").is_ok_and(|v|v=="regional-world"))
     }
 
+    /// The three native side tables follow the authoritative actor owner.
+    /// A missing actor is never assigned an invented physical tile.
+    fn reconcile_regional_managers(&mut self) {
+        let entities=&self.substrate.entities;
+        let moved=[
+            self.substrate.miners.reconcile_regions(entities),
+            self.substrate.spawn_managers.reconcile_regions(entities),
+            self.substrate.slave_managers.reconcile_regions(entities),
+        ];
+        if moved.into_iter().any(|n|n!=0) {
+            log::info!("spatial_native_manager_transfer moved={moved:?} actual_rows=true frame_boundary=true");
+        }
+    }
+
+    pub fn regional_manager_summary(&self)->[Option<(usize,usize,usize,u64)>;3] {
+        [self.substrate.miners.regional_summary(),self.substrate.spawn_managers.regional_summary(),
+         self.substrate.slave_managers.regional_summary()]
+    }
+
+    #[cfg(any(test,feature="test-support"))]
+    pub fn native_side_records_bytes_for_test(&self)->Vec<u8> {
+        let miners:Vec<_>=self.substrate.miners.records().collect();
+        let spawns:Vec<_>=self.substrate.spawn_managers.records().collect();
+        let slaves:Vec<_>=self.substrate.slave_managers.records().collect();
+        crate::util::save_codec::serialize(&(miners,spawns,slaves,
+            &self.substrate.base_reservations,self.substrate.base_reservations.dummy_mask())).unwrap()
+    }
+
+    pub fn regional_manager_owners_current(&self)->bool {
+        let entities=&self.substrate.entities;
+        let miners=&self.substrate.miners;
+        let spawns=&self.substrate.spawn_managers;
+        let slaves=&self.substrate.slave_managers;
+        miners.records().all(|(id,_)|miners.physical_owner(id)==Some(entities.regional_owner(id)))
+            && spawns.records().all(|(id,_)|spawns.physical_owner(id)==Some(entities.regional_owner(id)))
+            && slaves.records().all(|(id,_)|slaves.physical_owner(id)==Some(entities.regional_owner(id)))
+    }
+
+    pub fn regional_reservation_summary(&self)->Option<(usize,usize)> {
+        self.substrate.base_reservations.regional_summary()
+    }
+
     pub(super) fn prepare_regional_world(&mut self) {
         let Some(config)=self.spatial_compute_config() else {return;};
         if !self.regional_world_requested() {return;}
         assert!(self.substrate.entities.regional_storage_enabled());
         let tile=config.tile_side;
+        let first_managers=self.substrate.miners.regional_summary().is_none()
+            || self.substrate.spawn_managers.regional_summary().is_none()
+            || self.substrate.slave_managers.regional_summary().is_none();
+        self.reconcile_regional_managers();
+        let reservations=self.substrate.base_reservations.enable_regional_storage(tile);
+        if first_managers || reservations {
+            log::info!("spatial_native_side_columns_installed managers={:?} reservations={:?} actual_rows=true authority=ordered_coordinator",
+                self.regional_manager_summary(),self.regional_reservation_summary());
+        }
         let installed=[
             self.substrate.occupancy.enable_regional_storage(tile),
             self.substrate.raw_cell_occupation.enable_regional_storage(tile),
@@ -363,11 +517,13 @@ impl Simulation {
         self.substrate.entities.relocate_completed_frame(width,height);
         if self.regional_world_requested() {
             self.projectiles.relocate_completed_frame();
+            self.reconcile_regional_managers();
             if self.session.tick()%120==0 {
                 let config=self.spatial_compute_config().expect("regional world configured");
                 let deps=self.regional_dependency_snapshot(config.tile_side);
-                log::info!("spatial_native_dependency_observation tick={} edges={} cell_links={} target_links={} projectile_links={} unresolved={} closure_complete=false",
-                    self.session.tick(),deps.edges.len(),deps.cell_links,deps.target_links,deps.projectile_links,deps.unresolved);
+                log::info!("spatial_native_dependency_observation tick={} edges={} cell_links={} target_links={} projectile_links={} navigation_links={} path_claims={} cargo_links={} manager_links={} reservation_cells={} radar_dirty_cells={} unresolved={} closure_complete=false independent_frame_eligible=false authority=ordered_coordinator",
+                    self.session.tick(),deps.edges.len(),deps.cell_links,deps.target_links,deps.projectile_links,
+                    deps.navigation_links,deps.path_claims,deps.cargo_links,deps.manager_links,deps.reservation_cells,deps.radar_dirty_cells,deps.unresolved);
             }
         }
     }

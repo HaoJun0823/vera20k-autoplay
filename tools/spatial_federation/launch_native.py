@@ -168,7 +168,8 @@ def native_world_summary(text: str) -> dict:
             "max_bullet_transfers": 0, "pure_flight_samples": 0,
             "max_pure_writes": 0, "max_pure_regions": 0,
             "max_pure_threads": 0, "pure_overlap_samples": 0,
-            "dependency_samples": 0}
+            "dependency_samples": 0, "side_columns_install_samples": 0,
+            "ordered_scope_samples": 0}
     for line in text.splitlines():
         fields=dict(re.findall(r"([A-Za-z_]+)=([^\s]+)",line))
         if "spatial_world_columns_installed " in line and fields.get("actual_rows")=="true":
@@ -192,8 +193,14 @@ def native_world_summary(text: str) -> dict:
                 result["max_pure_regions"]=max(result["max_pure_regions"],regions)
                 result["max_pure_threads"]=max(result["max_pure_threads"],threads)
                 result["pure_overlap_samples"]+=fields.get("overlap")=="true"
+        if "spatial_native_side_columns_installed " in line and fields.get("actual_rows")=="true":
+            if fields.get("authority")=="ordered_coordinator" and re.search(
+                r"managers=\[Some\(\(\d+, \d+, \d+, \d+\)\), Some\(\(\d+, \d+, \d+, \d+\)\), Some\(\(\d+, \d+, \d+, \d+\)\)\] reservations=Some\(\(\d+, \d+\)\)",line):
+                result["side_columns_install_samples"]+=1
         if "spatial_native_dependency_observation " in line and fields.get("closure_complete")=="false":
             result["dependency_samples"]+=1
+            if fields.get("independent_frame_eligible")=="false" and fields.get("authority")=="ordered_coordinator":
+                result["ordered_scope_samples"]+=1
     return result
 
 
@@ -401,6 +408,8 @@ def main(argv: list[str] | None = None) -> int:
             data["status"] = "NO_ACTUAL_REGIONAL_TRANSFER_EVIDENCE"
         elif args.storage == "regional-world" and args.mode not in data["regional_world_log_summary"]["installed_modes"]:
             data["status"] = "NO_ACTUAL_REGIONAL_WORLD_COLUMNS_EVIDENCE"
+        elif args.storage == "regional-world" and not data["regional_world_log_summary"]["side_columns_install_samples"]:
+            data["status"] = "NO_ACTUAL_NATIVE_SIDE_COLUMNS_EVIDENCE"
         elif args.storage == "regional-world" and not data["regional_world_log_summary"]["bullet_transfer_samples"]:
             data["status"] = "NO_ACTUAL_REGIONAL_BULLET_TRANSFER_EVIDENCE"
         else:

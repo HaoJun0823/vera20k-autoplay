@@ -1231,10 +1231,17 @@ fn spatial_retail_three_way(regional:bool,migrate:bool,world:bool) {
             let bullets=crate::util::save_codec::serialize(sim.projectiles()).unwrap();
             assert!(sim.regional_world_columns_summary().iter().all(Option::is_none));
             assert!(sim.projectiles().regional_summary().is_none());
+            assert!(sim.regional_manager_summary().iter().all(Option::is_none));
+            assert!(sim.regional_reservation_summary().is_none());
+            let side_bytes=sim.native_side_records_bytes_for_test();
             for peer in &sessions[1..] {
                 let sim=peer.sim();
                 assert!(sim.regional_world_columns_summary().iter().all(Option::is_some));
                 assert!(sim.projectiles().regional_summary().is_some());
+                assert!(sim.regional_manager_summary().iter().all(Option::is_some));
+                assert!(sim.regional_reservation_summary().is_some());
+                assert!(sim.regional_manager_owners_current());
+                assert_eq!(sim.native_side_records_bytes_for_test(),side_bytes);
                 assert_eq!(crate::util::save_codec::serialize(sim.occupancy()).unwrap(),cells);
                 assert_eq!(crate::util::save_codec::serialize(sim.raw_cell_occupation()).unwrap(),raw);
                 assert_eq!(crate::util::save_codec::serialize(sim.air_slots()).unwrap(),air);
@@ -1410,6 +1417,12 @@ fn spatial_retail_three_way(regional:bool,migrate:bool,world:bool) {
             let deps=sim.regional_dependency_snapshot(tile);
             assert!(columns[0].unwrap().0>=2 && columns[1].unwrap().0>=2);
             assert!(deps.cell_links>0);
+            let managers=sim.regional_manager_summary();
+            assert!(managers[0].unwrap().1>0,"native refinery miner side record not covered");
+            let eligibility=deps.full_frame_eligibility();
+            assert!(!eligibility.independent_frame_eligible);
+            eprintln!("spatial_scope_retail mode={} managers={managers:?} reservations={:?} eligibility={eligibility:?} actual_side_bytes_equal=true",
+                configs[i].mode.label(),sim.regional_reservation_summary());
             eprintln!("spatial_world_retail mode={} cells={columns:?} bullets={:?} deps={deps:?} exact_cell_and_bullet_bytes=true all_frame_hashes_equal=true",
                 configs[i].mode.label(),sim.projectiles().regional_summary());
         }

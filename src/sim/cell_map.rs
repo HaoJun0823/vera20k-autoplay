@@ -342,6 +342,12 @@ impl<V: Default> CellMap<V> {
         true
     }
 
+    /// Actual routing key for a real cell, including a not-yet-created
+    /// record. This is not a capability to mutate a foreign cell.
+    pub fn regional_owner(&self,key:CellKey)->Option<CellKey> {
+        self.regional.as_ref().map(|r|r.owner(key))
+    }
+
     pub fn regional_summary(&self)->Option<(usize,usize)> {
         self.regional.as_ref().map(|r|(r.buckets.len(),r.len))
     }
