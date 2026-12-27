@@ -349,8 +349,18 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn trace_pending_for_test(&self, ticket: u64) -> Option<(u64, Option<u64>)> {
+        self.trace_pending.get(&ticket).copied()
+    }
+
     fn commit_deploy_trace(&mut self, events: Vec<NativeDeployTraceEvent>) {
         let tick = self.sim().session().tick();
+        #[cfg(test)]
+        if !events.is_empty() {
+            eprintln!("f1d_native_events tick={tick} events={events:?} pending_before={:?}",
+                self.trace_pending);
+        }
         for event in &events {
             if let NativeDeployTraceEvent::Receiver { ticket, actor, applied } = *event {
                 if let Some((expected, receiver_tick)) = self.trace_pending.get_mut(&ticket) {
@@ -364,8 +374,16 @@ impl Session {
         }
         for event in events {
             let NativeDeployTraceEvent::Conversion { ticket, actor, result } = event else { continue; };
-            let Some((expected, Some(receiver_tick))) = self.trace_pending.remove(&ticket) else { continue; };
-            if expected != actor || actor == result || receiver_tick > tick { continue; }
+            let Some((expected, Some(receiver_tick))) = self.trace_pending.remove(&ticket) else {
+                #[cfg(test)]
+                eprintln!("f1d_commit_rejected tick={tick} ticket={ticket} reason=no_applied_receiver");
+                continue;
+            };
+            if expected != actor || actor == result || receiver_tick > tick {
+                #[cfg(test)]
+                eprintln!("f1d_commit_rejected tick={tick} ticket={ticket} reason=identity_or_tick expected={expected} actor={actor} result={result} receiver_tick={receiver_tick}");
+                continue;
+            }
             let sim = self.sim();
             let original_alive = sim.entities().get_with_hot(actor)
                 .is_some_and(|(_, hot)| hot.is_alive() && !hot.status().in_limbo());
@@ -373,7 +391,11 @@ impl Session {
                 entity.owner() == self.house && entity.category() == crate::map::entities::EntityCategory::Structure
                     && hot.is_alive() && !hot.status().in_limbo()
             });
-            if original_alive || !result_live { continue; }
+            if original_alive || !result_live {
+                #[cfg(test)]
+                eprintln!("f1d_commit_rejected tick={tick} ticket={ticket} reason=lifecycle original_alive={original_alive} result_live={result_live} actor={actor} result={result}");
+                continue;
+            }
             if self.trace_results.len() >= 32 { let _ = self.trace_results.pop_front(); }
             self.trace_results.push_back(NativeDeployTraceResult {
                 native_ticket: format!("n{ticket}"), actor_id: actor.to_string(),

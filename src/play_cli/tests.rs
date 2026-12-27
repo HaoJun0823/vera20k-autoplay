@@ -356,25 +356,56 @@ fn traced_native_deploy_preserves_frame_hash_and_links_real_conversion() {
     use crate::skirmish_launch::{AiDifficulty, LaunchCountry};
     let (retail_dir, _) = crate::rules::retail_ini_fixture::retail_assets()
         .expect("retail assets are required for this explicit native probe");
+    // Default reproduces the original failed fixture. Overrides permit the
+    // previously successful real host map and its actual admission tick.
+    let map = std::env::var("VERA20K_F1D_TEST_MAP").unwrap_or_else(|_| "XMP03T4.MAP".into());
+    let warmup: u32 = std::env::var("VERA20K_F1D_TEST_WARMUP_TICKS")
+        .unwrap_or_else(|_| "0".into()).parse().expect("valid warmup tick count");
+    assert!(warmup <= 4096, "bounded native test warmup");
+    eprintln!("f1d_fixture map={map:?} seed=24301 warmup={warmup} opponents=1 difficulty=Hard");
     let start = || Session::start(super::session::SessionOptions {
-        retail_dir: retail_dir.clone(), map: "XMP03T4.MAP".into(), seed: 24301,
+        retail_dir: retail_dir.clone(), map: map.clone(), seed: 24301,
         opponents: vec![(LaunchCountry::Russia, AiDifficulty::Hard)],
         max_ticks: None, spectate: false, bots: Vec::new(),
     }).expect("retail skirmish starts").0;
     let mut plain = start();
     let mut traced = start();
+    for _ in 0..warmup {
+        let (Event::State { observation: a }, Event::State { observation: b }) =
+            (plain.handle(Request::Tick { ticks: 1 }), traced.handle(Request::Tick { ticks: 1 }))
+        else { panic!("match ended during fixture warmup"); };
+        assert_eq!(a.tick, b.tick);
+        assert_eq!(a.state_hash, b.state_hash, "warmup hash diverged at {}", a.tick);
+    }
     let Event::State { observation } = plain.handle(Request::State) else {
         panic!("initial state absent");
     };
     let actor = observation.units.iter().find(|u|
         matches!(u.type_name.as_str(), "AMCV" | "SMCV" | "PCV"))
         .expect("starting owned MCV").id;
+    let Event::State { observation: initial_traced } = traced.handle(Request::State) else {
+        panic!("initial traced state absent");
+    };
+    assert_eq!(observation.tick, initial_traced.tick);
+    assert_eq!(observation.state_hash, initial_traced.state_hash);
+    let owned_summary = |ob: &super::observe::Observation| {
+        ob.units.iter().filter(|u| u.id == actor ||
+            u.category == crate::map::entities::EntityCategory::Structure)
+            .map(|u| (u.id, u.type_name.clone(), u.x, u.y, u.health))
+            .collect::<Vec<_>>()
+    };
+    eprintln!("f1d_before tick={} actor={actor} owned_mcv_and_structures={:?} mission={:?}",
+        observation.tick, owned_summary(&observation), traced.sim().entities().mission(actor));
     let admission = plain.handle(Request::Order { order: Order::Deploy { unit: actor } });
     assert!(matches!(admission, Event::Queued { .. }), "{admission:?}");
     let admission = traced.handle(Request::TracedDeploy { unit: actor });
     assert!(matches!(admission, Event::TracedQueued { .. }), "{admission:?}");
+    eprintln!("f1d_admission {admission:?}");
     let mut saw_conversion = false;
-    for _ in 0..600 {
+    let mut last_transition = None;
+    let mut transition_logs = 0;
+    let mut compared = 0;
+    for step in 1..=600 {
         let a = plain.handle(Request::Tick { ticks: 1 });
         let b = traced.handle(Request::Tick { ticks: 1 });
         let (Event::State { observation: a }, Event::State { observation: b }) = (a, b) else {
@@ -382,6 +413,24 @@ fn traced_native_deploy_preserves_frame_hash_and_links_real_conversion() {
         };
         assert_eq!(a.tick, b.tick);
         assert_eq!(a.state_hash, b.state_hash, "trace changed native state at tick {}", a.tick);
+        compared += 1;
+        let mission = traced.sim().entities().mission(actor);
+        let pending = traced.trace_pending_for_test(1);
+        let objects = owned_summary(&b);
+        let transition = (mission.map(|m| (
+            m.current().raw(), m.queued().raw(), m.handler_state(),
+            m.current_deploy_trace_ticket()
+        )), pending, b.units.iter().any(|u| u.id == actor),
+            b.units.iter().filter(|u| u.category == crate::map::entities::EntityCategory::Structure)
+                .map(|u| u.id).collect::<Vec<_>>());
+        let changed = last_transition.as_ref() != Some(&transition);
+        let checkpoint = matches!(step, 1 | 2 | 3 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 600);
+        if checkpoint || (changed && transition_logs < 64) {
+            eprintln!("f1d_checkpoint step={step} tick={} pending={pending:?} mission={mission:?} owned_mcv_and_structures={objects:?} results={:?} hash={}",
+                b.tick, b.trace_results, b.state_hash);
+            if changed { transition_logs += 1; }
+        }
+        last_transition = Some(transition);
         if let Some(result) = b.trace_results.iter().find(|r| r.native_ticket == "n1") {
             assert_eq!(result.actor_id, actor.to_string());
             assert_ne!(result.result_actor_id, result.actor_id);
@@ -392,5 +441,6 @@ fn traced_native_deploy_preserves_frame_hash_and_links_real_conversion() {
             break;
         }
     }
-    assert!(saw_conversion, "NOT_COVERED: no directly witnessed traced Unload conversion");
+    eprintln!("f1d_summary hash_equal_frames={compared} traced_conversion={saw_conversion}");
+    assert!(saw_conversion, "NOT_COVERED: no directly witnessed traced Unload conversion; see f1d_* checkpoints and native events");
 }
