@@ -123,6 +123,152 @@ pub struct Cell {
     pub overlay: Option<Overlay>,
 }
 
+/// A local presentation request key. Geometry comes only from the matching
+/// content handshake; the server supplies the actual placement decisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoverKey {
+    pub type_name: String,
+    pub product: ActorId,
+    pub origin: (u16, u16),
+    pub dimensions: (u16, u16),
+    pub cells: Vec<(u16, u16)>,
+    pub revision: u64,
+    pub tick: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoverRequest {
+    pub key: HoverKey,
+    pub generation: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum HoverReply {
+    PlacementHeld {
+        tick: u64, product: ActorId, type_name: String, x: u16, y: u16,
+        preview: Option<WireFoundation>,
+    },
+    Error { message: String, fatal: bool },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WireFoundation {
+    width: u16, height: u16,
+    valid: bool, in_build_area: bool, foundation_visible: bool,
+    reason: Option<String>,
+    cells: Vec<WireFoundationCell>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireFoundationCell {
+    x: u16, y: u16, level: i8, slope: u8, valid: bool,
+}
+
+impl HoverKey {
+    pub(super) fn validate_reply(
+        &self, reply: HoverReply, map: (u16, u16),
+    ) -> Result<Option<crate::sim::production::BuildingPlacementPreview>, &'static str> {
+        use crate::sim::production::{BuildingPlacementCell, BuildingPlacementError, BuildingPlacementPreview};
+        let (tick, product, type_name, x, y, preview) = match reply {
+            HoverReply::PlacementHeld { tick, product, type_name, x, y, preview } =>
+                (tick, product, type_name, x, y, preview),
+            HoverReply::Error { message, fatal } => {
+                let _ = message;
+                return if fatal { Err("fatal held preview reply") } else { Ok(None) };
+            }
+        };
+        if product != self.product || product.0 == 0 || type_name != self.type_name
+            || (x,y) != self.origin || tick < self.tick || tick > MAX_WIRE_COUNTER
+        { return Err("held preview identity or tick mismatch"); }
+        let Some(preview) = preview else { return Ok(None); };
+        if (preview.width, preview.height) != self.dimensions
+            || !preview.foundation_visible || preview.cells.is_empty() || preview.cells.len() > 256
+            || usize::from(preview.width) * usize::from(preview.height) > 256
+            || x.checked_add(preview.width).is_none_or(|end| end > map.0)
+            || y.checked_add(preview.height).is_none_or(|end| end > map.1)
+            || (preview.valid && !preview.in_build_area)
+        { return Err("invalid held preview geometry or gates"); }
+        let mut seen = BTreeSet::new();
+        for cell in &preview.cells {
+            if cell.x >= map.0 || cell.y >= map.1 || !seen.insert((cell.x, cell.y)) {
+                return Err("invalid or duplicate foundation cell");
+            }
+        }
+        if seen.iter().copied().collect::<Vec<_>>() != self.cells {
+            return Err("held preview foundation shape mismatch");
+        }
+        let reason = match preview.reason.as_deref() {
+            None => None,
+            Some("Not ready for placement") => Some(BuildingPlacementError::NotReady),
+            Some("Not a building") => Some(BuildingPlacementError::NotBuilding),
+            Some("Blocked terrain") => Some(BuildingPlacementError::BlockedTerrain),
+            Some("Overlaps structure") => Some(BuildingPlacementError::OverlapsStructure),
+            Some("Outside build radius") => Some(BuildingPlacementError::OutOfBuildArea),
+            _ => return Err("unknown native placement reason"),
+        };
+        Ok(Some(BuildingPlacementPreview {
+            rx: x, ry: y, width: preview.width, height: preview.height,
+            valid: preview.valid, in_build_area: preview.in_build_area,
+            foundation_visible: preview.foundation_visible, reason,
+            cells: preview.cells.into_iter().map(|cell| BuildingPlacementCell {
+                coord: (cell.x,cell.y), level: cell.level, slope: cell.slope, valid: cell.valid,
+            }).collect(),
+            wall_autofill_cells: Vec::new(),
+        }))
+    }
+}
+
+/// Main-thread, latest-desired mailbox. One attempt per verified view
+/// revision, never a FIFO of cursor events. A-B-A still changes generation.
+#[derive(Default)]
+pub(super) struct HoverState {
+    desired: Option<HoverKey>,
+    generation: u64,
+    attempted_revision: Option<u64>,
+    preview: Option<crate::sim::production::BuildingPlacementPreview>,
+}
+
+impl HoverState {
+    pub(super) fn desire(&mut self, desired: Option<HoverKey>) {
+        if self.desired != desired {
+            self.desired = desired;
+            self.generation = self.generation.wrapping_add(1);
+            self.preview = None;
+        }
+    }
+
+    pub(super) fn preview(&self) -> Option<crate::sim::production::BuildingPlacementPreview> {
+        self.preview.clone()
+    }
+
+    pub(super) fn next(&mut self) -> Option<HoverRequest> {
+        let key = self.desired.as_ref()?;
+        if self.attempted_revision == Some(key.revision) { return None; }
+        self.attempted_revision = Some(key.revision);
+        Some(HoverRequest { key: key.clone(), generation: self.generation })
+    }
+
+    pub(super) fn complete(
+        &mut self, request: HoverRequest,
+        preview: Option<crate::sim::production::BuildingPlacementPreview>,
+    ) -> bool {
+        if self.desired.as_ref() != Some(&request.key) || self.generation != request.generation {
+            return false;
+        }
+        self.preview = preview;
+        true
+    }
+
+    pub(super) fn invalidate(&mut self) -> bool {
+        let changed = self.preview.is_some();
+        self.desire(None);
+        changed
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct House {
     pub name: String,

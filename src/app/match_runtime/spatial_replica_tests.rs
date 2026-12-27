@@ -268,3 +268,85 @@ fn spatial_held_place_wire_preserves_exact_product_identity() {
         "product":"9007199254740995", "x":85, "y":28,
     }));
 }
+
+fn hover_key() -> HoverKey {
+    HoverKey { type_name: "GAPOWR".into(), product: ActorId(9007199254740995),
+        origin: (85,28), dimensions: (2,2),
+        cells: vec![(85,28),(85,29),(86,28),(86,29)], revision: 7, tick: 514 }
+}
+
+fn hover_reply() -> Value {
+    json!({"event":"placement_held","tick":515,"product":"9007199254740995",
+        "type_name":"GAPOWR","x":85,"y":28,
+        "preview":{"width":2,"height":2,"valid":true,"in_build_area":true,
+            "foundation_visible":true,"reason":null,"cells":[
+            {"x":85,"y":28,"level":1,"slope":0,"valid":true},
+            {"x":86,"y":28,"level":2,"slope":1,"valid":true},
+            {"x":85,"y":29,"level":1,"slope":0,"valid":true},
+            {"x":86,"y":29,"level":2,"slope":1,"valid":true}
+        ]}})
+}
+
+#[test]
+fn spatial_held_hover_validates_exact_shape_identity_and_native_cell_fields() {
+    let key = hover_key();
+    let check = |value: Value| key.validate_reply(
+        serde_json::from_value(value).unwrap(), (512,512));
+    let preview = check(hover_reply()).unwrap().unwrap();
+    assert_eq!((preview.rx, preview.ry), (85,28));
+    assert_eq!(preview.cells[1].coord, (86,28));
+    assert_eq!((preview.cells[1].level, preview.cells[1].slope), (2,1));
+    let mut invalid = hover_reply();
+    invalid["tick"] = json!(513);
+    assert!(check(invalid).is_err());
+    let mut invalid = hover_reply();
+    invalid["product"] = json!("9007199254740996");
+    assert!(check(invalid).is_err());
+    let mut invalid = hover_reply();
+    let duplicate = invalid["preview"]["cells"][0].clone();
+    invalid["preview"]["cells"][1] = duplicate;
+    assert!(check(invalid).is_err());
+    let mut invalid = hover_reply();
+    invalid["preview"]["cells"].as_array_mut().unwrap().pop();
+    assert!(check(invalid).is_err());
+    let mut invalid = hover_reply();
+    invalid["preview"]["cells"][0]["x"] = json!(512);
+    assert!(check(invalid).is_err());
+    let mut invalid = hover_reply();
+    invalid["preview"]["foundation_visible"] = json!(false);
+    assert!(check(invalid).is_err());
+    let mut hidden = hover_reply();
+    hidden["preview"] = Value::Null;
+    assert!(check(hidden).unwrap().is_none());
+    let mut blocked = hover_reply();
+    blocked["preview"]["valid"] = json!(false);
+    blocked["preview"]["reason"] = json!("Blocked terrain");
+    blocked["preview"]["cells"][0]["valid"] = json!(false);
+    let blocked = check(blocked).unwrap().unwrap();
+    assert!(!blocked.valid && !blocked.cells[0].valid);
+}
+
+#[test]
+fn spatial_held_hover_coalesces_and_rejects_old_generation_even_after_return() {
+    let mut mailbox = HoverState::default();
+    let a = hover_key();
+    let mut b = a.clone();
+    b.origin.0 += 1;
+    mailbox.desire(Some(a.clone()));
+    let old = mailbox.next().unwrap();
+    mailbox.desire(Some(b));
+    mailbox.desire(Some(a.clone()));
+    assert!(mailbox.next().is_none(), "at most one request per view revision");
+    let preview = a.validate_reply(serde_json::from_value(hover_reply()).unwrap(),
+        (512,512)).unwrap();
+    assert!(!mailbox.complete(old, preview.clone()));
+    assert!(mailbox.preview().is_none());
+    let mut next_key = a;
+    next_key.revision += 1;
+    mailbox.desire(Some(next_key));
+    let next = mailbox.next().unwrap();
+    assert!(mailbox.complete(next, preview));
+    assert!(mailbox.preview().is_some());
+    assert!(mailbox.invalidate());
+    assert!(mailbox.preview().is_none());
+}

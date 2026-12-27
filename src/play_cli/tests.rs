@@ -703,6 +703,16 @@ fn spatial_native_held_foundation_preview_is_read_only() {
         }
     }
     let (x,y,cells) = site.expect("NOT_COVERED: no visible valid native foundation");
+    let hidden = (0..ready.map_height).flat_map(|hy|
+        (0..ready.map_width).map(move |hx| (hx,hy)))
+        .find(|&(hx,hy)| session.sim().resolved_terrain()
+            .and_then(|terrain| terrain.cell(hx,hy)).is_some()
+            && !session.sim().fog().is_cell_visible(session.player_house_for_preview_test(),hx,hy))
+        .expect("NOT_COVERED: no hidden native origin");
+    assert!(matches!(session.handle(Request::PlacementHeld {
+        type_name:"GAPOWR".into(), product, x:hidden.0,y:hidden.1,
+    }), Event::PlacementHeld { preview:None, .. }));
+    eprintln!("f1e_held_preview_hidden origin={hidden:?} withheld=true");
     assert!(matches!(session.handle(Request::PlacementHeld {
         type_name:"GAPOWR".into(), product: product ^ 1, x,y,
     }), Event::Error { fatal:false, .. }));

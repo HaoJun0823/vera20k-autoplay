@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use super::spatial_connection::Connection;
-use super::spatial_replica::{Order, OrderReply, Rect, Replica};
+use super::spatial_replica::{HoverRequest, Order, OrderReply, Rect, Replica};
 
 pub enum Operation {
     View(Rect),
     Order(Order),
+    Placement(HoverRequest),
 }
 
 struct Work {
@@ -23,6 +24,7 @@ struct Work {
 pub enum Completion {
     View(Arc<Replica>),
     Order(OrderReply),
+    Placement { request: HoverRequest, preview: Option<crate::sim::production::BuildingPlacementPreview> },
     Failed { message: String, uncertain_order: bool },
 }
 
@@ -55,6 +57,13 @@ impl SpatialIo {
                 Operation::View(rect) => connection.poll(rect)
                     .map(|picture| Completion::View(Arc::new(picture.clone()))),
                 Operation::Order(order) => connection.issue_with_trace(&order, work.trace).map(Completion::Order),
+                Operation::Placement(request) => {
+                    let preview = connection.query_held_placement(&request).unwrap_or_else(|error| {
+                        log::warn!("spatial held preview refused: {error}");
+                        None
+                    });
+                    Ok(Completion::Placement { request, preview })
+                }
             };
             result.unwrap_or_else(|message| Completion::Failed {
                 message,
@@ -101,6 +110,7 @@ impl SpatialIo {
 
     pub fn picture(&self) -> Option<&Arc<Replica>> { self.picture.as_ref() }
     pub fn is_busy(&self) -> bool { self.pending_order.is_some() }
+    pub(super) fn has_current_view(&self) -> bool { self.current }
     pub fn is_closed(&self) -> bool { self.requests.is_none() }
 
     pub fn submit(&mut self, operation: Operation) -> Result<(), SubmitError> {
@@ -113,7 +123,8 @@ impl SpatialIo {
         let sender = self.requests.as_ref().ok_or(SubmitError::Closed)?;
         if self.is_busy() { return Err(SubmitError::Busy); }
         let order = matches!(&operation, Operation::Order(_));
-        if order && !self.current {
+        let hover = matches!(&operation, Operation::Placement(_));
+        if (order || hover) && !self.current {
             return Err(SubmitError::NoCurrentView);
         }
         match sender.try_send(Work { operation, trace }) {
@@ -121,7 +132,7 @@ impl SpatialIo {
                 self.pending_order = Some(order);
                 // Require a new verified view after every order or poll. Old
                 // pictures may remain visible but cannot authorize an order.
-                self.current = false;
+                if !hover { self.current = false; }
                 Ok(())
             }
             Err(mpsc::TrySendError::Full(_)) => Err(SubmitError::Busy),
@@ -151,6 +162,7 @@ impl SpatialIo {
                 self.picture = Some(Arc::clone(picture));
                 self.current = true;
             }
+            Completion::Placement { .. } => {}, // read-only; keep the verified view
             Completion::Failed { uncertain_order: true, .. } => self.close(),
             _ => self.current = false,
         }
@@ -186,6 +198,30 @@ mod tests {
     }
 
     #[test]
+    fn spatial_hover_is_bounded_and_preserves_current_view_for_explicit_order() {
+        use super::super::spatial_replica::HoverKey;
+        let mut io = SpatialIo::spawn(|operation| match operation {
+            Operation::View(_) => Completion::View(Arc::new(Replica::default())),
+            Operation::Placement(request) => Completion::Placement { request, preview: None },
+            Operation::Order(_) => Completion::Order(OrderReply::Queued { tick: 10, sequence: 1 }),
+        }, Arc::new(|| {})).unwrap();
+        let query = || Operation::Placement(HoverRequest {
+            key: HoverKey { type_name: "GAPOWR".into(), product: ActorId(42),
+                origin: (1,1), dimensions: (1,1), cells: vec![(1,1)], revision: 1, tick: 10 },
+            generation: 1,
+        });
+        assert_eq!(io.submit(query()), Err(SubmitError::NoCurrentView));
+        io.submit(Operation::View(Rect { x:0,y:0,width:1,height:1 })).unwrap();
+        assert!(matches!(next(&mut io), Completion::View(_)));
+        io.submit(query()).unwrap();
+        assert_eq!(io.submit(query()), Err(SubmitError::Busy));
+        assert!(matches!(next(&mut io), Completion::Placement { preview: None, .. }));
+        assert!(io.has_current_view());
+        io.submit(Operation::Order(Order::Deploy { unit: ActorId(42) })).unwrap();
+        assert!(matches!(next(&mut io), Completion::Order(OrderReply::Queued { .. })));
+    }
+
+    #[test]
     fn worker_bounds_inflight_and_closes_on_uncertain_order() {
         let (release, wait) = mpsc::channel();
         let mut io = SpatialIo::spawn(move |operation| match operation {
@@ -194,6 +230,7 @@ mod tests {
                 Completion::View(Arc::new(Replica::default()))
             }
             Operation::Order(_) => Completion::Failed { message: "lost receipt".into(), uncertain_order: true },
+            Operation::Placement(_) => panic!("unexpected hover in order-only test"),
         }, Arc::new(|| {})).unwrap();
         let order = || Operation::Order(Order::Deploy { unit: ActorId(u64::MAX) });
         let view = || Operation::View(Rect { x: 0, y: 0, width: 1, height: 1 });

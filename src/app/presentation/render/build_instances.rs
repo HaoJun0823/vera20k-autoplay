@@ -1940,7 +1940,8 @@ fn build_placement_preview(
     );
     let draws = crate::render::selection_overlay::placement_cell_draws(
         current,
-        input.pending_building_placement_preview(),
+        if sim_runtime.spatial_preview_active() { None }
+        else { input.pending_building_placement_preview() },
         cursor_in,
     );
     let shape = match_presentation

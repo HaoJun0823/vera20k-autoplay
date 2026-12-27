@@ -99,6 +99,24 @@ impl Connection {
         Ok(&self.replica)
     }
 
+    /// Advisory query only. A failed or stale response never changes order
+    /// uncertainty, the current verified replica, or a local Factory.
+    pub(super) fn query_held_placement(
+        &self, request: &super::spatial_replica::HoverRequest,
+    ) -> Result<Option<crate::sim::production::BuildingPlacementPreview>, String> {
+        let key = &request.key;
+        let header = self.replica.header().ok_or("missing spatial header")?;
+        if self.uncertain_order || !self.view_current || header.revision != key.revision
+            || header.tick != key.tick || !header.factories.iter().any(|f|
+                header.ready_building_product(&key.type_name, f.category) == Some(key.product))
+        { return Ok(None); }
+        let reply = self.post("/request", json!({
+            "cmd": "placement_held", "type_name": key.type_name,
+            "product": key.product, "x": key.origin.0, "y": key.origin.1,
+        }))?;
+        key.validate_reply(reply, (self.expected.width, self.expected.height)).map_err(str::to_owned)
+    }
+
     /// Call only after the local content handshake. A successful queued
     /// response is admission, not execution; the subsequent picture is the
     /// evidence for the outcome. An explicit nonfatal refusal is not retried.

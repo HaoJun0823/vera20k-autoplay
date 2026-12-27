@@ -1039,10 +1039,32 @@ fn service_spatial_preview(state: &mut AppState) -> bool {
         let (x,y) = crate::app::input::camera::screen_point_to_world_cell(&state.match_state.input,
             &state.match_state.sim_runtime, state.renderer.render_width(screen) as f32 * 0.5,
             state.renderer.render_height(screen) as f32 * 0.5);
+        // Spatial mode returns before the ordinary Logic driver. Refresh the
+        // latest cursor desire here as well, then consume any completed query
+        // into the existing native foundation drawing input.
+        let refresh_hover = |state: &mut AppState| {
+            let rules_source = crate::app::shell_rules::RulesSource::of(
+                state.frontend.chrome.shell_route(), state.frontend.chrome.screen());
+            let (input, world) = state.match_state.camera_mut();
+            update_building_placement_preview(
+                &state.platform, &state.renderer, state.frontend.chrome.screen(),
+                input, world, rules_source, &state.shell_rules, &state.settings,
+                FoundationCentre::Tactical,
+            );
+        };
+        let had_preview = state.match_state.input.building_placement_preview().is_some();
+        refresh_hover(state);
+        if had_preview && state.match_state.input.building_placement_preview().is_none() {
+            state.platform.window.request_redraw();
+        }
         match state.match_state.sim_runtime.service_spatial_preview(Rect::centered(x,y,w,h)) {
-            Ok(true) => state.platform.window.request_redraw(),
+            Ok(true) => {
+                refresh_hover(state);
+                state.platform.window.request_redraw();
+            }
             Ok(false) => {},
             Err(error) => {
+                state.match_state.input.clear_building_placement_preview();
                 log::error!("spatial preview stopped: {error}");
                 crate::app::system_dialog::report_spatial_preview_failure(&error);
             },

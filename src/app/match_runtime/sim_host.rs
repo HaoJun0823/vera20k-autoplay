@@ -179,6 +179,7 @@ struct SpatialPreview {
     last: Option<Arc<super::spatial_replica::Replica>>,
     fog: Vec<(u16, u16, bool)>,
     next_poll: Instant,
+    hover: std::sync::Mutex<super::spatial_replica::HoverState>,
     next_order_id: u64,
     last_order: Option<SpatialOrderRecord>,
     /// The latest presentation-local selection, reapplied after a new verified
@@ -357,6 +358,60 @@ impl SimHost {
         { None }
     }
 
+    /// Record only the latest cursor target and return its matching verified
+    /// remote preview. The camera holds an immutable host borrow; this small
+    /// presentation mailbox is independent of SimWrite and native state.
+    pub fn spatial_hover_preview(
+        &self, target: Option<(&str, u64, (u16,u16))>,
+    ) -> Option<crate::sim::production::BuildingPlacementPreview> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            use super::spatial_replica::{ActorId, HoverKey};
+            let view = self.spatial_view.as_ref()?;
+            let key = target.and_then(|(name, product, origin)| {
+                let header = view.last.as_ref()?.header()?;
+                let rt = self.runtime.as_ref()?;
+                let rules = &rt.resources.rules;
+                let object = rules.object(name)?;
+                if rules.general.per_factory_queues || object.wall
+                    || object.building_upgrade().host().is_some()
+                    || object.category != crate::rules::object_type::ObjectCategory::Building
+                    || matches!(origin, (0,0) | (u16::MAX,u16::MAX))
+                { return None; }
+                let category = crate::sim::production::category_for_object(object);
+                if header.ready_building_product(name, category) != Some(ActorId(product)) {
+                    return None;
+                }
+                let name = header.factories.iter().find(|f| f.category == category
+                    && f.ready_product_id == Some(ActorId(product)))?.type_name.clone();
+                let dims = object.foundation.dimensions();
+                let terrain = rt.simulation.resolved_terrain()?;
+                if dims.0 == 0 || dims.1 == 0 || usize::from(dims.0) * usize::from(dims.1) > 256
+                    || origin.0.checked_add(dims.0).is_none_or(|x| x > terrain.width())
+                    || origin.1.checked_add(dims.1).is_none_or(|y| y > terrain.height())
+                { return None; }
+                let mut cells = Vec::new();
+                for (dx,dy) in object.foundation.cell_offsets() {
+                    let x = origin.0.checked_add_signed(dx)?;
+                    let y = origin.1.checked_add_signed(dy)?;
+                    if x >= terrain.width() || y >= terrain.height() { return None; }
+                    cells.push((x,y));
+                }
+                cells.sort_unstable();
+                if cells.is_empty() || cells.len() > 256
+                    || cells.windows(2).any(|pair| pair[0] == pair[1])
+                { return None; }
+                Some(HoverKey { type_name: name, product: ActorId(product), origin,
+                    dimensions: dims, cells, revision: header.revision, tick: header.tick })
+            });
+            let mut hover = view.hover.lock().expect("spatial hover mailbox");
+            hover.desire(key);
+            hover.preview()
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        { let _ = target; None }
+    }
+
     /// The first sidebar slice submits a named idle-slot build through the
     /// same bounded worker as Deploy. No local QueueProduction prediction.
     pub fn submit_spatial_build(
@@ -410,6 +465,7 @@ impl SimHost {
             return Err(error);
         }
         if let Some(trace) = &trace { trace.submitted(observed_tick); }
+        view.hover.get_mut().expect("spatial hover mailbox").invalidate();
         view.last_trace = trace;
         view.trace_view_observed = false;
         view.trace_render = None;
@@ -496,6 +552,7 @@ impl SimHost {
     fn install_spatial_preview(&mut self, io: super::spatial_io::SpatialIo) {
         self.spatial_view = Some(SpatialPreview {
             io, last: None, fog: Vec::new(), next_poll: Instant::now(),
+            hover: std::sync::Mutex::new(Default::default()),
             next_order_id: 1, last_order: None, selection: Vec::new(),
             trace: spatial_trace::TraceState::from_env(self.scenario_generation),
             last_trace: None, trace_view_observed: false,
@@ -534,6 +591,10 @@ impl SimHost {
         if let Some(completion) = view.io.take_completion() {
             match completion {
                 Completion::View(picture) => {
+                    changed |= view.hover.get_mut().expect("spatial hover mailbox").invalidate();
+                    // Even a slow poll must leave a short service window
+                    // for hover and explicit input before its next poll.
+                    view.next_poll = view.next_poll.max(Instant::now() + Duration::from_millis(40));
                     let actors_changed = view.last.as_ref().is_none_or(|old| old.actors() != picture.actors());
                     let production_changed = picture.header().is_some_and(|new|
                         view.last.as_ref().and_then(|old| old.header())
@@ -596,6 +657,9 @@ impl SimHost {
                     }
                     view.last = Some(picture);
                 }
+                Completion::Placement { request, preview } => {
+                    changed |= view.hover.get_mut().expect("spatial hover mailbox").complete(request, preview);
+                }
                 Completion::Failed { message, .. } => {
                     if let Some(trace) = &view.last_trace { trace.abort(); }
                     return Err(message);
@@ -629,6 +693,11 @@ impl SimHost {
         if !view.io.is_busy() && Instant::now() >= view.next_poll {
             view.io.submit(Operation::View(rect)).map_err(|e| format!("spatial preview poll: {e:?}"))?;
             view.next_poll = Instant::now() + Duration::from_millis(100);
+        } else if !view.io.is_busy() && view.io.has_current_view() {
+            if let Some(request) = view.hover.get_mut().expect("spatial hover mailbox").next() {
+                view.io.submit(Operation::Placement(request))
+                    .map_err(|e| format!("spatial held preview submit: {e:?}"))?;
+            }
         }
         self.spatial_view = Some(view);
         Ok(changed)
