@@ -1655,3 +1655,73 @@ fn spatial_native_pose_phase_rejects_changed_ownership_epoch() {
     assert_eq!(plan.commit(&mut owners),Err(ContractError::WrongStamp));
     assert_eq!(crate::util::save_codec::serialize(&owners.into_comparison_store()).unwrap(),before);
 }
+
+
+#[test]
+fn spatial_native_walk_phase_commits_mixed_plan_on_physical_owners() {
+    use crate::sim::world::spatial_contract::{OwnershipEpoch,OwnerDirectory,RegionId};
+    use crate::sim::world::spatial_entity_owners::RegionEntityOwners;
+    let (mut partitioned,rules,candidates)=spatial_pose_fixture(true);
+    let mut ordinary=partitioned.clone();
+    let ordinary_candidates=candidates.map(|c|
+        MoveCandidate::new(c.id,ordinary.substrate.entities.slot_of(c.id).unwrap(),false));
+    let native_plan=spatial_pose_plan(&ordinary,&rules,&ordinary_candidates);
+    let dir=OwnerDirectory::propose_native_vertical_split(&partitioned,OwnershipEpoch(1),16).unwrap();
+    let region_plan=spatial_regional_pose_plan(&partitioned,&rules,&candidates,&dir);
+    let source=std::mem::take(&mut partitioned.substrate.entities);
+    let mut owners=RegionEntityOwners::split(source,dir).unwrap();
+    let (a,b)=(candidates[0].id,candidates[1].id);
+    assert_eq!(owners.directory().owner(a),Some(RegionId(0)));
+    assert_eq!(owners.directory().owner(b),Some(RegionId(1)));
+    let before_a=super::super::ground_pose::position_world_coord(
+        &owners.region(RegionId(0)).unwrap().get(a).unwrap().position);
+    let mut rests=0;
+    ordinary.substrate.entities.begin_pass();
+    let (admitted,deferred)=commit(&mut ordinary,rules.ares_form(),
+        &ordinary_candidates,native_plan,&mut rests);
+    assert_eq!(admitted,vec![true,true]);
+    assert!(deferred.is_empty());
+    assert_eq!(region_plan.commit_walk_regions(&mut owners,
+        &mut partitioned.substrate.occupancy,&partitioned.substrate.hidden_occupation),Ok((1,1)));
+    assert!(partitioned.substrate.entities.is_empty());
+    let a_pos=&owners.region(RegionId(0)).unwrap().get(a).unwrap().position;
+    assert_ne!(before_a,super::super::ground_pose::position_world_coord(a_pos));
+    let b_pos=&owners.region(RegionId(1)).unwrap().get(b).unwrap().position;
+    assert_eq!((b_pos.rx(),b_pos.ry()),(21,10));
+    assert!(partitioned.substrate.occupancy.get(20,10).is_none_or(|cell|
+        cell.iter_layer(MovementLayer::Ground).all(|occ|occ.entity_id!=b)));
+    let dest=partitioned.substrate.occupancy.get(21,10).unwrap();
+    let occ=dest.iter_layer(MovementLayer::Ground).find(|occ|occ.entity_id==b).unwrap();
+    assert!(occ.slot.is_none(),"a regional slot leaked into global occupancy");
+    let reference=ordinary.substrate.occupancy.get(21,10).unwrap()
+        .iter_layer(MovementLayer::Ground).find(|occ|occ.entity_id==b).unwrap();
+    assert_eq!(occ.sub_cell,reference.sub_cell);
+    partitioned.substrate.entities=owners.into_comparison_store();
+    assert_eq!(crate::util::save_codec::serialize(&partitioned.substrate.entities).unwrap(),
+        crate::util::save_codec::serialize(&ordinary.substrate.entities).unwrap());
+    assert_eq!(crate::util::save_codec::serialize(&partitioned.substrate.occupancy).unwrap(),
+        crate::util::save_codec::serialize(&ordinary.substrate.occupancy).unwrap());
+    assert_eq!(ordinary.state_hash(),partitioned.state_hash());
+    eprintln!("f2_native_walk_phase owners=2 local=1 ordered_walk=1 occupancy_unlinked=true occupancy_linked=true regional_slot_leak=false rejoined_hash_equal=true");
+    // Comparison only: existing global slot hints/read caches remain retired.
+}
+
+#[test]
+fn spatial_native_walk_phase_refuses_missing_source_occupancy_before_any_write() {
+    use crate::sim::world::spatial_contract::{OwnershipEpoch,OwnerDirectory,ContractError};
+    use crate::sim::world::spatial_entity_owners::RegionEntityOwners;
+    let (mut sim,rules,candidates)=spatial_pose_fixture(true);
+    let dir=OwnerDirectory::propose_native_vertical_split(&sim,OwnershipEpoch(1),16).unwrap();
+    let plan=spatial_regional_pose_plan(&sim,&rules,&candidates,&dir);
+    let source=std::mem::take(&mut sim.substrate.entities);
+    let before=crate::util::save_codec::serialize(&source).unwrap();
+    let mut owners=RegionEntityOwners::split(source,dir).unwrap();
+    // Inject a stale coordinator cell list after planning, not a fake actor.
+    sim.substrate.occupancy.remove_on_layer(20,10,candidates[1].id,MovementLayer::Ground);
+    let occupancy_before=crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap();
+    assert_eq!(plan.commit_walk_regions(&mut owners,&mut sim.substrate.occupancy,
+        &sim.substrate.hidden_occupation),Err(ContractError::UnsupportedNativeState));
+    assert_eq!(crate::util::save_codec::serialize(&owners.into_comparison_store()).unwrap(),before);
+    assert_eq!(crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap(),occupancy_before);
+    eprintln!("f2_native_walk_stale_source_refused no_partial_actor_write=true no_partial_cell_write=true");
+}

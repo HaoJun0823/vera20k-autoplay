@@ -557,6 +557,21 @@ impl RegionalPosePlan {
             directory: directory.clone(), binary_frame })
     }
 
+    /// Serial mixed local/clean-walk reference. The occupancy grid remains
+    /// with the coordinator. No global slot-based reads may run while the
+    /// source store is split; preexisting hints are retired, and new crossing
+    /// entries carry no unqualified regional slot.
+    pub(crate) fn commit_walk_regions(
+        self, owners: &mut crate::sim::world::spatial_entity_owners::RegionEntityOwners,
+        occupancy: &mut OccupancyGrid,
+        hidden: &HiddenOccupationGrid,
+    ) -> Result<(usize,usize), crate::sim::world::spatial_contract::ContractError> {
+        use crate::sim::world::spatial_contract::ContractError;
+        if owners.directory() != &self.directory { return Err(ContractError::WrongStamp); }
+        self.scratch.commit_local_and_walk_regions(
+            owners, occupancy, hidden, self.binary_frame, &self.candidates)
+    }
+
     pub(crate) fn commit(
         self, owners: &mut crate::sim::world::spatial_entity_owners::RegionEntityOwners,
     ) -> Result<usize, crate::sim::world::spatial_contract::ContractError> {
@@ -781,6 +796,93 @@ impl MovementScratch {
             assert!(publish_local_pose(store, slot, id, step, binary_frame));
         }
         Ok(count)
+    }
+
+    /// Accept only native Local and disjoint, clean WalkCrossCell actions.
+    /// Validate the entire workset and stable-ID occupancy before mutation.
+    /// This is deliberately not an admission algorithm for contested cells,
+    /// tracks, reservations, arrivals, Per_Cell_Process, or ownership migration.
+    fn commit_local_and_walk_regions(
+        self,
+        owners: &mut crate::sim::world::spatial_entity_owners::RegionEntityOwners,
+        occupancy: &mut OccupancyGrid,
+        hidden: &HiddenOccupationGrid,
+        binary_frame: u32,
+        candidates: &[MoveCandidate],
+    ) -> Result<(usize,usize), crate::sim::world::spatial_contract::ContractError> {
+        use crate::sim::world::spatial_contract::ContractError;
+        enum Write<'a> { Local(&'a stream::GroundUpdate), Walk(&'a PureMove) }
+        if self.pages.len() != candidates.len().div_ceil(WIDTH) {
+            return Err(ContractError::WrongWorkset);
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        for candidate in candidates {
+            let owner=owners.directory().owner(candidate.id).ok_or(ContractError::UnknownActor)?;
+            if !unique.insert(candidate.id) { return Err(ContractError::DuplicateActor); }
+            if !owners.region(owner).is_some_and(|store| store.contains(candidate.id)) {
+                return Err(ContractError::UnknownActor);
+            }
+        }
+        let mut planned = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        let mut crossing_cells = std::collections::BTreeSet::new();
+        for (page_idx,page) in self.pages.iter().enumerate() {
+            if page.rests != 0 { return Err(ContractError::UnsupportedNativeState); }
+            for &action in &page.actions {
+                let (offset,write) = match action {
+                    Action::Local(offset,i) => (offset,Write::Local(
+                        page.local.get(usize::from(i)).ok_or(ContractError::WrongWorkset)?)),
+                    Action::Ordered(offset,i) => {
+                        let (source_slot,update) = page.ordered.get(usize::from(i))
+                            .ok_or(ContractError::WrongWorkset)?;
+                        let candidate = candidates.get(page_idx*WIDTH+usize::from(offset))
+                            .ok_or(ContractError::WrongWorkset)?;
+                        if *source_slot != candidate.slot { return Err(ContractError::WrongWorkset); }
+                        (offset,Write::Walk(update))
+                    }
+                    _ => return Err(ContractError::UnsupportedNativeState),
+                };
+                let idx=page_idx*WIDTH+usize::from(offset);
+                let candidate=candidates.get(idx).ok_or(ContractError::WrongWorkset)?;
+                if !visited.insert(idx) { return Err(ContractError::WrongWorkset); }
+                let id=candidate.id;
+                let owner=owners.directory().owner(id).expect("validated owner");
+                if let Write::Walk(update) = &write {
+                    let PureMove::WalkCrossCell { old_cell,old_layer,new_cell,.. } = *update
+                        else { return Err(ContractError::UnsupportedNativeState); };
+                    // The phase has no occupancy conflict resolver yet.
+                    // Accept only disjoint source/destination cells and a
+                    // currently empty destination, with the exact source actor.
+                    let actor=owners.region(owner).and_then(|store|store.get(id))
+                        .ok_or(ContractError::UnknownActor)?;
+                    if (actor.position.rx(),actor.position.ry()) != *old_cell
+                        || !occupancy.get(old_cell.0,old_cell.1).is_some_and(|cell|
+                            cell.iter_layer(*old_layer).any(|occ|occ.entity_id==id))
+                        || occupancy.get(new_cell.0,new_cell.1).is_some_and(|cell|
+                            cell.iter().next().is_some())
+                        || !crossing_cells.insert(*old_cell)
+                        || !crossing_cells.insert(*new_cell)
+                    { return Err(ContractError::UnsupportedNativeState); }
+                }
+                planned.push((owner,id,write));
+            }
+        }
+        let (mut local,mut walks)=(0,0);
+        for (owner,id,write) in planned {
+            let store=owners.local_pose_store(owner,id).expect("validated local owner");
+            let slot=store.slot_of(id).expect("validated owned actor");
+            match write {
+                Write::Local(step) => {
+                    assert!(publish_local_pose(store,slot,id,step,binary_frame));
+                    local+=1;
+                }
+                Write::Walk(update) => {
+                    publish_walk_crossing(store,occupancy,hidden,id,slot,None,update);
+                    walks+=1;
+                }
+            }
+        }
+        Ok((local,walks))
     }
 
     pub(crate) fn deferred(&self) -> &[usize] {
@@ -2993,6 +3095,53 @@ fn install_batched_route(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Original native clean walking cell crossing. The coordinator owns the
+/// ordered Cell list edit; the actor store owns the pose. A regional slot
+/// must never be inserted into the ordinary global occupancy hint field.
+fn publish_walk_crossing(
+    entities: &mut EntityStore,
+    occupancy: &mut OccupancyGrid,
+    hidden_occupation: &HiddenOccupationGrid,
+    id: u64,
+    slot: EntitySlot,
+    occupancy_hint: Option<EntitySlot>,
+    update: &PureMove,
+) {
+    let &PureMove::WalkCrossCell {
+        old_cell, old_layer, new_cell, new_layer, new_pos, new_facing,
+        bridge_update, new_sub_cell,
+    } = update else { unreachable!("walk crossing receiver requires WalkCrossCell"); };
+    let cell_unhidden = hidden_occupation.entry_count() == 0
+        || hidden_occupation.count(new_cell.0, new_cell.1) == 0;
+    occupancy.remove_on_layer(old_cell.0, old_cell.1, id, old_layer);
+    entities.edit_movement(slot, id, cell_unhidden, |entity, mut hot| {
+        if let Some(loco) = entity.locomotor.as_mut() {
+            loco.begin_walk_motion();
+        }
+        entity.foot_speed.set_speed_fraction(SIM_ONE);
+        *hot.body_facing_mut() = new_facing;
+        entity.position = new_pos;
+        super::movement_bridge::apply_bridge_layer_state(
+            &mut entity.locomotor,
+            hot.on_bridge_mut(),
+            bridge_update,
+        );
+        entity.seldom.sub_cell.hold(new_sub_cell);
+        let runtime = entity.navigation.path_runtime_mut();
+        runtime.clear_blockage();
+        runtime.clear_scold_latch();
+    });
+    occupancy.add_with_slot(
+        new_cell.0,
+        new_cell.1,
+        id,
+        occupancy_hint,
+        new_layer,
+        Some(new_sub_cell),
+        CellListInsertion::PrependNonBuilding,
+    );
+}
+
 fn apply_pure_one(
     entities: &mut EntityStore,
     occupancy: &mut OccupancyGrid,
@@ -3072,43 +3221,9 @@ fn apply_pure_one(
         PureMove::WalkSameCell { .. } | PureMove::BlockedWait { .. } => {
             unreachable!("local steps and waits have their own movement streams")
         }
-        &PureMove::WalkCrossCell {
-            old_cell,
-            old_layer,
-            new_cell,
-            new_layer,
-            new_pos,
-            new_facing,
-            bridge_update,
-            new_sub_cell,
-        } => {
-            occupancy.remove_on_layer(old_cell.0, old_cell.1, id, old_layer);
-            entities.edit_movement(slot, id, cell_unhidden(new_cell), |entity, mut hot| {
-                if let Some(loco) = entity.locomotor.as_mut() {
-                    loco.begin_walk_motion();
-                }
-                entity.foot_speed.set_speed_fraction(SIM_ONE);
-                *hot.body_facing_mut() = new_facing;
-                entity.position = new_pos;
-                super::movement_bridge::apply_bridge_layer_state(
-                    &mut entity.locomotor,
-                    hot.on_bridge_mut(),
-                    bridge_update,
-                );
-                entity.seldom.sub_cell.hold(new_sub_cell);
-                let runtime = entity.navigation.path_runtime_mut();
-                runtime.clear_blockage();
-                runtime.clear_scold_latch();
-            });
-            occupancy.add_with_slot(
-                new_cell.0,
-                new_cell.1,
-                id,
-                Some(slot),
-                new_layer,
-                Some(new_sub_cell),
-                CellListInsertion::PrependNonBuilding,
-            );
+        PureMove::WalkCrossCell { .. } => {
+            publish_walk_crossing(entities, occupancy, hidden_occupation,
+                id, slot, Some(slot), update);
         }
         &PureMove::WalkBlockedCode2 {
             bridge_mismatch,
