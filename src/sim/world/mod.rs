@@ -157,6 +157,7 @@ mod frame_error;
 mod kratos_wreck_tests;
 pub mod lifecycle;
 mod master_frame;
+pub mod spatial_contract;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use master_frame::FrameStep;
 mod load_object_lifecycle;
