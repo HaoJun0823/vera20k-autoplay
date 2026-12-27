@@ -49,6 +49,7 @@ mod layout;
 mod mut_views;
 mod records;
 mod regional_column;
+mod regional_transfer;
 mod rest;
 mod turn;
 mod views;
@@ -67,6 +68,7 @@ pub use hot_status::HotStatus;
 pub use rest::{RestDecision, RestState};
 pub use views::ChecksumColumns;
 pub use regional_column::RegionKey;
+pub use regional_transfer::{RegionalAddress, RegionalTransferEvidence, RegionalReceiverEvidence};
 
 /// Diagnostics only; never serialized or used for gameplay admission.
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
@@ -153,6 +155,9 @@ struct Columns {
     regional_storage: Option<regional_column::StorageConfig>,
     regional_writes: RegionalWriteEvidence,
     regional_motion_writes: RegionalWriteEvidence,
+    regional_epoch: u64,
+    regional_transfer: RegionalTransferEvidence,
+    regional_receiver: RegionalReceiverEvidence,
     /// VERA-only: each slot's owner, beside the records for walks that
     /// ask only whose an object is ([`EntityStore::owner_of`]). The entity's
     /// own owner is the source of truth: [`EntityStore::insert`] copies it
@@ -209,11 +214,13 @@ impl Clone for EntityStore {
     /// from the original says nothing certain about the copy's future, and with
     /// no slot written this pass.
     fn clone(&self) -> Self {
-        Self {
+        let mut cloned=Self {
             cols: self.cols.clone(),
             detached: self.detached,
             ..Self::default()
-        }
+        };
+        cloned.retire_regional_addresses();
+        cloned
     }
 }
 

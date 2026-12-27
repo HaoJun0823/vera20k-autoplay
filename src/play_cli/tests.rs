@@ -1101,19 +1101,25 @@ fn spatial_native_vehicle_automatic_exit_chain() {
 #[test]
 #[ignore = "requires retail assets; three actual skirmishes through production and movement"]
 fn spatial_live_compute_retail_three_way_gameplay_chain() {
-    spatial_retail_three_way(false);
+    spatial_retail_three_way(false,false);
 }
 
 #[test]
 #[ignore = "requires retail assets; persistent physical stores in actual native frames"]
 fn spatial_persistent_retail_three_way_gameplay_chain() {
-    spatial_retail_three_way(true);
+    spatial_retail_three_way(true,false);
 }
 
-fn spatial_retail_three_way(regional:bool) {
+#[test]
+#[ignore = "requires retail assets; actual human-issued cross-tile movement and persistent relocation"]
+fn spatial_transfer_retail_three_way_gameplay_chain() {
+    spatial_retail_three_way(true,true);
+}
+
+fn spatial_retail_three_way(regional:bool,migrate:bool) {
     use crate::sim::production::{BuildQueueState,ProductionCategory};
     use crate::sim::world::spatial_compute::{
-        ComputeConfig,ComputeMode,ComputeEvidence,with_config_for_test,with_regional_config_for_test,
+        ComputeConfig,ComputeMode,ComputeEvidence,with_config_for_test,with_regional_config_for_test,with_migrating_config_for_test,
     };
     use crate::skirmish_launch::{AiDifficulty,LaunchCountry};
     let (retail_dir,_) = crate::rules::retail_ini_fixture::retail_assets()
@@ -1131,10 +1137,16 @@ fn spatial_retail_three_way(regional:bool) {
     for session in &mut sessions {
         session.sim_mut_for_test().separate_turn_streams(true);
     }
+    // The two verified Wave1/Wave2 retail runs on XMP03T4 / seed24301
+    // issued (87,29) -> (86,28), with the same produced E1 actually
+    // entering (86,29) at tick2163. Put the migration seam on that
+    // original native path (87 = 3 * 29); do not substitute a different
+    // destination simply because its tile differs.
+    let tile=if migrate {29} else {16};
     let configs=[
         ComputeConfig::ORDINARY,
-        ComputeConfig{mode:ComputeMode::Serial,tile_side:16},
-        ComputeConfig{mode:ComputeMode::Parallel,tile_side:16},
+        ComputeConfig{mode:ComputeMode::Serial,tile_side:tile},
+        ComputeConfig{mode:ComputeMode::Parallel,tile_side:tile},
     ];
     let mut evidence=[ComputeEvidence::default();3];
     let mut states=sessions.each_mut().map(|session|f1e_chain_state(session,Request::State));
@@ -1165,13 +1177,19 @@ fn spatial_retail_three_way(regional:bool) {
     let mut infantry_ordered=false;
     let mut old_infantry=std::collections::BTreeSet::new();
     let mut infantry_start=None::<(u64,u16,u16,u16,u16)>;
+    let mut move_issued_tick=0;
+    let mut observed_cell_move=false;
+    let mut last_move_cell=None;
+    let mut issued_addresses=None;
     let mut moved=false;
     let mut progress_seen=false;
     let mut frames=0;
     for _ in 0..3600 {
         for i in 0..3 {
             let advance=|| f1e_chain_state(&mut sessions[i],Request::Tick{ticks:1});
-            let (ob,report)=if regional {
+            let (ob,report)=if migrate {
+                with_migrating_config_for_test(configs[i],advance)
+            } else if regional {
                 with_regional_config_for_test(configs[i],advance)
             } else {
                 with_config_for_test(configs[i],advance)
@@ -1182,9 +1200,28 @@ fn spatial_retail_three_way(regional:bool) {
             assert_eq!(entities.regional_storage_enabled(),regional && i!=0);
             if regional && i!=0 {
                 assert_eq!(entities.regional_storage_summary().unwrap().1,entities.len());
+                if migrate {
+                    let terrain=sessions[i].sim().resolved_terrain().unwrap();
+                    for (id,actor,hot) in entities.iter_with_hot() {
+                        let status=hot.status();
+                        let (x,y)=(actor.position.rx(),actor.position.ry());
+                        if hot.is_alive() && status.is_active() && !status.in_limbo()
+                            && !status.is_warped_out() && status.in_playfield()
+                            && x<terrain.width() && y<terrain.height() {
+                            assert_eq!(entities.regional_owner(id),Some((x/tile,y/tile)));
+                        }
+                    }
+                }
             }
         }
         compare(&states);
+        if migrate {
+            let canonical=crate::util::save_codec::serialize(sessions[0].sim().entities()).unwrap();
+            for peer in &sessions[1..] {
+                assert_eq!(crate::util::save_codec::serialize(peer.sim().entities()).unwrap(),canonical,
+                    "canonical continuation diverged at {}",states[0].tick);
+            }
+        }
         frames+=1;
         let ob=&states[0];
         assert_eq!(ob.tick,start_tick+frames);
@@ -1246,6 +1283,9 @@ fn spatial_retail_three_way(regional:bool) {
                 let sim=sessions[0].sim();
                 let owner=sessions[0].player_house_for_preview_test();
                 let (x,y)=(unit.x,unit.y);
+                // Preserve the already verified native Move input in
+                // all three retail variants. Only physical partitioning
+                // differs; the fixture must not choose an unproven path.
                 let target=(1i32..=5).flat_map(|r|(-r..=r).flat_map(move |dy|
                     (-r..=r).filter_map(move |dx| {
                         if dx.abs().max(dy.abs())!=r {return None;}
@@ -1258,13 +1298,59 @@ fn spatial_retail_three_way(regional:bool) {
                         && !ob.units.iter().any(|u|u.x==cx && u.y==cy))
                     .expect("NOT_COVERED: no nearby visible native movement cell");
                 let id=unit.id;
+                if migrate {
+                    let source_region=(x/tile,y/tile);
+                    let requested_region=(target.0/tile,target.1/tile);
+                    assert_ne!(source_region,requested_region,
+                        "NOT_COVERED: verified movement fixture does not straddle the selected seam");
+                    let addresses=[1usize,2].map(|i| {
+                        let address=sessions[i].sim().entities().regional_address(id)
+                            .expect("produced infantry has a physical owner");
+                        assert_eq!(address.actor(),id);
+                        assert_eq!(address.region(),source_region);
+                        address
+                    });
+                    issued_addresses=Some(addresses);
+                    eprintln!("spatial_transfer_retail_move_fixture tick={} actor={id} tile={tile} source_region={source_region:?} requested_region={requested_region:?} from=({x},{y}) to={target:?}",
+                        ob.tick);
+                }
                 admit_all(&mut sessions,&||Order::Move{unit:id,x:target.0,y:target.1});
                 infantry_start=Some((id,x,y,target.0,target.1));
+                move_issued_tick=ob.tick;
+                last_move_cell=Some((x,y));
                 eprintln!("spatial_live_retail_move tick={} id={id} from=({x},{y}) to={target:?}",ob.tick);
             }
         } else if let Some((id,x,y,tx,ty))=infantry_start {
             let unit=ob.units.iter().find(|u|u.id==id).expect("native infantry survives move");
-            if (unit.x,unit.y)!=(x,y) {
+            let current_cell=(unit.x,unit.y);
+            observed_cell_move|=current_cell!=(x,y);
+            if migrate {
+                let elapsed=ob.tick-move_issued_tick;
+                if last_move_cell!=Some(current_cell) || elapsed<=20 || elapsed%60==0 {
+                    let entities=sessions[0].sim().entities();
+                    eprintln!("spatial_transfer_retail_move_progress tick={} elapsed={elapsed} actor={id} cell={current_cell:?} region={:?} requested=({tx},{ty}) any_cell_move={observed_cell_move} mission={:?} attack_target={:?}",
+                        ob.tick,(unit.x/tile,unit.y/tile),entities.mission(id),entities.attack_target_of(id));
+                }
+            }
+            last_move_cell=Some(current_cell);
+            if current_cell!=(x,y) && (!migrate || (unit.x/tile,unit.y/tile)!=(x/tile,y/tile)) {
+                if migrate {
+                    let old_addresses=issued_addresses.expect("migration order owner evidence");
+                    for (i,(peer,old_address)) in sessions[1..].iter().zip(old_addresses).enumerate() {
+                        let store=peer.sim().entities();
+                        let current=store.regional_address(id).expect("same native infantry has a new owner");
+                        assert_eq!(current.actor(),id);
+                        assert_eq!(current.region(),(unit.x/tile,unit.y/tile));
+                        assert_eq!(store.regional_owner(id),Some(current.region()));
+                        assert_eq!(old_address.region(),(x/tile,y/tile));
+                        assert_ne!(old_address.region(),current.region());
+                        assert!(!store.regional_address_current(old_address));
+                        assert!(store.regional_transfer_evidence().moved>0);
+                        eprintln!("spatial_transfer_retail mode={} actor={id} initial=({},{}) current=({},{}) transfers={:?} receiver={:?} stale_owner_refused=true",
+                            configs[i+1].mode.label(),x/tile,y/tile,unit.x/tile,unit.y/tile,
+                            store.regional_transfer_evidence(),store.regional_receiver_evidence());
+                    }
+                }
                 moved=true;
                 eprintln!("spatial_live_retail_moved tick={} id={id} actual=({},{}) requested=({tx},{ty})",
                     ob.tick,unit.x,unit.y);
@@ -1273,7 +1359,15 @@ fn spatial_retail_three_way(regional:bool) {
         }
     }
     assert_eq!(building_index,3,"NOT_COVERED: missing building chain");
-    assert!(moved,"NOT_COVERED: produced infantry did not actually move");
+    if migrate {
+        assert!(infantry_start.is_some(),"NOT_COVERED: produced infantry or Move admission missing");
+        assert!(observed_cell_move,
+            "NOT_COVERED: produced infantry never changed cell; order={infantry_start:?} last={last_move_cell:?}");
+        assert!(moved,
+            "NOT_COVERED: produced infantry moved but never crossed the seam; tile={tile} order={infantry_start:?} last={last_move_cell:?}");
+    } else {
+        assert!(moved,"NOT_COVERED: produced infantry did not actually move");
+    }
     assert_eq!(evidence[0].candidates,0);
     for report in &evidence[1..] {
         assert!(report.movement_phases>0 && report.combat_phases>0);

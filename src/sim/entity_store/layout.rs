@@ -53,6 +53,7 @@ impl EntityStore {
         let stored = self.len();
         self.touched.note(id, stored);
         self.looks.note(id, stored);
+        self.retire_regional_addresses();
         let (index, changed_owner) = self.cols.put(id, entity, hot);
         if changed_owner {
             self.owner_changes = self.owner_changes.wrapping_add(1);
@@ -79,6 +80,7 @@ impl EntityStore {
         self.cols.entities.regionalize(&keys);
         self.cols.hot.regionalize(&keys);
         self.cols.regional_storage=Some(config);
+        self.retire_regional_addresses();
         true
     }
 
@@ -144,6 +146,7 @@ impl EntityStore {
     /// Remove one live actor. Leave its row in place until compaction.
     pub fn remove(&mut self, stable_id: u64) -> Option<GameEntity> {
         let slot = self.cols.slots.remove(stable_id)?;
+        self.retire_regional_addresses();
         self.removals = self.removals.wrapping_add(1);
         self.cols.rest.wake(slot);
         self.blocker_changes.mark(slot);
@@ -172,6 +175,7 @@ impl EntityStore {
     /// Copy the small parallel columns together. Retain the large records
     /// in place in the same order, avoiding full actor swaps.
     pub(super) fn compact(&mut self) {
+        self.retire_regional_addresses();
         let cols = &mut self.cols;
         let keep=cols.regional_storage.map(|_|cols.entities.iter().map(Option::is_some).collect::<Vec<_>>());
         let regional=keep.is_some();

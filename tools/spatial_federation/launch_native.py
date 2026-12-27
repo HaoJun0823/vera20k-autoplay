@@ -33,7 +33,7 @@ def child_environment(parent: dict[str, str], game_dir: Path,
                       storage: str = "dense") -> dict[str, str]:
     if mode not in {"ordinary", "serial", "parallel"} or not 8 <= tile <= 512:
         raise ValueError("invalid spatial mode or tile size")
-    if storage not in {"dense", "regional"} or (storage == "regional" and mode == "ordinary"):
+    if storage not in {"dense", "regional", "migrating"} or (storage != "dense" and mode == "ordinary"):
         raise ValueError("regional storage requires serial or parallel compute mode")
     env = {
         key: value for key, value in parent.items()
@@ -128,6 +128,41 @@ def native_storage_summary(text: str) -> dict:
     return result
 
 
+def native_transfer_summary(text: str) -> dict:
+    """Actual committed-boundary relocation and native HP receiver records.
+    Neither a plan nor a worker count can certify relocation or damage."""
+    result = {"transfer_samples": 0, "max_cumulative_moved": 0,
+              "receiver_samples": 0, "max_cross_owner_hp_losses": 0,
+              "max_cross_owner_projectile_hp_losses": 0}
+    for line in text.splitlines():
+        fields = dict(re.findall(r"([A-Za-z_]+)=([^\s]+)", line))
+        if ("spatial_regional_transfer " in line
+                and fields.get("frame_boundary") == "true"
+                and fields.get("actual_rows") == "true"):
+            try:
+                moved, batches, epoch = (int(fields[k]) for k in ("moved","batches","epoch"))
+            except (KeyError, ValueError):
+                continue
+            if min(moved,batches,epoch)<=0:
+                continue
+            result["transfer_samples"] += 1
+            result["max_cumulative_moved"] = max(result["max_cumulative_moved"],moved)
+        if ("spatial_regional_receiver " in line
+                and fields.get("native_object_health") == "true"):
+            try:
+                losses, projectile_losses = (int(fields[k]) for k in ("hp_losses","projectile_hp_losses"))
+                commits = int(fields["cross_owner_commits"])
+            except (KeyError, ValueError):
+                continue
+            if not 0<=projectile_losses<=losses<=commits or commits<=0:
+                continue
+            result["receiver_samples"] += 1
+            result["max_cross_owner_hp_losses"] = max(result["max_cross_owner_hp_losses"],losses)
+            result["max_cross_owner_projectile_hp_losses"] = max(
+                result["max_cross_owner_projectile_hp_losses"],projectile_losses)
+    return result
+
+
 def git_text(worktree: Path, *args: str) -> str:
     return subprocess.check_output(
         ["git", "-C", str(worktree), *args], text=True, timeout=20,
@@ -164,14 +199,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("ordinary", "serial", "parallel"),
                     default="parallel")
     ap.add_argument("--tile", type=int, default=64)
-    ap.add_argument("--storage", choices=("dense","regional"), default="dense",
-                    help="Wave 2 actual persistent actor/hot column storage")
+    ap.add_argument("--storage", choices=("dense","regional","migrating"), default="dense",
+                    help="dense, sticky regional, or frame-boundary migrating storage")
     ap.add_argument("--dry-run", action="store_true",
                     help="probe executable and write manifest, but do not open game")
     args = ap.parse_args(argv)
     if not 8 <= args.tile <= 512:
         ap.error("--tile must be 8..512")
-    if args.storage == "regional" and args.mode == "ordinary":
+    if args.storage != "dense" and args.mode == "ordinary":
         ap.error("regional storage requires serial or parallel compute")
     exe, worktree, game_dir = (v.resolve() for v in
                                (args.exe, args.worktree, args.game_dir))
@@ -207,14 +242,15 @@ def main(argv: list[str] | None = None) -> int:
     manifest = evidence / "launch_manifest.json"
     config_path = profile / "VERA.INI"
     data = {
-        "schema": "vera20k.spatial.playable-wave2.launch.v1",
+        "schema": "vera20k.spatial.playable-wave3.launch.v1",
         "storage": args.storage,
-        "persistent_regional_authority": "actor_and_hot_columns_only" if args.storage=="regional" else "not_requested",
+        "migration": "committed_frame_boundary" if args.storage=="migrating" else "disabled",
+        "persistent_regional_authority": "actor_and_hot_columns_only" if args.storage!="dense" else "not_requested",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "status": "PREPARING",
         "mode": args.mode, "tile": args.tile,
         "authority": ("single_world_coordinator_regional_columns"
-                      if args.storage=="regional" else "single_world_spatial_compute_bridge"),
+                      if args.storage!="dense" else "single_world_spatial_compute_bridge"),
         "exe": str(exe), "exe_sha256": sha256(exe),
         "worktree": str(worktree),
         "git_head": git_text(worktree, "rev-parse", "HEAD"),
@@ -301,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         data["current_native_start_banner"] = bool(starts)
         data["spatial_phase_log_summary"] = native_log_summary(current)
         data["regional_storage_log_summary"] = native_storage_summary(current)
+        data["regional_transfer_log_summary"] = native_transfer_summary(current)
         data["config_sha256_after"] = file_hash_or_none(config_path)
         data["config_changed_during_client_run"] = (
             data["config_sha256_before"] != data["config_sha256_after"])
@@ -319,12 +356,14 @@ def main(argv: list[str] | None = None) -> int:
             for phase in ("Movement", "Combat")
         ):
             data["status"] = "NO_COMPLETE_SPATIAL_PHASE_LOG_EVIDENCE"
-        elif args.storage == "regional" and args.mode not in data["regional_storage_log_summary"]["installed_modes"]:
+        elif args.storage != "dense" and args.mode not in data["regional_storage_log_summary"]["installed_modes"]:
             data["status"] = "NO_ACTUAL_REGIONAL_STORAGE_INSTALL_EVIDENCE"
-        elif args.storage == "regional" and not any(
+        elif args.storage != "dense" and not any(
             args.mode in data["regional_storage_log_summary"][phase] for phase in ("pose","motion")
         ):
             data["status"] = "NO_ACTUAL_REGIONAL_WRITE_EVIDENCE"
+        elif args.storage == "migrating" and not data["regional_transfer_log_summary"]["transfer_samples"]:
+            data["status"] = "NO_ACTUAL_REGIONAL_TRANSFER_EVIDENCE"
         else:
             data["status"] = "CLIENT_EXITED_AWAITING_HUMAN_GAMEPLAY_EVIDENCE"
         write_manifest(manifest, data)

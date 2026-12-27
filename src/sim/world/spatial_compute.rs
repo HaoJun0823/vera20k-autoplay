@@ -138,7 +138,7 @@ fn process_config() -> ComputeConfig {
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static TEST_SCOPE: std::cell::RefCell<Option<(ComputeConfig, ComputeEvidence, bool)>> =
+    static TEST_SCOPE: std::cell::RefCell<Option<(ComputeConfig, ComputeEvidence, bool, bool)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -148,19 +148,50 @@ thread_local! {
 pub fn with_config_for_test<T>(
     config: ComputeConfig, f: impl FnOnce() -> T,
 ) -> (T, ComputeEvidence) {
-    with_storage_for_test(config,false,f)
+    with_storage_for_test(config,false,false,f)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_regional_config_for_test<T>(
     config: ComputeConfig, f: impl FnOnce() -> T,
 ) -> (T, ComputeEvidence) {
-    with_storage_for_test(config,true,f)
+    with_storage_for_test(config,true,false,f)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_migrating_config_for_test<T>(
+    config:ComputeConfig,f:impl FnOnce()->T,
+)->(T,ComputeEvidence) {
+    with_storage_for_test(config,true,true,f)
+}
+
+#[cfg(all(test,tests_sim_world_p_s))]
+thread_local! {
+    static NATIVE_FLIGHT_TRACE:std::cell::Cell<Option<ComputeMode>>=const {std::cell::Cell::new(None)};
+}
+
+#[cfg(all(test,tests_sim_world_p_s))]
+pub(crate) fn native_flight_trace_mode_for_test()->Option<ComputeMode> {
+    NATIVE_FLIGHT_TRACE.with(|scope|scope.get())
+}
+
+#[cfg(all(test,tests_sim_world_p_s))]
+pub(crate) fn with_native_flight_trace_for_test<T>(mode:ComputeMode,f:impl FnOnce()->T)->T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {NATIVE_FLIGHT_TRACE.with(|scope|scope.set(None));}
+    }
+    NATIVE_FLIGHT_TRACE.with(|scope| {
+        assert!(scope.get().is_none(),"nested native flight trace");
+        scope.set(Some(mode));
+    });
+    let _reset=Reset;
+    f()
 }
 
 #[cfg(any(test, feature = "test-support"))]
 fn with_storage_for_test<T>(
-    config: ComputeConfig, regional:bool, f: impl FnOnce() -> T,
+    config: ComputeConfig, regional:bool, migrate:bool, f: impl FnOnce() -> T,
 ) -> (T, ComputeEvidence) {
     struct Reset;
     impl Drop for Reset {
@@ -168,11 +199,11 @@ fn with_storage_for_test<T>(
     }
     TEST_SCOPE.with(|s| {
         assert!(s.borrow().is_none(), "nested spatial compute test scope");
-        *s.borrow_mut() = Some((config, ComputeEvidence::default(),regional));
+        *s.borrow_mut() = Some((config, ComputeEvidence::default(),regional,migrate));
     });
     let _reset = Reset;
     let value = f();
-    let (_, evidence, _) = TEST_SCOPE.with(|s| s.borrow_mut().take().unwrap());
+    let (_, evidence, _, _) = TEST_SCOPE.with(|s| s.borrow_mut().take().unwrap());
     (value, evidence)
 }
 
@@ -186,7 +217,7 @@ impl Simulation {
             || self.replaying_recorded_commands
         { return None; }
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(config) = TEST_SCOPE.with(|s| s.borrow().as_ref().map(|(c,_,_)| *c)) {
+        if let Some(config) = TEST_SCOPE.with(|s| s.borrow().as_ref().map(|(c,_,_,_)| *c)) {
             return config.enabled();
         }
         if self.session.game_mode() != crate::sim::scenario_session::ScenarioGameMode::Skirmish {
@@ -201,13 +232,13 @@ impl Simulation {
     pub(super) fn prepare_regional_storage(&mut self) {
         let Some(config)=self.spatial_compute_config() else {return;};
         #[cfg(any(test,feature="test-support"))]
-        let scoped=TEST_SCOPE.with(|s|s.borrow().as_ref().map(|(_,_,regional)|*regional));
+        let scoped=TEST_SCOPE.with(|s|s.borrow().as_ref().map(|(_,_,regional,_)|*regional));
         #[cfg(not(any(test,feature="test-support")))]
         let scoped:Option<bool>=None;
         static REGIONAL:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
         let enabled=scoped.unwrap_or_else(||*REGIONAL.get_or_init(||
             match std::env::var("VERA20K_SPATIAL_STORAGE").as_deref() {
-                Ok("regional")=>true,
+                Ok("regional"|"migrating")=>true,
                 Ok("dense"|"")|Err(_)=>false,
                 Ok(other)=>{
                     log::error!("invalid VERA20K_SPATIAL_STORAGE={other:?}; regional storage not enabled");
@@ -223,6 +254,21 @@ impl Simulation {
                 config.mode.label(),config.tile_side,regions,actors);
         }
     }
+    /// Only a completed native frame can publish new physical owners.
+    /// All work in that frame used the previous ownership epoch.
+    pub(super) fn finish_regional_transfer(&mut self) {
+        if !self.substrate.entities.regional_storage_enabled() || self.spatial_compute_config().is_none() {return;}
+        #[cfg(any(test,feature="test-support"))]
+        let scoped=TEST_SCOPE.with(|s|s.borrow().as_ref().map(|(_,_,_,migrate)|*migrate));
+        #[cfg(not(any(test,feature="test-support")))]
+        let scoped:Option<bool>=None;
+        static MIGRATING:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        if !scoped.unwrap_or_else(||*MIGRATING.get_or_init(||
+            std::env::var("VERA20K_SPATIAL_STORAGE").is_ok_and(|v|v=="migrating"))) {return;}
+        let Some(terrain)=self.map.resolved_terrain.as_ref() else {return;};
+        let (width,height)=(terrain.width(),terrain.height());
+        self.substrate.entities.relocate_completed_frame(width,height);
+    }
 }
 
 thread_local! {
@@ -233,7 +279,7 @@ pub(crate) fn record(config: ComputeConfig, frame: u32, phase: Phase, report: Pl
     #[cfg(any(test, feature = "test-support"))]
     if TEST_SCOPE.with(|s| {
         let mut scope = s.borrow_mut();
-        if let Some((_, evidence,_)) = scope.as_mut() {
+        if let Some((_, evidence,_,_)) = scope.as_mut() {
             evidence.record(phase, report);
             true
         } else { false }

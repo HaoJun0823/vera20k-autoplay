@@ -577,6 +577,14 @@ impl HotComponents {
         self.selected.regionalize(keys);
     }
 
+    pub(super) fn relocate_regional(&mut self,slot:usize,from:RegionKey,to:RegionKey) {
+        self.core.relocate(slot,from,to);
+        self.aux.relocate(slot,from,to);
+        self.events.relocate(slot,from,to);
+        self.missions.relocate(slot,from,to);
+        self.selected.relocate(slot,from,to);
+    }
+
     pub(super) fn retain_regional(&mut self,keep:&[bool]) {
         self.core.retain_mask(keep);
         self.aux.retain_mask(keep);

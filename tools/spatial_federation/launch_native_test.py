@@ -1,7 +1,7 @@
 """Pure launch-contract tests. These are not native gameplay evidence."""
 import unittest
 from pathlib import Path
-from launch_native import child_environment, native_log_summary, native_storage_summary
+from launch_native import child_environment, native_log_summary, native_storage_summary, native_transfer_summary
 
 
 class LaunchContract(unittest.TestCase):
@@ -75,6 +75,28 @@ class LaunchContract(unittest.TestCase):
         self.assertEqual(evidence["pose"]["parallel"]["max_cumulative_writes"],12)
         self.assertEqual(evidence["motion"]["parallel"]["max_regions"],3)
         self.assertEqual(evidence["motion"]["parallel"]["overlap_samples"],1)
+
+    def test_migrating_storage_requires_explicit_opt_in(self):
+        env=child_environment({},Path("retail"),"parallel",64,storage="migrating")
+        self.assertEqual(env["VERA20K_SPATIAL_STORAGE"],"migrating")
+        with self.assertRaises(ValueError):
+            child_environment({},Path("retail"),"ordinary",64,storage="migrating")
+
+    def test_transfer_and_receiver_evidence_not_planner_counts(self):
+        text="\n".join([
+            "spatial_compute phase=Movement mode=parallel candidates=100 regions=9 threads=8",
+            "spatial_regional_transfer epoch=11 batches=1 moved=2 frame_boundary=true actual_rows=true",
+            "spatial_regional_transfer epoch=12 batches=2 moved=5 frame_boundary=false actual_rows=true",
+            "spatial_regional_receiver cross_owner_commits=4 hp_losses=3 projectile_hp_losses=2 native_object_health=true",
+            "spatial_regional_receiver cross_owner_commits=1 hp_losses=2 projectile_hp_losses=3 native_object_health=true",
+        ])
+        result=native_transfer_summary(text)
+        self.assertEqual(result["transfer_samples"],1)
+        self.assertEqual(result["max_cumulative_moved"],2)
+        self.assertEqual(result["receiver_samples"],1)
+        self.assertEqual(result["max_cross_owner_hp_losses"],3)
+        self.assertEqual(result["max_cross_owner_projectile_hp_losses"],2)
+        self.assertEqual(native_transfer_summary("spatial_compute phase=Movement")["transfer_samples"],0)
 
 
 if __name__ == "__main__":

@@ -2257,6 +2257,9 @@ impl Simulation {
                 &self.houses,
             );
         profile_phase!(SCORE);
+        if frame_committed {
+            self.finish_regional_transfer();
+        }
         // A frame that ends the match hashes whatever its tick: the replay
         // log records it as its last frame.
         let state_hash = (!frame_committed

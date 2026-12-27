@@ -1917,3 +1917,37 @@ fn spatial_persistent_native_pose_and_ordered_crossing_use_live_store() {
         eprintln!("spatial_persistent_native_pose crosses={crosses} owner={before:?} physical={stats:?} hash_equal=true global_slots_preserved=true");
     }
 }
+
+
+#[test]
+fn spatial_transfer_native_crossing_preserves_occupancy_and_continuation() {
+    let (mut regional,rules,candidates)=spatial_pose_fixture(true);
+    let mut dense=regional.clone();
+    assert!(regional.substrate.entities.enable_regional_storage(21,true));
+    let actor=candidates[1].id;
+    let address=regional.substrate.entities.regional_address(actor).unwrap();
+    assert_eq!(address.region(),(0,0));
+    let ordinary=candidates.map(|c|MoveCandidate::new(c.id,dense.substrate.entities.slot_of(c.id).unwrap(),false));
+    let dp=spatial_pose_plan(&dense,&rules,&ordinary);
+    let rp=spatial_pose_plan(&regional,&rules,&candidates);
+    let mut a=0;let mut b=0;
+    dense.substrate.entities.begin_pass();
+    regional.substrate.entities.begin_pass();
+    assert_eq!(commit(&mut dense,rules.ares_form(),&ordinary,dp,&mut a),
+        commit(&mut regional,rules.ares_form(),&candidates,rp,&mut b));
+    assert_eq!(a,b);
+    assert_eq!(regional.substrate.entities.get(actor).unwrap().position.rx(),21);
+    let before=crate::util::save_codec::serialize(&regional.substrate.entities).unwrap();
+    let occupancy=crate::util::save_codec::serialize(&regional.substrate.occupancy).unwrap();
+    let slot=regional.substrate.entities.slot_of(actor);
+    assert_eq!(regional.substrate.entities.relocate_completed_frame(32,32),1);
+    assert_eq!(regional.substrate.entities.regional_owner(actor),Some((1,0)));
+    assert_eq!(regional.substrate.entities.slot_of(actor),slot);
+    assert!(!regional.substrate.entities.regional_address_current(address));
+    assert_eq!(crate::util::save_codec::serialize(&regional.substrate.entities).unwrap(),before);
+    assert_eq!(crate::util::save_codec::serialize(&regional.substrate.occupancy).unwrap(),occupancy);
+    assert_eq!(crate::util::save_codec::serialize(&dense.substrate.entities).unwrap(),before);
+    assert_eq!(crate::util::save_codec::serialize(&dense.substrate.occupancy).unwrap(),occupancy);
+    assert_eq!(regional.state_hash(),dense.state_hash());
+    eprintln!("spatial_transfer_native_crossing actor={actor} from=(0,0) to=(1,0) actual_native_crossing=true occupancy_equal=true continuation_equal=true old_address_refused=true");
+}

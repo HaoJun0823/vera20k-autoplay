@@ -1507,3 +1507,79 @@ fn spatial_persistent_hot_motion_uses_native_receivers() {
     assert_eq!(regional.regional_storage_summary().unwrap().1,4);
     eprintln!("spatial_persistent_hot_motion physical={evidence:?} canonical_save_equal=true");
 }
+
+
+#[test]
+fn spatial_transfer_moves_all_columns_retires_addresses_without_native_lifecycle() {
+    let mut store=EntityStore::new();
+    for (id,x) in [(1,7),(2,6),(3,20)] {
+        store.insert(GameEntity::test_default(id,"MTNK","Americans",x,5));
+        let status=store.status_mut_for_test(id).unwrap();
+        status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+        status.set_in_playfield_for_test(true);
+    }
+    store.set_selected_for_test(1,true);
+    assert!(store.enable_regional_storage(8,true));
+    let before=store.regional_address(1).unwrap();
+    let other=store.regional_address(2).unwrap();
+    assert_eq!(before.region(),(0,0));
+    let slot=store.slot_of(1).unwrap();
+    let layout=store.slot_layout_version();
+    let cloned=store.clone();
+    assert!(!cloned.regional_address_current(before));
+    store.get_mut_for_test(1).unwrap().position.set_rx_for_test(8);
+    let bytes=save(&store);
+    assert_eq!(store.relocate_completed_frame(64,64),1);
+    assert_eq!(save(&store),bytes);
+    assert_eq!(store.slot_of(1),Some(slot));
+    assert_eq!(store.slot_layout_version(),layout);
+    assert_eq!(store.regional_owner(1),Some((1,0)));
+    assert_eq!(store.regional_owner(2),Some((0,0)));
+    assert!(!store.regional_address_current(before));
+    assert!(!store.regional_address_current(other));
+    assert!(store.with_regional_health::<()>(before,3,None,|_|panic!("stale receiver ran")).is_none());
+    assert_eq!(save(&store),bytes);
+    let fresh=store.regional_address(1).unwrap();
+    assert_eq!(store.with_regional_health(fresh,3,None,|health|health.current()),store.health(1).map(|hp|hp.current()));
+    assert_eq!(save(&store),bytes);
+    assert_eq!(store.regional_receiver_evidence().cross_owner_commits,1);
+    assert_eq!(store.regional_receiver_evidence().cross_owner_hp_changes,0);
+    assert_eq!(store.relocate_completed_frame(64,64),0);
+    assert!(store.regional_address_current(fresh));
+    // Returning to the first region must not revive an old handle.
+    store.get_mut_for_test(1).unwrap().position.set_rx_for_test(7);
+    let bytes=save(&store);
+    assert_eq!(store.relocate_completed_frame(64,64),1);
+    assert_eq!(save(&store),bytes);
+    assert_eq!(store.regional_owner(1),Some((0,0)));
+    assert!(!store.regional_address_current(before));
+    assert!(!store.regional_address_current(fresh));
+    let replaced=store.regional_address(1).unwrap();
+    store.insert(GameEntity::test_default(1,"MTNK","Americans",7,5));
+    assert!(!store.regional_address_current(replaced));
+    let deleted=store.regional_address(1).unwrap();
+    assert!(store.remove(1).is_some());
+    assert!(!store.regional_address_current(deleted));
+    store.compact();
+    assert_eq!(store.regional_storage_summary(),Some((2,2)));
+    assert_eq!(store.regional_transfer_evidence().moved,2);
+    // Off-map native continuation retains its owner until eligible again.
+    let old=store.regional_address(2).unwrap();
+    store.status_mut_for_test(2).unwrap().lifecycle_mut_for_test().set_in_limbo_for_test(true);
+    store.get_mut_for_test(2).unwrap().position.set_rx_for_test(9);
+    assert_eq!(store.relocate_completed_frame(64,64),0);
+    assert!(store.regional_address_current(old));
+    store.status_mut_for_test(2).unwrap().lifecycle_mut_for_test().set_in_limbo_for_test(false);
+    let bytes=save(&store);
+    store.set_defer_compaction(true);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+        store.relocate_completed_frame(64,64))).is_err());
+    store.set_defer_compaction(false);
+    assert!(store.regional_address_current(old));
+    assert_eq!(save(&store),bytes);
+    assert_eq!(store.relocate_completed_frame(64,64),1);
+    assert_eq!(save(&store),bytes);
+    assert_eq!(store.regional_owner(2),Some((1,0)));
+    eprintln!("spatial_transfer_limbo_and_live_pass_refused=true reactivated_move=true");
+    eprintln!("spatial_transfer_lifecycle moved=3 round_trip_moves=2 exact_bytes=true stable_slot=true stale_and_foreign_refused=true round_trip=true replacement_and_delete_retire=true");
+}

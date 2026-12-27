@@ -155,6 +155,18 @@ impl<T> Column<T> {
         }
     }
 
+    /// Relocate the existing value, not a replacement row. Preserve the
+    /// canonical slot and repair the source swap-remove address.
+    pub fn relocate(&mut self,slot:usize,from:RegionKey,to:RegionKey) {
+        let Self::Regional(r)=self else {panic!("relocation requires regional storage")};
+        let old=r.addresses[slot];
+        assert_eq!(old.region,from);
+        if from==to {return;}
+        let value=r.take_physical(old);
+        let address=r.push(to,slot,value);
+        r.addresses[slot]=address;
+    }
+
     /// Remove native tombstones, retaining actual region membership of all
     /// remaining values. Rebuild only the logical address table. No records
     /// are exported to an ordinary global store.
@@ -211,14 +223,17 @@ impl<T> Regional<T> {
         Address{region,local}
     }
 
-    fn remove_physical(&mut self,a:Address) {
+    fn remove_physical(&mut self,a:Address) {drop(self.take_physical(a));}
+
+    fn take_physical(&mut self,a:Address)->T {
         let b=self.buckets.get_mut(&a.region).expect("region exists");
         b.slots.swap_remove(a.local);
-        b.values.swap_remove(a.local);
+        let value=b.values.swap_remove(a.local);
         if let Some(&moved)=b.slots.get(a.local) {
             self.addresses[moved].local=a.local;
         }
         if b.slots.is_empty() {self.buckets.remove(&a.region);}
+        value
     }
 }
 
