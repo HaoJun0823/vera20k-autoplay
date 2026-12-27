@@ -158,6 +158,8 @@ mod kratos_wreck_tests;
 pub mod lifecycle;
 mod master_frame;
 pub mod spatial_contract;
+#[cfg(all(test, tests_sim_world_p_s))]
+mod spatial_serial_partition;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use master_frame::FrameStep;
 mod load_object_lifecycle;

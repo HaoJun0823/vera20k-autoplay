@@ -1,0 +1,251 @@
+//! F2.2a executable reference: route real serial native entity visits through
+//! explicit per-region executors without changing native Logic order.
+//! The world is still shared. No regional storage, independent tick, mutation
+//! isolation, parallel worker, or frame commit is asserted by this harness.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use super::spatial_contract::{OwnerDirectory, RegionId};
+use super::FrameAdvanceError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativeTurnStage { Full, PreMovement, PostMovement }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Visit {
+    tick: u64,
+    binary_frame: u32,
+    actor: u64,
+    owner: RegionId,
+    stage: NativeTurnStage,
+    target: Option<u64>,
+    cross_owner_target: bool,
+}
+
+/// Synchronous executor selected by owner. The closure runs the real native
+/// turn, exactly once, against the SAME world; never a worker's claimed receipt.
+#[derive(Default)]
+struct SerialLane { completed: usize }
+impl SerialLane {
+    fn execute<T>(&mut self, native: impl FnOnce() -> Result<T, FrameAdvanceError>)
+        -> Result<T, FrameAdvanceError>
+    {
+        let result = native();
+        if result.is_ok() { self.completed += 1; }
+        result
+    }
+}
+
+struct Router {
+    directory: OwnerDirectory,
+    partitioned: bool,
+    lanes: BTreeMap<RegionId, SerialLane>,
+    visits: Vec<Visit>,
+}
+
+thread_local! {
+    static ROUTER: RefCell<Option<Router>> = const { RefCell::new(None) };
+}
+
+pub(super) fn active() -> bool {
+    ROUTER.with(|slot| slot.borrow().is_some())
+}
+
+pub(super) fn route<T>(
+    tick: u64, binary_frame: u32, actor: u64, stage: NativeTurnStage,
+    target: Option<u64>, native: impl FnOnce() -> Result<T, FrameAdvanceError>,
+) -> Result<T, FrameAdvanceError> {
+    ROUTER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let router = slot.as_mut().expect("serial reference scope");
+        let owner = router.directory.owner(actor).ok_or_else(|| FrameAdvanceError::new(
+            tick, binary_frame, actor, "serial reference: unknown native entity owner".into(),
+        ))?;
+        let cross_owner_target = target.and_then(|id| router.directory.owner(id))
+            .is_some_and(|other| other != owner);
+        let result = if router.partitioned {
+            router.lanes.entry(owner).or_default().execute(native)
+        } else {
+            // Ordinary reference is not routed through a regional lane.
+            native()
+        };
+        if result.is_ok() {
+            router.visits.push(Visit {
+                tick, binary_frame, actor, owner, stage, target, cross_owner_target,
+            });
+        }
+        result
+    })
+}
+
+#[derive(Debug)]
+struct Evidence {
+    visits: Vec<Visit>,
+    lane_counts: BTreeMap<RegionId, usize>,
+}
+
+/// Scope ends even on unwind; no state survives into another native match.
+struct ScopeReset;
+impl Drop for ScopeReset {
+    fn drop(&mut self) { ROUTER.with(|slot| { slot.borrow_mut().take(); }); }
+}
+
+fn run_scoped<T>(directory: &OwnerDirectory, partitioned: bool, native: impl FnOnce() -> T)
+    -> (T, Evidence)
+{
+    ROUTER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        assert!(slot.is_none(), "nested serial reference is unsupported");
+        *slot = Some(Router {
+            directory: directory.clone(), partitioned,
+            lanes: BTreeMap::new(), visits: Vec::new(),
+        });
+    });
+    let _reset = ScopeReset;
+    let result = native();
+    let router = ROUTER.with(|slot| slot.borrow_mut().take().expect("reference router"));
+    (result, Evidence {
+        visits: router.visits,
+        lane_counts: router.lanes.into_iter().map(|(region, lane)| (region, lane.completed)).collect(),
+    })
+}
+
+#[cfg(all(test, tests_sim_world_p_s))]
+mod tests {
+    use super::*;
+    use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
+    use crate::sim::arena_fixture::rival_arena;
+    use crate::sim::command::{Command, CommandEnvelope};
+    use crate::sim::world::{Simulation, path_grid_snapshot};
+    use crate::sim::world::spatial_contract::OwnershipEpoch;
+
+    // Exact rule and coordinates from research/f2-preflight-same-frame-death,
+    // fc0993e5db. Keep original shared-RNG and explicitly separate-stream
+    // comparisons distinct; do not compare hashes across RNG modes.
+    fn rules() -> RuleSet {
+        RuleSet::from_ini(&IniFile::from_str(
+            "[General]\n\
+             [Sides]\nGDI=Americans\nNod=Russians\n\
+             [Countries]\n0=Americans\n1=Russians\n\
+             [Americans]\nSide=GDI\n\
+             [Russians]\nSide=Nod\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nStrength=100\nArmor=heavy\nSpeed=7\nSight=8\nPrimary=105mm\n\
+             [105mm]\nDamage=100\nROF=20\nRange=6\nProjectile=InvisibleLow\nSpeed=40\nWarhead=AP\n\
+             [InvisibleLow]\n[AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+        )).expect("preflight rules")
+    }
+
+    fn duel(rules: &RuleSet, first: &str, second: &str, streams: bool) -> (Simulation, u64, u64) {
+        let mut sim = rival_arena(rules, 0xF2_0001);
+        sim.separate_turn_streams(streams);
+        sim.input_delay_ticks = 0;
+        let a = sim.spawn_object("MTNK", first, 10, 10, 0, rules).unwrap();
+        let b = sim.spawn_object("MTNK", second, 12, 10, 0, rules).unwrap();
+        let _ = sim.reveal(a);
+        let _ = sim.reveal(b);
+        assert!(sim.rebuild_dynamic_navigation(rules));
+        let owner_a = sim.substrate.entities.get(a).unwrap().owner();
+        let owner_b = sim.substrate.entities.get(b).unwrap().owner();
+        for owner in [owner_a, owner_b] {
+            sim.houses.get_mut(&owner).unwrap().set_player_control_for_test(true);
+        }
+        sim.queue_command(CommandEnvelope::new(owner_a, sim.session.tick() + 1,
+            Command::Attack { attacker_id: a, target_id: b }));
+        sim.queue_command(CommandEnvelope::new(owner_b, sim.session.tick() + 1,
+            Command::Attack { attacker_id: b, target_id: a }));
+        (sim, a, b)
+    }
+
+    fn health(sim: &Simulation, actor: u64) -> Option<i32> {
+        sim.substrate.entities.get_with_core(actor).map(|(_, core)| core.health().current())
+    }
+
+    fn compare(first: &str, second: &str, streams: bool) {
+        let rules = rules();
+        let (mut ordinary, a, b) = duel(&rules, first, second, streams);
+        let (mut partitioned, aa, bb) = duel(&rules, first, second, streams);
+        assert_eq!((a,b), (aa,bb));
+        let dir = OwnerDirectory::propose_native_vertical_split(
+            &partitioned, OwnershipEpoch(1), 11,
+        ).expect("two native entities must admit the ownership proposal");
+        assert_eq!(dir.owner(a), Some(RegionId(0)));
+        assert_eq!(dir.owner(b), Some(RegionId(1)));
+        assert_eq!(ordinary.state_hash(), partitioned.state_hash());
+        let ordinary_grid = path_grid_snapshot(&ordinary.map.path_grid);
+        let partition_grid = path_grid_snapshot(&partitioned.map.path_grid);
+        let mut frames = 0;
+        let mut visits = 0;
+        let mut cross = 0;
+        let mut per_region = BTreeMap::<RegionId, usize>::new();
+        let mut post = 0;
+        let mut full = 0;
+        let mut death = None;
+        for _ in 0..240 {
+            let tick = ordinary.session.tick();
+            assert_eq!(tick, partitioned.session.tick());
+            let ordinary_due = ordinary.take_due_commands();
+            let partition_due = partitioned.take_due_commands();
+            let (left, left_route) = run_scoped(&dir, false, ||
+                ordinary.advance_tick(&ordinary_due, Some(&rules), ordinary_grid.as_deref(), None, 67));
+            let (right, right_route) = run_scoped(&dir, true, ||
+                partitioned.advance_tick(&partition_due, Some(&rules), partition_grid.as_deref(), None, 67));
+            assert!(left.frame_committed && right.frame_committed, "uncommitted native frame {tick}");
+            assert_eq!(ordinary.session.tick(), partitioned.session.tick());
+            assert_eq!(ordinary.state_hash(), partitioned.state_hash(),
+                "first committed divergence: tick={tick} streams={streams}");
+            assert_eq!(left_route.visits, right_route.visits,
+                "native visit order changed at tick={tick}");
+            assert!(left_route.lane_counts.is_empty(), "ordinary control used region lanes");
+            assert_eq!(right_route.lane_counts.values().sum::<usize>(), right_route.visits.len());
+            for (region, count) in right_route.lane_counts {
+                *per_region.entry(region).or_default() += count;
+            }
+            for visit in right_route.visits {
+                visits += 1;
+                cross += visit.cross_owner_target as usize;
+                post += (visit.stage == NativeTurnStage::PostMovement) as usize;
+                full += (visit.stage == NativeTurnStage::Full) as usize;
+            }
+            frames += 1;
+            let lhs = (health(&ordinary, a), health(&ordinary, b));
+            let rhs = (health(&partitioned, a), health(&partitioned, b));
+            assert_eq!(lhs, rhs, "health mismatch at tick {tick}");
+            assert_eq!(ordinary.live_object_order_snapshot(), partitioned.live_object_order_snapshot());
+            let alive = (ordinary.substrate.entities.is_object_alive(a),
+                         ordinary.substrate.entities.is_object_alive(b));
+            assert_eq!(alive, (partitioned.substrate.entities.is_object_alive(a),
+                               partitioned.substrate.entities.is_object_alive(b)));
+            if !alive.0 || !alive.1 {
+                assert_ne!(alive.0, alive.1, "expected exactly one native death");
+                death = Some((tick, alive, lhs));
+                break;
+            }
+        }
+        let (tick, alive, hp) = death.expect("NOT_COVERED: no native death within 240 frames");
+        if !streams {
+            assert_eq!((tick, alive, hp), (12, (false,true), (None,Some(100))),
+                "shared-stream preflight reference changed");
+            assert!(full > 0, "NOT_COVERED: no actual Full native visits");
+        } else {
+            assert!(post > 0, "NOT_COVERED: no actual deferred PostMovement visits");
+        }
+        assert!(per_region.get(&RegionId(0)).copied().unwrap_or(0) > 0);
+        assert!(per_region.get(&RegionId(1)).copied().unwrap_or(0) > 0);
+        assert!(cross > 0, "NOT_COVERED: no real cross-owner target");
+        eprintln!("f2_serial_equal streams={streams} first={first} frames={frames} visits={visits} lanes={per_region:?} cross_owner_targets={cross} full={full} post={post} first_death={tick} alive={alive:?} hp={hp:?}");
+    }
+
+    #[test]
+    fn spatial_serial_partition_native_shared_stream_same_frame_death() {
+        compare("Americans", "Russians", false);
+        compare("Russians", "Americans", false);
+    }
+
+    #[test]
+    fn spatial_serial_partition_native_deferred_phase_same_frame_death() {
+        compare("Americans", "Russians", true);
+        compare("Russians", "Americans", true);
+    }
+}
