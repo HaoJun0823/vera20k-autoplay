@@ -927,7 +927,7 @@ pub struct ClosedWalkCell {
     pub old_layer:MovementLayer,
     pub new_cell:(u16,u16),
     pub new_layer:MovementLayer,
-    pub sub_cell:u8,
+    pub sub_cell:Option<u8>,
 }
 
 impl PartialEq for CellOccupant {
@@ -1431,7 +1431,7 @@ impl OccupancyGrid {
             // drops the entire empty list; add uses its original kernel.
             edits.push((c.old_cell,None));
             edits.push((c.new_cell,Some(CellOccupant{entity_id:c.actor,layer:c.new_layer,
-                sub_cell:Some(c.sub_cell),is_building:false,slot:Some(c.slot)})));
+                sub_cell:c.sub_cell,is_building:false,slot:Some(c.slot)})));
         }
         self.cells.publish_regional_unique(edits,parallel,|_,previous,member|{
             if let Some(member)=member {
@@ -1809,7 +1809,58 @@ impl OccupancyGrid {
     }
 }
 
+/// Actual native Track mark/clear on one real occupation plane.
+#[derive(Debug,Clone,Copy)]
+pub struct ClosedTrackRawEdit {
+    pub actor:u64,
+    pub cell:(u16,u16),
+    pub layer:MovementLayer,
+    pub put:bool,
+}
+
 impl RawCellOccupationGrid {
+    /// No raw cell shared by different actors or dummy may enter the publication.
+    /// Validate all recipients before journal mutation.
+    pub fn closed_track_raw_valid(&self,edits:&[ClosedTrackRawEdit])->bool {
+        if self.regional_summary().is_none(){return false;}
+        let mut seen=std::collections::BTreeMap::new();
+        edits.iter().all(|e|seen.insert(e.cell,e.actor).is_none_or(|id|id==e.actor)
+            && self.cells.regional_owner(e.cell).is_some()
+            && matches!(e.layer,MovementLayer::Ground|MovementLayer::Bridge)
+            && (!e.put || self.bits_at(RawCellKey::Real(e.cell.0,e.cell.1),e.layer)
+                & (VEHICLE_OCCUPATION_BIT|0x1f)==0))
+    }
+
+    /// Preserve native raw journal order, then publish actual disjoint
+    /// rows. Native mark is OR, clear is AND plus original prune rule.
+    pub fn publish_closed_track_raw(&mut self,edits:&[ClosedTrackRawEdit],parallel:bool)
+        ->Option<crate::sim::cell_map::RegionalBatchReport> {
+        if !self.closed_track_raw_valid(edits){return None;}
+        for e in edits {
+            self.writes=self.writes.wrapping_add(1);
+            self.entry_dirty.note(e.cell.0,e.cell.1);
+        }
+        let mut grouped=std::collections::BTreeMap::<_,Vec<_>>::new();
+        for &e in edits {grouped.entry(e.cell).or_default().push(e);}
+        self.cells.publish_regional_unique(grouped.into_iter().collect(),parallel,
+            |_,mut previous,ops|{
+                for e in ops {
+                    if e.put {
+                        let mut cell=previous.unwrap_or_default();
+                        if e.layer==MovementLayer::Bridge {cell.deck|=VEHICLE_OCCUPATION_BIT;}
+                        else {cell.ground|=VEHICLE_OCCUPATION_BIT;}
+                        previous=Some(cell);
+                    } else if let Some(mut cell)=previous.take() {
+                        if e.layer==MovementLayer::Bridge {cell.deck&=!VEHICLE_OCCUPATION_BIT;}
+                        else {cell.ground&=!VEHICLE_OCCUPATION_BIT;}
+                        previous=(cell.ground!=0 || cell.deck!=0 || cell.ground_infantry_owner.is_some()
+                            || cell.deck_infantry_owner.is_some()).then_some(cell);
+                    }
+                }
+                previous
+            })
+    }
+
     pub fn enable_regional_storage(&mut self,tile:u16)->bool {
         let installed=self.cells.enable_regional_storage(tile);
         if installed {self.entry_dirty.mark_all();}

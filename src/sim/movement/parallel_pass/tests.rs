@@ -2073,7 +2073,7 @@ fn spatial_closed_walk_refuses_conflicting_or_stale_workset_before_writes() {
             let (_,update)=&page.ordered[usize::from(i)];
             let &PureMove::WalkCrossCell{old_cell,old_layer,new_cell,new_layer,new_sub_cell,..}=update else {return None;};
             Some(crate::sim::occupancy::ClosedWalkCell{actor:candidate.id,slot:candidate.slot,
-                old_cell,old_layer,new_cell,new_layer,sub_cell:new_sub_cell})
+                old_cell,old_layer,new_cell,new_layer,sub_cell:Some(new_sub_cell)})
         })).collect();
     assert_eq!(claims.len(),2);
     assert!(sim.substrate.occupancy.closed_walk_cells_valid(&claims));
@@ -2109,4 +2109,250 @@ fn spatial_closed_walk_refuses_conflicting_or_stale_workset_before_writes() {
     assert_eq!(crate::util::save_codec::serialize(&sim.substrate.entities).unwrap(),actor_bytes);
     assert_eq!(sim.substrate.entities.regional_closed_walk_evidence().batches,0);
     eprintln!("spatial_closed_walk_refusal occupied_destination=true duplicate_cell=true duplicate_actor=true foreign_address=true no_partial_write=true");
+}
+
+
+fn spatial_track_fixture(conflict:bool)->(Simulation,RuleSet,[MoveCandidate;2]) {
+    // Original proven two-node TrackStart fixture, now two actual tanks.
+    let rules=RuleSet::from_ini(&clear_ground_ini(
+        "[Clear]\nFoot=100%\nTrack=100%\nWheel=100%\n\
+         [VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\nSpeed=6\nROT=10\n\
+         SpeedType=Track\nMovementZone=Normal\n\
+         Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+    )).unwrap();
+    let mut sim=rival_arena(&rules,0xA1);
+    sim.map.overlay_grid=Some(OverlayGrid::new(32,32));
+    let coords=if conflict {[(10,10),(12,10)]} else {[(10,10),(20,10)]};
+    let mut ids=Vec::new();
+    for (i,(x,y)) in coords.into_iter().enumerate(){
+        let id=sim.spawn_object("MTNK",if conflict && i==1 {"Russians"}else{"Americans"},x,y,0,&rules).expect("tank");
+        let west=conflict && i==1;
+        let dest=if west {x-1}else{x+1};
+        let (entity,facing)=sim.substrate.entities.get_mut_with_body_facing(id).unwrap();
+        facing.snap(if west {0xC000}else{0x4000},sim.session.binary_frame());
+        entity.navigation.path_replay_mut().set_directions_for_test(vec![if west {6}else{2},0]);
+        let mut loco=LocomotorState::for_test_kind(LocomotorKind::Drive);
+        loco.install_drive_state_for_test(Some(DriveLocomotionRuntime::default()
+            .with_destination_for_test(Some(DriveCoord::cell(dest,y-1,0)))));
+        entity.locomotor=Some(loco);
+        ids.push(id);
+    }
+    let candidates=[0,1].map(|i|MoveCandidate::new(ids[i],
+        sim.substrate.entities.slot_of(ids[i]).unwrap(),false));
+    (sim,rules,candidates)
+}
+
+fn spatial_track_install(sim:&mut Simulation,tile:u16,parallel:bool) {
+    assert!(sim.substrate.entities.enable_regional_storage(tile,parallel));
+    assert!(sim.substrate.occupancy.enable_regional_storage(tile));
+    assert!(sim.substrate.raw_cell_occupation.enable_regional_storage(tile));
+}
+
+fn spatial_track_drain(sim:&mut Simulation)->(bool,Vec<usize>,bool,Vec<(u16,u16)>,bool,Vec<(u16,u16)>) {
+    let (mut actors,mut cells,mut raw)=(Vec::new(),Vec::new(),Vec::new());
+    let a=sim.substrate.entities.drain_blocker_changes(|slot|actors.push(slot));
+    let c=sim.substrate.occupancy.drain_entry_dirty(|cell|cells.push(cell));
+    let r=sim.substrate.raw_cell_occupation.drain_entry_dirty(|cell|raw.push(cell));
+    (a,actors,c,cells,r,raw)
+}
+
+fn spatial_track_equal(dense:&mut Simulation,regional:&mut Simulation) {
+    assert_eq!(regional.state_hash(),dense.state_hash());
+    assert_eq!(regional.substrate.occupancy.generation(),dense.substrate.occupancy.generation());
+    assert_eq!(regional.substrate.raw_cell_occupation.writes(),dense.substrate.raw_cell_occupation.writes());
+    assert_eq!(crate::util::save_codec::serialize(&regional.substrate.entities).unwrap(),
+        crate::util::save_codec::serialize(&dense.substrate.entities).unwrap());
+    assert_eq!(crate::util::save_codec::serialize(&regional.substrate.occupancy).unwrap(),
+        crate::util::save_codec::serialize(&dense.substrate.occupancy).unwrap());
+    assert_eq!(crate::util::save_codec::serialize(&regional.substrate.raw_cell_occupation).unwrap(),
+        crate::util::save_codec::serialize(&dense.substrate.raw_cell_occupation).unwrap());
+    assert_eq!(regional.substrate.raw_cell_occupation,dense.substrate.raw_cell_occupation);
+    assert_eq!(spatial_track_drain(regional),spatial_track_drain(dense));
+}
+
+#[test]
+fn spatial_closed_track_native_starts_publish_real_raw_claims() {
+    for parallel in [false,true] {
+        let (mut regional,rules,candidates)=spatial_track_fixture(false);
+        let mut dense=regional.clone();
+        let ordinary=candidates.map(|c|MoveCandidate::new(c.id,dense.substrate.entities.slot_of(c.id).unwrap(),false));
+        spatial_track_install(&mut regional,16,parallel);
+        spatial_track_drain(&mut dense);
+        spatial_track_drain(&mut regional);
+        let dp=spatial_pose_plan(&dense,&rules,&ordinary);
+        let rp=spatial_pose_plan(&regional,&rules,&candidates);
+        let starts:Vec<_>=rp.pages.iter().flat_map(|p|p.ordered.iter()).filter_map(|(_,u)|
+            if let PureMove::Track{start:Some(start),step}=u {Some((*start,**step))}else{None}).collect();
+        assert_eq!(starts.len(),2,"NOT_COVERED: actual native two-vehicle TrackStart required");
+        assert!(starts.iter().all(|(start,_)|start.handoff_plane.is_some()&&!start.install_batched_path));
+        let release_count=starts.iter().filter(|(_,step)|step.unmark_start.is_some()).count();
+        dense.substrate.entities.begin_pass();
+        regional.substrate.entities.begin_pass();
+        let (mut a,mut b)=(0,0);
+        assert_eq!(commit(&mut dense,rules.ares_form(),&ordinary,dp,&mut a),
+            (vec![true,true],Vec::<usize>::new()));
+        assert_eq!(commit(&mut regional,rules.ares_form(),&candidates,rp,&mut b),
+            (vec![true,true],Vec::<usize>::new()));
+        assert_eq!(a,b);
+        spatial_track_equal(&mut dense,&mut regional);
+        let stats=regional.substrate.entities.regional_closed_track_evidence();
+        assert_eq!((stats.batches,stats.tracks,stats.starts,stats.raw_marks),(1,2,2,4));
+        assert_eq!((stats.max_actor_regions,stats.max_raw_regions),(2,2));
+        assert!(stats.raw_clears>=release_count as u64);
+        for (i,(start,step)) in starts.iter().enumerate(){
+            for (at,layer) in start.handoff_plane.into_iter().chain([start.claim_plane]){
+                if step.unmark_start.is_none_or(|(cell,_)|cell!=at)
+                    && step.unmark_handoff.is_none_or(|(cell,_)|cell!=at) {
+                    assert_ne!(regional.substrate.raw_cell_occupation.bits_at(
+                        RawCellKey::Real(at.0,at.1),layer)&VEHICLE_OCCUPATION_BIT,0);
+                }
+            }
+            if step.unmark_start.is_some(){
+                assert!(!regional.substrate.entities.foot_occupation_enabled_at(candidates[i].slot));
+            }
+        }
+        if !parallel {
+            assert_eq!((stats.max_actor_threads,stats.max_raw_threads),(1,1));
+            assert_eq!((stats.actor_overlap_phases,stats.raw_overlap_phases),(0,0));
+        }
+        eprintln!("spatial_closed_track_native_starts parallel={parallel} actual_planner=true actual_rows=true phase_closed=true native_bytes_and_journals_equal=true start_releases={release_count} stats={stats:?}");
+    }
+}
+
+#[test]
+fn spatial_closed_track_crossing_and_raw_release_match_native_receiver() {
+    // Explicit native TrackStep receiver fixture derived from
+    // track_active_cell_crossing_commits_occupancy_pure. This is NOT
+    // evidence that the planner itself generated the track.
+    for parallel in [false,true] {
+        let (mut regional,rules,candidates)=spatial_track_fixture(false);
+        for (i,c) in candidates.iter().enumerate(){
+            let x=if i==0{10}else{20};
+            regional.substrate.raw_cell_occupation.mark_ground(x,10,VEHICLE_OCCUPATION_BIT);
+            regional.substrate.raw_cell_occupation.mark_deck(x,10,VEHICLE_OCCUPATION_BIT);
+            regional.substrate.entities.get_mut(c.id).unwrap().mark_ares_alt_occupation(true);
+        }
+        let mut dense=regional.clone();
+        let ordinary=candidates.map(|c|MoveCandidate::new(c.id,dense.substrate.entities.slot_of(c.id).unwrap(),false));
+        spatial_track_install(&mut regional,11,parallel);
+        spatial_track_drain(&mut dense);spatial_track_drain(&mut regional);
+        let make=|sim:&Simulation,cs:&[MoveCandidate;2]| {
+            let plans=cs.iter().enumerate().map(|(i,c)|{
+                let x=if i==0{10}else{20};
+                let mut new_pos=sim.substrate.entities.get(c.id).unwrap().position;
+                new_pos.put_location(DriveCoord::cell(x+1,10,0));
+                MovePlan::Pure{slot:c.slot,update:PureMove::Track{start:None,step:Box::new(TrackStep{
+                    family:TrackFamily::Drive,slope:None,new_pos,
+                    new_facing:sim.substrate.entities.body_facing(c.id).unwrap(),
+                    new_target:None,new_applied_bits:None,new_progress:TrackProgress::for_test(0,3,false,0),
+                    moved_steps:1,unmark_start:Some(((x,10),MovementLayer::Ground)),unmark_handoff:None,
+                    crossing:Some(TrackCellCrossing{old_cell:(x,10),old_layer:MovementLayer::Ground,
+                        new_cell:(x+1,10),new_layer:MovementLayer::Ground,
+                        bridge_update:super::super::movement_bridge::BridgeStateUpdate::Unchanged}),
+                })}}
+            }).collect::<Vec<_>>();
+            MovementScratch::pack(&plans)
+        };
+        let dp=make(&dense,&ordinary);let rp=make(&regional,&candidates);
+        dense.substrate.entities.begin_pass();regional.substrate.entities.begin_pass();
+        let (mut a,mut b)=(0,0);
+        // Explicit Ares native receiver test: previous retained deck and
+        // requested ground are both cleared, as in raw_mark_track_on_entity.
+        assert_eq!(commit(&mut dense,true,&ordinary,dp,&mut a),(vec![true,true],Vec::<usize>::new()));
+        assert_eq!(commit(&mut regional,true,&candidates,rp,&mut b),(vec![true,true],Vec::<usize>::new()));
+        assert_eq!(a,b);
+        spatial_track_equal(&mut dense,&mut regional);
+        let stats=regional.substrate.entities.regional_closed_track_evidence();
+        assert_eq!((stats.batches,stats.tracks,stats.crossings,stats.seam_crossings),(1,2,2,1));
+        assert_eq!((stats.raw_clears,stats.raw_writes,stats.cell_writes),(4,2,4));
+        assert_eq!((stats.max_actor_regions,stats.max_raw_regions,stats.max_cell_regions),(2,2,2));
+        for (i,c) in candidates.iter().enumerate(){
+            let x=if i==0{10}else{20};
+            assert_eq!(regional.substrate.raw_cell_occupation.ground_bits(x,10)&VEHICLE_OCCUPATION_BIT,0);
+            assert_eq!(regional.substrate.raw_cell_occupation.deck_bits(x,10)&VEHICLE_OCCUPATION_BIT,0);
+            assert!(!regional.substrate.entities.foot_occupation_enabled_at(c.slot));
+            assert!(regional.substrate.entities.get(c.id).unwrap().ares_alt_occupation().is_none());
+            assert_eq!(regional.substrate.entities.get(c.id).unwrap().position.rx(),x+1);
+            assert!(regional.substrate.occupancy.get(x+1,10).unwrap().iter().any(|o|o.entity_id==c.id));
+        }
+        eprintln!("spatial_closed_track_native_crossing parallel={parallel} explicit_receiver_fixture=true actual_rows=true ares_dual_plane_clear=true exact_native_bytes_and_journals=true stats={stats:?}");
+    }
+}
+
+#[test]
+fn spatial_closed_track_refuses_changed_raw_claim_before_mutation() {
+    let (mut sim,rules,candidates)=spatial_track_fixture(false);
+    spatial_track_install(&mut sim,16,true);
+    let plan=spatial_pose_plan(&sim,&rules,&candidates);
+    let claims:Vec<_>=plan.pages.iter().flat_map(|p|p.ordered.iter()).filter_map(|(_,u)|
+        if let PureMove::Track{start:Some(start),..}=u {Some(start.claim_plane)}else{None}).collect();
+    assert_eq!(claims.len(),2);
+    let (at,layer)=claims[1];
+    if layer==MovementLayer::Bridge {sim.substrate.raw_cell_occupation.mark_deck(at.0,at.1,VEHICLE_OCCUPATION_BIT);}
+    else {sim.substrate.raw_cell_occupation.mark_ground(at.0,at.1,VEHICLE_OCCUPATION_BIT);}
+    spatial_track_drain(&mut sim);
+    let old_generation=sim.substrate.occupancy.generation();
+    let old_writes=sim.substrate.raw_cell_occupation.writes();
+    let old_hash=sim.state_hash();
+    let old_actors=crate::util::save_codec::serialize(&sim.substrate.entities).unwrap();
+    let old_cells=crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap();
+    let old_raw=crate::util::save_codec::serialize(&sim.substrate.raw_cell_occupation).unwrap();
+    let (mut work,mut rests)=(candidates,0);
+    assert!(try_commit_closed_track_phase(&plan.pages,&mut sim.substrate.entities,
+        &mut sim.substrate.occupancy,&sim.substrate.hidden_occupation,&mut sim.substrate.raw_cell_occupation,
+        rules.ares_form(),sim.session.binary_frame(),&mut work,&mut rests).is_none());
+    assert_eq!(rests,0);
+    assert_eq!(sim.state_hash(),old_hash);
+    assert_eq!(sim.substrate.occupancy.generation(),old_generation);
+    assert_eq!(sim.substrate.raw_cell_occupation.writes(),old_writes);
+    assert_eq!(crate::util::save_codec::serialize(&sim.substrate.entities).unwrap(),old_actors);
+    assert_eq!(crate::util::save_codec::serialize(&sim.substrate.occupancy).unwrap(),old_cells);
+    assert_eq!(crate::util::save_codec::serialize(&sim.substrate.raw_cell_occupation).unwrap(),old_raw);
+    assert_eq!(sim.substrate.entities.regional_closed_track_evidence().batches,0);
+    // Real preplanned native actions must now fall back in native order.
+    // The ordinary control uses a separately produced plan before the
+    // raw mutation, so it sees the same stale claim, not a replanned route.
+    let (ordinary_before,ordinary_rules,ordinary_candidates)=spatial_track_fixture(false);
+    let ordinary_plan=spatial_pose_plan(&ordinary_before,&ordinary_rules,&ordinary_candidates);
+    // Use the original dense fixture and change the same actual raw plane.
+    let mut dense=ordinary_before;
+    if layer==MovementLayer::Bridge {dense.substrate.raw_cell_occupation.mark_deck(at.0,at.1,VEHICLE_OCCUPATION_BIT);}
+    else {dense.substrate.raw_cell_occupation.mark_ground(at.0,at.1,VEHICLE_OCCUPATION_BIT);}
+    spatial_track_drain(&mut dense);
+    dense.substrate.entities.begin_pass();sim.substrate.entities.begin_pass();
+    let (mut a,mut b)=(0,0);
+    let left=commit(&mut dense,rules.ares_form(),&ordinary_candidates,ordinary_plan,&mut a);
+    let right=commit(&mut sim,rules.ares_form(),&candidates,plan,&mut b);
+    assert_eq!(left,right);
+    assert_eq!(left,(vec![true,false],vec![1]));
+    assert_eq!(a,b);
+    spatial_track_equal(&mut dense,&mut sim);
+    assert_eq!(sim.substrate.entities.regional_closed_track_evidence().batches,0);
+    eprintln!("spatial_closed_track_refusal changed_raw_claim=true no_partial_write=true native_ordered_fallback=true");
+}
+
+#[test]
+fn spatial_closed_track_actual_competing_native_starts_keep_order() {
+    let (mut regional,rules,candidates)=spatial_track_fixture(true);
+    let mut dense=regional.clone();
+    let ordinary=candidates.map(|c|MoveCandidate::new(c.id,dense.substrate.entities.slot_of(c.id).unwrap(),false));
+    spatial_track_install(&mut regional,11,true);
+    spatial_track_drain(&mut dense);spatial_track_drain(&mut regional);
+    let dp=spatial_pose_plan(&dense,&rules,&ordinary);
+    let rp=spatial_pose_plan(&regional,&rules,&candidates);
+    let claims:Vec<_>=rp.pages.iter().flat_map(|p|p.ordered.iter()).filter_map(|(_,u)|
+        if let PureMove::Track{start:Some(start),..}=u {Some(start.claim_plane)}else{None}).collect();
+    assert_eq!(claims.len(),2,"NOT_COVERED: two actual competing native TrackStart plans");
+    assert_eq!(claims[0].0,claims[1].0,"NOT_COVERED: same actual claimed cell");
+    assert_eq!(claims[0].0,(11,9));
+    dense.substrate.entities.begin_pass();regional.substrate.entities.begin_pass();
+    let (mut a,mut b)=(0,0);
+    let left=commit(&mut dense,rules.ares_form(),&ordinary,dp,&mut a);
+    let right=commit(&mut regional,rules.ares_form(),&candidates,rp,&mut b);
+    assert_eq!(left,right);
+    assert_eq!(left,(vec![true,false],vec![1]),"native first claimant must win and later receiver defer");
+    assert_eq!(a,b);
+    spatial_track_equal(&mut dense,&mut regional);
+    assert_eq!(regional.substrate.entities.regional_closed_track_evidence().batches,0);
+    eprintln!("spatial_closed_track_native_conflict actual_planner=true same_cell=true first_claimant_wins=true second_deferred=true canonical_equal=true");
 }

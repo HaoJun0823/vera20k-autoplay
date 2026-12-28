@@ -758,6 +758,108 @@ mod tests {
     }
 
     #[test]
+    fn spatial_closed_track_live_commanded_vehicles_match_committed_frames() {
+        use super::super::spatial_compute::{ComputeConfig,ComputeMode,with_regional_world_config_for_test};
+        const TILE:u16=16;
+        const SOURCES:[(u16,u16);2]=[(14,16),(18,19)];
+        const TARGETS:[(u16,u16);2]=[(18,16),(14,19)];
+        let rules=RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\n[Sides]\nGDI=Americans\nNod=Russians\n\
+             [Countries]\n0=Americans\n1=Russians\n\
+             [Americans]\nSide=GDI\n[Russians]\nSide=Nod\n\
+             [Clear]\nFoot=100%\nTrack=100%\nWheel=100%\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nStrength=300\nArmor=heavy\nSpeed=6\nSight=8\nROT=10\n\
+             SpeedType=Track\nMovementZone=Normal\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n"
+        )).unwrap();
+        let scene=||{
+            let mut sim=rival_arena(&rules,0xF4D_0001);
+            sim.separate_turn_streams(true);
+            sim.input_delay_ticks=0;
+            sim.session.game_options_mut_for_test().short_game=false;
+            sim.intern_rule_type_ids(&rules);
+            sim.resolve_type_handles(&rules);
+            let (width,height)=sim.map_size_diamond().expect("native Size diamond");
+            for (from,to) in SOURCES.into_iter().zip(TARGETS) {
+                for x in from.0.min(to.0)..=from.0.max(to.0){
+                    assert!(crate::map::playfield::size_diamond_contains(width,height,(x as i16,from.1 as i16)));
+                }
+            }
+            let ids=[0,1].map(|i|{
+                let (x,y)=SOURCES[i];
+                sim.spawn_object("MTNK",if i==0{"Americans"}else{"Russians"},x,y,0,&rules).unwrap()
+            });
+            for &id in &ids {
+                let _=sim.reveal(id);
+                let owner=sim.substrate.entities.get(id).unwrap().owner();
+                sim.houses.get_mut(&owner).unwrap().set_player_control_for_test(true);
+            }
+            assert!(sim.rebuild_dynamic_navigation(&rules));
+            for (i,id) in ids.into_iter().enumerate() {
+                let owner=sim.substrate.entities.get(id).unwrap().owner();
+                sim.queue_command(CommandEnvelope::new(owner,sim.session.tick()+1,
+                    Command::Move{entity_id:id,target_rx:TARGETS[i].0,target_ry:TARGETS[i].1}));
+            }
+            (sim,ids)
+        };
+        let (a,ids)=scene();let (b,bi)=scene();let (c,ci)=scene();
+        assert_eq!(ids,bi);assert_eq!(ids,ci);
+        let mut worlds=[a,b,c];
+        let configs=[ComputeConfig::ORDINARY,ComputeConfig{mode:ComputeMode::Serial,tile_side:TILE},
+            ComputeConfig{mode:ComputeMode::Parallel,tile_side:TILE}];
+        let grids=worlds.each_ref().map(|sim|path_grid_snapshot(&sim.map.path_grid));
+        let mut crossed=[false;2];
+        let mut frames=0;
+        for _ in 0..240 {
+            for (i,sim) in worlds.iter_mut().enumerate() {
+                let due=sim.take_due_commands();
+                let (result,_evidence)=with_regional_world_config_for_test(configs[i],||
+                    sim.advance_tick(&due,Some(&rules),grids[i].as_deref(),None,67));
+                assert!(result.frame_committed);
+            }
+            frames+=1;
+            let dense=&worlds[0];
+            let positions=ids.map(|id|{
+                let pos=&dense.substrate.entities.get(id).expect("same native vehicle").position;
+                (pos.rx(),pos.ry())
+            });
+            for peer in &worlds[1..] {
+                assert_eq!(dense.session.tick(),peer.session.tick());
+                assert_eq!(dense.state_hash(),peer.state_hash(),"vehicle parity frame {frames}");
+                assert_eq!(crate::util::save_codec::serialize(&dense.substrate.entities).unwrap(),
+                    crate::util::save_codec::serialize(&peer.substrate.entities).unwrap());
+                assert_eq!(crate::util::save_codec::serialize(&dense.substrate.occupancy).unwrap(),
+                    crate::util::save_codec::serialize(&peer.substrate.occupancy).unwrap());
+                assert_eq!(crate::util::save_codec::serialize(&dense.substrate.raw_cell_occupation).unwrap(),
+                    crate::util::save_codec::serialize(&peer.substrate.raw_cell_occupation).unwrap());
+                for (i,id) in ids.into_iter().enumerate(){
+                    let pos=positions[i];
+                    assert_eq!(peer.substrate.entities.regional_owner(id),Some((pos.0/TILE,pos.1/TILE)));
+                }
+            }
+            for i in 0..2 {crossed[i]|=positions[i].0/TILE!=SOURCES[i].0/TILE;}
+            if frames%20==0 {
+                eprintln!("spatial_closed_track_live frame={frames} ids={ids:?} positions={positions:?} crossed={crossed:?}");
+            }
+            if crossed==[true,true] && worlds[1..].iter().all(|sim|
+                sim.substrate.entities.regional_closed_track_evidence().batches>0) {
+                break;
+            }
+        }
+        assert_eq!(crossed,[true,true],"NOT_COVERED: both native Move orders must cross the physical seam");
+        let serial=worlds[1].substrate.entities.regional_closed_track_evidence();
+        let parallel=worlds[2].substrate.entities.regional_closed_track_evidence();
+        assert!(serial.batches>0 && parallel.batches>0,
+            "NOT_COVERED: actual commanded vehicle play must enter the new closed track corridor");
+        assert_eq!((serial.batches,serial.tracks,serial.starts,serial.raw_marks,serial.raw_clears,
+            serial.crossings,serial.seam_crossings,serial.actor_writes,serial.raw_writes,serial.cell_writes),
+            (parallel.batches,parallel.tracks,parallel.starts,parallel.raw_marks,parallel.raw_clears,
+            parallel.crossings,parallel.seam_crossings,parallel.actor_writes,parallel.raw_writes,parallel.cell_writes));
+        eprintln!("spatial_closed_track_live_verified frames={frames} both_native_move_crossed=true all_committed_hashes_equal=true actual_closed_phase=true serial={serial:?} parallel={parallel:?}");
+    }
+
+    #[test]
     fn spatial_serial_partition_native_shared_stream_same_frame_death() {
         compare("Americans", "Russians", false);
         compare("Russians", "Americans", false);

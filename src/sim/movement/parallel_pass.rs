@@ -661,7 +661,7 @@ fn try_commit_closed_walk_phase(
                     cross_region+=usize::from(source!=destination);
                     claims.push(crate::sim::occupancy::ClosedWalkCell{
                         actor:candidate.id,slot:candidate.slot,old_cell,old_layer,new_cell,new_layer,
-                        sub_cell:new_sub_cell,
+                        sub_cell:Some(new_sub_cell),
                     });
                     (ClosedWalkWrite::Crossing(update),
                         hidden.entry_count()==0 || hidden.count(new_cell.0,new_cell.1)==0)
@@ -692,6 +692,173 @@ fn try_commit_closed_walk_phase(
     for idx in skipped {candidates[idx].outcome=Motion::Skipped;}
     for page in pages {*rests+=u64::from(page.rests);}
     entities.record_closed_walk_publication(claims.len(),cross_region,actor,cell);
+    Some(())
+}
+
+
+#[derive(Clone,Copy)]
+enum ClosedTrackWrite<'a> {
+    Local(&'a stream::GroundUpdate),
+    Track(&'a TrackStep,Option<&'a TrackStart>),
+}
+
+/// Current native Track admission and publication, not a future path
+/// lease. No arbitrary world callback can run in the three barriers.
+fn try_commit_closed_track_phase(
+    pages:&[stream::Page],entities:&mut EntityStore,occupancy:&mut OccupancyGrid,
+    hidden:&HiddenOccupationGrid,raw:&mut RawCellOccupationGrid,
+    ares_form:bool,binary_frame:u32,candidates:&mut [MoveCandidate],rests:&mut u64,
+)->Option<()> {
+    use crate::sim::occupancy::{ClosedTrackRawEdit,ClosedWalkCell};
+    let parallel=entities.regional_movement_parallel()?;
+    if occupancy.regional_summary().is_none() || raw.regional_summary().is_none()
+        || !pages.iter().any(|p|p.ordered.iter().any(|(_,u)|matches!(u,PureMove::Track{..}))) {
+        return None;
+    }
+    let mut all_ids=std::collections::BTreeSet::new();
+    if !candidates.iter().all(|c|all_ids.insert(c.id)){return None;}
+    let mut seen=std::collections::BTreeSet::new();
+    let mut cell_actors=std::collections::BTreeMap::new();
+    let mut claim_cell=|cell,id| {
+        if let Some(old)=cell_actors.insert(cell,id) {old==id} else {true}
+    };
+    let mut writes=Vec::new();
+    let mut actor_edits=Vec::new();
+    let mut suspends=Vec::new();
+    let mut crossings=Vec::new();
+    let mut raw_edits=Vec::new();
+    let mut skipped=Vec::new();
+    let mut starts=0usize;
+    let mut seam=0usize;
+    let mut tracks=0usize;
+    for (page_idx,page) in pages.iter().enumerate() {
+        for &action in &page.actions {
+            let offset=match action {
+                Action::NotAdmitted(offset)|Action::Local(offset,_)|Action::Ordered(offset,_)=>offset,
+                _=>return None,
+            };
+            let idx=page_idx*WIDTH+usize::from(offset);
+            let c=*candidates.get(idx)?;
+            if !seen.insert(idx){return None;}
+            if matches!(action,Action::NotAdmitted(_)){skipped.push(idx);continue;}
+            if entities.slot_of(c.id)!=Some(c.slot){return None;}
+            let address=entities.regional_address(c.id)?;
+            let actor=entities.get(c.id)?;
+            let pos=(actor.position.rx(),actor.position.ry());
+            if !claim_cell(pos,c.id){return None;}
+            let (write,preserve,suspend)=match action {
+                Action::Local(_,i)=>{
+                    let step=page.local.get(usize::from(i))?;
+                    (ClosedTrackWrite::Local(step),true,false)
+                }
+                Action::Ordered(_,i)=>{
+                    let (slot,update)=page.ordered.get(usize::from(i))?;
+                    if *slot!=c.slot{return None;}
+                    let PureMove::Track{step,start}=update else {return None;};
+                    // Retain exact native raw receiver ordering, including
+                    // the Ares retained plane. No path installation here.
+                    let mut alt=actor.ares_alt_occupation();
+                    if let Some(start)=start {
+                        if start.install_batched_path
+                            || !verify_turn_complete_empty(occupancy,entities,c.slot,c.id,start.latch) {
+                            return None;
+                        }
+                        for (at,layer) in [Some(start.claim_plane),start.handoff_plane,start.corner_cell]
+                            .into_iter().flatten() {
+                            if !claim_cell(at,c.id)
+                                || raw.bits_at(RawCellKey::Real(at.0,at.1),layer)
+                                    & (VEHICLE_OCCUPATION_BIT|0x1f)!=0 {return None;}
+                        }
+                        // Preserve native mark order: handoff before head.
+                        for (cell,layer) in start.handoff_plane.into_iter().chain([start.claim_plane]){
+                            raw_edits.push(ClosedTrackRawEdit{actor:c.id,cell,layer,put:true});
+                            if ares_form {alt=Some(layer==MovementLayer::Bridge);}
+                        }
+                        starts+=1;
+                    }
+                    for (cell,layer) in step.unmark_start.into_iter().chain(step.unmark_handoff) {
+                        if !claim_cell(cell,c.id) {return None;}
+                        let on_deck=layer==MovementLayer::Bridge;
+                        let (mut deck,mut ground)=(on_deck,!on_deck);
+                        if ares_form && let Some(last)=alt.take() {
+                            deck|=last;ground|=!last;
+                        }
+                        if deck {raw_edits.push(ClosedTrackRawEdit{actor:c.id,cell,layer:MovementLayer::Bridge,put:false});}
+                        if ground {raw_edits.push(ClosedTrackRawEdit{actor:c.id,cell,layer:MovementLayer::Ground,put:false});}
+                    }
+                    let preserve=if let Some(cross)=step.crossing {
+                        if cross.old_cell!=pos || (step.new_pos.rx(),step.new_pos.ry())!=cross.new_cell
+                            || !claim_cell(cross.new_cell,c.id){return None;}
+                        let from=occupancy.regional_cell_owner(cross.old_cell)?;
+                        let to=occupancy.regional_cell_owner(cross.new_cell)?;
+                        seam+=usize::from(from!=to);
+                        crossings.push(ClosedWalkCell{actor:c.id,slot:c.slot,old_cell:cross.old_cell,
+                            old_layer:cross.old_layer,new_cell:cross.new_cell,new_layer:cross.new_layer,
+                            sub_cell:actor.sub_cell()});
+                        hidden.entry_count()==0 || hidden.count(cross.new_cell.0,cross.new_cell.1)==0
+                    } else {
+                        if (step.new_pos.rx(),step.new_pos.ry())!=pos {return None;}
+                        true
+                    };
+                    tracks+=1;
+                    (ClosedTrackWrite::Track(step,start.as_ref()),preserve,step.unmark_start.is_some())
+                }
+                _=>unreachable!(),
+            };
+            actor_edits.push((address,preserve,writes.len()));
+            writes.push(write);
+            suspends.push(suspend);
+        }
+    }
+    if tracks==0 || (crossings.is_empty() && raw_edits.is_empty())
+        || (!crossings.is_empty() && !occupancy.closed_walk_cells_valid(&crossings))
+        || !raw.closed_track_raw_valid(&raw_edits) {return None;}
+    let marks=raw_edits.iter().filter(|e|e.put).count();
+    let clears=raw_edits.len()-marks;
+    let actor=entities.publish_regional_movement_batch_with_foot_suspend(&actor_edits,&suspends,|entity,mut hot,payload|{
+        match writes[payload] {
+            ClosedTrackWrite::Local(step)=>step.apply(GroundPoseMut::borrow(entity,hot.body_facing_mut()),binary_frame),
+            ClosedTrackWrite::Track(step,start)=>{
+                if let Some(sampled)=step.slope {
+                    super::slope_transition::sample_process_entry(entity,hot.status().on_bridge(),sampled,binary_frame);
+                }
+                if let Some(start)=start {
+                    if let Some(latch)=start.latch && let Some(loco)=entity.locomotor.as_mut() {
+                        loco.store_track_turn_latched(step.family,latch);
+                    }
+                    if start.bridge_mismatch {entity.seldom.runtime_bridge_transition.latch();}
+                    entity.navigation.path_runtime_mut().clear_scold_latch();
+                    entity.navigation.path_replay_mut().accept(start.accepted_cell,usize::from(start.consumed));
+                    if ares_form {
+                        for (_,layer) in start.handoff_plane.into_iter().chain([start.claim_plane]) {
+                            entity.mark_ares_alt_occupation(layer==MovementLayer::Bridge);
+                        }
+                    }
+                }
+                if step.unmark_start.is_some() {
+                    if ares_form {entity.take_ares_alt_occupation();}
+                    entity.navigation.path_runtime_mut().clear_blockage();
+                }
+                step.apply_motion(GroundPoseMut::borrow(entity,hot.body_facing_mut()),start);
+                if let Some(cross)=step.crossing {
+                    super::movement_bridge::apply_bridge_layer_state(&mut entity.locomotor,
+                        hot.on_bridge_mut(),cross.bridge_update);
+                }
+                if ares_form && step.unmark_handoff.is_some() {entity.take_ares_alt_occupation();}
+            }
+        }
+    })?;
+    // All actor and raw/cell recipients were checked before the first
+    // native dirty write. No observer sees intermediate state.
+    let raw_report=raw.publish_closed_track_raw(&raw_edits,parallel)
+        .expect("preflighted track raw workset");
+    let cell=if crossings.is_empty(){Default::default()}else{
+        occupancy.publish_closed_walk_cells(&crossings,parallel)
+            .expect("preflighted track cell workset")
+    };
+    for idx in skipped {candidates[idx].outcome=Motion::Skipped;}
+    for page in pages {*rests+=u64::from(page.rests);}
+    entities.record_closed_track_publication(tracks,starts,marks,clears,crossings.len(),seam,actor,raw_report,cell);
     Some(())
 }
 
@@ -746,7 +913,9 @@ impl MovementScratch {
         candidates: &mut [MoveCandidate],
     ) {
         if try_commit_closed_walk_phase(&self.pages,entities,occupancy,hidden_occupation,
-            binary_frame,candidates,locomotor_rests).is_some() {
+            binary_frame,candidates,locomotor_rests).is_some()
+            || try_commit_closed_track_phase(&self.pages,entities,occupancy,hidden_occupation,
+                raw_cell_occupation,ares_form,binary_frame,candidates,locomotor_rests).is_some() {
             self.deferred.clear();
             self.claimed_vehicle_cells.clear();
             if let Some(batch)=path_batch {
