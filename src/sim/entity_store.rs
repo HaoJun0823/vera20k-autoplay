@@ -120,6 +120,31 @@ pub struct RegionalClosedTrackEvidence {
     pub cell_overlap_phases:u64,
 }
 
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+pub struct RegionalUnifiedMovementEvidence {
+    pub batches:u64,
+    pub mixed_batches:u64,
+    pub walks:u64,
+    pub tracks:u64,
+    pub unmarks:u64,
+    pub raw_marks:u64,
+    pub raw_clears:u64,
+    pub crossings:u64,
+    pub seam_crossings:u64,
+    pub actor_writes:u64,
+    pub raw_writes:u64,
+    pub cell_writes:u64,
+    pub max_actor_regions:usize,
+    pub max_raw_regions:usize,
+    pub max_cell_regions:usize,
+    pub max_actor_threads:usize,
+    pub max_raw_threads:usize,
+    pub max_cell_threads:usize,
+    pub actor_overlap_phases:u64,
+    pub raw_overlap_phases:u64,
+    pub cell_overlap_phases:u64,
+}
+
 #[derive(Debug,Clone,Copy)]
 pub enum RegionalMotionEdit {
     AdvanceBody,
@@ -200,6 +225,7 @@ struct Columns {
     regional_receiver: RegionalReceiverEvidence,
     regional_closed_walk: RegionalClosedWalkEvidence,
     regional_closed_track: RegionalClosedTrackEvidence,
+    regional_unified_movement: RegionalUnifiedMovementEvidence,
     /// VERA-only: each slot's owner, beside the records for walks that
     /// ask only whose an object is ([`EntityStore::owner_of`]). The entity's
     /// own owner is the source of truth: [`EntityStore::insert`] copies it

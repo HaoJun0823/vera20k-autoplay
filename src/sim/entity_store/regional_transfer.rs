@@ -146,6 +146,16 @@ impl EntityStore {
         &mut self,items:&[(RegionalAddress,bool,usize)],suspends:&[bool],
         apply:impl Fn(&mut crate::sim::game_entity_state::GameEntity,super::MovementHotMut<'_>,usize)+Sync,
     )->Option<crate::sim::cell_map::RegionalBatchReport> {
+        self.publish_regional_movement_batch_with_suspend_order(items,suspends,&[],apply)
+    }
+
+    /// UnmarkLocal performs native Foot suspension BEFORE staging its
+    /// local pose; ordered Track performs suspension AFTER the movement
+    /// hand-out. Preserve both journal/wake sequences in mixed worksets.
+    pub fn publish_regional_movement_batch_with_suspend_order(
+        &mut self,items:&[(RegionalAddress,bool,usize)],suspends:&[bool],before:&[bool],
+        apply:impl Fn(&mut crate::sim::game_entity_state::GameEntity,super::MovementHotMut<'_>,usize)+Sync,
+    )->Option<crate::sim::cell_map::RegionalBatchReport> {
         use crate::sim::cell_map::RegionalBatchReport;
         let config=self.cols.regional_storage?;
         let mut edits=std::collections::BTreeMap::new();
@@ -160,10 +170,15 @@ impl EntityStore {
         if items.is_empty(){return Some(RegionalBatchReport::default());}
         for &(address,preserve,payload) in items {
             let idx=address.slot.index();
+            let suspend=suspends.get(payload)==Some(&true);
+            let first=before.get(payload)==Some(&true);
+            if suspend && first {
+                self.suspend_foot_occupation_at_slot(address.slot,address.actor);
+            }
             self.note_hand_out_without_expiry(address.actor,idx);
             if preserve {self.cols.rest.wake_preserving_steady(idx);}
             else {self.cols.rest.wake(idx);}
-            if suspends.get(payload)==Some(&true) {
+            if suspend && !first {
                 self.suspend_foot_occupation_at_slot(address.slot,address.actor);
             }
         }
@@ -255,6 +270,36 @@ impl EntityStore {
         s.cell_overlap_phases+=cell.overlap as u64;
         if s.batches==1 || s.batches%120==0 {
             log::info!("spatial_closed_track_publication evidence={s:?} actual_rows=true phase_closed=true independent_frame_eligible=false");
+        }
+    }
+
+    pub fn regional_unified_movement_evidence(&self)->super::RegionalUnifiedMovementEvidence {
+        self.cols.regional_unified_movement
+    }
+
+    pub fn record_unified_movement_publication(&mut self,walks:usize,tracks:usize,unmarks:usize,
+        marks:usize,clears:usize,crossings:usize,seam:usize,actor:crate::sim::cell_map::RegionalBatchReport,
+        raw:crate::sim::cell_map::RegionalBatchReport,cell:crate::sim::cell_map::RegionalBatchReport) {
+        assert!(raw.writes<=marks+clears);
+        assert_eq!(cell.writes,crossings*2);
+        let s=&mut self.cols.regional_unified_movement;
+        s.batches+=1;
+        s.mixed_batches+=u64::from(walks>0 && tracks+unmarks>0);
+        s.walks+=walks as u64;s.tracks+=tracks as u64;s.unmarks+=unmarks as u64;
+        s.raw_marks+=marks as u64;s.raw_clears+=clears as u64;
+        s.crossings+=crossings as u64;s.seam_crossings+=seam as u64;
+        s.actor_writes+=actor.writes as u64;s.raw_writes+=raw.writes as u64;s.cell_writes+=cell.writes as u64;
+        s.max_actor_regions=s.max_actor_regions.max(actor.regions);
+        s.max_raw_regions=s.max_raw_regions.max(raw.regions);
+        s.max_cell_regions=s.max_cell_regions.max(cell.regions);
+        s.max_actor_threads=s.max_actor_threads.max(actor.threads);
+        s.max_raw_threads=s.max_raw_threads.max(raw.threads);
+        s.max_cell_threads=s.max_cell_threads.max(cell.threads);
+        s.actor_overlap_phases+=actor.overlap as u64;
+        s.raw_overlap_phases+=raw.overlap as u64;
+        s.cell_overlap_phases+=cell.overlap as u64;
+        if s.batches==1 || s.batches%120==0 {
+            log::info!("spatial_unified_movement_publication evidence={s:?} actual_rows=true phase_closed=true independent_frame_eligible=false");
         }
     }
 

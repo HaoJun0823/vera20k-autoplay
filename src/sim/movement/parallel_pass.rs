@@ -700,9 +700,10 @@ fn try_commit_closed_walk_phase(
 enum ClosedTrackWrite<'a> {
     Local(&'a stream::GroundUpdate),
     Track(&'a TrackStep,Option<&'a TrackStart>),
+    Walk(&'a PureMove),
 }
 
-/// Current native Track admission and publication, not a future path
+/// Current native unified movement admission and publication, not a future path
 /// lease. No arbitrary world callback can run in the three barriers.
 fn try_commit_closed_track_phase(
     pages:&[stream::Page],entities:&mut EntityStore,occupancy:&mut OccupancyGrid,
@@ -712,7 +713,8 @@ fn try_commit_closed_track_phase(
     use crate::sim::occupancy::{ClosedTrackRawEdit,ClosedWalkCell};
     let parallel=entities.regional_movement_parallel()?;
     if occupancy.regional_summary().is_none() || raw.regional_summary().is_none()
-        || !pages.iter().any(|p|p.ordered.iter().any(|(_,u)|matches!(u,PureMove::Track{..}))) {
+        || !pages.iter().any(|p|p.ordered.iter().any(|(_,u)|matches!(u,PureMove::Track{..}))
+            || p.actions.iter().any(|a|matches!(a,Action::UnmarkLocal(..)))) {
         return None;
     }
     let mut all_ids=std::collections::BTreeSet::new();
@@ -725,6 +727,9 @@ fn try_commit_closed_track_phase(
     let mut writes=Vec::new();
     let mut actor_edits=Vec::new();
     let mut suspends=Vec::new();
+    let mut before=Vec::new();
+    let mut walks=0usize;
+    let mut unmarks=0usize;
     let mut crossings=Vec::new();
     let mut raw_edits=Vec::new();
     let mut skipped=Vec::new();
@@ -734,7 +739,7 @@ fn try_commit_closed_track_phase(
     for (page_idx,page) in pages.iter().enumerate() {
         for &action in &page.actions {
             let offset=match action {
-                Action::NotAdmitted(offset)|Action::Local(offset,_)|Action::Ordered(offset,_)=>offset,
+                Action::NotAdmitted(offset)|Action::Local(offset,_)|Action::UnmarkLocal(offset,_)|Action::Ordered(offset,_)=>offset,
                 _=>return None,
             };
             let idx=page_idx*WIDTH+usize::from(offset);
@@ -751,9 +756,44 @@ fn try_commit_closed_track_phase(
                     let step=page.local.get(usize::from(i))?;
                     (ClosedTrackWrite::Local(step),true,false)
                 }
+                Action::UnmarkLocal(_,i)=>{
+                    let update=page.local.get(usize::from(i))?;
+                    let stream::GroundUpdate::Track(step)=update else {return None;};
+                    if step.crossing.is_some() || step.slope.is_some()
+                        || (step.new_pos.rx(),step.new_pos.ry())!=pos
+                        || (step.unmark_start.is_none() && step.unmark_handoff.is_none()) {
+                        return None;
+                    }
+                    // Native UnmarkLocal clears only the explicitly
+                    // named plane, even when the caller is Ares. It
+                    // does not consume the retained alternate plane.
+                    for (cell,layer) in step.unmark_start.into_iter().chain(step.unmark_handoff) {
+                        if !claim_cell(cell,c.id){return None;}
+                        raw_edits.push(ClosedTrackRawEdit{actor:c.id,cell,layer,put:false});
+                    }
+                    unmarks+=1;
+                    (ClosedTrackWrite::Local(update),true,step.unmark_start.is_some())
+                }
                 Action::Ordered(_,i)=>{
                     let (slot,update)=page.ordered.get(usize::from(i))?;
                     if *slot!=c.slot{return None;}
+                    if let &PureMove::WalkCrossCell{old_cell,old_layer,new_cell,new_layer,
+                        new_pos,new_sub_cell,..}=update {
+                        if old_cell!=pos || (new_pos.rx(),new_pos.ry())!=new_cell
+                            || !claim_cell(new_cell,c.id){return None;}
+                        let from=occupancy.regional_cell_owner(old_cell)?;
+                        let to=occupancy.regional_cell_owner(new_cell)?;
+                        seam+=usize::from(from!=to);
+                        crossings.push(ClosedWalkCell{actor:c.id,slot:c.slot,old_cell,old_layer,
+                            new_cell,new_layer,sub_cell:Some(new_sub_cell)});
+                        walks+=1;
+                        let preserve=hidden.entry_count()==0 || hidden.count(new_cell.0,new_cell.1)==0;
+                        actor_edits.push((address,preserve,writes.len()));
+                        writes.push(ClosedTrackWrite::Walk(update));
+                        suspends.push(false);
+                        before.push(false);
+                        continue;
+                    }
                     let PureMove::Track{step,start}=update else {return None;};
                     // Retain exact native raw receiver ordering, including
                     // the Ares retained plane. No path installation here.
@@ -808,16 +848,18 @@ fn try_commit_closed_track_phase(
             actor_edits.push((address,preserve,writes.len()));
             writes.push(write);
             suspends.push(suspend);
+            before.push(matches!(action,Action::UnmarkLocal(..)));
         }
     }
-    if tracks==0 || (crossings.is_empty() && raw_edits.is_empty())
+    if tracks+unmarks==0 || (crossings.is_empty() && raw_edits.is_empty())
         || (!crossings.is_empty() && !occupancy.closed_walk_cells_valid(&crossings))
         || !raw.closed_track_raw_valid(&raw_edits) {return None;}
     let marks=raw_edits.iter().filter(|e|e.put).count();
     let clears=raw_edits.len()-marks;
-    let actor=entities.publish_regional_movement_batch_with_foot_suspend(&actor_edits,&suspends,|entity,mut hot,payload|{
+    let actor=entities.publish_regional_movement_batch_with_suspend_order(&actor_edits,&suspends,&before,|entity,mut hot,payload|{
         match writes[payload] {
             ClosedTrackWrite::Local(step)=>step.apply(GroundPoseMut::borrow(entity,hot.body_facing_mut()),binary_frame),
+            ClosedTrackWrite::Walk(update)=>apply_walk_crossing_actor(entity,hot,update),
             ClosedTrackWrite::Track(step,start)=>{
                 if let Some(sampled)=step.slope {
                     super::slope_transition::sample_process_entry(entity,hot.status().on_bridge(),sampled,binary_frame);
@@ -858,7 +900,13 @@ fn try_commit_closed_track_phase(
     };
     for idx in skipped {candidates[idx].outcome=Motion::Skipped;}
     for page in pages {*rests+=u64::from(page.rests);}
-    entities.record_closed_track_publication(tracks,starts,marks,clears,crossings.len(),seam,actor,raw_report,cell);
+    if walks>0 || unmarks>0 {
+        entities.record_unified_movement_publication(walks,tracks,unmarks,marks,clears,
+            crossings.len(),seam,actor,raw_report,cell);
+    } else {
+        // Keep historical Track-only counters and their interpretation.
+        entities.record_closed_track_publication(tracks,starts,marks,clears,crossings.len(),seam,actor,raw_report,cell);
+    }
     Some(())
 }
 

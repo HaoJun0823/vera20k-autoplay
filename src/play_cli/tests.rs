@@ -1456,6 +1456,9 @@ fn spatial_retail_three_way_on_game_stack(regional:bool,migrate:bool,world:bool)
             let track=sim.entities().regional_closed_track_evidence();
             eprintln!("spatial_closed_track_retail mode={} evidence={track:?} actual_rows=true full_frame_eligible=false",
                 configs[i].mode.label());
+            let unified=sim.entities().regional_unified_movement_evidence();
+            eprintln!("spatial_unified_movement_retail mode={} evidence={unified:?} actual_rows=true full_frame_eligible=false",
+                configs[i].mode.label());
             eprintln!("spatial_scope_retail mode={} managers={managers:?} reservations={:?} eligibility={eligibility:?} actual_side_bytes_equal=true",
                 configs[i].mode.label(),sim.regional_reservation_summary());
             eprintln!("spatial_world_retail mode={} cells={columns:?} bullets={:?} deps={deps:?} exact_cell_and_bullet_bytes=true all_frame_hashes_equal=true",
